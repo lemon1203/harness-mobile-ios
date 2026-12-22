@@ -65,6 +65,7 @@ final class NodeHost: ObservableObject {
     @Published private(set) var baseURL: String?
 
     private var launchRequested = false
+    private var sharedDataRoot: URL?
     private static let hostReadyTimeout: TimeInterval = 30
     private static let engineReadyTimeout: TimeInterval = 120
 
@@ -84,6 +85,7 @@ final class NodeHost: ObservableObject {
             phase = .failed("无法创建数据目录：\(error.localizedDescription)")
             return
         }
+        sharedDataRoot = dataRoot
 
         let recordURL = dataRoot.appendingPathComponent("node-host.json")
         try? manager.removeItem(at: recordURL)
@@ -168,6 +170,33 @@ final class NodeHost: ObservableObject {
         } catch {
             return nil
         }
+    }
+
+    /// iOS 可能在挂起期间回收 App 的本地监听 socket，而进程里的 Node 并不知道。
+    /// 本机请求失败后，通过数据目录里的恢复标记请 Node 自检；必要时 Node 会在原端口重新监听。
+    func recoverLocalListener(waitingUpTo seconds: TimeInterval = 4) async -> Bool {
+        guard launchRequested, let dataRoot = sharedDataRoot, let base = baseURL else { return false }
+        let marker = dataRoot.appendingPathComponent("listener-recovery.request")
+        do {
+            try Data("1".utf8).write(to: marker, options: .atomic)
+        } catch {
+            return false
+        }
+        let deadline = Date().addingTimeInterval(seconds)
+        while Date() < deadline {
+            try? await Task.sleep(for: .milliseconds(250))
+            if await loadProbe(base: base) != nil {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// 回到前台时主动探一次本地监听；仅在真正不可达时才触发恢复。
+    func checkLocalListenerOnForeground() async {
+        guard launchRequested, let base = baseURL else { return }
+        if await loadProbe(base: base) != nil { return }
+        _ = await recoverLocalListener()
     }
 
     /// 调用 NodeMobile 的 `node_start`。

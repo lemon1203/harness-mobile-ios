@@ -1,15 +1,17 @@
 // Entry script for the embedded Node.js runtime (NodeMobile.xcframework).
 //
-// M1c: hosts the official DeepSeek Harness engine on the sdk-minimal profile in
+// M1c/M2a: hosts the official DeepSeek Harness engine on the sdk-minimal profile in
 // this Node thread, bridges its newline-delimited JSON-RPC stdio to in-process
 // streams, and serves a small loopback HTTP API for the Swift app:
 //   GET  /health
 //   POST /api/chat           { sessionId, text, timeZone? }
 //   GET  /api/chat/events?sessionId=...&after=N
+//   POST /api/chat/approval  { sessionId, requestId, decision: "allow" | "reject" }
 // The API key arrives in the process environment (AGENT2API_API_KEY) before
 // start, injected by Swift from the Keychain; it is never written to disk or logs.
 import http from 'node:http';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import { registerHooks } from 'node:module';
 import { PassThrough, Writable } from 'node:stream';
@@ -42,6 +44,8 @@ const dirs = {
 Object.values(dirs).forEach((directory) => fs.mkdirSync(directory, { recursive: true }));
 
 const statusFile = path.join(data, 'node-host.json');
+const listenerRecoveryFile = path.join(data, 'listener-recovery.request');
+try { fs.rmSync(listenerRecoveryFile, { force: true }); } catch { /* ignore */ }
 const logStream = fs.createWriteStream(path.join(data, 'engine.log'), { flags: 'a' });
 const consoleOut = process.stdout;
 const bootTimeMs = Date.now();
@@ -127,7 +131,7 @@ const sessions = new Map();
 function sessionState(sessionId) {
   let state = sessions.get(sessionId);
   if (!state) {
-    state = { events: [], status: 'idle', error: null };
+    state = { events: [], status: 'idle', error: null, calls: new Map(), pendingApprovals: new Map() };
     sessions.set(sessionId, state);
   }
   return state;
@@ -185,11 +189,35 @@ async function handleHttp(req, res) {
       const after = Number.isFinite(afterRaw) ? afterRaw : 0;
       const state = sessions.get(sessionId);
       if (!state) {
-        sendJson(res, 200, { ok: true, events: [], status: 'idle', error: null });
+        sendJson(res, 200, { ok: true, events: [], status: 'idle', error: null, approvals: [] });
         return;
       }
       const events = state.events.filter((event) => event.seq > after);
-      sendJson(res, 200, { ok: true, events, status: state.status, error: state.error });
+      const approvals = [...state.pendingApprovals.values()].map(({ rpcId, ...approval }) => approval);
+      sendJson(res, 200, { ok: true, events, status: state.status, error: state.error, approvals });
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/chat/approval') {
+      const body = await readJsonBody(req);
+      const sessionId = typeof body.sessionId === 'string' ? body.sessionId : '';
+      const requestId = typeof body.requestId === 'string' ? body.requestId : '';
+      const decision = body.decision;
+      if (decision !== 'allow' && decision !== 'reject') {
+        sendJson(res, 400, { ok: false, error: 'invalid_decision' });
+        return;
+      }
+      const state = sessions.get(sessionId);
+      const pending = state?.pendingApprovals.get(requestId);
+      if (!state || !pending) {
+        sendJson(res, 404, { ok: false, error: 'approval_not_found' });
+        return;
+      }
+      state.pendingApprovals.delete(requestId);
+      const outcome = decision === 'allow' ? 'allowed-once' : 'rejected';
+      sendRpc({ jsonrpc: '2.0', id: pending.rpcId, result: { outcome } });
+      log(`approval/result ${requestId} session=${sessionId} tool=${pending.toolName} outcome=${outcome}`);
+      sendJson(res, 200, { ok: true, outcome });
       return;
     }
 
@@ -216,6 +244,7 @@ const patchFile = path.join(scriptDirectory, 'patches', 'agent2api.yml');
 const rpcInput = new PassThrough();
 let rpcStdoutBuffer = '';
 let nextRpcId = 1;
+let nextApprovalId = 1;
 const pendingRpcs = new Map();
 
 function sendRpc(message) {
@@ -255,6 +284,18 @@ function describeTurnError(reason) {
   return '模型调用失败';
 }
 
+function describeToolTarget(name, rawArguments) {
+  let args = null;
+  try {
+    args = JSON.parse(typeof rawArguments === 'string' ? rawArguments : '{}');
+  } catch {
+    args = null;
+  }
+  if (args && typeof args.file_path === 'string') return args.file_path;
+  if (args && typeof args.path === 'string') return args.path;
+  return '';
+}
+
 function handleSessionEvent(params) {
   const sessionId = params?.sessionId;
   const event = params?.event;
@@ -270,6 +311,31 @@ function handleSessionEvent(params) {
     }
     return;
   }
+  if (event.type === 'tool/call') {
+    const data = event.data ?? {};
+    const callId = typeof data.callId === 'string' ? data.callId : '';
+    const name = typeof data.name === 'string' ? data.name : 'tool';
+    const detail = describeToolTarget(name, data.arguments);
+    if (callId) state.calls.set(callId, { name, detail });
+    state.events.push({ seq, type: 'tool_call', callId, name, detail });
+    log(`tool/call session=${sessionId} seq=${seq} name=${name} detail=${detail.slice(0, 200)}`);
+    return;
+  }
+  if (event.type === 'tool/result') {
+    const data = event.data ?? {};
+    const message = data.message ?? {};
+    const callId = typeof message.toolCallId === 'string' ? message.toolCallId : '';
+    const known = state.calls.get(callId);
+    const name = known?.name ?? 'tool';
+    const detail = known?.detail ?? '';
+    const isError = message.isError === true || data.error !== undefined;
+    const errorCode = typeof data.error?.code === 'string' ? data.error.code : undefined;
+    const entry = { seq, type: 'tool_result', callId, name, detail, isError };
+    if (errorCode) entry.errorCode = errorCode;
+    state.events.push(entry);
+    log(`tool/result session=${sessionId} seq=${seq} name=${name} error=${isError}${errorCode ? ' code=' + errorCode : ''}`);
+    return;
+  }
   if (event.type === 'turn/end') {
     const kind = typeof event.data?.reason?.kind === 'string' ? event.data.reason.kind : 'unknown';
     const entry = { seq, type: 'turn_end', reason: kind };
@@ -278,8 +344,38 @@ function handleSessionEvent(params) {
       state.error = entry.detail;
     }
     state.events.push(entry);
+    for (const pending of state.pendingApprovals.values()) {
+      sendRpc({ jsonrpc: '2.0', id: pending.rpcId, result: { outcome: 'cancelled' } });
+    }
+    state.pendingApprovals.clear();
     log(`turn/end session=${sessionId} seq=${seq} reason=${kind}${entry.detail ? ' detail=' + entry.detail.slice(0, 200) : ''}`);
   }
+}
+
+function handleApprovalRequest(frame) {
+  const params = frame.params ?? {};
+  const sessionId = typeof params.sessionId === 'string' ? params.sessionId : '';
+  const toolName = typeof params.toolName === 'string' ? params.toolName : 'tool';
+  const callId = typeof params.callId === 'string' ? params.callId : '';
+  const reason = typeof params.reason === 'string' ? params.reason : '';
+  if (!sessionId) {
+    sendRpc({ jsonrpc: '2.0', id: frame.id, result: { outcome: 'cancelled' } });
+    return;
+  }
+  const state = sessionState(sessionId);
+  const requestId = `approval-${nextApprovalId}`;
+  nextApprovalId += 1;
+  const known = callId ? state.calls.get(callId) : undefined;
+  const approval = {
+    requestId,
+    toolName,
+    callId: callId || undefined,
+    detail: known?.detail || undefined,
+    reason: reason || undefined,
+    createdAt: Date.now(),
+  };
+  state.pendingApprovals.set(requestId, { ...approval, rpcId: frame.id });
+  log(`approval/request ${requestId} session=${sessionId} tool=${toolName}${approval.detail ? ' detail=' + approval.detail.slice(0, 200) : ''} reason=${reason.slice(0, 300)}`);
 }
 
 function handleFrame(frame) {
@@ -314,12 +410,10 @@ function handleFrame(frame) {
   // Server-to-client request.
   if (typeof frame.method === 'string' && frame.id !== undefined) {
     if (frame.method === 'approval/request') {
-      const toolName = frame.params?.toolName ?? 'unknown';
-      log(`approval/request tool=${toolName} -> rejected (tool approvals arrive in M2)`);
-      sendRpc({ jsonrpc: '2.0', id: frame.id, result: { outcome: 'rejected' } });
+      handleApprovalRequest(frame);
       return;
     }
-    log(`engine request ${frame.method} is not handled in M1c`);
+    log(`engine request ${frame.method} is not handled yet`);
     sendRpc({ jsonrpc: '2.0', id: frame.id, error: { code: -32601, message: `${frame.method} is not handled yet` } });
   }
 }
@@ -408,9 +502,56 @@ localServer.on('error', (error) => {
   log('http server error: ' + (error?.stack || error));
 });
 
+let boundPort = 0;
+const loopbackHost = '127.0.0.1';
+
+// iOS can reclaim a process's listening socket while the app is suspended,
+// leaving Node's server object alive but unreachable. The Swift client asks for
+// this probe through a file when its loopback requests fail; a refused probe
+// means we close our server object and listen again on the same port.
+function probeAndRestoreLoopback() {
+  if (!boundPort) return;
+  const probe = net.connect({ host: loopbackHost, port: boundPort });
+  probe.setTimeout(2000, () => probe.destroy());
+  probe.once('connect', () => {
+    probe.destroy();
+    log('loopback listener probe ok');
+  });
+  probe.once('error', (error) => {
+    if (error?.code !== 'ECONNREFUSED') {
+      log('loopback listener probe error: ' + (error?.code || error));
+      return;
+    }
+    log(`loopback listener refused connections on port ${boundPort}; restoring`);
+    try {
+      if (typeof localServer.closeAllConnections === 'function') localServer.closeAllConnections();
+    } catch { /* ignore */ }
+    try {
+      if (localServer.listening) localServer.close();
+    } catch { /* ignore */ }
+    setTimeout(() => {
+      try {
+        localServer.listen(boundPort, loopbackHost, () => {
+          log(`loopback listener restored on port ${boundPort}`);
+        });
+      } catch (error) {
+        log('loopback listener restore failed: ' + (error?.stack || error));
+      }
+    }, 50);
+  });
+}
+
+setInterval(() => {
+  if (!fs.existsSync(listenerRecoveryFile)) return;
+  try { fs.rmSync(listenerRecoveryFile, { force: true }); } catch { /* ignore */ }
+  log('listener recovery requested by app');
+  probeAndRestoreLoopback();
+}, 500);
+
 localServer.listen(0, '127.0.0.1', () => {
   const address = localServer.address();
   const port = typeof address === 'object' && address ? address.port : 0;
+  boundPort = port;
   const baseUrl = `http://127.0.0.1:${port}`;
   const status = {
     state: 'running',

@@ -5,6 +5,7 @@ struct ContentView: View {
     @StateObject private var chat = ChatStore()
     @State private var showSettings = false
     @State private var hasStoredKey: Bool = KeychainStore.readAPIKey() != nil
+    @Environment(\.scenePhase) private var scenePhase
 
     private var engineReady: Bool {
         if case .running(_, let probe) = node.phase,
@@ -57,6 +58,13 @@ struct ContentView: View {
         .onChange(of: node.baseURL) { value in
             if let value {
                 chat.configure(baseURL: value)
+            }
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase == .active {
+                Task {
+                    await node.checkLocalListenerOnForeground()
+                }
             }
         }
     }

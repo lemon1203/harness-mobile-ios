@@ -25,3 +25,28 @@
   disabled: true
 - id: terminal-pwsh
   disabled: true
+
+# M2a：官方文件工具只读默认（read-only），每次写/改通过一次性的 sandbox 升权审批。
+# 用官方 fs-sandbox 替代 fs-local，把写/改/删限制在工作区根目录；读保持官方行为。
+- id: filesystem
+  disabled: true
+- insert:
+    - id: filesystem-sandboxed
+      name: '@deepseek-ai/dsh-fs-sandbox'
+      config:
+        cwd: !!js process.cwd()
+    - id: user-approval
+      name: '@deepseek-ai/dsh-user-approval'
+      config:
+        policy: ask
+- id: sandbox-policy
+  config:
+    mode: read-only
+    workspaceRoot: !!js process.cwd()
+- id: tool-fs
+  config:
+    read: true
+    readImage: true
+    write: true
+    edit: true
+    applyPatch: false

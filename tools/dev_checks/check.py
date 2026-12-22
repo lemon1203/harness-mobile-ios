@@ -304,7 +304,8 @@ def check_yaml(root: Path, node: str | None, js_yaml: str | None, errors: list[s
         for path in yaml_files:
             rel = path.relative_to(root).as_posix()
             try:
-                yaml.safe_load(path.read_text(encoding="utf-8"))
+                text = re.sub(r"!!js\s*", "", path.read_text(encoding="utf-8"))
+                yaml.safe_load(text)
             except Exception as exc:  # noqa: BLE001
                 errors.append(f"{rel}: YAML 解析失败：{exc}")
         return
@@ -329,7 +330,7 @@ def check_yaml(root: Path, node: str | None, js_yaml: str | None, errors: list[s
         "try{y=require(m);break}catch(e){}}"
         "if(!y){console.error('NO_JS_YAML');process.exit(3)}"
         "for(const f of process.argv.slice(1)){ if(!f.endsWith('.yml')&&!f.endsWith('.yaml'))continue;"
-        "try{y.load(fs.readFileSync(f,'utf8'))}catch(e){console.error(f+' :: '+e.message);process.exit(4)}}"
+        "try{y.load(fs.readFileSync(f,'utf8').replace(/!!js\\s*/g,''))}catch(e){console.error(f+' :: '+e.message);process.exit(4)}}"
     )
     args = [node, "-e", script, *candidates, *[str(p) for p in yaml_files]]
     proc = subprocess.run(args, capture_output=True, text=True)
