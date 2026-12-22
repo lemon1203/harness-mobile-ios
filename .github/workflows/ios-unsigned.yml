@@ -66,6 +66,12 @@ jobs:
           find node_modules -type d -name node-addon-require-builtin -print
           du -sh node_modules
 
+      - name: Static review
+        run: |
+          python3 tools/dev_checks/check.py \
+            --node "$(command -v node)" \
+            --js-yaml nodejs-project/node_modules/js-yaml
+
       - name: Select Xcode 27.2
         run: |
           sudo xcode-select -s /Applications/Xcode_27.2.app
@@ -82,7 +88,7 @@ jobs:
 
       - name: Build unsigned device app
         run: |
-          set -o pipefail
+          set +e
           xcodebuild \
             -project HarnessMobile.xcodeproj \
             -scheme HarnessMobile \
@@ -93,7 +99,24 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             ONLY_ACTIVE_ARCH=NO \
-            build 2>&1 | tee /tmp/harnessmobile-xcodebuild.log
+            build > /tmp/harnessmobile-xcodebuild.log 2>&1
+          status=$?
+
+          echo "===== BUILD RESULT: exit=$status ====="
+          if [ "$status" -ne 0 ]; then
+            echo "===== ERROR LINES (deduped) ====="
+            grep -E "error:" /tmp/harnessmobile-xcodebuild.log | sort -u | head -40 || true
+            grep -E "error:" /tmp/harnessmobile-xcodebuild.log | sort -u | head -20 | while IFS= read -r line; do
+              echo "::error title=Xcode compiler::$line"
+            done
+            echo "===== ERROR CONTEXT ====="
+            grep -n -A 2 -B 2 "error:" /tmp/harnessmobile-xcodebuild.log | head -160 || true
+            echo "===== FAILED SUMMARY ====="
+            grep -E "^\*\* BUILD FAILED|The following build commands failed" /tmp/harnessmobile-xcodebuild.log | head -10 || true
+          else
+            echo "BUILD SUCCEEDED"
+          fi
+          exit $status
 
       - name: Package unsigned IPA
         run: |

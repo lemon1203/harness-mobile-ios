@@ -42,6 +42,21 @@
 
 产物是 unsigned IPA，用 SideStore / LiveContainer 等侧载安装，不是 App Store 签名。
 
+## 本地静态审查（没有 Xcode 时先跑这个）
+
+```powershell
+python tools/dev_checks/check.py
+```
+
+`tools/dev_checks/check.py` 只用 Python 标准库，检查：
+
+- Swift 注释/字符串/插值掩码后的括号配对；
+- Swift 中误写 C 的 `char`（应为 `c c har`）、指针泛型参数不是合法类型、未知 import、顶层类型重名、冲突标记；
+- `nodejs-project` 下 `.mjs`/`.js` 的 `node --check`、`.json` 解析；
+- `project.yml`、workflow、patches 的 YAML 解析（PyYAML 或 js-yaml 任一可用即可）。
+
+CI 在 `xcodegen generate` 之前也会跑同一脚本；`xcodebuild` 的 `error:` 行会写成 Actions annotations，并连同完整日志一起放在 `build-log` artifact。
+
 ## 运行时数据（App 沙盒 Application Support/harness-mobile）
 
 - `node-host.json`：Node 宿主的实际 HTTP 地址、Node/V8 版本、平台、pid。
@@ -69,13 +84,14 @@
 | 关闭签名构建真机 `iphoneos`、`Payload/` + `zip -qr` 打 unsigned IPA、上传 artifact | 本机已验证的 MyPlayer 仓库 `.github/workflows/build.yml` |
 | Node 24 for iOS 预编译框架 | `digidem/nodejs-mobile` release `v24.24.0-0`，资产 `nodejs-mobile-ios-24.24.0-0.zip`，sha256 `79360cec946a2b1f5428da99ed184f21160260b73238a7ec8603a8d79e196341` |
 | `node_start(argc, argv)`、连续 argv 缓冲、在后台线程启动、Node 脚本作为 bundle 资源 | 官方样例 `JaneaSystems/nodejs-mobile-samples` 的 `ios/native-xcode-node-folder`（`NodeRunner.mm`、`AppDelegate.m`、README） |
-| 专用线程 16 MB 栈、通过数据目录文件发布运行状态、Swift 侧轮询、本地 HTTP 服务只监听 `127.0.0.1` | Fish Pocket `app/DshIOS/NodeEngine.swift`、`engine/main.mjs`、`engine/boot.mjs`、`docs/architecture.md` |
+| 专用线程 16 MB 栈、通过数据目录文件发布运行状态、Swift 侧轮询、本地 HTTP 服务只监听 `127.0.0.1`（仅参考思路，代码独立编写） | Fish Pocket `docs/architecture.md` 及 `NodeEngine.swift` 的公开思路；本项目 `NodeHost.swift` 已重写为独立实现 |
 | `NSAllowsLocalNetworking` 允许本机明文 HTTP | Fish Pocket `app/project.yml` 的 `NSAppTransportSecurity` |
 | `@main struct ...: App` + `WindowGroup`、Info.plist 键 | MyPlayer `MyPlayerApp.swift` / `Info.plist`、Fish Pocket `app/project.yml` |
 | DSH 0.3.0-rc.4 官方启动方式、`sdk-minimal` profile 与默认工具 | 本机安装包 `@deepseek-ai/dsh/README.zh.md`、`dsh-sdk-minimal/README.zh.md` 与 `cordis.patch.yml`、`docs/user/guide/python-sdk.zh.md` |
 | 换行分帧 JSON-RPC 2.0、`initialize` / `session/query` / `session/prompt` 等消息形状 | `@deepseek-ai/dsh-sdk-protocol/README.zh.md`、`src/types.ts`；`dsh-sdk-jsonrpc-server/README.zh.md`、`src/index.ts`（传输默认 `process.stdin`/`process.stdout`） |
 | `agent2api` 自定义 provider：`api: openai-completions`、`baseURL`、`apiKeyEnv`、`models` | `@deepseek-ai/dsh-llm-pi-ai/README.zh.md`「配置提供方路由」示例与字段表 |
 | 用 `node-addon-require-builtin` 读 Node 内部模块；iOS 无法加载原生 addon | `node-addon-require-builtin/lib/index.js` 的 `requireBuiltin` 接口；本机 `--no-addons` 实测失败点为该原生绑定，替换为 shim 后初始化成功 |
+| 本地/CI 静态审查脚本；xcodebuild 失败时把 `error:` 行打成 annotations | 本仓库自己的 `tools/dev_checks/check.py`；CI 报错暴露方式参考 MyPlayer `build.yml` 的 `::error title=Xcode compiler::` 注解思路 |
 | `.gitattributes` | MyPlayer `.gitattributes` |
 
 ## 约束
