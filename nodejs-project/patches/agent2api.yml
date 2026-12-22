@@ -1,0 +1,21 @@
+# Launch-time overlay for the official sdk-minimal profile.
+# Adds the user's own agent2api as an OpenAI Chat Completions compatible provider.
+# The API key is never written here: apiKeyEnv names an environment variable that
+# the Swift host fills from the iOS Keychain.
+- insert:
+    - id: llm-pi-ai
+      name: '@deepseek-ai/dsh-llm-pi-ai'
+      config:
+        providers:
+          agent2api:
+            displayName: agent2api
+            apiKeyEnv: AGENT2API_API_KEY
+            api: openai-completions
+            baseURL: https://api.896698.xyz:8443/v1
+            models:
+              - id: deepseek-web
+                name: deepseek-web
+              - id: deepseek-web-flash
+                name: deepseek-web-flash
+              - id: deepseek-web-pro
+                name: deepseek-web-pro

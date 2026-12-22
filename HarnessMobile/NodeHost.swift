@@ -20,6 +20,21 @@ final class NodeHost: ObservableObject {
         let pid: Int
     }
 
+    struct EngineInfo: Codable, Equatable {
+        struct ServerInfo: Codable, Equatable {
+            let name: String
+            let version: String
+        }
+
+        let state: String
+        let profile: String?
+        let provider: String?
+        let model: String?
+        let serverInfo: ServerInfo?
+        let error: String?
+        let startedAt: String?
+    }
+
     struct Health: Codable, Equatable {
         let ok: Bool
         let node: String
@@ -28,6 +43,7 @@ final class NodeHost: ObservableObject {
         let arch: String
         let pid: Int
         let uptime: Double
+        let engine: EngineInfo?
     }
 
     enum Phase: Equatable {
@@ -89,14 +105,31 @@ final class NodeHost: ObservableObject {
             if let data = try? Data(contentsOf: file),
                let status = try? JSONDecoder().decode(Status.self, from: data) {
                 phase = .running(status, nil)
-                let health = await fetchHealth(base: status.url)
-                phase = .running(status, health)
+                await watchHealth(base: status.url, status: status)
                 return
             }
             try? await Task.sleep(for: .milliseconds(250))
         }
         if case .starting = phase {
             phase = .failed("等待 Node 就绪超时（30 秒）")
+        }
+    }
+
+    /// The Node host publishes `/health` as soon as its HTTP server is up; the
+    /// DSH engine reports `starting` until its JSON-RPC initialize succeeds.
+    private func watchHealth(base: String, status: Status) async {
+        for _ in 0..<240 {
+            if Task.isCancelled { return }
+            if let health = await fetchHealth(base: base) {
+                phase = .running(status, health)
+                if let engine = health.engine, engine.state == "ready" || engine.state == "failed" {
+                    return
+                }
+            }
+            try? await Task.sleep(for: .milliseconds(500))
+        }
+        if case .running = phase {
+            phase = .failed("等待 DSH 引擎就绪超时（120 秒），详见 engine.log")
         }
     }
 
@@ -114,8 +147,8 @@ final class NodeHost: ObservableObject {
     /// node_start needs argv in one contiguous buffer (libuv rewrites it for the process title).
     nonisolated private static func runNode(_ arguments: [String]) -> Int32 {
         let total = arguments.reduce(0) { $0 + $1.utf8.count + 1 }
-        let buffer = UnsafeMutablePointer<CChar>.allocate(capacity: total)
-        var argv: [UnsafeMutablePointer<CChar>?] = []
+        let buffer = UnsafeMutablePointer<char>.allocate(capacity: total)
+        var argv: [UnsafeMutablePointer<char>?] = []
         var cursor = buffer
         for argument in arguments {
             argument.withCString { source in

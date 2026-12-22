@@ -19,3 +19,4 @@ HANDOFF.md
 # Fetched third-party binaries and local reference checkouts
 vendor/
 _ref/
+nodejs-project/node_modules/

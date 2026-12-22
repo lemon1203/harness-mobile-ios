@@ -15,10 +15,14 @@ concurrency:
 jobs:
   build:
     runs-on: xcode-27
-    timeout-minutes: 30
+    timeout-minutes: 45
 
     steps:
       - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
 
       # Node 24 for iOS: upstream digidem/nodejs-mobile prebuilt framework.
       - name: Cache NodeMobile
@@ -50,6 +54,17 @@ jobs:
             mv "$FRAMEWORK" vendor/nodejs-mobile/ios/NodeMobile.xcframework
           fi
           ls -la vendor/nodejs-mobile/ios/NodeMobile.xcframework
+
+      # The engine runs on the Node bundled in the app; this install only lays
+      # out its JavaScript packages inside nodejs-project/node_modules.
+      - name: Install DSH engine packages
+        working-directory: nodejs-project
+        run: |
+          set -euo pipefail
+          npm install --omit=dev --os=ios --cpu=arm64 --ignore-scripts --no-audit --no-fund --loglevel=error
+          node -e "const p=require('./node_modules/node-addon-require-builtin/package.json'); if(!String(p.description||'').includes('iOS stand-in')) throw new Error('require-builtin shim not installed: '+p.description); console.log('require-builtin shim:', require.resolve('node-addon-require-builtin'));"
+          find node_modules -type d -name node-addon-require-builtin -print
+          du -sh node_modules
 
       - name: Select Xcode 27.2
         run: |

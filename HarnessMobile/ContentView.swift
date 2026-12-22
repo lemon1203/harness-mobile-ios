@@ -59,10 +59,52 @@ struct ContentView: View {
                         .font(.footnote)
                         .foregroundStyle(.orange)
                 }
+                Divider()
+                engineStatus(health?.engine)
             }
         }
         .padding(20)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+    }
+
+    @ViewBuilder
+    private func engineStatus(_ engine: NodeHost.EngineInfo?) -> some View {
+        Text("DeepSeek Harness 引擎")
+            .font(.headline)
+        if let engine {
+            switch engine.state {
+            case "ready":
+                Label("DSH 引擎已就绪", systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+                if let info = engine.serverInfo {
+                    Text("\(info.name) \(info.version)")
+                        .font(.footnote.monospaced())
+                        .foregroundStyle(.secondary)
+                }
+                Text("profile \(engine.profile ?? "—") · \(engine.provider ?? "—")/\(engine.model ?? "—")")
+                    .font(.footnote.monospaced())
+                    .foregroundStyle(.secondary)
+            case "failed":
+                Label("DSH 引擎启动失败", systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.red)
+                if let error = engine.error {
+                    Text(error)
+                        .font(.footnote.monospaced())
+                        .foregroundStyle(.red)
+                        .textSelection(.enabled)
+                }
+            default:
+                HStack(spacing: 10) {
+                    ProgressView()
+                    Text("正在启动 DSH 引擎（\(engine.profile ?? "sdk-minimal")）…")
+                        .foregroundStyle(.secondary)
+                }
+            }
+        } else {
+            Text("等待引擎状态…")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
     }
 }

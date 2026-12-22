@@ -5,8 +5,9 @@
 当前进度：
 
 - **M0（已完成，真机确认）**：SwiftUI 空壳 + GitHub Actions 产出 unsigned IPA，iPhone 上可安装启动。
-- **M1a（本次，待 CI 构建与真机验证）**：嵌入 Node.js for Mobile（Node 24.24.0），App 启动时在独立线程运行 `nodejs-project/main.mjs`，由脚本在 `127.0.0.1` 起一个临时端口 HTTP 服务并写出 `node-host.json`；App 轮询该文件后用 `URLSession` 请求 `/health`，界面显示 Node/V8 版本与健康检查结果。
-- 尚未开始：DSH 引擎包加载、模型配置、聊天界面。
+- **M1a（已推送，真机确认）**：嵌入 Node.js for Mobile（Node 24.24.0），App 启动时在独立线程运行 `nodejs-project/main.mjs`，由脚本在 `127.0.0.1` 起一个临时端口 HTTP 服务并写出 `node-host.json`；App 轮询该文件后用 `URLSession` 请求 `/health`，界面显示 Node/V8 版本与健康检查结果。
+- **M1b（本次，待 CI 构建与真机验证）**：在同一个 Node 线程里加载官方 `@deepseek-ai/dsh 0.3.0-rc.4` 的 `sdk-minimal` profile，用 launch-time patch 加入自有的 `agent2api`（`openai-completions`）模型路由；把 DSH 的换行分帧 JSON-RPC stdio 桥接到进程内流，发送 `initialize`，`/health` 额外报告 `engine` 状态；界面显示「DSH 引擎已就绪」。iOS 不能加载原生 addon，用 `nodejs-project/shims/node-addon-require-builtin-ios` 顶替官方 `node-addon-require-builtin`。
+- 尚未开始：模型调用（需要界面输入 API Key 并写入 Keychain）、会话创建/流式聊天 UI、工具与审批（M2）。
 
 ## 目录
 
@@ -15,27 +16,39 @@
 ├── project.yml                              XcodeGen 工程描述
 ├── HarnessMobile/
 │   ├── HarnessMobileApp.swift               SwiftUI @main 入口
-│   ├── ContentView.swift                    M1a 状态页（版本 + Node 运行状态）
-│   └── NodeHost.swift                       启动 NodeMobile、轮询状态文件、HTTP 健康检查
+│   ├── ContentView.swift                    状态页（版本 + Node 运行状态 + DSH 引擎状态）
+│   └── NodeHost.swift                       启动 NodeMobile、轮询状态文件、轮询 /health
 ├── nodejs-project/
-│   ├── package.json                         ESM 声明
-│   └── main.mjs                             Node 入口：HTTP /health + node-host.json
-└── .github/workflows/ios-unsigned.yml       CI：取 NodeMobile → XcodeGen → 构建 → 打 unsigned IPA
+│   ├── package.json                         ESM；依赖 @deepseek-ai/dsh、dsh-llm-pi-ai、require-builtin 的 iOS shim
+│   ├── main.mjs                             Node 入口：本机 HTTP 状态 API + 宿主 DSH 引擎 + JSON-RPC initialize
+│   ├── patches/agent2api.yml                sdk-minimal 启动补丁：agent2api 模型路由（不含 Key）
+│   └── shims/node-addon-require-builtin-ios iOS 原生 addon 替身（--expose-internals 下的 requireBuiltin）
+└── .github/workflows/ios-unsigned.yml       CI：取 NodeMobile → 安装引擎依赖 → XcodeGen → 构建 → 打 unsigned IPA
 ```
 
-`HarnessMobile.xcodeproj`、`HarnessMobile/Info.plist`、`vendor/` 均为生成/下载产物，不入库；`_ref/` 是本地参考仓库克隆，也不入库。
+`HarnessMobile.xcodeproj`、`HarnessMobile/Info.plist`、`vendor/`、`nodejs-project/node_modules/` 均为生成/下载产物，不入库；`_ref/` 是本地参考仓库克隆，也不入库。
 
 ## 构建流程（build-HarnessMobile）
 
 1. `actions/checkout@v5`；
-2. 缓存/下载 `digidem/nodejs-mobile` 的 `v24.24.0-0` iOS 预编译包（sha256 校验），解压出 `NodeMobile.xcframework` 到 `vendor/nodejs-mobile/ios/`；
-3. runner `xcode-27`，切换 `/Applications/Xcode_27.2.app`；
-4. `brew install xcodegen`，`xcodegen generate`；
-5. `xcodebuild` 以 `Release`、`iphoneos`、关闭代码签名构建，并把 `NodeMobile.xcframework` 嵌入 App；
-6. `Payload/` + `zip -qr` 打出 `HarnessMobile.ipa`；
-7. artifact：`HarnessMobile-ipa`（安装包）、`build-log`（完整构建日志）。
+2. `actions/setup-node@v5`（Node 24）；
+3. 缓存/下载 `digidem/nodejs-mobile` 的 `v24.24.0-0` iOS 预编译包（sha256 校验），解压出 `NodeMobile.xcframework` 到 `vendor/nodejs-mobile/ios/`；
+4. 在 `nodejs-project/` 执行 `npm install --omit=dev --os=ios --cpu=arm64 --ignore-scripts`，并断言 `node-addon-require-builtin` 解析到的是 iOS shim；
+5. runner `xcode-27`，切换 `/Applications/Xcode_27.2.app`；
+6. `brew install xcodegen`，`xcodegen generate`；
+7. `xcodebuild` 以 `Release`、`iphoneos`、关闭代码签名构建，并把 `NodeMobile.xcframework` 嵌入 App；
+8. `Payload/` + `zip -qr` 打出 `HarnessMobile.ipa`；
+9. artifact：`HarnessMobile-ipa`（安装包）、`build-log`（完整构建日志）。
 
 产物是 unsigned IPA，用 SideStore / LiveContainer 等侧载安装，不是 App Store 签名。
+
+## 运行时数据（App 沙盒 Application Support/harness-mobile）
+
+- `node-host.json`：Node 宿主的实际 HTTP 地址、Node/V8 版本、平台、pid。
+- `engine.log`：宿主与 DSH 引擎的日志（含 initialize 结果、后续会话事件）。
+- `home/.dsh/`：`DSH_HOME`，profile 与之后的会话 JSONL。
+- `workspace/`：Agent 的工作目录。
+- `tmp/`：`TMPDIR`。
 
 ## 命名
 
@@ -51,14 +64,18 @@
 | 决定 | 参考来源 |
 |---|---|
 | XcodeGen `project.yml` 结构、target `scheme: {}`、`info:` 生成 Info.plist | Fish Pocket 仓库 `app/project.yml`（`imsai-sh/fish-pocket`，main） |
-| runner `xcode-27`、`xcode-select -s /Applications/Xcode_27.2.app`、`brew install xcodegen` | Fish Pocket `.github/workflows/ios-build.yml` |
+| runner `xcode-27`、`xcode-select -s /Applications/Xcode_27.2.app`、`brew install xcodegen`、`actions/setup-node@v5` + Node 24 | Fish Pocket `.github/workflows/ios-build.yml` |
 | 最低 iOS 17.0、`SWIFT_VERSION: "5.0"`、`MARKETING_VERSION` / `CURRENT_PROJECT_VERSION` | Fish Pocket `app/project.yml` |
 | 关闭签名构建真机 `iphoneos`、`Payload/` + `zip -qr` 打 unsigned IPA、上传 artifact | 本机已验证的 MyPlayer 仓库 `.github/workflows/build.yml` |
-| Node 24 for iOS 预编译框架 | `digidem/nodejs-mobile` release `v24.24.0-0`，资产 `nodejs-mobile-ios-24.24.0-0.zip`，sha256 `79360cec946a2b1f5428da99ed184f21160260b73238a7ec8603a8d79e196341`；README 说明其 V8 在 iOS 上禁用 JIT、无指针压缩，A10/A10X SIGILL 已修 |
+| Node 24 for iOS 预编译框架 | `digidem/nodejs-mobile` release `v24.24.0-0`，资产 `nodejs-mobile-ios-24.24.0-0.zip`，sha256 `79360cec946a2b1f5428da99ed184f21160260b73238a7ec8603a8d79e196341` |
 | `node_start(argc, argv)`、连续 argv 缓冲、在后台线程启动、Node 脚本作为 bundle 资源 | 官方样例 `JaneaSystems/nodejs-mobile-samples` 的 `ios/native-xcode-node-folder`（`NodeRunner.mm`、`AppDelegate.m`、README） |
 | 专用线程 16 MB 栈、通过数据目录文件发布运行状态、Swift 侧轮询、本地 HTTP 服务只监听 `127.0.0.1` | Fish Pocket `app/DshIOS/NodeEngine.swift`、`engine/main.mjs`、`engine/boot.mjs`、`docs/architecture.md` |
 | `NSAllowsLocalNetworking` 允许本机明文 HTTP | Fish Pocket `app/project.yml` 的 `NSAppTransportSecurity` |
 | `@main struct ...: App` + `WindowGroup`、Info.plist 键 | MyPlayer `MyPlayerApp.swift` / `Info.plist`、Fish Pocket `app/project.yml` |
+| DSH 0.3.0-rc.4 官方启动方式、`sdk-minimal` profile 与默认工具 | 本机安装包 `@deepseek-ai/dsh/README.zh.md`、`dsh-sdk-minimal/README.zh.md` 与 `cordis.patch.yml`、`docs/user/guide/python-sdk.zh.md` |
+| 换行分帧 JSON-RPC 2.0、`initialize` / `session/query` / `session/prompt` 等消息形状 | `@deepseek-ai/dsh-sdk-protocol/README.zh.md`、`src/types.ts`；`dsh-sdk-jsonrpc-server/README.zh.md`、`src/index.ts`（传输默认 `process.stdin`/`process.stdout`） |
+| `agent2api` 自定义 provider：`api: openai-completions`、`baseURL`、`apiKeyEnv`、`models` | `@deepseek-ai/dsh-llm-pi-ai/README.zh.md`「配置提供方路由」示例与字段表 |
+| 用 `node-addon-require-builtin` 读 Node 内部模块；iOS 无法加载原生 addon | `node-addon-require-builtin/lib/index.js` 的 `requireBuiltin` 接口；本机 `--no-addons` 实测失败点为该原生绑定，替换为 shim 后初始化成功 |
 | `.gitattributes` | MyPlayer `.gitattributes` |
 
 ## 约束

@@ -1,0 +1,8 @@
+{
+  "name": "node-addon-require-builtin",
+  "version": "0.1.10",
+  "private": true,
+  "description": "iOS stand-in for the node-addon-require-builtin prebuilt. Node is started with --expose-internals, so the built-in require already reaches internal modules without a native addon.",
+  "main": "index.js",
+  "license": "MIT"
+}
