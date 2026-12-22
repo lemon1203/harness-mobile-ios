@@ -13,9 +13,15 @@
             api: openai-completions
             baseURL: https://api.896698.xyz:8443/v1
             models:
-              - id: deepseek-web
-                name: deepseek-web
-              - id: deepseek-web-flash
-                name: deepseek-web-flash
-              - id: deepseek-web-pro
-                name: deepseek-web-pro
+              - id: deepseek-v4.1-flash-1214-max
+                name: deepseek-v4.1-flash-1214-max
+
+# M1c 只做纯聊天：暂不挂载需要 PTY 的持久 shell 工具（工具与审批在 M2 用 iOS 可用方案接入）。
+- id: persistent-bash
+  disabled: true
+- id: persistent-pwsh
+  disabled: true
+- id: terminal-bash
+  disabled: true
+- id: terminal-pwsh
+  disabled: true

@@ -61,6 +61,8 @@ final class NodeHost: ObservableObject {
     static let shared = NodeHost()
 
     @Published private(set) var phase: Phase = .idle
+    /// 本机 Node 宿主的 HTTP 地址（仅 127.0.0.1），就绪后才有值。
+    @Published private(set) var baseURL: String?
 
     private var launchRequested = false
     private static let hostReadyTimeout: TimeInterval = 30
@@ -93,6 +95,13 @@ final class NodeHost: ObservableObject {
 
         // main.mjs 通过这个变量拿到可写的数据目录；其余路径由脚本自己派生。
         setenv("HARNESS_MOBILE_DATA", dataRoot.path, 1)
+        // API Key 从 Keychain 读出后只放进本进程环境，供 DSH 的 agent2api 路由使用；
+        // Node 引擎必须在本进程内首次启动前拿到它，因此 Key 为空时不会走到这里（界面先引导配置）。
+        if let apiKey = KeychainStore.readAPIKey(), !apiKey.isEmpty {
+            setenv("AGENT2API_API_KEY", apiKey, 1)
+        } else {
+            unsetenv("AGENT2API_API_KEY")
+        }
 
         let argv = ["node", "--expose-internals", entryScript]
         let worker = Thread { [weak self] in
@@ -120,6 +129,7 @@ final class NodeHost: ObservableObject {
             if case .failed = phase { return }
             if let data = try? Data(contentsOf: url),
                let record = try? JSONDecoder().decode(HostRecord.self, from: data) {
+                baseURL = record.url
                 phase = .running(record, nil)
                 await watchEngine(for: record)
                 return

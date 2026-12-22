@@ -6,8 +6,9 @@
 
 - **M0（已完成，真机确认）**：SwiftUI 空壳 + GitHub Actions 产出 unsigned IPA，iPhone 上可安装启动。
 - **M1a（已推送，真机确认）**：嵌入 Node.js for Mobile（Node 24.24.0），App 启动时在独立线程运行 `nodejs-project/main.mjs`，由脚本在 `127.0.0.1` 起一个临时端口 HTTP 服务并写出 `node-host.json`；App 轮询该文件后用 `URLSession` 请求 `/health`，界面显示 Node/V8 版本与健康检查结果。
-- **M1b（本次，待 CI 构建与真机验证）**：在同一个 Node 线程里加载官方 `@deepseek-ai/dsh 0.3.0-rc.4` 的 `sdk-minimal` profile，用 launch-time patch 加入自有的 `agent2api`（`openai-completions`）模型路由；把 DSH 的换行分帧 JSON-RPC stdio 桥接到进程内流，发送 `initialize`，`/health` 额外报告 `engine` 状态；界面显示「DSH 引擎已就绪」。iOS 不能加载原生 addon，用 `nodejs-project/shims/node-addon-require-builtin-ios` 顶替官方 `node-addon-require-builtin`。
-- 尚未开始：模型调用（需要界面输入 API Key 并写入 Keychain）、会话创建/流式聊天 UI、工具与审批（M2）。
+- **M1b（已真机确认）**：在同一个 Node 线程里加载官方 `@deepseek-ai/dsh 0.3.0-rc.4` 的 `sdk-minimal` profile，用 launch-time patch 加入自有的 `agent2api`（`openai-completions`）模型路由；把 DSH 的换行分帧 JSON-RPC stdio 桥接到进程内流，发送 `initialize`，`/health` 额外报告 `engine` 状态；界面显示「DSH 引擎已就绪」。iOS 不能加载原生 addon，用 `nodejs-project/shims/node-addon-require-builtin-ios` 顶替官方 `node-addon-require-builtin`。
+- **M1c（本次，待 CI 构建与真机验证）**：最小可聊天界面。首次启动配置 API Key（存 Keychain，启动 Node 前注入环境变量，不进仓库/日志）；聊天页通过本机 HTTP 接口向 DSH 发 `session/query`，轮询归一化后的 `assistant/message` 与 `turn/end` 事件，把用户/助手消息显示在气泡里。固定模型 `deepseek-v4.1-flash-1214-max`（测试网关 `/models` 实际返回的唯一模型）；M1c 的 patch 暂时禁用需要 PTY 的持久 shell 工具，工具与审批留给 M2。
+- 尚未开始：真正的逐字流式输出（当前官方 SDK 的 `session.event` 只在本轮结束后给出完整 `assistant/message`）、多会话列表与历史持久化、模型切换、工具卡片与审批（M2）、语音、远程电脑。
 
 ## 目录
 
@@ -16,12 +17,18 @@
 ├── project.yml                              XcodeGen 工程描述
 ├── HarnessMobile/
 │   ├── HarnessMobileApp.swift               SwiftUI @main 入口
-│   ├── ContentView.swift                    状态页（版本 + Node 运行状态 + DSH 引擎状态）
-│   └── NodeHost.swift                       启动 NodeMobile、轮询状态文件、轮询 /health
+│   ├── ContentView.swift                    根视图：未配 Key→SetupView；启动中→LaunchStatusView；就绪→ChatView
+│   ├── LaunchStatusView.swift               引擎启动/失败状态页
+│   ├── ChatView.swift                       聊天页：消息气泡、思考中提示、输入框
+│   ├── SetupView.swift / SettingsView.swift 首次配置 Key；设置页替换/清除 Key
+│   ├── ChatStore.swift                      本机聊天 API 客户端与消息状态
+│   ├── KeychainStore.swift                  Keychain 存取 API Key
+│   ├── EngineConfig.swift                   固定网关地址与模型名
+│   └── NodeHost.swift                       启动 NodeMobile、注入 Key 环境变量、轮询状态文件与 /health
 ├── nodejs-project/
 │   ├── package.json                         ESM；依赖 @deepseek-ai/dsh、dsh-llm-pi-ai、require-builtin 的 iOS shim
-│   ├── main.mjs                             Node 入口：本机 HTTP 状态 API + 宿主 DSH 引擎 + JSON-RPC initialize
-│   ├── patches/agent2api.yml                sdk-minimal 启动补丁：agent2api 模型路由（不含 Key）
+│   ├── main.mjs                             Node 入口：本机 HTTP API（/health、/api/chat、/api/chat/events）+ 宿主 DSH 引擎 + JSON-RPC
+│   ├── patches/agent2api.yml                sdk-minimal 启动补丁：agent2api 模型路由（不含 Key）；M1c 禁用持久 shell 工具
 │   └── shims/node-addon-require-builtin-ios iOS 原生 addon 替身（--expose-internals 下的 requireBuiltin）
 └── .github/workflows/ios-unsigned.yml       CI：取 NodeMobile → 安装引擎依赖 → XcodeGen → 构建 → 打 unsigned IPA
 ```
@@ -65,6 +72,14 @@ CI 在 `xcodegen generate` 之前也会跑同一脚本；`xcodebuild` 的 `error
 - `workspace/`：Agent 的工作目录。
 - `tmp/`：`TMPDIR`。
 
+## 聊天接口（M1c，只监听 127.0.0.1）
+
+- `POST /api/chat`，body `{sessionId, text, timeZone}`：校验 API Key 环境变量已存在后，向 DSH 发 JSON-RPC `session/query`（`contentBlocks:[{type:"text",text}]`）。
+- `GET /api/chat/events?sessionId=…&after=N`：返回序号大于 N 的归一化事件：
+  - `{seq, type:"assistant", text}`：来自 `assistant/message`，文本取 `data.message.content` 中的 `text` 块；
+  - `{seq, type:"turn_end", reason, detail?}`：来自 `turn/end`，`reason` 取 `data.reason.kind`。
+- `approval/request` 目前明确回 `{outcome:"rejected"}`（审批 UI 留给 M2）。
+
 ## 命名
 
 | 项 | 值 |
@@ -90,6 +105,9 @@ CI 在 `xcodegen generate` 之前也会跑同一脚本；`xcodebuild` 的 `error
 | DSH 0.3.0-rc.4 官方启动方式、`sdk-minimal` profile 与默认工具 | 本机安装包 `@deepseek-ai/dsh/README.zh.md`、`dsh-sdk-minimal/README.zh.md` 与 `cordis.patch.yml`、`docs/user/guide/python-sdk.zh.md` |
 | 换行分帧 JSON-RPC 2.0、`initialize` / `session/query` / `session/prompt` 等消息形状 | `@deepseek-ai/dsh-sdk-protocol/README.zh.md`、`src/types.ts`；`dsh-sdk-jsonrpc-server/README.zh.md`、`src/index.ts`（传输默认 `process.stdin`/`process.stdout`） |
 | `agent2api` 自定义 provider：`api: openai-completions`、`baseURL`、`apiKeyEnv`、`models` | `@deepseek-ai/dsh-llm-pi-ai/README.zh.md`「配置提供方路由」示例与字段表 |
+| agent2api 开源实现 | `aimod-cc/Agent2API`（Rust，AGPL-3.0）：本地 AI 路由网关，统一 OpenAI / Anthropic / Images 接口；本项目只走它的 OpenAI 兼容 `/v1/chat/completions`。用局域网 `http://192.168.123.2:3065/v1/models` 实测返回唯一模型 `deepseek-v4.1-flash-1214-max`，经 DSH `sdk-minimal` 真实调用返回中文回复 |
+| 聊天事件：`session/query` 返回 `{kind:"prompt",messageId}`；`assistant/message` 携带完整助手文本；`turn/end.reason.kind`；`session.status` | 本机 `@deepseek-ai/dsh-sdk-protocol/src/types.ts`、`dsh-session/src/known-event-types.ts`、`docs/persistence-catalog.zh.md`；另用本地 mock OpenAI 兼容服务实测 DSH 0.3.0-rc.4 的真实事件流（`assistant/message` 在步骤结束后到达，含 `stream` 分片记录） |
+| iOS Keychain 存 API Key（`kSecClassGenericPassword`），Node 启动前用 `setenv` 注入环境变量 | Apple Security 框架公开接口；凭据须在 Node 启动前准备好（实测运行中改 `process.env` 后 DSH 凭据解析仍报 `MISSING_CREDENTIAL`） |
 | 用 `node-addon-require-builtin` 读 Node 内部模块；iOS 无法加载原生 addon | `node-addon-require-builtin/lib/index.js` 的 `requireBuiltin` 接口；本机 `--no-addons` 实测失败点为该原生绑定，替换为 shim 后初始化成功 |
 | 本地/CI 静态审查脚本；xcodebuild 失败时把 `error:` 行打成 annotations | 本仓库自己的 `tools/dev_checks/check.py`；CI 报错暴露方式参考 MyPlayer `build.yml` 的 `::error title=Xcode compiler::` 注解思路 |
 | `.gitattributes` | MyPlayer `.gitattributes` |

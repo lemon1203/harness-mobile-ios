@@ -1,23 +1,35 @@
 'use strict';
 
-// Same surface as the unrestricted prebuilt binding used by DSH's loader and
-// app-boot: with --expose-internals Node's own require resolves internal/* ids,
-// which is all that is needed on iOS where native addons cannot be loaded.
-if (!process.execArgv.includes('--expose-internals')) {
-  throw new Error('node-addon-require-builtin iOS shim needs Node started with --expose-internals');
+// Stand-in for the native `node-addon-require-builtin` binding on iOS.
+// DSH only asks this package for `requireBuiltin()`; with Node started using
+// `--expose-internals`, the ordinary require() can resolve those ids itself.
+var REQUIRED_FLAG = '--expose-internals';
+if (process.execArgv.indexOf(REQUIRED_FLAG) === -1) {
+  throw new Error('[harness-mobile] launch Node with ' + REQUIRED_FLAG + ' to use the require-builtin stand-in');
+}
+
+var BINDING_INFO = Object.freeze({
+  mode: 'napi',
+  product: 'require-builtin',
+  backend: 'napi',
+  abi: 'napi-v9',
+});
+
+function requireBuiltin(moduleId) {
+  return require(moduleId);
+}
+
+function isAllowedInternalId() {
+  return true;
 }
 
 function getBindingInfo() {
-  return { mode: 'napi', product: 'require-builtin', backend: 'napi', abi: 'napi-v9' };
+  return Object.assign({}, BINDING_INFO);
 }
 
 module.exports = {
-  requireBuiltin(id) {
-    return require(id);
-  },
-  isAllowedInternalId() {
-    return true;
-  },
-  getBindingInfo,
+  requireBuiltin: requireBuiltin,
+  isAllowedInternalId: isAllowedInternalId,
+  getBindingInfo: getBindingInfo,
   getNativeBindingInfo: getBindingInfo,
 };

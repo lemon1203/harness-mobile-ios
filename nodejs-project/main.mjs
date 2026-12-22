@@ -1,17 +1,20 @@
 // Entry script for the embedded Node.js runtime (NodeMobile.xcframework).
 //
-// M1b: hosts the official DeepSeek Harness engine on the sdk-minimal profile
-// in this Node thread, bridges its newline-delimited JSON-RPC stdio to
-// in-process streams, and serves a small loopback HTTP status API for Swift.
-// References: @deepseek-ai/dsh README, dsh-sdk-minimal/cordis.patch.yml,
-// dsh-sdk-protocol (wire format), dsh-sdk-jsonrpc-server (stdio transport).
+// M1c: hosts the official DeepSeek Harness engine on the sdk-minimal profile in
+// this Node thread, bridges its newline-delimited JSON-RPC stdio to in-process
+// streams, and serves a small loopback HTTP API for the Swift app:
+//   GET  /health
+//   POST /api/chat           { sessionId, text, timeZone? }
+//   GET  /api/chat/events?sessionId=...&after=N
+// The API key arrives in the process environment (AGENT2API_API_KEY) before
+// start, injected by Swift from the Keychain; it is never written to disk or logs.
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { PassThrough, Writable } from 'node:stream';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-const here = path.dirname(fileURLToPath(import.meta.url));
+const scriptDirectory = path.dirname(fileURLToPath(import.meta.url));
 const data = process.env.HARNESS_MOBILE_DATA;
 if (!data) throw new Error('HARNESS_MOBILE_DATA is not set');
 
@@ -22,17 +25,18 @@ const dirs = {
   tmp: path.join(data, 'tmp'),
   workspace: path.join(data, 'workspace'),
 };
-for (const dir of Object.values(dirs)) fs.mkdirSync(dir, { recursive: true });
+Object.values(dirs).forEach((directory) => fs.mkdirSync(directory, { recursive: true }));
 
 const statusFile = path.join(data, 'node-host.json');
 const logStream = fs.createWriteStream(path.join(data, 'engine.log'), { flags: 'a' });
-const realStdout = process.stdout;
-const startedAt = Date.now();
+const consoleOut = process.stdout;
+const bootTimeMs = Date.now();
+const MAX_BODY_BYTES = 1024 * 1024;
 
 function log(text) {
   const line = `[${new Date().toISOString()}] ${text}\n`;
   try { logStream.write(line); } catch { /* ignore */ }
-  try { realStdout?.write(`[harness-mobile] ${text}\n`); } catch { /* ignore */ }
+  try { consoleOut?.write(`[harness-mobile] ${text}\n`); } catch { /* ignore */ }
 }
 
 process.on('uncaughtException', (error) => {
@@ -46,13 +50,11 @@ const engine = {
   state: 'starting',
   profile: 'sdk-minimal',
   provider: process.env.HARNESS_MOBILE_PROVIDER ?? 'agent2api',
-  model: process.env.HARNESS_MOBILE_MODEL ?? 'deepseek-web',
+  model: process.env.HARNESS_MOBILE_MODEL ?? 'deepseek-v4.1-flash-1214-max',
   serverInfo: null,
   error: null,
   startedAt: new Date().toISOString(),
 };
-
-let baseUrl = '';
 
 function failEngine(message) {
   engine.state = 'failed';
@@ -68,63 +70,244 @@ function healthBody() {
     platform: process.platform,
     arch: process.arch,
     pid: process.pid,
-    uptime: Number(((Date.now() - startedAt) / 1000).toFixed(3)),
+    uptime: Number(((Date.now() - bootTimeMs) / 1000).toFixed(3)),
     engine,
   });
 }
 
-const server = http.createServer((req, res) => {
+// ---- HTTP API for the Swift app -------------------------------------------
+
+function sendJson(res, status, payload) {
+  if (res.writableEnded) return;
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+  res.end(JSON.stringify(payload));
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > MAX_BODY_BYTES) {
+        reject(new Error('request body too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      try {
+        const text = Buffer.concat(chunks).toString('utf8');
+        resolve(text ? JSON.parse(text) : {});
+      } catch {
+        reject(new Error('invalid JSON body'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+const sessions = new Map();
+
+function sessionState(sessionId) {
+  let state = sessions.get(sessionId);
+  if (!state) {
+    state = { events: [], status: 'idle', error: null };
+    sessions.set(sessionId, state);
+  }
+  return state;
+}
+
+async function handleHttp(req, res) {
   try {
-    const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    const pathname = url.pathname;
+
     if (req.method === 'GET' && pathname === '/health') {
       res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
       res.end(healthBody());
       return;
     }
-    res.writeHead(404, { 'content-type': 'application/json; charset=utf-8' });
-    res.end(JSON.stringify({ ok: false, error: 'not_found' }));
+
+    if (req.method === 'POST' && pathname === '/api/chat') {
+      const body = await readJsonBody(req);
+      const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : '';
+      const text = typeof body.text === 'string' ? body.text : '';
+      if (!sessionId || !text.trim()) {
+        sendJson(res, 400, { ok: false, error: 'missing_session_or_text' });
+        return;
+      }
+      if (engine.state !== 'ready') {
+        sendJson(res, 503, { ok: false, error: 'engine_not_ready' });
+        return;
+      }
+      if (!process.env.AGENT2API_API_KEY) {
+        sendJson(res, 400, { ok: false, error: 'missing_api_key' });
+        return;
+      }
+      const params = {
+        sessionId,
+        contentBlocks: [{ type: 'text', text }],
+      };
+      if (typeof body.timeZone === 'string' && body.timeZone) params.timeZone = body.timeZone;
+      const state = sessionState(sessionId);
+      state.status = 'running';
+      state.error = null;
+      try {
+        const result = await callEngine('session/query', params);
+        sendJson(res, 200, { ok: true, result });
+      } catch (error) {
+        state.status = 'idle';
+        state.error = String(error?.message || error);
+        sendJson(res, 500, { ok: false, error: state.error });
+      }
+      return;
+    }
+
+    if (req.method === 'GET' && pathname === '/api/chat/events') {
+      const sessionId = url.searchParams.get('sessionId') ?? '';
+      const afterRaw = Number(url.searchParams.get('after') ?? '0');
+      const after = Number.isFinite(afterRaw) ? afterRaw : 0;
+      const state = sessions.get(sessionId);
+      if (!state) {
+        sendJson(res, 200, { ok: true, events: [], status: 'idle', error: null });
+        return;
+      }
+      const events = state.events.filter((event) => event.seq > after);
+      sendJson(res, 200, { ok: true, events, status: state.status, error: state.error });
+      return;
+    }
+
+    sendJson(res, 404, { ok: false, error: 'not_found' });
   } catch (error) {
     log('http handler error: ' + (error?.stack || error));
-    try {
-      res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ ok: false, error: 'internal_error' }));
-    } catch { /* ignore */ }
+    sendJson(res, 500, { ok: false, error: String(error?.message || error) });
   }
+}
+
+const localServer = http.createServer((req, res) => {
+  handleHttp(req, res).catch((error) => {
+    log('http dispatch error: ' + (error?.stack || error));
+    sendJson(res, 500, { ok: false, error: 'internal_error' });
+  });
 });
 
 // ---- DSH engine -----------------------------------------------------------
 
-const modulesRoot = process.env.HARNESS_MOBILE_ENGINE_ROOT || path.join(here, 'node_modules');
+const modulesRoot = process.env.HARNESS_MOBILE_ENGINE_ROOT || path.join(scriptDirectory, 'node_modules');
 const dshBin = path.join(modulesRoot, '@deepseek-ai', 'dsh', 'lib', 'bin.js');
-const patchFile = path.join(here, 'patches', 'agent2api.yml');
+const patchFile = path.join(scriptDirectory, 'patches', 'agent2api.yml');
 
 const rpcInput = new PassThrough();
 let rpcStdoutBuffer = '';
+let nextRpcId = 1;
+const pendingRpcs = new Map();
 
 function sendRpc(message) {
   rpcInput.write(JSON.stringify(message) + '\n');
 }
 
-function handleFrame(frame) {
-  // Response to our initialize request (id 1).
-  if (frame.id === 1 && frame.method === undefined) {
-    if (frame.error) {
-      failEngine('initialize 失败：' + (frame.error.message ?? JSON.stringify(frame.error)));
-    } else {
-      engine.serverInfo = frame.result?.serverInfo ?? null;
-      engine.state = 'ready';
-      log('engine ready: ' + JSON.stringify(engine.serverInfo));
+function callEngine(method, params) {
+  const id = nextRpcId;
+  nextRpcId += 1;
+  return new Promise((resolve, reject) => {
+    pendingRpcs.set(id, { resolve, reject });
+    sendRpc({ jsonrpc: '2.0', id, method, params });
+  });
+}
+
+function extractAssistantText(data) {
+  const blocks = data?.message?.content;
+  if (typeof blocks === 'string') return blocks;
+  if (!Array.isArray(blocks)) return '';
+  return blocks
+    .filter((block) => block && block.type === 'text' && typeof block.text === 'string')
+    .map((block) => block.text)
+    .join('');
+}
+
+function describeTurnError(reason) {
+  const error = reason?.error;
+  if (typeof error === 'string') return error;
+  if (error && typeof error === 'object') {
+    if (typeof error.message === 'string') return error.code ? `${error.code}: ${error.message}` : error.message;
+    if (typeof error.code === 'string') return error.code;
+    try { return JSON.stringify(error).slice(0, 500); } catch { /* ignore */ }
+  }
+  if (reason?.reason !== undefined) {
+    return typeof reason.reason === 'string' ? reason.reason : JSON.stringify(reason.reason).slice(0, 500);
+  }
+  return '模型调用失败';
+}
+
+function handleSessionEvent(params) {
+  const sessionId = params?.sessionId;
+  const event = params?.event;
+  if (typeof sessionId !== 'string' || !event || typeof event.type !== 'string') return;
+  const state = sessionState(sessionId);
+  const seq = typeof event.seq === 'number' ? event.seq : state.events.length;
+
+  if (event.type === 'assistant/message') {
+    const text = extractAssistantText(event.data);
+    if (text) {
+      state.events.push({ seq, type: 'assistant', text });
+      log(`assistant/message session=${sessionId} seq=${seq} chars=${text.length}`);
     }
     return;
   }
-  // Server-to-client request. M1b has no handler yet: answer with an error so
-  // the runtime never waits forever; approvals will be bridged in M2.
-  if (typeof frame.method === 'string' && frame.id !== undefined) {
-    log(`engine request ${frame.method}: ${JSON.stringify(frame.params ?? {}).slice(0, 2000)}`);
-    sendRpc({ jsonrpc: '2.0', id: frame.id, error: { code: -32601, message: `${frame.method} is not handled yet` } });
+  if (event.type === 'turn/end') {
+    const kind = typeof event.data?.reason?.kind === 'string' ? event.data.reason.kind : 'unknown';
+    const entry = { seq, type: 'turn_end', reason: kind };
+    if (kind === 'error') {
+      entry.detail = describeTurnError(event.data?.reason);
+      state.error = entry.detail;
+    }
+    state.events.push(entry);
+    log(`turn/end session=${sessionId} seq=${seq} reason=${kind}${entry.detail ? ' detail=' + entry.detail.slice(0, 200) : ''}`);
+  }
+}
+
+function handleFrame(frame) {
+  // Response to one of our requests.
+  if (frame.method === undefined && frame.id !== undefined) {
+    const pending = pendingRpcs.get(frame.id);
+    if (!pending) return;
+    pendingRpcs.delete(frame.id);
+    if (frame.error) {
+      pending.reject(new Error(frame.error.message ?? JSON.stringify(frame.error)));
+    } else {
+      pending.resolve(frame.result);
+    }
     return;
   }
-  log('engine frame: ' + JSON.stringify(frame).slice(0, 2000));
+
+  if (frame.method === 'session.event') {
+    handleSessionEvent(frame.params);
+    return;
+  }
+  if (frame.method === 'session.status') {
+    const sessionId = frame.params?.sessionId;
+    if (typeof sessionId === 'string') {
+      const state = sessionState(sessionId);
+      if (frame.params.status === 'running' || frame.params.status === 'idle') {
+        state.status = frame.params.status;
+      }
+    }
+    return;
+  }
+
+  // Server-to-client request.
+  if (typeof frame.method === 'string' && frame.id !== undefined) {
+    if (frame.method === 'approval/request') {
+      const toolName = frame.params?.toolName ?? 'unknown';
+      log(`approval/request tool=${toolName} -> rejected (tool approvals arrive in M2)`);
+      sendRpc({ jsonrpc: '2.0', id: frame.id, result: { outcome: 'rejected' } });
+      return;
+    }
+    log(`engine request ${frame.method} is not handled in M1c`);
+    sendRpc({ jsonrpc: '2.0', id: frame.id, error: { code: -32601, message: `${frame.method} is not handled yet` } });
+  }
 }
 
 const rpcOutput = new Writable({
@@ -186,35 +369,35 @@ async function startEngine() {
   }
 
   try {
-    // runCli resolves when the profile exits; failures surface as rejections.
     Promise.resolve(runCli()).catch((error) => failEngine('runCli 失败：' + (error?.stack || error)));
   } catch (error) {
     failEngine('runCli 同步失败：' + (error?.stack || error));
     return;
   }
 
-  sendRpc({
-    jsonrpc: '2.0',
-    id: 1,
-    method: 'initialize',
-    params: {
+  try {
+    const result = await callEngine('initialize', {
       cwd: dirs.workspace,
       provider: engine.provider,
       model: engine.model,
       approvalRequests: true,
-    },
-  });
-  log('initialize sent');
+    });
+    engine.serverInfo = result?.serverInfo ?? null;
+    engine.state = 'ready';
+    log('engine ready: ' + JSON.stringify(engine.serverInfo));
+  } catch (error) {
+    failEngine('initialize 失败：' + (error?.stack || error));
+  }
 }
 
-server.on('error', (error) => {
+localServer.on('error', (error) => {
   log('http server error: ' + (error?.stack || error));
 });
 
-server.listen(0, '127.0.0.1', () => {
-  const address = server.address();
+localServer.listen(0, '127.0.0.1', () => {
+  const address = localServer.address();
   const port = typeof address === 'object' && address ? address.port : 0;
-  baseUrl = `http://127.0.0.1:${port}`;
+  const baseUrl = `http://127.0.0.1:${port}`;
   const status = {
     state: 'running',
     url: baseUrl,

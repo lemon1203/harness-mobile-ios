@@ -2,109 +2,69 @@ import SwiftUI
 
 struct ContentView: View {
     @StateObject private var node = NodeHost.shared
+    @StateObject private var chat = ChatStore()
+    @State private var showSettings = false
+    @State private var hasStoredKey: Bool = KeychainStore.readAPIKey() != nil
 
-    private var versionText: String {
-        let info = Bundle.main.infoDictionary
-        let short = info?["CFBundleShortVersionString"] as? String ?? "—"
-        let build = info?["CFBundleVersion"] as? String ?? "—"
-        return "\(short) (\(build))"
+    private var engineReady: Bool {
+        if case .running(_, let probe) = node.phase,
+           let probe,
+           let engine = probe.engine,
+           engine.state == "ready" {
+            return true
+        }
+        return false
     }
 
     var body: some View {
-        VStack(spacing: 24) {
-            VStack(spacing: 8) {
-                Text("Harness Mobile")
-                    .font(.largeTitle.bold())
-                Text("版本 \(versionText)")
-                    .font(.footnote.monospaced())
-                    .foregroundStyle(.secondary)
-            }
-            statusCard
-        }
-        .padding(24)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .onAppear { node.start() }
-    }
-
-    @ViewBuilder
-    private var statusCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("本机 Node 运行时")
-                .font(.headline)
-            switch node.phase {
-            case .idle, .starting:
-                HStack(spacing: 10) {
-                    ProgressView()
-                    Text("正在启动 Node…")
-                        .foregroundStyle(.secondary)
-                }
-            case .failed(let message):
-                Label(message, systemImage: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.red)
-            case .running(let status, let health):
-                Label("Node \(status.node) 已启动", systemImage: "checkmark.circle.fill")
-                    .foregroundStyle(.green)
-                Text("V8 \(status.v8) · \(status.platform)/\(status.arch)")
-                    .font(.footnote.monospaced())
-                    .foregroundStyle(.secondary)
-                Text("本地地址 \(status.url)")
-                    .font(.footnote.monospaced())
-                    .foregroundStyle(.secondary)
-                if let health {
-                    Label("HTTP 健康检查通过（pid \(health.pid)）", systemImage: "checkmark.seal.fill")
-                        .font(.footnote)
-                        .foregroundStyle(.green)
+        NavigationStack {
+            Group {
+                if engineReady {
+                    ChatView(store: chat)
+                } else if !hasStoredKey {
+                    SetupView(onSaved: startEngine)
                 } else {
-                    Label("Node 已就绪，健康检查未通过", systemImage: "exclamationmark.circle")
-                        .font(.footnote)
-                        .foregroundStyle(.orange)
+                    LaunchStatusView(phase: node.phase)
                 }
-                Divider()
-                engineStatus(health?.engine)
+            }
+            .navigationTitle("Harness Mobile")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    if engineReady {
+                        Button {
+                            showSettings = true
+                        } label: {
+                            Image(systemName: "gearshape")
+                        }
+                        .accessibilityLabel("设置")
+                    }
+                }
             }
         }
-        .padding(20)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .sheet(isPresented: $showSettings) {
+            SettingsView(chat: chat)
+        }
+        .onAppear {
+            hasStoredKey = KeychainStore.readAPIKey() != nil
+            if let url = node.baseURL {
+                chat.configure(baseURL: url)
+            }
+            if hasStoredKey {
+                node.start()
+            }
+        }
+        .onChange(of: node.baseURL) { value in
+            if let value {
+                chat.configure(baseURL: value)
+            }
+        }
     }
 
-    @ViewBuilder
-    private func engineStatus(_ engine: NodeHost.EngineInfo?) -> some View {
-        Text("DeepSeek Harness 引擎")
-            .font(.headline)
-        if let engine {
-            switch engine.state {
-            case "ready":
-                Label("DSH 引擎已就绪", systemImage: "checkmark.circle.fill")
-                    .foregroundStyle(.green)
-                if let info = engine.serverInfo {
-                    Text("\(info.name) \(info.version)")
-                        .font(.footnote.monospaced())
-                        .foregroundStyle(.secondary)
-                }
-                Text("profile \(engine.profile ?? "—") · \(engine.provider ?? "—")/\(engine.model ?? "—")")
-                    .font(.footnote.monospaced())
-                    .foregroundStyle(.secondary)
-            case "failed":
-                Label("DSH 引擎启动失败", systemImage: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.red)
-                if let error = engine.error {
-                    Text(error)
-                        .font(.footnote.monospaced())
-                        .foregroundStyle(.red)
-                        .textSelection(.enabled)
-                }
-            default:
-                HStack(spacing: 10) {
-                    ProgressView()
-                    Text("正在启动 DSH 引擎（\(engine.profile ?? "sdk-minimal")）…")
-                        .foregroundStyle(.secondary)
-                }
-            }
-        } else {
-            Text("等待引擎状态…")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-        }
+    /// 首次配置 Key 后调用：Keychain 已有 Key，NodeHost.start() 会把它注入环境后再启动 Node。
+    private func startEngine() {
+        hasStoredKey = KeychainStore.readAPIKey() != nil
+        node.start()
+        chat.refreshAPIKeyState()
     }
 }

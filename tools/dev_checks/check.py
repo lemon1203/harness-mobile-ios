@@ -34,6 +34,7 @@ SWIFT_IMPORT_ALLOWLIST = {
     "SwiftUI",
     "UIKit",
     "Combine",
+    "Security",
     "NodeMobile",
     "OSLog",
 }
