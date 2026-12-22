@@ -11,12 +11,26 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
+import { registerHooks } from 'node:module';
 import { PassThrough, Writable } from 'node:stream';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const scriptDirectory = path.dirname(fileURLToPath(import.meta.url));
 const data = process.env.HARNESS_MOBILE_DATA;
 if (!data) throw new Error('HARNESS_MOBILE_DATA is not set');
+
+// The app bundle cannot load the native POSIX flock addon. Inside the app only
+// this Node process accesses the session store, so resolve DSH's flock import
+// to our in-process stand-in before the engine loads its persistence plugins.
+const flockStandInURL = new URL('./shims/flock-ios.mjs', import.meta.url).href;
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === '@deepseek-ai/node-addon-system/flock') {
+      return { shortCircuit: true, url: flockStandInURL };
+    }
+    return nextResolve(specifier, context);
+  },
+});
 
 const dirs = {
   root: data,

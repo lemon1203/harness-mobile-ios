@@ -7,7 +7,7 @@
 - **M0（已完成，真机确认）**：SwiftUI 空壳 + GitHub Actions 产出 unsigned IPA，iPhone 上可安装启动。
 - **M1a（已推送，真机确认）**：嵌入 Node.js for Mobile（Node 24.24.0），App 启动时在独立线程运行 `nodejs-project/main.mjs`，由脚本在 `127.0.0.1` 起一个临时端口 HTTP 服务并写出 `node-host.json`；App 轮询该文件后用 `URLSession` 请求 `/health`，界面显示 Node/V8 版本与健康检查结果。
 - **M1b（已真机确认）**：在同一个 Node 线程里加载官方 `@deepseek-ai/dsh 0.3.0-rc.4` 的 `sdk-minimal` profile，用 launch-time patch 加入自有的 `agent2api`（`openai-completions`）模型路由；把 DSH 的换行分帧 JSON-RPC stdio 桥接到进程内流，发送 `initialize`，`/health` 额外报告 `engine` 状态；界面显示「DSH 引擎已就绪」。iOS 不能加载原生 addon，用 `nodejs-project/shims/node-addon-require-builtin-ios` 顶替官方 `node-addon-require-builtin`。
-- **M1c（本次，待 CI 构建与真机验证）**：最小可聊天界面。首次启动配置 API Key（存 Keychain，启动 Node 前注入环境变量，不进仓库/日志）；聊天页通过本机 HTTP 接口向 DSH 发 `session/query`，轮询归一化后的 `assistant/message` 与 `turn/end` 事件，把用户/助手消息显示在气泡里。固定模型 `deepseek-v4.1-flash-1214-max`（测试网关 `/models` 实际返回的唯一模型）；M1c 的 patch 暂时禁用需要 PTY 的持久 shell 工具，工具与审批留给 M2。
+- **M1c（真机已到聊天页；修复 flock 缺失后待复验）**：最小可聊天界面。首次启动配置 API Key（存 Keychain，启动 Node 前注入环境变量，不进仓库/日志）；聊天页通过本机 HTTP 接口向 DSH 发 `session/query`，轮询归一化后的 `assistant/message` 与 `turn/end` 事件，把用户/助手消息显示在气泡里。固定模型 `deepseek-v4.1-flash-1214-max`（测试网关 `/models` 实际返回的唯一模型）；M1c 的 patch 暂时禁用需要 PTY 的持久 shell 工具，工具与审批留给 M2。真机报 `UNKNOWN: flock is not supported on ios-arm64` 后，用 `shims/flock-ios.mjs` + Node `module.registerHooks` 顶替原生 flock（单进程内立即成功），本地真实网关调用通过。
 - 尚未开始：真正的逐字流式输出（当前官方 SDK 的 `session.event` 只在本轮结束后给出完整 `assistant/message`）、多会话列表与历史持久化、模型切换、工具卡片与审批（M2）、语音、远程电脑。
 
 ## 目录
@@ -29,7 +29,8 @@
 │   ├── package.json                         ESM；依赖 @deepseek-ai/dsh、dsh-llm-pi-ai、require-builtin 的 iOS shim
 │   ├── main.mjs                             Node 入口：本机 HTTP API（/health、/api/chat、/api/chat/events）+ 宿主 DSH 引擎 + JSON-RPC
 │   ├── patches/agent2api.yml                sdk-minimal 启动补丁：agent2api 模型路由（不含 Key）；M1c 禁用持久 shell 工具
-│   └── shims/node-addon-require-builtin-ios iOS 原生 addon 替身（--expose-internals 下的 requireBuiltin）
+│   ├── shims/node-addon-require-builtin-ios iOS 原生 addon 替身（--expose-internals 下的 requireBuiltin）
+│   └── shims/flock-ios.mjs                  iOS 原生 flock 替身（单进程内 tryLockExclusive 直接成功，经 module.registerHooks 映射）
 └── .github/workflows/ios-unsigned.yml       CI：取 NodeMobile → 安装引擎依赖 → XcodeGen → 构建 → 打 unsigned IPA
 ```
 
@@ -109,6 +110,7 @@ CI 在 `xcodegen generate` 之前也会跑同一脚本；`xcodebuild` 的 `error
 | 聊天事件：`session/query` 返回 `{kind:"prompt",messageId}`；`assistant/message` 携带完整助手文本；`turn/end.reason.kind`；`session.status` | 本机 `@deepseek-ai/dsh-sdk-protocol/src/types.ts`、`dsh-session/src/known-event-types.ts`、`docs/persistence-catalog.zh.md`；另用本地 mock OpenAI 兼容服务实测 DSH 0.3.0-rc.4 的真实事件流（`assistant/message` 在步骤结束后到达，含 `stream` 分片记录） |
 | iOS Keychain 存 API Key（`kSecClassGenericPassword`），Node 启动前用 `setenv` 注入环境变量 | Apple Security 框架公开接口；凭据须在 Node 启动前准备好（实测运行中改 `process.env` 后 DSH 凭据解析仍报 `MISSING_CREDENTIAL`） |
 | 用 `node-addon-require-builtin` 读 Node 内部模块；iOS 无法加载原生 addon | `node-addon-require-builtin/lib/index.js` 的 `requireBuiltin` 接口；本机 `--no-addons` 实测失败点为该原生绑定，替换为 shim 后初始化成功 |
+| iOS 上 DSH 会话持久化需要 `flock` | `@deepseek-ai/dsh-session-persistence-jsonl/lib/index.js` 写 Session 前调用 `@deepseek-ai/node-addon-system/flock` 的 `tryLockExclusive(fd)`；该包仅支持 linux/darwin 原生绑定，iOS 加载不到。App 内只有一个 Node 进程，跨进程互斥不需要，故 `shims/flock-ios.mjs` 对合法 fd 立即成功，并用 Node 24 的 `module.registerHooks` 重定向该导入。不同实现但同为单进程内放行的思路与参考项目 `engine/shims/flock.mjs` 一致，已注明 |
 | 本地/CI 静态审查脚本；xcodebuild 失败时把 `error:` 行打成 annotations | 本仓库自己的 `tools/dev_checks/check.py`；CI 报错暴露方式参考 MyPlayer `build.yml` 的 `::error title=Xcode compiler::` 注解思路 |
 | `.gitattributes` | MyPlayer `.gitattributes` |
 
