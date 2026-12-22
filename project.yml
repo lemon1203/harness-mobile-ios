@@ -9,7 +9,7 @@ options:
 settings:
   base:
     MARKETING_VERSION: "1.0.0"
-    CURRENT_PROJECT_VERSION: "1"
+    CURRENT_PROJECT_VERSION: "2"
     SWIFT_VERSION: "5.0"
 
 targets:
@@ -20,6 +20,14 @@ targets:
     scheme: {}
     sources:
       - path: HarnessMobile
+      # Node entry script + package.json, copied into the bundle as nodejs-project/.
+      - path: nodejs-project
+        type: folder
+        buildPhase: resources
+    dependencies:
+      # Node 24 for iOS, fetched on CI from digidem/nodejs-mobile v24.24.0-0.
+      - framework: vendor/nodejs-mobile/ios/NodeMobile.xcframework
+        embed: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.lemon1203.harnessmobile
@@ -51,3 +59,6 @@ targets:
           - CFBundleURLName: com.lemon1203.harnessmobile
             CFBundleURLSchemes:
               - harnessmobile
+        # The embedded Node host serves plain HTTP on 127.0.0.1 only.
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
