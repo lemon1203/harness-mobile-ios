@@ -2,15 +2,7 @@
 
 仅自用的 iOS App：目标是在 iPhone 本机运行完整的 DeepSeek Harness（DSH）引擎，模型走自有 agent2api，后续加入自研协议的「远程电脑」页。
 
-当前进度：
-
-- **M0（已完成，真机确认）**：SwiftUI 空壳 + GitHub Actions 产出 unsigned IPA，iPhone 上可安装启动。
-- **M1a（已推送，真机确认）**：嵌入 Node.js for Mobile（Node 24.24.0），App 启动时在独立线程运行 `nodejs-project/main.mjs`，由脚本在 `127.0.0.1` 起一个临时端口 HTTP 服务并写出 `node-host.json`；App 轮询该文件后用 `URLSession` 请求 `/health`，界面显示 Node/V8 版本与健康检查结果。
-- **M1b（已真机确认）**：在同一个 Node 线程里加载官方 `@deepseek-ai/dsh 0.3.0-rc.4` 的 `sdk-minimal` profile，用 launch-time patch 加入自有的 `agent2api`（`openai-completions`）模型路由；把 DSH 的换行分帧 JSON-RPC stdio 桥接到进程内流，发送 `initialize`，`/health` 额外报告 `engine` 状态；界面显示「DSH 引擎已就绪」。iOS 不能加载原生 addon，用 `nodejs-project/shims/node-addon-require-builtin-ios` 顶替官方 `node-addon-require-builtin`。
-- **M1c（真机验收通过）**：最小可聊天界面。首次启动配置 API Key（存 Keychain，启动 Node 前注入环境变量，不进仓库/日志）；聊天页通过本机 HTTP 接口向 DSH 发 `session/query`，轮询归一化后的 `assistant/message` 与 `turn/end` 事件，把用户/助手消息显示在气泡里。固定模型 `deepseek-v4.1-flash-1214-max`（测试网关 `/models` 实际返回的唯一模型）；M1c 的 patch 暂时禁用需要 PTY 的持久 shell 工具。真机报 `UNKNOWN: flock is not supported on ios-arm64` 后，用 `shims/flock-ios.mjs` + Node `module.registerHooks` 顶替原生 flock（单进程内立即成功）。
-- **M2a（本次，待 CI 构建与真机验证）**：官方文件工具与一次性审批。启用官方 `tool-fs` 的 `read/write/edit`（`applyPatch: false`）；用官方 `dsh-fs-sandbox` 替代 `fs-local`，`sandbox-policy` 默认 `read-only`，写/改只能由模型经 `sandbox_permissions` 升权重试、经官方 `dsh-user-approval` 发出 `approval/request`，App 显示审批弹窗，用户点「允许一次」才执行一次，点「拒绝」回 `rejected`。读保持官方行为（iOS 上仍在 App 沙盒内）；持久 shell 仍禁用。聊天流新增工具调用卡片。本地用全新 `npm install` 的未修改 DSH 0.3.0-rc.4 包 + 真实 agent2api 局域网网关实测：允许路径 `notes.txt` 创建并读回成功，拒绝路径未创建文件。
-- **挂起恢复（本次，待真机验证）**：真机反馈息屏解锁后发消息报 `Could not connect to the server.`——这是 App 到本机 Node 的 127.0.0.1 连接被拒，不是公网断了。iOS 可能在挂起时回收监听 socket。回到前台时 App 探测 `/health`，失败则写 `listener-recovery.request`；Node 每 500 ms 检查该标记，对本机端口做 TCP 探测，若 `ECONNREFUSED` 则关闭旧 server 对象并在原端口重新监听。聊天请求遇到 `cannotConnectToHost / networkConnectionLost / timedOut` 时也会触发同一恢复并重试一次。
-- 尚未开始：真正的逐字流式输出（当前官方 SDK 的 `session.event` 只在本轮结束后给出完整 `assistant/message`）、多会话列表与历史持久化、模型切换、网络请求工具（天气）、语音、远程电脑。
+> **当前进度、架构、验证状态、参考来源、下一步与协作规则以工作区根目录的 `HANDOFF.md` 为唯一现行开发日志（本地文件，不随仓库提交）。** 本 README 仅保留项目简介、目录与构建/静态审查入口，不再另行维护进度流水账。
 
 ## 目录
 

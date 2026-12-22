@@ -43,7 +43,7 @@ struct ChatMessage: Identifiable, Equatable {
     }
 }
 
-struct ApprovalInfo: Identifiable, Equatable {
+struct ApprovalInfo: Identifiable, Equatable, Decodable {
     let requestId: String
     let toolName: String
     let callId: String?
