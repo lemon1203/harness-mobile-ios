@@ -73,6 +73,13 @@ struct WorkbenchContextRow: Identifiable, Equatable {
     var id: String { title }
 }
 
+struct WorkspaceFileText: Equatable {
+    let text: String
+    let offset: Int
+    let lines: Int
+    let eof: Bool
+}
+
 struct ModelConfigDraft: Identifiable, Equatable {
     var id: String
     var name: String
@@ -928,6 +935,22 @@ final class ChatStore: ObservableObject {
                 return WorkspaceFileEntry(name: name, type: entry["type"] as? String ?? "file", size: entry["size"] as? Int, path: childPath)
             }
         } catch { errorText = error.localizedDescription; return [] }
+    }
+
+    func readWorkspaceText(path: String, offset: Int = 1, limit: Int = 500) async throws -> WorkspaceFileText {
+        guard let client, let sessionId else { throw WebEngineError(message: "当前没有活动会话") }
+        let args: JSONObject = [
+            "workspaceFileScopeId": sessionId,
+            "path": path,
+            "range": ["offset": offset, "limit": limit],
+        ]
+        let value = try await client.call("workspaceFiles/read", args: args) as? JSONObject
+        return WorkspaceFileText(
+            text: value?["text"] as? String ?? "",
+            offset: value?["offset"] as? Int ?? offset,
+            lines: value?["lines"] as? Int ?? 0,
+            eof: (value?["eof"] as? Bool) ?? true
+        )
     }
 
     func workbenchContextRows() async -> [WorkbenchContextRow] {

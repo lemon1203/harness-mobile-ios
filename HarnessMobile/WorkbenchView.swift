@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// 按需打开的工作台 sheet。当前官方能力：文件列表（workspaceFiles/list）与上下文（session/projections）。
 /// 终端依赖 PTY，在 iOS 不可用时不显示；改动监控后续接官方 changes 流。
@@ -11,6 +12,7 @@ struct WorkbenchView: View {
     @State private var contextRows: [WorkbenchContextRow] = []
     @State private var loading = false
     @State private var errorText: String?
+    @State private var selectedFile: WorkspaceFileEntry?
 
     private var currentPath: String { pathStack.last ?? "" }
 
@@ -35,6 +37,9 @@ struct WorkbenchView: View {
                 ToolbarItem(placement: .topBarTrailing) { Button("完成") { dismiss() } }
             }
             .task { await reload() }
+            .sheet(item: $selectedFile) { entry in
+                FilePreviewView(store: store, entry: entry)
+            }
         }
     }
 
@@ -57,6 +62,8 @@ struct WorkbenchView: View {
                     if entry.isDirectory {
                         pathStack.append(entry.path)
                         Task { await loadFiles() }
+                    } else {
+                        selectedFile = entry
                     }
                 } label: {
                     HStack(spacing: 10) {
@@ -68,9 +75,12 @@ struct WorkbenchView: View {
                             Text(ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file))
                                 .font(.caption2).foregroundStyle(.secondary)
                         }
+                        if !entry.isDirectory {
+                            Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
+                        }
                     }
                 }
-                .disabled(!entry.isDirectory)
+                .buttonStyle(.plain)
             }
             .listStyle(.plain)
         }
@@ -112,5 +122,52 @@ struct WorkbenchView: View {
         loading = true
         files = await store.listWorkspaceFiles(path: currentPath)
         loading = false
+    }
+}
+
+/// 官方 workspaceFiles/read 文本预览（单次最多 500 行）。
+struct FilePreviewView: View {
+    @ObservedObject var store: ChatStore
+    let entry: WorkspaceFileEntry
+    @Environment(\.dismiss) private var dismiss
+    @State private var preview: WorkspaceFileText?
+    @State private var loading = true
+    @State private var errorText: String?
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if loading {
+                    ProgressView("读取文件…").frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if let errorText {
+                    ContentUnavailableView("无法预览", systemImage: "doc.badge.exclamationmark", description: Text(errorText))
+                } else if let preview {
+                    ScrollView([.vertical, .horizontal]) {
+                        Text(preview.text.isEmpty ? "（空文件）" : preview.text)
+                            .font(.system(.footnote, design: .monospaced))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(14)
+                    }
+                }
+            }
+            .navigationTitle(entry.name)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) { Button("关闭") { dismiss() } }
+                ToolbarItem(placement: .topBarTrailing) {
+                    if let preview, !preview.text.isEmpty {
+                        Button("复制") { UIPasteboard.general.string = preview.text }
+                    }
+                }
+            }
+            .task {
+                loading = true; errorText = nil
+                do {
+                    preview = try await store.readWorkspaceText(path: entry.path, limit: 500)
+                } catch { errorText = error.localizedDescription }
+                loading = false
+            }
+        }
     }
 }
