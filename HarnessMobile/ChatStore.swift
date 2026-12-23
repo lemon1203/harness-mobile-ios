@@ -73,6 +73,34 @@ struct WorkbenchContextRow: Identifiable, Equatable {
     var id: String { title }
 }
 
+struct ModelConfigDraft: Identifiable, Equatable {
+    var id: String
+    var name: String
+    var includeText: Bool
+    var includeImage: Bool
+    var reasoningEnabled: Bool
+    var efforts: [String]
+
+    init(id: String, name: String? = nil, includeText: Bool = true, includeImage: Bool = false,
+         reasoningEnabled: Bool = false, efforts: [String] = []) {
+        self.id = id
+        self.name = name ?? id
+        self.includeText = includeText
+        self.includeImage = includeImage
+        self.reasoningEnabled = reasoningEnabled
+        self.efforts = efforts
+    }
+}
+
+struct ProviderConfigDraft: Identifiable, Equatable {
+    var id: String
+    var displayName: String
+    var api: String
+    var baseURL: String
+    var keyRef: String
+    var models: [ModelConfigDraft]
+}
+
 @MainActor
 final class ChatStore: ObservableObject {
     @Published private(set) var messages: [ChatMessage] = []
@@ -91,7 +119,9 @@ final class ChatStore: ObservableObject {
     @Published private(set) var pinnedSessionIDs: [String] = []
     @Published private(set) var currentTitle = "新会话"
     @Published private(set) var teamEnabled = false
-    @Published private(set) var selectedPreset = "ios"
+    // 默认沿用 build 8 已验证稳定的官方 chat preset。
+    // Agent（含文件工具等）由空白页胶囊显式切换，避免默认多工具集与多步工具调用放大上游请求。
+    @Published private(set) var selectedPreset = "chat"
 
     private var client: WebEngineClient?
     private var mux: WebEngineStreamMux?
@@ -99,6 +129,8 @@ final class ChatStore: ObservableObject {
     private var eventsTask: Task<Void, Never>?
     private var followTask: Task<Void, Never>?
     private var workspaceTask: Task<Void, Never>?
+    private var reconnectTask: Task<Void, Never>?
+    private var isReconnecting = false
     private var eventsClientId: String?
     private var liveAssistantId: UUID?
     private var toolCalls: [String: (name: String, detail: String)] = [:]
@@ -187,6 +219,15 @@ final class ChatStore: ObservableObject {
         do {
             let value = try await client.call("workspace/create", args: ["request": ["path": path]]) as? JSONObject
             if let workspace = value?["workspace"] as? JSONObject, let row = parseWorkspace(workspace) {
+                if row.title == "workspace",
+                   let raw = try? await client.call("workspace/rename", args: ["request": ["workspaceId": row.id, "title": "默认工作区"]]),
+                   let renamed = raw as? JSONObject,
+                   let view = renamed["workspace"] as? JSONObject,
+                   let renamedRow = parseWorkspace(view) {
+                    if let index = workspaces.firstIndex(where: { $0.id == renamedRow.id }) { workspaces[index] = renamedRow }
+                    else { workspaces.append(renamedRow) }
+                    return renamedRow
+                }
                 if let index = workspaces.firstIndex(where: { $0.id == row.id }) { workspaces[index] = row }
                 else { workspaces.append(row) }
                 return row
@@ -203,7 +244,10 @@ final class ChatStore: ObservableObject {
                     guard let self else { return }
                     await self.handleEventFrame(frame)
                 }
-            } catch { /* reconnection handled with session reconnect later */ }
+            } catch {
+                guard !Task.isCancelled else { return }
+                await self?.scheduleReconnect()
+            }
         }
     }
 
@@ -215,7 +259,10 @@ final class ChatStore: ObservableObject {
                     guard let self else { return }
                     await self.handleWorkspaceFrame(frame)
                 }
-            } catch { /* workspace list can be reloaded by reconnecting */ }
+            } catch {
+                guard !Task.isCancelled else { return }
+                await self?.scheduleReconnect()
+            }
         }
     }
 
@@ -315,8 +362,44 @@ final class ChatStore: ObservableObject {
                     await self.handleFollowFrame(frame)
                 }
             } catch {
+                guard !Task.isCancelled else { return }
                 if let self { self.errorText = error.localizedDescription }
+                await self?.scheduleReconnect()
             }
+        }
+    }
+
+    private func scheduleReconnect() {
+        guard reconnectTask == nil else { return }
+        reconnectTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1))
+            guard let self else { return }
+            self.reconnectTask = nil
+            await self.reconnectStreams()
+        }
+    }
+
+    /// 回到前台后调用：官方监听恢复由 Node 宿主插件完成，这里重建 WebSocket 与三个逻辑流。
+    func reconnectAfterForeground() async {
+        await reconnectStreams()
+    }
+
+    private func reconnectStreams() async {
+        guard let client, let oldMux = mux, !isReconnecting else { return }
+        isReconnecting = true
+        defer { isReconnecting = false }
+        oldMux.close()
+        eventsTask?.cancel(); followTask?.cancel(); workspaceTask?.cancel()
+        guard let newMux = client.makeMux() else { return }
+        mux = newMux
+        do {
+            try await openEvents(newMux)
+            try await openWorkspaceFollow(newMux)
+            if let sid = sessionId { try await openFollow(newMux, sessionId: sid) }
+            errorText = nil
+        } catch {
+            errorText = error.localizedDescription
+            scheduleReconnect()
         }
     }
 
@@ -478,6 +561,120 @@ final class ChatStore: ObservableObject {
     }
 
     // MARK: - 官方模型提供商管理（settings/update + credentials/set）
+
+    nonisolated static func providerIdentity(from name: String) -> (id: String, keyRef: String) {
+        let lower = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var cleaned = String(lower.unicodeScalars.filter { scalar in
+            scalar.isASCII && (CharacterSet.alphanumerics.contains(scalar) || scalar == "-" || scalar == "_")
+        }.map { Character($0) })
+        if cleaned.isEmpty { cleaned = "provider-" + UUID().uuidString.prefix(6).lowercased() }
+        let keyRef = cleaned.uppercased().replacingOccurrences(of: "-", with: "_") + "_API_KEY"
+        return (cleaned, keyRef)
+    }
+
+    private func storedProviders(_ client: WebEngineClient) async throws -> JSONObject {
+        let described = try await client.call("settings/describe") as? JSONObject ?? [:]
+        for ns in described["namespaces"] as? [JSONObject] ?? [] {
+            if ns["ns"] as? String == "llm-pi-ai",
+               let value = ns["value"] as? JSONObject,
+               let providers = value["providers"] as? JSONObject {
+                return providers
+            }
+        }
+        return [:]
+    }
+
+    private static let effortOrder = ["minimal", "low", "medium", "high", "xhigh", "max"]
+
+    func loadProviderConfigs() async -> [ProviderConfigDraft] {
+        guard let client else { return [] }
+        do {
+            let providers = try await storedProviders(client)
+            var rows: [ProviderConfigDraft] = []
+            for (id, raw) in providers {
+                guard let p = raw as? JSONObject else { continue }
+                let display = p["displayName"] as? String ?? id
+                let api = p["api"] as? String ?? "openai-completions"
+                let baseURL = p["baseURL"] as? String ?? ""
+                let keyRef = p["apiKeyEnv"] as? String ?? ChatStore.providerIdentity(from: display).keyRef
+                var models: [ModelConfigDraft] = []
+                for m in p["models"] as? [JSONObject] ?? [] {
+                    guard let mid = m["id"] as? String else { continue }
+                    let name = m["name"] as? String ?? mid
+                    let input = m["input"] as? [String] ?? ["text"]
+                    var efforts: [String] = []
+                    if let map = m["reasoningEfforts"] as? JSONObject {
+                        efforts = map.keys.sorted { a, b in
+                            let ia = ChatStore.effortOrder.firstIndex(of: a) ?? Int.max
+                            let ib = ChatStore.effortOrder.firstIndex(of: b) ?? Int.max
+                            return ia == ib ? a < b : ia < ib
+                        }
+                    }
+                    models.append(ModelConfigDraft(
+                        id: mid, name: name,
+                        includeText: input.contains("text"),
+                        includeImage: input.contains("image"),
+                        reasoningEnabled: !efforts.isEmpty,
+                        efforts: efforts
+                    ))
+                }
+                rows.append(ProviderConfigDraft(id: id, displayName: display, api: api, baseURL: baseURL, keyRef: keyRef, models: models))
+            }
+            return rows.sorted { $0.displayName.localizedCompare($1.displayName) == .orderedAscending }
+        } catch {
+            errorText = error.localizedDescription
+            return []
+        }
+    }
+
+    func saveProviderConfig(_ draft: ProviderConfigDraft, apiKey: String?) async throws {
+        guard let client else { throw WebEngineError(message: "引擎未连接") }
+        let id = draft.id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty, !draft.baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw WebEngineError(message: "请填写供应商名称与 Base URL")
+        }
+        guard !draft.models.isEmpty else { throw WebEngineError(message: "请先获取并勾选至少一个模型") }
+        if let apiKey, !apiKey.isEmpty {
+            _ = try await client.call("credentials/set", args: ["ref": draft.keyRef, "value": apiKey])
+        }
+        var providers = try await storedProviders(client)
+        let oldProvider = providers[id] as? JSONObject ?? [:]
+        var oldModels: [String: JSONObject] = [:]
+        for rawModel in oldProvider["models"] as? [JSONObject] ?? [] {
+            if let mid = rawModel["id"] as? String { oldModels[mid] = rawModel }
+        }
+        var modelRows: [JSONObject] = []
+        for model in draft.models {
+            let mid = model.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !mid.isEmpty else { continue }
+            var input: [String] = []
+            if model.includeText { input.append("text") }
+            if model.includeImage { input.append("image") }
+            if input.isEmpty { input = ["text"] }
+            var row = oldModels[mid] ?? [:]
+            row["id"] = mid
+            row["name"] = model.name.isEmpty ? mid : model.name
+            row["input"] = input
+            let levels = model.efforts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            if model.reasoningEnabled, !levels.isEmpty {
+                var map: JSONObject = [:]
+                for level in levels { map[level] = level }
+                row["reasoningEfforts"] = map
+            } else {
+                row["reasoningEfforts"] = false
+            }
+            modelRows.append(row)
+        }
+        var provider = oldProvider
+        provider["displayName"] = draft.displayName.isEmpty ? id : draft.displayName
+        provider["apiKeyEnv"] = draft.keyRef
+        provider["api"] = draft.api.isEmpty ? "openai-completions" : draft.api
+        provider["baseURL"] = draft.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        provider["models"] = modelRows
+        providers[id] = provider
+        _ = try await client.call("settings/update", args: ["ns": "llm-pi-ai", "patch": ["providers": providers]])
+        await refreshAfterProviderChange()
+    }
 
     func saveProvider(id: String, displayName: String, api: String, baseURL: String, apiKey: String,
                       modelIDs: [String], includeImages: Bool, reasoningLevels: [String]) async throws {
@@ -683,6 +880,31 @@ final class ChatStore: ObservableObject {
             _ = try await client.call("agentTeams/setEnabled", args: args)
             teamEnabled = enabled
         } catch { errorText = error.localizedDescription }
+    }
+
+    /// 新建工作区：App 沙盒下独立文件夹 + 官方 workspace/create，再用官方 workspace/rename 起标题。
+    func createWorkspace(title: String) async throws -> WorkspaceRow {
+        guard let client else { throw WebEngineError(message: "引擎未连接") }
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw WebEngineError(message: "请填写工作区名称") }
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("harness-mobile/workspaces", isDirectory: true)
+        let folder = base.appendingPathComponent(UUID().uuidString.lowercased(), isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let value = try await client.call("workspace/create", args: ["request": ["path": folder.path]]) as? JSONObject
+        guard let view = value?["workspace"] as? JSONObject, let row = parseWorkspace(view) else {
+            throw WebEngineError(message: "官方 workspace/create 未返回工作区")
+        }
+        var finalRow = row
+        if let raw = try? await client.call("workspace/rename", args: ["request": ["workspaceId": row.id, "title": trimmed]]),
+           let renamed = raw as? JSONObject,
+           let workspace = renamed["workspace"] as? JSONObject,
+           let updated = parseWorkspace(workspace) {
+            finalRow = updated
+        }
+        if let index = workspaces.firstIndex(where: { $0.id == finalRow.id }) { workspaces[index] = finalRow }
+        else { workspaces.append(finalRow) }
+        return finalRow
     }
 
     /// 空白页 Agent / 聊天 模式切换：Agent = 官方 iOS 安全 preset（文件工具 + 子代理），聊天 = 官方 chat preset。

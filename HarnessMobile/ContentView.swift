@@ -2,14 +2,56 @@ import SwiftUI
 import UIKit
 import Combine
 
+private enum ChatRoute: Hashable {
+    case conversation
+}
+
 struct ContentView: View {
     @StateObject private var node = NodeHost.shared
     @StateObject private var chat = ChatStore()
     @State private var tab = 0
+    @Environment(\.scenePhase) private var scenePhase
+
+    private var engineReady: Bool {
+        if case .running(let record) = node.phase, record.engine?.state == "ready", node.launchURL != nil {
+            return true
+        }
+        return false
+    }
+
+    var body: some View {
+        Group {
+            // 封面/启动占位：官方 web 引擎就绪前不展示底部 Tab，避免切到尚未可用的页面。
+            if engineReady {
+                MainTabView(node: node, chat: chat, tab: $tab)
+            } else {
+                LaunchStatusView(phase: node.phase)
+            }
+        }
+        .onAppear { node.start() }
+        .onChange(of: node.launchURL) { value in
+            if let value { chat.configure(launchURL: value) }
+        }
+        .onChange(of: scenePhase) { phase in
+            guard phase == .active, engineReady else { return }
+            // iOS 可能收回监听 socket：先让 Node 插件探测/原端口重听，再重建 Swift 侧 WebSocket 流。
+            node.requestListenerCheck()
+            Task {
+                try? await Task.sleep(for: .milliseconds(700))
+                await chat.reconnectAfterForeground()
+            }
+        }
+    }
+}
+
+struct MainTabView: View {
+    @ObservedObject var node: NodeHost
+    @ObservedObject var chat: ChatStore
+    @Binding var tab: Int
 
     var body: some View {
         TabView(selection: $tab) {
-            LocalWorkspaceView(node: node, chat: chat)
+            LocalRootView(node: node, chat: chat, selectedTab: $tab)
                 .tabItem { Label("本机", systemImage: "iphone") }
                 .tag(0)
             RemoteConnectionsView()
@@ -19,83 +61,65 @@ struct ContentView: View {
                 .tabItem { Label("设置", systemImage: "gearshape") }
                 .tag(2)
         }
-        .onAppear { node.start() }
-        .onChange(of: node.launchURL) { value in
-            if let value { chat.configure(launchURL: value) }
-        }
     }
 }
 
-struct LocalWorkspaceView: View {
+/// 本机 Tab 的根就是整页侧边栏（工作区/会话/新建/搜索/设置入口）；选中会话后 push 到聊天详情。
+struct LocalRootView: View {
     @ObservedObject var node: NodeHost
     @ObservedObject var chat: ChatStore
-    @State private var sidebarOpen = false
-    @State private var showWorkbench = false
-    @State private var keyboardVisible = false
-
-    private var engineReady: Bool {
-        if case .running(let record) = node.phase, record.engine?.state == "ready" { return true }
-        return false
-    }
+    @Binding var selectedTab: Int
+    @State private var path: [ChatRoute] = []
 
     var body: some View {
-        NavigationStack {
-            ZStack(alignment: .leading) {
-                Group {
-                    if engineReady {
-                        ChatView(store: chat)
-                    } else {
-                        LaunchStatusView(phase: node.phase)
-                    }
-                }
-                .navigationTitle(engineReady ? chat.currentTitle : "Harness Mobile")
+        NavigationStack(path: $path) {
+            LocalSidebarPage(chat: chat, onOpenChat: { path.append(.conversation) }, onOpenSettings: { selectedTab = 2 })
+                .navigationTitle("本机")
                 .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .topBarLeading) {
-                        Button { withAnimation(.easeOut(duration: 0.2)) { sidebarOpen = true } } label: {
-                            Image(systemName: "line.3.horizontal")
-                        }
-                        .accessibilityLabel("打开侧边栏")
-                    }
-                    if engineReady {
-                        ToolbarItem(placement: .topBarTrailing) {
-                            Button { showWorkbench = true } label: { Image(systemName: "rectangle.3.group") }
-                                .accessibilityLabel("工作台")
-                        }
-                    }
+                .navigationDestination(for: ChatRoute.self) { _ in
+                    ChatDetailView(chat: chat)
                 }
-
-                if sidebarOpen {
-                    Color.black.opacity(0.28).ignoresSafeArea()
-                        .onTapGesture { withAnimation(.easeOut(duration: 0.2)) { sidebarOpen = false } }
-                    SidebarView(node: node, chat: chat) { sidebarOpen = false }
-                        .frame(width: 310)
-                        .transition(.move(edge: .leading))
-                }
-            }
-            .gesture(
-                DragGesture(minimumDistance: 24).onEnded { value in
-                    if value.startLocation.x < 32, value.translation.width > 70 {
-                        withAnimation(.easeOut(duration: 0.2)) { sidebarOpen = true }
-                    }
-                }
-            )
-            .toolbar((engineReady && (!chat.messages.isEmpty || keyboardVisible)) ? Visibility.hidden : Visibility.visible, for: .tabBar)
-            .sheet(isPresented: $showWorkbench) { WorkbenchView(store: chat) }
         }
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in keyboardVisible = true }
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in keyboardVisible = false }
     }
 }
 
-struct SidebarView: View {
-    @ObservedObject var node: NodeHost
+/// 聊天详情：顶部仅返回/标题/按需工作台入口；进入后立即隐藏底部 Tab，返回整页侧边栏恢复 Tab。
+struct ChatDetailView: View {
     @ObservedObject var chat: ChatStore
-    let onClose: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var showWorkbench = false
+
+    var body: some View {
+        ChatView(store: chat)
+            .navigationTitle(chat.currentTitle)
+            .navigationBarTitleDisplayMode(.inline)
+            .navigationBarBackButtonHidden(true)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button { dismiss() } label: { Image(systemName: "chevron.left") }
+                        .accessibilityLabel("返回侧边栏")
+                }
+                if chat.isReady {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button { showWorkbench = true } label: { Image(systemName: "rectangle.3.group") }
+                            .accessibilityLabel("工作台")
+                    }
+                }
+            }
+            .toolbar(.hidden, for: .tabBar)
+            .sheet(isPresented: $showWorkbench) { WorkbenchView(store: chat) }
+    }
+}
+
+struct LocalSidebarPage: View {
+    @ObservedObject var chat: ChatStore
+    let onOpenChat: () -> Void
+    let onOpenSettings: () -> Void
     @State private var searchText = ""
     @State private var searchIDs: Set<String>?
     @State private var renameTarget: SessionRow?
     @State private var renameText = ""
+    @State private var showAddWorkspace = false
 
     private var visibleSessions: [SessionRow] {
         chat.sessions.filter { row in
@@ -123,67 +147,84 @@ struct SidebarView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Harness Mobile").font(.headline)
-                Label("本机 · iPhone", systemImage: "iphone").font(.footnote).foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 18).padding(.top, 20).padding(.bottom, 12)
-
-            Button {
-                Task { await chat.startNewSession() }
-                onClose()
-            } label: {
-                Label("新建会话", systemImage: "square.and.pencil")
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.vertical, 10).padding(.horizontal, 12)
-                    .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
-            }
-            .padding(.horizontal, 14)
-
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("搜索会话", text: $searchText)
-                    .textInputAutocapitalization(.never).autocorrectionDisabled()
-                    .onSubmit { Task { searchIDs = searchText.isEmpty ? nil : Set(await chat.searchSessions(searchText)) } }
-                if !searchText.isEmpty {
-                    Button { searchText = ""; searchIDs = nil } label: { Image(systemName: "xmark.circle.fill") }
-                        .buttonStyle(.plain).foregroundStyle(.secondary)
+        List {
+            Section {
+                HStack(spacing: 10) {
+                    Image(systemName: "iphone").foregroundStyle(.tint)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("本机 · iPhone").font(.subheadline.weight(.semibold))
+                        Text("官方 DSH Web 引擎 · 127.0.0.1").font(.caption).foregroundStyle(.secondary)
+                    }
                 }
             }
-            .padding(.horizontal, 12).padding(.vertical, 8)
-            .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
-            .padding(.horizontal, 14).padding(.top, 10)
 
-            List {
-                ForEach(chat.workspaces) { workspace in
-                    Section {
-                        let rows = sessions(in: workspace)
-                        if rows.isEmpty { Text("暂无会话").font(.footnote).foregroundStyle(.secondary) }
-                        ForEach(rows) { sessionRow($0) }
-                    } header: {
+            Section {
+                Button {
+                    Task {
+                        await chat.startNewSession()
+                        onOpenChat()
+                    }
+                } label: {
+                    Label("新建会话", systemImage: "square.and.pencil")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                Button { showAddWorkspace = true } label: {
+                    Label("新建工作区", systemImage: "folder.badge.plus")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+
+            Section {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                    TextField("搜索会话", text: $searchText)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        .onSubmit { Task { searchIDs = searchText.isEmpty ? nil : Set(await chat.searchSessions(searchText)) } }
+                    if !searchText.isEmpty {
+                        Button { searchText = ""; searchIDs = nil } label: { Image(systemName: "xmark.circle.fill") }
+                            .buttonStyle(.plain).foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            ForEach(chat.workspaces) { workspace in
+                Section {
+                    let rows = sessions(in: workspace)
+                    if rows.isEmpty { Text("暂无会话").font(.footnote).foregroundStyle(.secondary) }
+                    ForEach(rows) { row in sessionRow(row) }
+                } header: {
+                    HStack {
                         Label(workspace.title, systemImage: "folder")
-                    }
-                }
-                if !orphanSessions.isEmpty || chat.workspaces.isEmpty {
-                    Section(chat.workspaces.isEmpty ? "默认工作区" : "其他会话") {
-                        if orphanSessions.isEmpty { Text("暂无会话").font(.footnote).foregroundStyle(.secondary) }
-                        ForEach(orphanSessions) { sessionRow($0) }
+                        Spacer()
+                        Button {
+                            Task {
+                                await chat.startNewSession(in: workspace)
+                                onOpenChat()
+                            }
+                        } label: { Image(systemName: "plus.circle") }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("在 \(workspace.title) 新建会话")
                     }
                 }
             }
-            .listStyle(.sidebar)
-            .onAppear { Task { await chat.loadSessions() } }
 
-            Divider()
-            Button { onClose() } label: {
-                Label("设置与诊断", systemImage: "gearshape").font(.footnote)
+            if !orphanSessions.isEmpty || chat.workspaces.isEmpty {
+                Section(chat.workspaces.isEmpty ? "默认工作区" : "其他会话") {
+                    if orphanSessions.isEmpty { Text("暂无会话").font(.footnote).foregroundStyle(.secondary) }
+                    ForEach(orphanSessions) { row in sessionRow(row) }
+                }
             }
-            .padding(14)
+
+            Section {
+                Button { onOpenSettings() } label: { Label("设置与诊断", systemImage: "gearshape") }
+            } footer: {
+                Text("会话与工作区来自官方 DSH；右滑返回这里即可看到底部 Tab 并切换本机 / 远程。")
+            }
         }
-        .frame(maxHeight: .infinity, alignment: .topLeading)
-        .background(.regularMaterial)
-        .ignoresSafeArea(edges: .bottom)
+        .listStyle(.insetGrouped)
+        .onAppear { Task { await chat.loadSessions() } }
+        .refreshable { await chat.loadSessions() }
+        .sheet(isPresented: $showAddWorkspace) { AddWorkspaceView(chat: chat) }
         .alert("重命名会话", isPresented: Binding(get: { renameTarget != nil }, set: { if !$0 { renameTarget = nil } })) {
             TextField("会话标题", text: $renameText)
             Button("取消", role: .cancel) { renameTarget = nil }
@@ -197,23 +238,28 @@ struct SidebarView: View {
     @ViewBuilder
     private func sessionRow(_ row: SessionRow) -> some View {
         Button {
-            Task { await chat.switchSession(row.id) }
-            onClose()
+            Task {
+                await chat.switchSession(row.id)
+                onOpenChat()
+            }
         } label: {
             HStack(spacing: 6) {
                 if chat.pinnedSessionIDs.contains(row.id) { Image(systemName: "pin.fill").font(.caption2).foregroundStyle(.secondary) }
                 Text(row.title).lineLimit(1)
-                if row.id == chat.currentSessionID { Spacer(); Image(systemName: "checkmark").font(.caption2).foregroundStyle(.secondary) }
-                if row.running { if row.id != chat.currentSessionID { Spacer() }; ProgressView().controlSize(.mini) }
+                Spacer()
+                if row.id == chat.currentSessionID { Image(systemName: "checkmark").font(.caption2).foregroundStyle(.secondary) }
+                if row.running { ProgressView().controlSize(.mini) }
             }
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
         .contextMenu {
             Button("重命名") { renameTarget = row; renameText = row.title }
             Button("分叉会话") {
                 Task {
                     if let child = await chat.forkSession(id: row.id) {
                         await chat.switchSession(child)
-                        onClose()
+                        onOpenChat()
                     }
                 }
             }

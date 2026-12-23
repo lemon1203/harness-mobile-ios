@@ -17,28 +17,39 @@ struct ChatView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            messagesArea
-            if let errorText = store.errorText {
-                Text(errorText)
-                    .font(.footnote)
-                    .foregroundStyle(.red)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 6)
+        ZStack(alignment: .bottom) {
+            VStack(spacing: 0) {
+                messagesArea
+                if let errorText = store.errorText {
+                    Text(errorText)
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 6)
+                }
+                modelBar
+                Divider()
+                inputBar
             }
-            modelBar
-            Divider()
-            inputBar
+
+            if showModelPanel {
+                Color.black.opacity(0.001).ignoresSafeArea()
+                    .onTapGesture { withAnimation(.easeOut(duration: 0.15)) { showModelPanel = false } }
+                ModelPanelView(store: store) {
+                    withAnimation(.easeOut(duration: 0.15)) { showModelPanel = false }
+                }
+                .padding(.horizontal, 14)
+                .padding(.bottom, 96)
+                .transition(.opacity.combined(with: .scale(anchor: .bottom)))
+                .zIndex(2)
+            }
         }
         .sheet(item: approvalBinding) { approval in
             ApprovalSheet(approval: approval, isBusy: store.isRespondingApproval) { allow in
                 store.respondApproval(allow: allow)
             }
             .interactiveDismissDisabled(true)
-        }
-        .sheet(isPresented: $showModelPanel) {
-            ModelPanelView(store: store)
         }
     }
 
@@ -156,7 +167,7 @@ struct ChatView: View {
     private var modelBar: some View {
         HStack(spacing: 8) {
             Button {
-                showModelPanel = true
+                withAnimation(.easeOut(duration: 0.15)) { showModelPanel.toggle() }
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "cpu")

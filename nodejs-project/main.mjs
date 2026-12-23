@@ -152,7 +152,6 @@ async function onLaunchURL(launchURL) {
     const launch = new URL(launchURL);
     origin = launch.origin;
     boundPort = Number(launch.port);
-    installListenerWatch();
     const auth = await fetch(launch, { redirect: 'manual' });
     const setCookies = typeof auth.headers.getSetCookie === 'function'
       ? auth.headers.getSetCookie()

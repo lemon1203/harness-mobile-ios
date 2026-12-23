@@ -165,6 +165,15 @@ final class WebEngineStreamMux {
         }
     }
 
+    /// 取消当前 WebSocket 并结束所有逻辑流；重连前替换为新实例。
+    func close() {
+        socket?.cancel(with: .goingAway, reason: nil)
+        socket = nil
+        let all = continuations
+        continuations.removeAll()
+        for continuation in all.values { continuation.finish() }
+    }
+
     private func handle(_ frame: JSONObject) {
         guard let streamId = frame["streamId"] as? String, let continuation = continuations[streamId] else { return }
         let type = frame["type"] as? String ?? ""

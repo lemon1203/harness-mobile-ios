@@ -5,6 +5,15 @@
 - id: agent-preset-registry
   config:
     default: chat
+# 首 prompt 的辅助标题请求会与主对话同时占用上游配额；移动端关闭它，标题由官方 fallback 生成。
+- id: session-title-llm
+  disabled: true
+# Agent2API 自身已重试；关闭 DSH 侧再重试，避免一次发送被放大成多次上游请求。
+- id: llm-retry
+  disabled: true
+- insert:
+    - id: ios-listener-recovery
+      name: ./plugins/listener-recovery.mjs
 - insert:
     - id: preset-ios
       name: '@deepseek-ai/dsh-agent-preset'

@@ -84,6 +84,16 @@ final class NodeHost: ObservableObject {
         Task { await awaitLaunchURL(at: recordURL) }
     }
 
+    /// iOS 可能保留 Node 的 HTTP Server 对象但收回监听 socket；写 marker 让官方 web
+    /// 插件（listener-recovery.mjs）探测并在同端口重新 listen。
+    func requestListenerCheck() {
+        guard launchRequested else { return }
+        let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("harness-mobile", isDirectory: true)
+        let marker = root.appendingPathComponent("listener-recovery.request")
+        try? Data("check".utf8).write(to: marker, options: .atomic)
+    }
+
     private func awaitLaunchURL(at url: URL) async {
         let deadline = Date().addingTimeInterval(90)
         while Date() < deadline {
