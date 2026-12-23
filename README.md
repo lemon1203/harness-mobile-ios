@@ -13,26 +13,28 @@
 │   ├── HarnessMobileApp.swift               SwiftUI @main 入口
 │   ├── ContentView.swift                    启动封面 gating → 3 Tab（本机/远程/设置）；整页侧边栏 LocalSidebarPage；ChatDetailView
 │   ├── LaunchStatusView.swift               启动封面/引擎状态（无 Tab）
-│   ├── ChatView.swift                       聊天消息、工具卡片、审批弹窗、底栏小悬浮模型面板入口
+│   ├── ChatView.swift                       聊天消息、思考/工具折叠与活动摘要、任务清单、目标栏、每轮用量时间、权限菜单、图片入口、底部会话统计条
+│   ├── ImageAttachment.swift                相册图缩略解码、白底 sRGB 渲染、预算内 JPEG 压缩
 │   ├── ModelPanelView.swift                 底栏模型小面板：模型列表、推理档位滑条（松手提交）、智能体团队协作开关
 │   ├── ProvidersView.swift                  模型管理：供应商列表 → 提供商编辑 → 获取/勾选模型 → 单模型能力/思考档位
 │   ├── SettingsView.swift                   设置 Tab：模型入口 + 诊断日志复制
 │   ├── AddWorkspaceView.swift               新建工作区（App 沙盒文件夹 + 官方 workspace/create、rename）
 │   ├── WorkbenchView.swift                  工作台 sheet：文件列表/文本预览、上下文摘要、改动占位
 │   ├── RemoteConnectionsView.swift          远程连接档案 + 每连接独立占位状态（M3 接协议）
-│   ├── ChatStore.swift                      官方会话/模型/工作区/流式/$events 审批/提供商/工作台状态机
+│   ├── ChatStore.swift                      官方会话/模型/工作区/流式/$events 审批/提供商/工作台/会话统计/todos/goal/每轮用量状态机
 │   ├── WebEngine.swift                      官方 cookie 握手、POST /api/<method>、/api/remote.mux WebSocket mux
 │   ├── NodeHost.swift                       启动 NodeMobile、读 node-host.json、listener 检查 marker
 │   ├── Diagnostics.swift                    脱敏运行日志复制
 │   ├── KeychainStore.swift / EngineConfig.swift  旧固定配置/Keychain 兼容（部分遗留）
 │   └── ...
 ├── nodejs-project/
-│   ├── package.json                         依赖 @deepseek-ai/dsh 0.3.0-rc.4、dsh-fs-sandbox、dsh-llm-pi-ai、dsh-user-approval
+│   ├── package.json                         依赖 @deepseek-ai/dsh 0.3.0-rc.4、dsh-fs-sandbox、dsh-llm-pi-ai、dsh-user-approval、jpeg-js
 │   ├── main.mjs                             启动官方 dsh web profile；捕获 launchUrl；cookie 握手；按需写 provider；发布状态/日志
 │   ├── patches/web-ios.yml                  生效的 iOS overlay（默认 chat；关闭标题 LLM/retry；Fish Pocket 同款禁用项；listener 插件）
 │   ├── patches/plugins/listener-recovery.mjs 官方 webServer 监听恢复插件（同端口 close+listen）
 │   ├── patches/agent2api.yml                sdk-minimal 时代遗留（不再加载）
-│   └── shims/flock-ios.mjs                  iOS flock 替身（module.registerHooks）
+│   ├── shims/flock-ios.mjs                  iOS flock 替身（module.registerHooks）
+│   └── shims/sharp-ios.mjs                  iOS 纯 JS JPEG 兼容层（供官方附件存储校验/缩放/编码）
 ├── tools/dev_checks/check.py                本地静态审查（括号/JS 语法/JSON/YAML 等，非 Xcode 编译器）
 └── .github/workflows/ios-unsigned.yml       CI：NodeMobile → npm install (ios/arm64) → XcodeGen → unsigned IPA
 ```
@@ -76,9 +78,15 @@ $repo='G:\IOS\Harness Mobile'
 - **客户端**：`WebEngineClient` 用 cookie 调 `POST /api/<method>`（`client-request` envelope）；`WebEngineStreamMux` 走 `/api/remote.mux` WebSocket（`$events`、`workspace/follow`、`session/follow`）。
 - **会话/模型**：`models/catalog`、`session/create`、`session/selectModel`、`session/prompt`、`session/follow`（含 `assistant-stream`）、`session/list`、`session/rename`、`session/fork`、`session/search`、`workspace/*`、`agentTeams/setEnabled`；审批走 `$events` 的 `approval/request` → `$events/result`（`allowed-once`/`rejected`/`next`）。
 - **模型管理**：设置 → 模型 → 供应商列表 → 添加/编辑供应商（名称、Base URL、API Key）→ 获取 `/models` 弹窗勾选 → 逐模型配置文本/图片输入与思考档位 → `credentials/set` + `settings/update(llm-pi-ai)` 保存并刷新 catalog。
+- **会话统计条**：聊天输入区下方显示官方投影计算出的轮次、步数、输出速度、总 token、缓存命中率和上下文占用；数据来自 `session/follow` snapshot 的 `projections.values` 与按需 `session/projections`，公式对齐官方桌面端统计视图。
+- **任务与目标**：同样从官方投影读取 `todos` 和 `goal`，输入区上方显示可折叠任务清单（已完成/进行中/待处理计数 + 条目）与未完成目标栏（进行中/已暂停/已阻塞 + 目标文本）；只读展示，不自行持久化。
+- **活动摘要与每轮用量**：运行中的过程标题按官方 `step-process` 同类规则，按工具类别计数取前三类组合摘要（如“已读取文件，已搜索代码，修改了文件等，正在思考下一步”）；完成后的最后一条助手消息下方显示该轮累计 token 与结束时间，来源为官方 `assistant/message` usage 与 `turn/end` 事件。
+- **文件改动卡片**：从官方 `tool/result` 的 `meta.diffs`（`path/oldText/newText`）按轮合并文件改动，成功完成时在助手回复下显示“已编辑 N 个文件 +X -Y”及逐文件增删行数；只列路径、无法确认真实前后正文时不编造行数。数据来源与 AI-HUB 的 `turn-facts` 同类，不依赖 iOS 上不可用的 git 子进程。
+- **自动跟随底部**：聊天流式输出、工具步骤增加、轮次结束补充用量/文件卡片、输入区上方任务/目标栏出现时自动滚到底部；发送后 turn 尚未开始时先定位到最后一条用户消息，避免错误滚动到不存在的活动锚点。
 - **工作台**：`workspaceFiles/list`（根 `path:"."`）、`workspaceFiles/read` 文本预览、`session/projections` 上下文；改动/终端占位（iOS 无 PTY）。
 - **息屏恢复**：`patches/plugins/listener-recovery.mjs` 通过官方 `webServer` 服务对象在原端口 close+listen；Swift 回前台写 marker 并重建 WebSocket 与逻辑流。真机验证状态见 HANDOFF。
 - **模型路由**：正式 `https://api.896698.xyz:8443/v1`（本地 Windows DNS 被丢弃时测试用 `http://192.168.123.2:3065/v1`）。测试 Key 只经环境变量运行时传入，不写入仓库/日志/文档；用户临时 Key 会删除。
+- **图片附件**：官方 `dsh-attachment-local` 通过 `sharp` 校验、归一化和按预算缩放图片；sharp 无 `ios-arm64` 原生包，iOS jitless NodeMobile 也不能运行其多线程 Wasm。宿主用 `module.registerHooks` 将 `sharp` 指向纯 JS JPEG 兼容层 `jpeg-js`，Swift 侧先用 ImageIO 按最长边缩略解码并自动校正方向，再以白底 sRGB 渲染并按质量阶梯压到约 720 KiB，减少手机内存压力；普通文件/语音仍未接。
 - **注意**：`AGENT2API_API_KEY` 环境变量缺失时 `main.mjs` 跳过自动 provider 配置，这是正常路径；用户在 Providers UI 里配置的 provider/Key 由官方凭据/设置保存。
 - **Agent/聊天 preset**：Agent 用官方原版 `standard`；聊天用官方 `chat`；不再有自造 `ios` preset。overlay 禁用了 Fish Pocket 同款的手机不适用项（`harness-dev-context`、遥测/反馈、插件清单、Office 桌面组件等），不影响上下文压缩/会话持久化/文件工具/子代理。
 
@@ -90,7 +98,7 @@ $repo='G:\IOS\Harness Mobile'
 | Target / Scheme | HarnessMobile |
 | Bundle ID | com.lemon1203.harnessmobile |
 | URL Scheme | harnessmobile |
-| 版本 | MARKETING_VERSION `1.0.0`；CURRENT_PROJECT_VERSION 以 `project.yml` 为准（最近 build 15） |
+| 版本 | MARKETING_VERSION `1.0.0`；CURRENT_PROJECT_VERSION 以 `project.yml` 为准（最近 build 18，本地未提交） |
 
 ## 约束
 

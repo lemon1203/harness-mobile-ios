@@ -48,7 +48,16 @@ struct ChatView: View {
                         .padding(.horizontal, 16)
                         .padding(.bottom, 4)
                 }
+                if let goal = store.goal {
+                    GoalBarView(goal: goal)
+                }
+                if !store.todos.isEmpty {
+                    TodoPanelView(todos: store.todos)
+                }
                 composer
+                if store.sessionStats.hasVisibleStats {
+                    SessionStatsBar(stats: store.sessionStats)
+                }
             }
 
             if showModelPanel {
@@ -58,7 +67,7 @@ struct ChatView: View {
                     withAnimation(.easeOut(duration: 0.15)) { showModelPanel = false }
                 }
                 .padding(.horizontal, 14)
-                .padding(.bottom, 138)
+                .padding(.bottom, floatingPanelBottomPadding)
                 .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .bottom)))
                 .zIndex(2)
             }
@@ -87,6 +96,13 @@ struct ChatView: View {
         } message: {
             Text("更高权限可能允许模型修改工作区之外的文件或执行更多操作，请确认。")
         }
+    }
+
+    private var floatingPanelBottomPadding: CGFloat {
+        var padding: CGFloat = store.sessionStats.hasVisibleStats ? 162 : 138
+        if store.goal != nil { padding += 46 }
+        if !store.todos.isEmpty { padding += 42 }
+        return padding
     }
 
     private var messagesArea: some View {
@@ -166,10 +182,28 @@ struct ChatView: View {
                 .padding(16)
             }
             .onChange(of: store.messages.count) { _ in
-                scrollToBottom(proxy)
+                scrollToBottom(proxy, animated: true)
             }
             .onChange(of: store.isSending) { _ in
-                scrollToBottom(proxy)
+                scrollToBottom(proxy, animated: true)
+            }
+            .onChange(of: store.messages.last?.text) { _ in
+                if store.isSending { scrollToBottom(proxy, animated: false) }
+            }
+            .onChange(of: store.messages.last?.changedFiles) { _ in
+                scrollToBottom(proxy, animated: true)
+            }
+            .onChange(of: store.turnStartedAt) { _ in
+                scrollToBottom(proxy, animated: false)
+            }
+            .onChange(of: store.activityItems.count) { _ in
+                scrollToBottom(proxy, animated: false)
+            }
+            .onChange(of: store.todos) { _ in
+                scrollToBottom(proxy, animated: false)
+            }
+            .onChange(of: store.goal) { _ in
+                scrollToBottom(proxy, animated: false)
             }
         }
     }
@@ -343,8 +377,7 @@ struct ChatView: View {
         var loaded: [PendingImageAttachment] = []
         for item in items {
             guard let data = try? await item.loadTransferable(type: Data.self),
-                  let image = UIImage(data: data),
-                  let jpeg = image.jpegData(compressionQuality: 0.82) else { continue }
+                  let jpeg = ImageAttachmentPreparer.jpeg(from: data) else { continue }
             loaded.append(PendingImageAttachment(data: jpeg, mediaType: "image/jpeg", name: "photo-\(pendingImages.count + loaded.count + 1).jpg"))
         }
         if loaded.isEmpty { imageError = "无法读取所选图片" }
@@ -363,13 +396,200 @@ struct ChatView: View {
         store.send(text, images: images)
     }
 
-    private func scrollToBottom(_ proxy: ScrollViewProxy) {
-        if store.isSending && store.messages.last?.role != .assistant {
-            proxy.scrollTo("activity-live", anchor: .bottom)
-        } else if let last = store.messages.last {
-            proxy.scrollTo(last.id, anchor: .bottom)
+    private func scrollTarget() -> AnyHashable? {
+        if store.turnStartedAt != nil, store.messages.last?.role != .assistant {
+            return AnyHashable("activity-live")
+        }
+        if let last = store.messages.last { return AnyHashable(last.id) }
+        if store.turnStartedAt != nil { return AnyHashable("activity-live") }
+        return nil
+    }
+
+    private func scrollToBottom(_ proxy: ScrollViewProxy, animated: Bool) {
+        // 等 SwiftUI 完成这一轮布局后再滚动；结束时再补一次，覆盖用量/文件卡片等尾部内容的高度变化。
+        DispatchQueue.main.async {
+            guard let target = self.scrollTarget() else { return }
+            if animated {
+                withAnimation(.easeOut(duration: 0.15)) {
+                    proxy.scrollTo(target, anchor: .bottom)
+                }
+            } else {
+                proxy.scrollTo(target, anchor: .bottom)
+            }
+        }
+        if animated && store.messages.last?.role == .assistant {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                guard let target = self.scrollTarget() else { return }
+                proxy.scrollTo(target, anchor: .bottom)
+            }
         }
     }
+}
+
+// MARK: - 输入区上方目标 / 任务（官方 goal / todos 投影）
+
+struct GoalBarView: View {
+    let goal: SessionGoal
+
+    private var phaseText: String {
+        switch goal.phase {
+        case "active": return "进行中"
+        case "paused": return "已暂停"
+        case "blocked": return "已阻塞"
+        default: return goal.phase
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "scope").font(.footnote).foregroundStyle(.blue)
+            Text("目标").font(.caption.weight(.semibold))
+            Text(phaseText)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 6).padding(.vertical, 2)
+                .background(Color.primary.opacity(0.06), in: Capsule())
+            Text(goal.blockedMessage ?? goal.objective)
+                .font(.footnote)
+                .lineLimit(1)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 12).padding(.vertical, 8)
+        .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.primary.opacity(0.06)))
+        .padding(.horizontal, 10).padding(.top, 4)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+struct TodoPanelView: View {
+    let todos: [SessionTodoItem]
+    @State private var collapsed = true
+
+    private var doneCount: Int { todos.filter { $0.status == "completed" }.count }
+    private var activeCount: Int { todos.filter { $0.status == "in_progress" }.count }
+    private var pendingCount: Int { todos.count - doneCount - activeCount }
+
+    private var progressText: String {
+        var parts: [String] = []
+        if doneCount > 0 { parts.append("\(doneCount)已完成") }
+        if activeCount > 0 { parts.append("\(activeCount)进行中") }
+        if pendingCount > 0 { parts.append("\(pendingCount)待处理") }
+        return parts.joined(separator: " · ")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                withAnimation(.easeOut(duration: 0.15)) { collapsed.toggle() }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "checklist").font(.footnote)
+                    Text("任务").font(.subheadline.weight(.medium))
+                    Text(progressText).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    Spacer(minLength: 4)
+                    Image(systemName: collapsed ? "chevron.up" : "chevron.down")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 12).padding(.vertical, 10)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if !collapsed {
+                Divider().opacity(0.4).padding(.horizontal, 12)
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(todos) { item in
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: todoIcon(item.status))
+                                .font(.footnote)
+                                .foregroundStyle(todoColor(item.status))
+                            Text(item.content)
+                                .font(.footnote)
+                                .strikethrough(item.status == "completed", color: .secondary)
+                                .foregroundStyle(item.status == "completed" ? Color.secondary : Color.primary)
+                            Spacer(minLength: 0)
+                        }
+                    }
+                }
+                .padding(.horizontal, 12).padding(.vertical, 10)
+            }
+        }
+        .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.primary.opacity(0.06)))
+        .padding(.horizontal, 10).padding(.top, 4)
+    }
+
+    private func todoIcon(_ status: String) -> String {
+        switch status {
+        case "completed": return "checkmark.circle.fill"
+        case "in_progress": return "circle.inset.filled"
+        default: return "circle"
+        }
+    }
+
+    private func todoColor(_ status: String) -> Color {
+        switch status {
+        case "completed": return .green
+        case "in_progress": return .blue
+        default: return .secondary
+        }
+    }
+}
+
+// MARK: - 会话统计条（官方 sessionStats / tokenUsage / contextPressure）
+
+struct SessionStatsBar: View {
+    let stats: SessionStatsSummary
+
+    private var items: [String] {
+        var out: [String] = []
+        if stats.turns > 0 || stats.steps > 0 {
+            out.append("\(stats.turns) 轮")
+            out.append("\(stats.steps) 步")
+        }
+        if let tokensPerSecond = stats.tokensPerSecond {
+            out.append("\(tokensPerSecond) tok/s")
+        }
+        if stats.totalTokens > 0 {
+            out.append("\(compactTokenCount(stats.totalTokens)) tok")
+        }
+        if let cacheHitPercent = stats.cacheHitPercent {
+            out.append("缓存命中 \(cacheHitPercent)%")
+        }
+        if let contextPercent = stats.contextPercent {
+            out.append("\(contextPercent)%")
+        }
+        return out
+    }
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(items.indices, id: \.self) { index in
+                    if index > 0 { Text("·") }
+                    Text(items[index])
+                }
+            }
+            .font(.caption2.monospacedDigit())
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 4)
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+private func compactTokenCount(_ value: Int) -> String {
+    if value >= 1_000_000 {
+        let tenths = (value + 50_000) / 100_000
+        return "\(tenths / 10).\(tenths % 10)M"
+    }
+    if value >= 10_000 {
+        let tenths = (value + 500) / 1_000
+        return "\(tenths / 10).\(tenths % 10)K"
+    }
+    return "\(value)"
 }
 
 // MARK: - 可折叠思考/工具过程块
@@ -390,12 +610,71 @@ struct ActivityBlock: View {
         store.activityItems.filter { $0.kind == .tool }
     }
 
+    private var rankedProcessKeys: [(key: String, count: Int)] {
+        var counts: [String: Int] = [:]
+        for item in toolItems {
+            let key = processKey(for: item.name ?? "")
+            counts[key, default: 0] += 1
+        }
+        return counts.map { (key: $0.key, count: $0.value) }
+            .sorted { $0.count == $1.count ? $0.key < $1.key : $0.count > $1.count }
+    }
+
+    private func processKey(for name: String) -> String {
+        switch name {
+        case "read": return "read"
+        case "read_image": return "readImage"
+        case "glob", "grep": return "search"
+        case "write": return "write"
+        case "edit", "apply_patch": return "edit"
+        case "bash", "pwsh", "shell", "terminal": return "commands"
+        case "web_search": return "webSearch"
+        case "web_fetch": return "webFetch"
+        case "subagent", "subagent_fork": return "subagents"
+        case "todo_write", "todo_read": return "plan"
+        case "ask_user_question": return "questions"
+        default: return "tools"
+        }
+    }
+
+    private func doneLabel(for key: String) -> String {
+        switch key {
+        case "read": return "已读取文件"
+        case "readImage": return "已读取图片"
+        case "search": return "已搜索代码"
+        case "write": return "已写入文件"
+        case "edit": return "修改了文件"
+        case "commands": return "执行了命令"
+        case "webSearch": return "已搜索网页"
+        case "webFetch": return "已访问网页"
+        case "subagents": return "已协调子智能体"
+        case "plan": return "更新了计划"
+        case "questions": return "向用户提出了问题"
+        default: return "已调用工具"
+        }
+    }
+
+    private var processTitle: String {
+        let ranked = rankedProcessKeys
+        let labels = ranked.prefix(3).map { doneLabel(for: $0.key) }
+        guard let first = labels.first else { return "" }
+        if labels.count == 1 { return first }
+        let continuation: (String) -> String = { label in
+            guard first.hasPrefix("已"), label.hasPrefix("已") else { return label }
+            return String(label.dropFirst())
+        }
+        if labels.count == 2 { return first + "并" + continuation(labels[1]) }
+        var title = first + "，" + labels.dropFirst().map(continuation).joined(separator: "，")
+        if ranked.count > 3 { title += "等" }
+        return title
+    }
+
     private var headline: String {
         if store.isSending {
             if store.pendingApproval != nil { return "等待你的批准，正在思考下一步" }
             if let tool = runningTool, let name = tool.name { return "执行了\(toolDisplayName(name))，正在思考下一步" }
-            if !reasoningText.isEmpty { return "深度求索中" }
-            return "正在思考"
+            if !processTitle.isEmpty { return "\(processTitle)，正在思考下一步" }
+            return "正在分析请求"
         }
         return store.lastTurnFailed ? "分析未完成" : "已完成分析"
     }
@@ -548,9 +827,85 @@ struct MessageBubble: View {
                                 .fill(isUser ? Color.accentColor : Color.gray.opacity(0.18))
                         )
                 }
+                if !isUser, !message.changedFiles.isEmpty {
+                    ChangedFilesCard(files: message.changedFiles)
+                }
+                if !isUser, let footer = message.footer {
+                    HStack(spacing: 6) {
+                        if footer.totalTokens > 0 {
+                            Image(systemName: "externaldrive")
+                            Text("用量 \(compactTokenCount(footer.totalTokens)) tok")
+                        }
+                        Text(footer.time, style: .time)
+                    }
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 4)
+                    .accessibilityElement(children: .combine)
+                }
             }
             if !isUser { Spacer(minLength: 40) }
         }
+    }
+}
+
+struct ChangedFilesCard: View {
+    let files: [TurnChangedFile]
+
+    private var addedTotal: Int { files.compactMap(\.added).reduce(0, +) }
+    private var removedTotal: Int { files.compactMap(\.removed).reduce(0, +) }
+    private var hasCounts: Bool { files.contains { $0.added != nil || $0.removed != nil } }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 10) {
+                Image(systemName: "doc.text")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.blue)
+                    .frame(width: 28, height: 28)
+                    .background(Color.blue.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("已编辑 \(files.count) 个文件")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    if hasCounts {
+                        HStack(spacing: 6) {
+                            Text("+\(addedTotal)").foregroundStyle(.green)
+                            Text("-\(removedTotal)").foregroundStyle(.red)
+                        }
+                        .font(.caption.monospacedDigit())
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 12).padding(.vertical, 10)
+
+            Divider().opacity(0.35)
+
+            VStack(alignment: .leading, spacing: 7) {
+                ForEach(files) { file in
+                    HStack(spacing: 8) {
+                        Text(file.path)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer(minLength: 8)
+                        if let added = file.added, added > 0 {
+                            Text("+\(added)").font(.caption.monospacedDigit()).foregroundStyle(.green)
+                        }
+                        if let removed = file.removed, removed > 0 {
+                            Text("-\(removed)").font(.caption.monospacedDigit()).foregroundStyle(.red)
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 12).padding(.vertical, 9)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.primary.opacity(0.08)))
+        .accessibilityElement(children: .combine)
     }
 }
 

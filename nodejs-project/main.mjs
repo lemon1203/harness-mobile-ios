@@ -69,10 +69,14 @@ process.on('unhandledRejection', (error) => {
 // this Node process accesses the session store, so resolve DSH's flock import
 // to our in-process stand-in before the engine loads its persistence plugins.
 const flockStandInURL = new URL('./shims/flock-ios.mjs', import.meta.url).href;
+const sharpStandInURL = new URL('./shims/sharp-ios.mjs', import.meta.url).href;
 registerHooks({
   resolve(specifier, context, nextResolve) {
     if (specifier === '@deepseek-ai/node-addon-system/flock') {
       return { shortCircuit: true, url: flockStandInURL };
+    }
+    if (specifier === 'sharp') {
+      return { shortCircuit: true, url: sharpStandInURL };
     }
     return nextResolve(specifier, context);
   },

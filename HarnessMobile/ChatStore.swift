@@ -1,6 +1,18 @@
 import Foundation
 import Combine
 
+struct TurnUsageFooter: Equatable {
+    let totalTokens: Int
+    let time: Date
+}
+
+struct TurnChangedFile: Identifiable, Equatable {
+    let path: String
+    let added: Int?
+    let removed: Int?
+    var id: String { path }
+}
+
 struct ChatMessage: Identifiable, Equatable {
     enum Role: Equatable { case user, assistant, tool }
     enum ToolStatus: Equatable { case running, succeeded, failed }
@@ -12,17 +24,23 @@ struct ChatMessage: Identifiable, Equatable {
     var toolStatus: ToolStatus?
     var toolCallId: String?
     var images: [Data]
+    var footer: TurnUsageFooter?
+    var changedFiles: [TurnChangedFile]
 
     init(role: Role, text: String, images: [Data] = []) {
         self.id = UUID(); self.role = role; self.text = text
         self.toolName = nil; self.toolDetail = nil; self.toolStatus = nil; self.toolCallId = nil
         self.images = images
+        self.footer = nil
+        self.changedFiles = []
     }
 
     init(toolName: String, detail: String?, callId: String) {
         self.id = UUID(); self.role = .tool; self.text = ""
         self.toolName = toolName; self.toolDetail = detail; self.toolStatus = .running; self.toolCallId = callId
         self.images = []
+        self.footer = nil
+        self.changedFiles = []
     }
 }
 
@@ -44,6 +62,33 @@ struct ActivityItem: Identifiable, Equatable {
     var text: String
     var status: ChatMessage.ToolStatus
     var callId: String?
+}
+
+struct SessionStatsSummary: Equatable {
+    var turns = 0
+    var steps = 0
+    var tokensPerSecond: Int?
+    var totalTokens = 0
+    var cacheHitPercent: Int?
+    var contextPercent: Int?
+
+    var hasVisibleStats: Bool {
+        turns > 0 || steps > 0 || totalTokens > 0 || tokensPerSecond != nil || cacheHitPercent != nil || contextPercent != nil
+    }
+}
+
+struct SessionTodoItem: Identifiable, Equatable {
+    let content: String
+    let status: String
+    var id: String { content }
+}
+
+struct SessionGoal: Equatable {
+    let id: String
+    let revision: Int
+    let objective: String
+    let phase: String
+    let blockedMessage: String?
 }
 
 struct PermissionOption: Identifiable, Equatable {
@@ -156,6 +201,9 @@ final class ChatStore: ObservableObject {
     @Published private(set) var lastTurnFailed = false
     @Published private(set) var permissionOptions: [PermissionOption] = []
     @Published private(set) var currentPermission = "workspace-write"
+    @Published private(set) var sessionStats = SessionStatsSummary()
+    @Published private(set) var todos: [SessionTodoItem] = []
+    @Published private(set) var goal: SessionGoal?
 
     private var client: WebEngineClient?
     private var mux: WebEngineStreamMux?
@@ -164,14 +212,49 @@ final class ChatStore: ObservableObject {
     private var followTask: Task<Void, Never>?
     private var workspaceTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
+    private var statsRefreshTask: Task<Void, Never>?
     private var isReconnecting = false
     private var eventsClientId: String?
     private var liveAssistantId: UUID?
     private var toolCalls: [String: (name: String, detail: String)] = [:]
     private var activityIndexByCallId: [String: Int] = [:]
     private var reasoningIndex: Int?
+    private var turnUsage: [Int: TurnUsageTotals] = [:]
+    private var lastAssistantByTurn: [Int: UUID] = [:]
+    private var pendingFileCalls: [String: PendingFileCall] = [:]
+    private var turnFiles: [Int: TurnFileAccumulator] = [:]
     private var didConfigure = false
     private var defaultWorkspaceId: String?
+
+    private struct TurnUsageTotals {
+        var uncachedInput = 0
+        var output = 0
+        var cacheRead = 0
+        var cacheWrite = 0
+
+        var total: Int { uncachedInput + output + cacheRead + cacheWrite }
+    }
+
+    private struct PendingFileCall {
+        let turn: Int
+        let name: String
+        let path: String
+        let newText: String?
+        let noChange: Bool
+    }
+
+    private struct TurnFileState {
+        var oldText: String?
+        var newText: String?
+    }
+
+    private final class TurnFileAccumulator {
+        var states: [String: TurnFileState] = [:]
+        var order: [String] = []
+        var textSize = 0
+        var truncated = false
+        var complete = false
+    }
 
     init() { hasAPIKey = KeychainStore.readAPIKey() != nil }
 
@@ -451,25 +534,29 @@ final class ChatStore: ObservableObject {
             messages = []; liveAssistantId = nil; toolCalls = [:]
             activityItems = []; activityIndexByCallId = [:]; reasoningIndex = nil
             turnStartedAt = nil; turnEndedAt = nil; lastTurnFailed = false
+            turnUsage.removeAll(); lastAssistantByTurn.removeAll()
+            pendingFileCalls.removeAll(); turnFiles.removeAll()
+            todos = []; goal = nil
             if let projections = frame["projections"] as? JSONObject,
-               let values = projections["values"] as? JSONObject,
-               let team = values["agentTeam"] as? JSONObject {
-                teamEnabled = (team["enabled"] as? Bool) ?? false
-            }
-            if let projections = frame["projections"] as? JSONObject,
-               let values = projections["values"] as? JSONObject,
-               let permissions = values["permissions"] as? JSONObject,
-               let current = permissions["currentValue"] as? String, !current.isEmpty {
-                currentPermission = current
-            }
-            if let projections = frame["projections"] as? JSONObject,
-               let values = projections["values"] as? JSONObject,
-               let preset = values["agentPreset"] as? String, !preset.isEmpty {
-                selectedPreset = preset
+               let values = projections["values"] as? JSONObject {
+                if let team = values["agentTeam"] as? JSONObject {
+                    teamEnabled = (team["enabled"] as? Bool) ?? false
+                }
+                if let permissions = values["permissions"] as? JSONObject,
+                   let current = permissions["currentValue"] as? String, !current.isEmpty {
+                    currentPermission = current
+                }
+                if let preset = values["agentPreset"] as? String, !preset.isEmpty {
+                    selectedPreset = preset
+                }
+                sessionStats = ChatStore.parseSessionStats(values)
+                todos = ChatStore.parseTodos(values)
+                goal = ChatStore.parseGoal(values)
             }
             for record in frame["records"] as? [JSONObject] ?? [] {
                 if let event = record["event"] as? JSONObject { applyEvent(event, fromSnapshot: true) }
             }
+            scheduleStatsRefresh()
         case "event":
             if let event = frame["event"] as? JSONObject { applyEvent(event, fromSnapshot: false) }
         case "assistant-stream":
@@ -504,6 +591,9 @@ final class ChatStore: ObservableObject {
         let data = event["data"] as? JSONObject ?? [:]
         switch type {
         case "turn/start":
+            if let turnNumber = data["turn"] as? NSNumber {
+                fileAccumulator(for: turnNumber.intValue).complete = true
+            }
             if fromSnapshot { resetActivity(at: eventDate(event)) }
             else if turnStartedAt == nil { resetActivity() }
         case "user/message":
@@ -522,14 +612,31 @@ final class ChatStore: ObservableObject {
                 }.joined()
                 if !reasoning.isEmpty, reasoningIndex == nil { appendReasoning(reasoning) }
             }
+            var assistantMessageID: UUID?
             if !text.isEmpty {
                 if let live = liveAssistantId, let index = messages.firstIndex(where: { $0.id == live }) {
                     messages[index].text = text
+                    assistantMessageID = live
                 } else {
-                    messages.append(ChatMessage(role: .assistant, text: text))
+                    let appended = ChatMessage(role: .assistant, text: text)
+                    messages.append(appended)
+                    assistantMessageID = appended.id
                 }
                 liveAssistantId = nil
             }
+            if let turnNumber = data["turn"] as? NSNumber {
+                let turn = turnNumber.intValue
+                if let assistantMessageID { lastAssistantByTurn[turn] = assistantMessageID }
+                if let usage = (data["usage"] as? JSONObject) ?? (message["usage"] as? JSONObject) {
+                    var totals = turnUsage[turn] ?? TurnUsageTotals()
+                    totals.uncachedInput += integerValue(usage["inputTokens"])
+                    totals.output += integerValue(usage["outputTokens"])
+                    totals.cacheRead += integerValue(usage["cacheReadTokens"])
+                    totals.cacheWrite += integerValue(usage["cacheWriteTokens"])
+                    turnUsage[turn] = totals
+                }
+            }
+            if !fromSnapshot { scheduleStatsRefresh() }
         case "tool/call":
             let callId = data["callId"] as? String ?? ""
             let name = data["name"] as? String ?? "tool"
@@ -538,6 +645,9 @@ final class ChatStore: ObservableObject {
             let item = ActivityItem(id: UUID(), kind: .tool, name: name, detail: detail, text: "", status: .running, callId: callId)
             activityIndexByCallId[callId] = activityItems.count
             activityItems.append(item)
+            if !callId.isEmpty, let turnNumber = data["turn"] as? NSNumber, name == "write" || name == "edit" {
+                recordFileCall(callId: callId, turn: turnNumber.intValue, name: name, rawArguments: data["arguments"] as? String)
+            }
         case "tool/result":
             let message = data["message"] as? JSONObject ?? [:]
             let callId = message["toolCallId"] as? String ?? ""
@@ -545,6 +655,10 @@ final class ChatStore: ObservableObject {
             if let index = activityIndexByCallId[callId], index < activityItems.count {
                 activityItems[index].status = isError ? .failed : .succeeded
             }
+            recordFileResult(callId: callId, data: data, isError: isError)
+            if !fromSnapshot { scheduleStatsRefresh() }
+        case "step/end":
+            if !fromSnapshot { scheduleStatsRefresh() }
         case "turn/end":
             isSending = false
             pendingApproval = nil
@@ -556,6 +670,16 @@ final class ChatStore: ObservableObject {
                 let error = reason?["error"] as? JSONObject
                 errorText = error?["message"] as? String ?? "本轮未正常完成（\(kind)）"
             }
+            if let turnNumber = data["turn"] as? NSNumber {
+                let turn = turnNumber.intValue
+                if let messageID = lastAssistantByTurn[turn],
+                   let index = messages.firstIndex(where: { $0.id == messageID }) {
+                    let total = turnUsage[turn]?.total ?? 0
+                    messages[index].footer = TurnUsageFooter(totalTokens: total, time: eventDate(event))
+                    messages[index].changedFiles = finalizedChangedFiles(for: turn)
+                }
+            }
+            if !fromSnapshot { scheduleStatsRefresh() }
         case "permission/preset":
             if let preset = data["preset"] as? String, !preset.isEmpty { currentPermission = preset }
         case "sandbox/mode", "approval/policy":
@@ -581,6 +705,10 @@ final class ChatStore: ObservableObject {
         }.joined()
     }
 
+    private func integerValue(_ value: Any?) -> Int {
+        (value as? NSNumber)?.intValue ?? 0
+    }
+
     private func describeTool(_ rawArguments: String?) -> String {
         guard let rawArguments, let data = rawArguments.data(using: .utf8),
               let args = try? JSONSerialization.jsonObject(with: data) as? JSONObject else { return "" }
@@ -588,6 +716,160 @@ final class ChatStore: ObservableObject {
             if let value = args[key] as? String, !value.isEmpty { return value }
         }
         return ""
+    }
+
+    private func parsedArguments(_ raw: String?) -> JSONObject? {
+        guard let raw, let data = raw.data(using: .utf8) else { return nil }
+        return (try? JSONSerialization.jsonObject(with: data)) as? JSONObject
+    }
+
+    private func fileAccumulator(for turn: Int) -> TurnFileAccumulator {
+        if let existing = turnFiles[turn] { return existing }
+        let created = TurnFileAccumulator()
+        turnFiles[turn] = created
+        return created
+    }
+
+    private func keepChangeText(_ value: String?, accumulator: TurnFileAccumulator) -> String? {
+        guard let value else { return nil }
+        if value.count > 200_000 || accumulator.textSize + value.count > 1_000_000 {
+            accumulator.truncated = true
+            return nil
+        }
+        accumulator.textSize += value.count
+        return value
+    }
+
+    /// 只记录会改动文件的工具参数；真实前后正文以 tool/result 的官方 meta.diffs 为准。
+    private func recordFileCall(callId: String, turn: Int, name: String, rawArguments: String?) {
+        let args = parsedArguments(rawArguments) ?? [:]
+        let path = (args["file_path"] as? String) ?? (args["path"] as? String) ?? ""
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        var newText: String?
+        if name == "write", let content = args["content"] as? String {
+            newText = keepChangeText(content, accumulator: fileAccumulator(for: turn))
+        }
+        let noChange: Bool
+        if name == "edit", let oldString = args["old_string"] as? String, let newString = args["new_string"] as? String {
+            noChange = oldString == newString
+        } else {
+            noChange = false
+        }
+        pendingFileCalls[callId] = PendingFileCall(turn: turn, name: name, path: trimmed, newText: newText, noChange: noChange)
+    }
+
+    private func recordFileResult(callId: String, data: JSONObject, isError: Bool) {
+        let pending = pendingFileCalls.removeValue(forKey: callId)
+        let turn: Int? = (data["turn"] as? NSNumber)?.intValue ?? pending?.turn
+        guard let turn else { return }
+        if isError { return }
+        let accumulator = fileAccumulator(for: turn)
+        var diffPaths = Set<String>()
+        if let meta = data["meta"] as? JSONObject, let diffs = meta["diffs"] as? [JSONObject] {
+            for diff in diffs {
+                guard let path = diff["path"] as? String else { continue }
+                let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                let rawOld = diff["oldText"]
+                let rawNew = diff["newText"]
+                let oldKnown: String? = rawOld is NSNull ? "" : rawOld as? String
+                let newKnown: String? = rawNew is NSNull ? "" : rawNew as? String
+                let oldText = keepChangeText(oldKnown, accumulator: accumulator)
+                let newText = keepChangeText(newKnown, accumulator: accumulator)
+                diffPaths.insert(trimmed)
+                if let oldText, let newText, oldText == newText { continue }
+                addFileChange(turn: turn, path: trimmed, oldText: oldText, newText: newText)
+            }
+        }
+        guard let pending, !pending.path.isEmpty, !pending.noChange else { return }
+        if !diffPaths.contains(pending.path) {
+            if pending.name == "write" {
+                addFileChange(turn: turn, path: pending.path, oldText: nil, newText: pending.newText)
+            } else if pending.name == "edit" {
+                addFileChange(turn: turn, path: pending.path, oldText: nil, newText: nil)
+            }
+        }
+    }
+
+    private func addFileChange(turn: Int, path: String, oldText: String?, newText: String?) {
+        let accumulator = fileAccumulator(for: turn)
+        if var state = accumulator.states[path] {
+            // 中间版本缺失或前后对不上时保留路径，但不以片段冒充整份文件计算净行数。
+            if state.newText == nil || oldText == nil || state.newText != oldText {
+                state.oldText = nil
+            }
+            state.newText = newText
+            accumulator.states[path] = state
+        } else {
+            accumulator.states[path] = TurnFileState(oldText: oldText, newText: newText)
+            accumulator.order.append(path)
+        }
+    }
+
+    private func finalizedChangedFiles(for turn: Int) -> [TurnChangedFile] {
+        guard let accumulator = turnFiles[turn] else { return [] }
+        var result: [TurnChangedFile] = []
+        for path in accumulator.order {
+            guard let state = accumulator.states[path] else { continue }
+            if let old = state.oldText, let new = state.newText, old == new { continue }
+            var added: Int?
+            var removed: Int?
+            if accumulator.complete, !accumulator.truncated,
+               let old = state.oldText, let new = state.newText,
+               let counts = lineDiffCounts(old: old, new: new),
+               counts.added > 0 || counts.removed > 0 {
+                added = counts.added
+                removed = counts.removed
+            }
+            result.append(TurnChangedFile(path: path, added: added, removed: removed))
+        }
+        return result
+    }
+
+    /// 按行求最短增删数：去公共首尾，剩余部分做 LCS；过大文本返回 nil 只显示路径。
+    private func lineDiffCounts(old: String, new: String) -> (added: Int, removed: Int)? {
+        if old == new { return (0, 0) }
+        func lines(_ text: String) -> [Substring] {
+            if text.isEmpty { return [] }
+            var parts = text.split(separator: "\n", omittingEmptySubsequences: false)
+            if text.hasSuffix("\n") { parts.removeLast() }
+            return parts
+        }
+        let oldLines = lines(old)
+        let newLines = lines(new)
+        var start = 0
+        while start < oldLines.count, start < newLines.count, oldLines[start] == newLines[start] {
+            start += 1
+        }
+        var oldEnd = oldLines.count
+        var newEnd = newLines.count
+        while oldEnd > start, newEnd > start, oldLines[oldEnd - 1] == newLines[newEnd - 1] {
+            oldEnd -= 1
+            newEnd -= 1
+        }
+        let removed = oldEnd - start
+        let added = newEnd - start
+        if removed == 0, added == 0, old.hasSuffix("\n") != new.hasSuffix("\n") {
+            return (1, 1)
+        }
+        if removed == 0 || added == 0 { return (added, removed) }
+        if removed * added > 2_000_000 { return nil }
+        var row = [Int](repeating: 0, count: added + 1)
+        for i in start..<oldEnd {
+            var diagonal = 0
+            for j in 1...added {
+                let previous = row[j]
+                if oldLines[i] == newLines[start + j - 1] {
+                    row[j] = diagonal + 1
+                } else {
+                    row[j] = max(row[j], row[j - 1])
+                }
+                diagonal = previous
+            }
+        }
+        let common = row[added]
+        return (added - common, removed - common)
     }
 
     // MARK: - 思考过程活动块 / 权限预设 / 取消
@@ -601,6 +883,106 @@ final class ChatStore: ObservableObject {
         case "custom": return "自定义"
         default: return fallback.isEmpty ? value : fallback
         }
+    }
+
+    /// 官方 session/projections → 输入区底部统计行；公式与桌面端 totalsFromProjections / ContextMeter 一致。
+    nonisolated static func parseSessionStats(_ values: JSONObject) -> SessionStatsSummary {
+        func number(_ value: Any?) -> Double {
+            (value as? NSNumber)?.doubleValue ?? 0
+        }
+        func integer(_ value: Any?) -> Int {
+            (value as? NSNumber)?.intValue ?? 0
+        }
+
+        var summary = SessionStatsSummary()
+        let stats = values["sessionStats"] as? JSONObject ?? [:]
+        summary.turns = integer(stats["turns"])
+        summary.steps = integer(stats["steps"])
+        let decodeMs = number(stats["decodeMs"])
+        let decodeTokens = number(stats["decodeTokens"])
+        if summary.steps > 0, decodeMs > 0, decodeTokens > 0 {
+            summary.tokensPerSecond = Int((decodeTokens / (decodeMs / 1000)).rounded())
+        }
+
+        let usage = values["tokenUsage"] as? JSONObject ?? [:]
+        let cacheRead = integer(usage["cacheReadTokens"])
+        let cacheWrite = integer(usage["cacheWriteTokens"])
+        let output = integer(usage["outputTokens"])
+        var promptTokens = 0
+        promptTokens += integer(usage["uncachedInputTokens"])
+        promptTokens += integer(usage["cacheReadTokens"])
+        promptTokens += integer(usage["cacheWriteTokens"])
+        summary.totalTokens = promptTokens + output
+        if summary.steps > 0, promptTokens > 0 {
+            let ratio = min(1, Double(cacheRead) / Double(promptTokens))
+            summary.cacheHitPercent = Int((ratio * 100).rounded())
+        }
+
+        if let pressure = values["contextPressure"] as? JSONObject,
+           let usedValue = pressure["projectedTokens"] ?? pressure["pressureTokens"],
+           let windowValue = pressure["contextWindow"] {
+            let used = integer(usedValue)
+            let window = integer(windowValue)
+            if window > 0 {
+                let ratio = min(1, max(0, Double(used) / Double(window)))
+                summary.contextPercent = Int((ratio * 100).rounded())
+            }
+        }
+        return summary
+    }
+
+    nonisolated static func parseTodos(_ values: JSONObject) -> [SessionTodoItem] {
+        guard let raw = values["todos"] as? [JSONObject] else { return [] }
+        return raw.compactMap { item in
+            guard let content = item["content"] as? String, !content.isEmpty,
+                  let status = item["status"] as? String,
+                  ["pending", "in_progress", "completed"].contains(status) else { return nil }
+            return SessionTodoItem(content: content, status: status)
+        }
+    }
+
+    nonisolated static func parseGoal(_ values: JSONObject) -> SessionGoal? {
+        guard var raw = values["goal"] as? JSONObject else { return nil }
+        if let nested = raw["goal"] as? JSONObject { raw = nested }
+        guard let id = raw["id"] as? String, !id.isEmpty,
+              let objective = raw["objective"] as? String, !objective.isEmpty,
+              let phase = raw["phase"] as? String, phase != "complete" else { return nil }
+        let revision = (raw["revision"] as? NSNumber)?.intValue ?? 0
+        let blocked = (raw["blockedReason"] as? JSONObject)?["message"] as? String
+        return SessionGoal(id: id, revision: revision, objective: objective, phase: phase, blockedMessage: blocked)
+    }
+
+    private func scheduleStatsRefresh() {
+        guard let client, let sid = sessionId else { return }
+        statsRefreshTask?.cancel()
+        statsRefreshTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(120))
+                guard !Task.isCancelled else { return }
+                let value = try await client.call("session/projections", args: ["request": ["sessionId": sid]]) as? JSONObject
+                guard !Task.isCancelled, let self, self.sessionId == sid else { return }
+                if let values = value?["values"] as? JSONObject {
+                    self.sessionStats = ChatStore.parseSessionStats(values)
+                    self.todos = ChatStore.parseTodos(values)
+                    self.goal = ChatStore.parseGoal(values)
+                }
+            } catch is CancellationError {
+            } catch {
+                // 统计条是辅助信息；投影读取失败不影响聊天和错误提示。
+            }
+        }
+    }
+
+    private func resetSessionStats() {
+        statsRefreshTask?.cancel()
+        statsRefreshTask = nil
+        sessionStats = SessionStatsSummary()
+        todos = []
+        goal = nil
+        turnUsage.removeAll()
+        lastAssistantByTurn.removeAll()
+        pendingFileCalls.removeAll()
+        turnFiles.removeAll()
     }
 
     private func loadPermissionCatalog(_ client: WebEngineClient) async {
@@ -952,6 +1334,7 @@ final class ChatStore: ObservableObject {
             guard let sid = created?["sessionId"] as? String else { throw WebEngineError(message: "官方会话创建失败") }
             sessionId = sid; messages = []; toolCalls = [:]; liveAssistantId = nil; pendingApproval = nil; currentTitle = "新会话"
             activityItems = []; activityIndexByCallId = [:]; reasoningIndex = nil; turnStartedAt = nil; turnEndedAt = nil; lastTurnFailed = false
+            resetSessionStats()
             try await applyModel(choice, effort: selectedEffort)
             try await openFollow(mux, sessionId: sid)
             isReady = true
@@ -964,6 +1347,7 @@ final class ChatStore: ObservableObject {
         followTask?.cancel()
         sessionId = id; messages = []; toolCalls = [:]; liveAssistantId = nil; pendingApproval = nil
         activityItems = []; activityIndexByCallId = [:]; reasoningIndex = nil; turnStartedAt = nil; turnEndedAt = nil; lastTurnFailed = false
+        resetSessionStats()
         currentTitle = sessions.first(where: { $0.id == id })?.title ?? "新会话"
         do {
             if let choice = selectedModel { try await applyModel(choice, effort: selectedEffort) }
@@ -1015,6 +1399,7 @@ final class ChatStore: ObservableObject {
                 // 当前会话归档后回到空白新会话状态
                 sessionId = nil; messages = []; currentTitle = "新会话"; isReady = false
                 activityItems = []; activityIndexByCallId = [:]; reasoningIndex = nil; turnStartedAt = nil; turnEndedAt = nil; lastTurnFailed = false
+                resetSessionStats()
                 followTask?.cancel()
             }
             await loadSessions()
