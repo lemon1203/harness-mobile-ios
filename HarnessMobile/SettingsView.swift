@@ -102,6 +102,16 @@ struct SettingsView: View {
                         }
                     }
                 }
+                Section("诊断") {
+                    Button("复制运行日志") {
+                        Diagnostics.copyToPasteboard()
+                        notice = "运行日志已复制到剪贴板，可直接粘贴发出。"
+                        errorText = nil
+                    }
+                    Text("包含 node-host 状态与最近 64KB 的 engine.log（已脱敏 token），可能含工作区路径和提示词片段，请只发给可信的人。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
                 Section {
                     Text("Key 只存在本机 Keychain，并在 App 启动时通过环境变量交给本机 Node 进程。修改 Key 后需要退出并重新打开 App 才会对已启动的引擎生效。")
                         .font(.footnote)

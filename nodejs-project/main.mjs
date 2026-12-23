@@ -193,6 +193,15 @@ process.stdout.write = function patchedWrite(chunk, encoding, callback) {
   return originalStdoutWrite(chunk, encoding, callback);
 };
 
+const originalStderrWrite = process.stderr.write.bind(process.stderr);
+process.stderr.write = function patchedStderr(chunk, encoding, callback) {
+  try {
+    const text = typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8');
+    logStream.write(text.replace(/token=[^&\s]+/g, 'token=<redacted>'));
+  } catch { /* ignore */ }
+  return originalStderrWrite(chunk, encoding, callback);
+};
+
 // ---- boot official dsh web profile ----------------------------------------
 
 async function main() {

@@ -1,17 +1,10 @@
 # Harness Mobile iOS overlay for the official `web` profile.
-# Disable tools that need a PTY / native executable not available in an iOS app.
-- id: tool-bash
-  disabled: true
-- id: tool-pwsh
-  disabled: true
-- id: bash-sandbox
-  disabled: true
-- id: pwsh-sandbox
-  disabled: true
-- id: tool-fs-search
-  disabled: true
-# Start file edits read-only so writes require the official one-shot escalation
-# approval, surfaced by the Swift client through `$events`.
+# The stock `standard` preset mounts PTY-backed shell tools (tool-bash/tool-pwsh)
+# which cannot start on iOS. Use the official `chat` preset until an iOS-safe
+# preset with file tools is validated.
+- id: agent-preset-registry
+  config:
+    default: chat
 - id: sandbox-policy
   config:
     mode: read-only

@@ -91,7 +91,7 @@ final class ChatStore: ObservableObject {
 
             let workdir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
                 .appendingPathComponent("harness-mobile/workspace", isDirectory: true).path
-            let createArgs: JSONObject = ["request": ["cwd": workdir]]
+            let createArgs: JSONObject = ["request": ["cwd": workdir, "agentPreset": "chat"]]
             let created = try await client.call("session/create", args: createArgs) as? JSONObject
             guard let sid = created?["sessionId"] as? String else { throw WebEngineError(message: "官方会话创建失败") }
             sessionId = sid
