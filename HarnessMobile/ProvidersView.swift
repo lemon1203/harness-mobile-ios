@@ -19,43 +19,96 @@ struct ProvidersView: View {
     }
 
     private var content: some View {
-        List {
-            if providers.isEmpty {
-                Section {
-                    VStack(spacing: 14) {
-                        Image(systemName: "shippingbox").font(.largeTitle).foregroundStyle(.secondary)
-                        Text("还没有模型供应商").font(.headline)
-                        Text("添加供应商并获取模型后，即可在聊天页底栏切换。").font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                        Button { showAdd = true } label: { Label("添加模型供应商", systemImage: "plus.circle.fill") }
-                            .buttonStyle(.borderedProminent)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 28)
-                }
-            } else {
-                Section {
-                    ForEach(providers) { provider in
-                        Button { editingProvider = provider } label: {
-                            HStack(spacing: 12) {
-                                Image(systemName: "shippingbox.fill").foregroundStyle(.tint)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(provider.displayName).font(.headline).foregroundStyle(.primary)
-                                    Text("\(provider.models.count) 个模型 · \(provider.baseURL)").font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                                }
-                                Spacer()
-                                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
-                            }
+        ZStack {
+            HMBackdrop()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    if loading && providers.isEmpty {
+                        VStack(spacing: 12) {
+                            ProgressView().tint(HMColor.accent)
+                            Text("正在读取模型供应商…")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(HMColor.textSecondary)
                         }
-                        .buttonStyle(.plain)
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 48)
+                    } else if providers.isEmpty {
+                        HMStateCard(
+                            icon: "shippingbox",
+                            title: "还没有模型供应商",
+                            message: "添加供应商并获取模型后，即可在聊天页底栏切换。",
+                            tint: HMColor.accent,
+                            actionTitle: "添加模型供应商",
+                            action: { showAdd = true }
+                        )
+                        .padding(.top, 10)
+                    } else {
+                        HStack(spacing: 8) {
+                            HMSectionLabel(title: "已添加 \(providers.count) 个供应商")
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.top, 2)
+
+                        ForEach(providers) { provider in
+                            Button {
+                                HMHaptics.tap()
+                                editingProvider = provider
+                            } label: {
+                                HStack(spacing: 12) {
+                                    HMIconTile(systemName: "shippingbox.fill", tint: HMColor.accent, size: 38, iconSize: 16)
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(provider.displayName)
+                                            .font(.system(size: 15.5, weight: .semibold))
+                                            .foregroundStyle(HMColor.textPrimary)
+                                            .lineLimit(1)
+                                        Text("\(provider.models.count) 个模型 · \(provider.baseURL)")
+                                            .font(.system(size: 12, weight: .medium))
+                                            .foregroundStyle(HMColor.textSecondary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                    }
+                                    Spacer(minLength: 6)
+                                    HMBadge(text: "\(provider.models.count)", tint: HMColor.accent)
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 11, weight: .bold))
+                                        .foregroundStyle(HMColor.textTertiary)
+                                }
+                                .padding(13)
+                                .hmCard(radius: 18, fill: HMColor.surface, shadow: false)
+                                .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                            }
+                            .buttonStyle(HMScaleButtonStyle())
+                        }
+
+                        Text("点开供应商可编辑名称 / 地址 / Key，并管理模型列表；保存后会刷新聊天页的模型目录。")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(HMColor.textTertiary)
+                            .lineSpacing(2)
+                            .padding(.horizontal, 4)
+                            .padding(.top, 2)
                     }
                 }
+                .padding(.horizontal, HMMetrics.pagePadding)
+                .padding(.top, 10)
+                .padding(.bottom, 28)
+                .frame(maxWidth: 720, alignment: .leading)
+                .frame(maxWidth: .infinity)
             }
+            .refreshable { await reload() }
         }
         .navigationTitle("模型")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.visible, for: .navigationBar)
+        .toolbarBackground(HMColor.canvas, for: .navigationBar)
+        .toolbarBackground(.visible, for: .navigationBar)
         .toolbar {
             if !providers.isEmpty {
-                ToolbarItem(placement: .topBarTrailing) { Button { showAdd = true } label: { Image(systemName: "plus") }.accessibilityLabel("添加模型供应商") }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button { showAdd = true } label: {
+                        Image(systemName: "plus").font(.system(size: 14, weight: .semibold))
+                    }
+                    .accessibilityLabel("添加模型供应商")
+                }
             }
         }
         .task { await reload() }
@@ -96,55 +149,140 @@ struct ProviderEditorView: View {
         !baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    private func sectionHeader(_ title: String) -> some View {
+        return Text(title)
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(HMColor.textSecondary)
+            .tracking(0.4)
+    }
+
     var body: some View {
         Form {
-            Section("供应商") {
-                TextField("供应商名称", text: $displayName)
-                TextField("Base URL（如 https://.../v1）", text: $baseURL)
-                    .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
-                SecureField(existing == nil ? "API Key" : "API Key（留空表示不修改）", text: $apiKey)
-                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+            Section {
+                HStack(spacing: 10) {
+                    Image(systemName: "tag.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(HMColor.textTertiary)
+                        .frame(width: 18)
+                    TextField("供应商名称", text: $displayName)
+                        .font(.system(size: 15))
+                }
+                HStack(spacing: 10) {
+                    Image(systemName: "link")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(HMColor.textTertiary)
+                        .frame(width: 18)
+                    TextField("Base URL（如 https://.../v1）", text: $baseURL)
+                        .font(.system(size: 15))
+                        .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
+                }
+                HStack(spacing: 10) {
+                    Image(systemName: "key.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(HMColor.textTertiary)
+                        .frame(width: 18)
+                    SecureField(existing == nil ? "API Key" : "API Key（留空表示不修改）", text: $apiKey)
+                        .font(.system(size: 15))
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                }
+            } header: {
+                sectionHeader("供应商")
             }
 
             Section {
-                Button { showFetcher = true } label: {
-                    Label("获取模型", systemImage: "arrow.down.circle")
+                Button {
+                    HMHaptics.tap()
+                    showFetcher = true
+                } label: {
+                    HStack(spacing: 9) {
+                        Image(systemName: "arrow.down.circle.fill")
+                            .font(.system(size: 15, weight: .semibold))
+                        Text("获取模型")
+                            .font(.system(size: 15, weight: .semibold))
+                        Spacer(minLength: 6)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(HMColor.textTertiary)
+                    }
+                    .foregroundStyle(canFetch && !saving ? HMColor.accent : HMColor.textTertiary)
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
                 .disabled(!canFetch || saving)
+            } header: {
+                sectionHeader("模型目录")
             } footer: {
                 Text(existing == nil ? "填写地址和 API Key 后点获取模型，弹窗中勾选要提供的模型。" : "重新获取/调整模型列表需要在上面重新输入 API Key（Key 不会回显）。")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(HMColor.textTertiary)
             }
 
-            Section("模型（\(models.count)）") {
+            Section {
                 if models.isEmpty {
-                    Text("还没有模型，请先点上方「获取模型」").foregroundStyle(.secondary)
+                    HStack(spacing: 8) {
+                        Image(systemName: "cube")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(HMColor.textTertiary)
+                        Text("还没有模型，请先点上方「获取模型」")
+                            .font(.system(size: 13))
+                            .foregroundStyle(HMColor.textTertiary)
+                    }
+                    .padding(.vertical, 3)
                 }
                 ForEach(models) { model in
-                    Button { editingModel = model } label: {
+                    Button {
+                        HMHaptics.tap()
+                        editingModel = model
+                    } label: {
                         HStack(spacing: 10) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(model.id).foregroundStyle(.primary).lineLimit(1)
-                                Text(summary(of: model)).font(.caption).foregroundStyle(.secondary)
+                            HMIconTile(systemName: "cube.fill", tint: HMColor.accent, size: 30, iconSize: 12)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(model.name)
+                                    .font(.system(size: 14, weight: .medium))
+                                    .foregroundStyle(HMColor.textPrimary)
+                                    .lineLimit(1)
+                                Text(model.id == model.name ? summary(of: model) : "\(model.id) · \(summary(of: model))")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(HMColor.textSecondary)
+                                    .lineLimit(1)
                             }
-                            Spacer()
-                            Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
+                            Spacer(minLength: 4)
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(HMColor.textTertiary)
                         }
+                        .padding(.vertical, 3)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }
                 .onDelete { models.remove(atOffsets: $0) }
+            } header: {
+                sectionHeader("模型（\(models.count)）")
+            } footer: {
+                Text("点开单个模型可设置显示名称、文本 / 图片输入与思考档位；左滑可移除模型。")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(HMColor.textTertiary)
             }
 
             if let errorText {
-                Section { Text(errorText).font(.footnote).foregroundStyle(.red) }
+                Section {
+                    HMNotice(text: errorText, tone: .error)
+                        .listRowInsets(EdgeInsets(top: 6, leading: 6, bottom: 6, trailing: 6))
+                }
             }
         }
+        .hmFormBackground()
         .navigationTitle(existing == nil ? "添加模型供应商" : "编辑模型供应商")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.visible, for: .navigationBar)
+        .toolbarBackground(HMColor.canvas, for: .navigationBar)
+        .toolbarBackground(.visible, for: .navigationBar)
         .toolbar {
             ToolbarItem(placement: .topBarLeading) { Button("取消") { dismiss() } }
             ToolbarItem(placement: .topBarTrailing) {
                 Button(saving ? "保存中…" : "保存") { save() }
+                    .fontWeight(.semibold)
                     .disabled(saving || displayName.trimmingCharacters(in: .whitespaces).isEmpty || baseURL.trimmingCharacters(in: .whitespaces).isEmpty || models.isEmpty || (existing == nil && apiKey.trimmingCharacters(in: .whitespaces).isEmpty))
             }
         }
@@ -200,6 +338,7 @@ struct ProviderEditorView: View {
             defer { saving = false }
             do {
                 try await chat.saveProviderConfig(draft, apiKey: apiKey.isEmpty ? nil : apiKey)
+                HMHaptics.success()
                 dismiss()
             } catch { errorText = error.localizedDescription }
         }
@@ -223,48 +362,106 @@ struct FetchModelsView: View {
 
     var body: some View {
         NavigationStack {
-            Group {
-                if loading {
-                    ProgressView("正在获取模型列表…").frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if let errorText {
-                    ContentUnavailableView("获取模型失败", systemImage: "wifi.exclamationmark", description: Text(errorText))
-                } else if modelIDs.isEmpty {
-                    ContentUnavailableView("没有获取到模型", systemImage: "tray", description: Text("请检查 Base URL 与 API Key。"))
-                } else {
-                    List(modelIDs, id: \.self) { id in
-                        Button { toggle(id) } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: selected.contains(id) ? "checkmark.circle.fill" : "circle")
-                                    .foregroundStyle(selected.contains(id) ? Color.accentColor : Color.secondary)
-                                Text(id).foregroundStyle(.primary)
-                            }
+            ZStack {
+                HMBackdrop()
+                Group {
+                    if loading {
+                        VStack(spacing: 12) {
+                            ProgressView().tint(HMColor.accent)
+                            Text("正在获取模型列表…")
+                                .font(.system(size: 13.5, weight: .medium))
+                                .foregroundStyle(HMColor.textSecondary)
                         }
-                        .buttonStyle(.plain)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else if let errorText {
+                        ScrollView {
+                            HMStateCard(icon: "wifi.exclamationmark", title: "获取模型失败", message: errorText, tint: HMColor.danger)
+                                .padding(16)
+                        }
+                    } else if modelIDs.isEmpty {
+                        ScrollView {
+                            HMStateCard(icon: "tray", title: "没有获取到模型", message: "请检查 Base URL 与 API Key。", tint: HMColor.textSecondary)
+                                .padding(16)
+                        }
+                    } else {
+                        ScrollView {
+                            LazyVStack(spacing: 8) {
+                                ForEach(modelIDs, id: \.self) { id in
+                                    modelOption(id)
+                                }
+                            }
+                            .padding(.horizontal, HMMetrics.pagePadding)
+                            .padding(.top, 10)
+                            .padding(.bottom, 24)
+                            .frame(maxWidth: 720)
+                            .frame(maxWidth: .infinity)
+                        }
                     }
                 }
             }
+            .tint(HMColor.accent)
             .navigationTitle("选择模型")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar(.visible, for: .navigationBar)
+            .toolbarBackground(HMColor.canvas, for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button { dismiss() } label: { Image(systemName: "xmark") }.accessibilityLabel("取消")
+                    Button { dismiss() } label: {
+                        Image(systemName: "xmark").font(.system(size: 13, weight: .semibold))
+                    }
+                    .accessibilityLabel("取消")
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     HStack(spacing: 14) {
                         Button(allSelected ? "取消全选" : "全选") {
+                            HMHaptics.select()
                             selected = allSelected ? [] : Set(modelIDs)
                         }
+                        .font(.system(size: 14, weight: .medium))
                         Button("添加(\(selected.count))") {
+                            HMHaptics.tap()
                             onConfirm(modelIDs.filter { selected.contains($0) })
                             dismiss()
                         }
                         .disabled(selected.isEmpty)
-                        .fontWeight(.semibold)
+                        .font(.system(size: 14, weight: .semibold))
                     }
                 }
             }
         }
         .task { await fetch() }
+    }
+
+    @ViewBuilder
+    private func modelOption(_ id: String) -> some View {
+        let isSelected = selected.contains(id)
+        Button {
+            HMHaptics.select()
+            toggle(id)
+        } label: {
+            HStack(spacing: 11) {
+                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 19, weight: .medium))
+                    .foregroundStyle(isSelected ? HMColor.accent : HMColor.textTertiary)
+                Text(id)
+                    .font(.system(size: 13.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(HMColor.textPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer(minLength: 4)
+            }
+            .padding(.horizontal, 12)
+            .frame(minHeight: 46)
+            .background(isSelected ? HMColor.accentSurface : HMColor.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(isSelected ? HMColor.accent.opacity(0.30) : HMColor.hairline, lineWidth: 0.8)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+        .buttonStyle(HMScaleButtonStyle())
+        .accessibilityLabel("\(id)\(isSelected ? "，已选" : "")")
     }
 
     private func toggle(_ id: String) {
@@ -308,16 +505,46 @@ struct ModelConfigView: View {
         self.onSave = onSave
     }
 
+    private func sectionHeader(_ title: String) -> some View {
+        return Text(title)
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(HMColor.textSecondary)
+            .tracking(0.4)
+    }
+
     var body: some View {
         Form {
-            Section("模型") {
-                LabeledContent("模型 ID", value: model.id)
-                TextField("显示名称", text: $model.name)
+            Section {
+                LabeledContent("模型 ID") {
+                    Text(model.id)
+                        .font(.system(size: 13, weight: .medium, design: .monospaced))
+                        .foregroundStyle(HMColor.textSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                HStack(spacing: 10) {
+                    Image(systemName: "textformat")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(HMColor.textTertiary)
+                        .frame(width: 18)
+                    TextField("显示名称", text: $model.name)
+                        .font(.system(size: 15))
+                }
+            } header: {
+                sectionHeader("模型")
             }
-            Section("输入能力") {
+
+            Section {
                 Toggle("文本输入", isOn: $model.includeText)
                 Toggle("图片输入", isOn: $model.includeImage)
+            } header: {
+                sectionHeader("输入能力")
+            } footer: {
+                Text("关闭表示模型不支持对应输入。")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(HMColor.textTertiary)
             }
+
             Section {
                 Toggle("思考档位", isOn: Binding(get: { model.reasoningEnabled }, set: { enabled in
                     model.reasoningEnabled = enabled
@@ -326,10 +553,16 @@ struct ModelConfigView: View {
                 if model.reasoningEnabled {
                     ForEach(model.efforts.indices, id: \.self) { index in
                         HStack(spacing: 10) {
+                            Text("\(index + 1)")
+                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(HMColor.textTertiary)
+                                .frame(width: 20, height: 20)
+                                .background(HMColor.fillSoft, in: Circle())
                             TextField("档位名称", text: Binding(
                                 get: { index < model.efforts.count ? model.efforts[index] : "" },
                                 set: { if index < model.efforts.count { model.efforts[index] = $0 } }
                             ))
+                            .font(.system(size: 14, weight: .medium, design: .monospaced))
                             .textInputAutocapitalization(.never).autocorrectionDisabled()
                             Button(role: .destructive) {
                                 if index < model.efforts.count { model.efforts.remove(at: index) }
@@ -339,17 +572,25 @@ struct ModelConfigView: View {
                         }
                     }
                     Button { model.efforts.append(nextEffortName()) } label: {
-                        Label("添加档位", systemImage: "plus.circle")
+                        Label("添加档位", systemImage: "plus.circle.fill")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(HMColor.accent)
                     }
                 }
             } header: {
-                Text("思考档位")
+                sectionHeader("思考档位")
             } footer: {
                 Text("关闭表示模型不支持推理档位；开启默认提供 low / medium / high 三档，可增减和改名。Swift 端会按这些档位显示滑条并提交 reasoningEffort。")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(HMColor.textTertiary)
             }
         }
+        .hmFormBackground()
         .navigationTitle("模型设置")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.visible, for: .navigationBar)
+        .toolbarBackground(HMColor.canvas, for: .navigationBar)
+        .toolbarBackground(.visible, for: .navigationBar)
         .toolbar {
             ToolbarItem(placement: .topBarLeading) { Button("取消") { dismiss() } }
             ToolbarItem(placement: .topBarTrailing) {
@@ -358,6 +599,7 @@ struct ModelConfigView: View {
                     if !value.includeText && !value.includeImage { value.includeText = true }
                     value.efforts = value.efforts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
                     if value.reasoningEnabled && value.efforts.isEmpty { value.efforts = ["low", "medium", "high"] }
+                    HMHaptics.select()
                     onSave(value)
                     dismiss()
                 }

@@ -11,30 +11,118 @@ struct LaunchStatusView: View {
     }
 
     var body: some View {
-        VStack(spacing: 24) {
-            VStack(spacing: 8) {
-                Text("Harness Mobile").font(.largeTitle.bold())
-                Text("版本 \(versionText)").font(.footnote.monospaced()).foregroundStyle(.secondary)
-            }
-            VStack(alignment: .leading, spacing: 12) {
-                Text("DeepSeek Harness 官方 Web 引擎").font(.headline)
-                switch phase {
-                case .idle, .starting:
-                    HStack(spacing: 10) { ProgressView(); Text("正在启动官方引擎…").foregroundStyle(.secondary) }
-                case .running(let record):
-                    Label("引擎已启动", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
-                    if let engine = record.engine {
-                        Text("profile \(engine.profile ?? "web") · \(engine.provider ?? "—")/\(engine.model ?? "—")")
-                            .font(.footnote.monospaced()).foregroundStyle(.secondary)
+        ZStack {
+            HMBackdrop()
+
+            VStack(spacing: 26) {
+                Spacer(minLength: 24)
+
+                VStack(spacing: 16) {
+                    HMBrandMark(size: 78, iconSize: 32)
+                        .shadow(color: HMColor.accent.opacity(0.38), radius: 26, x: 0, y: 12)
+                    VStack(spacing: 8) {
+                        Text("Harness Mobile")
+                            .font(.system(size: 28, weight: .bold))
+                            .foregroundStyle(HMColor.textPrimary)
+                        Text("版本 \(versionText)")
+                            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                            .foregroundStyle(HMColor.textTertiary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(HMColor.fillSoft, in: Capsule())
+                            .overlay(Capsule().strokeBorder(HMColor.hairline, lineWidth: 0.8))
                     }
-                case .failed(let message):
-                    Label("引擎启动失败", systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red)
-                    Text(message).font(.footnote.monospaced()).foregroundStyle(.red).textSelection(.enabled)
                 }
+
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "bolt.circle.fill")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(HMColor.textSecondary)
+                        Text("DeepSeek Harness 官方 Web 引擎")
+                            .font(.system(size: 14.5, weight: .semibold))
+                            .foregroundStyle(HMColor.textPrimary)
+                        Spacer(minLength: 0)
+                    }
+
+                    HMDivider()
+
+                    switch phase {
+                    case .idle, .starting:
+                        HStack(spacing: 12) {
+                            ProgressView()
+                                .tint(HMColor.accent)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("正在启动官方引擎…")
+                                    .font(.system(size: 14, weight: .medium))
+                                    .foregroundStyle(HMColor.textPrimary)
+                                Text("首次启动需要加载 Node 运行时，请稍候")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(HMColor.textTertiary)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                    case .running(let record):
+                        HStack(spacing: 9) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(HMColor.success)
+                            Text("引擎已启动")
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(HMColor.textPrimary)
+                            Spacer(minLength: 0)
+                        }
+                        if let engine = record.engine {
+                            Text("profile \(engine.profile ?? "web") · \(engine.provider ?? "—")/\(engine.model ?? "—")")
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundStyle(HMColor.textSecondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 6)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(HMColor.fillSoft, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        }
+                    case .failed(let message):
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(HMColor.danger)
+                            Text("引擎启动失败")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(HMColor.danger)
+                            Spacer(minLength: 0)
+                        }
+                        Text(message)
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundStyle(HMColor.danger)
+                            .lineSpacing(2)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(11)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(HMColor.danger.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(HMColor.danger.opacity(0.2), lineWidth: 0.8))
+                    }
+                }
+                .padding(18)
+                .frame(maxWidth: 420, alignment: .leading)
+                .hmCard(radius: 24, fill: HMColor.surface)
+
+                Spacer(minLength: 24)
+
+                HStack(spacing: 6) {
+                    Image(systemName: "lock.fill")
+                        .font(.system(size: 9, weight: .semibold))
+                    Text("本机运行 · 数据留在设备上")
+                        .font(.system(size: 11.5, weight: .medium))
+                }
+                .foregroundStyle(HMColor.textTertiary)
+                .padding(.bottom, 10)
             }
-            .padding(20).frame(maxWidth: .infinity, alignment: .leading)
-            .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .padding(.horizontal, 24)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .padding(24).frame(maxWidth: .infinity, maxHeight: .infinity)
+        .tint(HMColor.accent)
     }
 }

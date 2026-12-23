@@ -65,45 +65,86 @@ struct RemoteConnectionsView: View {
 
     var body: some View {
         NavigationStack {
-            Group {
-                if registry.profiles.isEmpty {
-                    VStack(spacing: 14) {
-                        Image(systemName: "desktopcomputer").font(.largeTitle).foregroundStyle(.secondary)
-                        Text("远程电脑").font(.title3.bold())
-                        Text("每台远程 PC 一份独立的工作区、会话列表与草稿。\n远程连接协议将在 M3 接入；当前只保存连接档案，不发起网络连接。")
-                            .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.horizontal, 30)
-                        Button { showAdd = true } label: { Label("添加远程电脑", systemImage: "plus") }
-                            .buttonStyle(.borderedProminent).padding(.top, 4)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    List {
-                        Section {
-                            ForEach(registry.profiles) { profile in
-                                NavigationLink {
-                                    RemoteConnectionDetailView(profile: profile, state: registry.state(for: profile.id))
-                                } label: {
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Text(profile.name).font(.headline)
-                                        Text("\(profile.host):\(profile.port)").font(.caption.monospaced()).foregroundStyle(.secondary)
+            ZStack {
+                HMBackdrop()
+                Group {
+                    if registry.profiles.isEmpty {
+                        ScrollView {
+                            VStack(spacing: 12) {
+                                HMStateCard(
+                                    icon: "desktopcomputer",
+                                    title: "远程电脑",
+                                    message: "每台远程 PC 一份独立的工作区、会话列表与草稿。\n远程连接协议将在 M3 接入；当前只保存连接档案，不发起网络连接。",
+                                    tint: HMColor.accent,
+                                    actionTitle: "添加远程电脑",
+                                    action: { showAdd = true }
+                                )
+                                HMNotice(text: "M3 接入远程协议前，这里不会向任何地址发起网络请求，也不保存密钥。", tone: .info, icon: "wifi.slash")
+                            }
+                            .padding(.horizontal, HMMetrics.pagePadding)
+                            .padding(.top, 30)
+                            .padding(.bottom, 28)
+                            .frame(maxWidth: 600)
+                            .frame(maxWidth: .infinity)
+                        }
+                    } else {
+                        List {
+                            Section {
+                                ForEach(registry.profiles) { profile in
+                                    NavigationLink {
+                                        RemoteConnectionDetailView(profile: profile, state: registry.state(for: profile.id))
+                                    } label: {
+                                        HStack(spacing: 11) {
+                                            HMIconTile(systemName: "desktopcomputer", tint: HMColor.accent, size: 36, iconSize: 15)
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(profile.name)
+                                                    .font(.system(size: 15.5, weight: .semibold))
+                                                    .foregroundStyle(HMColor.textPrimary)
+                                                    .lineLimit(1)
+                                                Text("\(profile.host):\(profile.port)")
+                                                    .font(.system(size: 12, weight: .medium, design: .monospaced))
+                                                    .foregroundStyle(HMColor.textSecondary)
+                                                    .lineLimit(1)
+                                            }
+                                            Spacer(minLength: 4)
+                                            HMBadge(text: "未连接", tint: HMColor.textSecondary)
+                                        }
+                                        .padding(.vertical, 3)
                                     }
                                 }
+                                .onDelete { registry.remove(at: $0) }
+                            } header: {
+                                HMSectionLabel(title: "连接档案")
+                            } footer: {
+                                Text("每台电脑各自保存草稿与当前会话状态；删除连接档案不会影响本机会话。左滑可删除档案。")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(HMColor.textTertiary)
                             }
-                            .onDelete { registry.remove(at: $0) }
-                        } footer: {
-                            Text("每台电脑各自保存草稿与当前会话状态；删除连接档案不会影响本机会话。")
                         }
+                        .listStyle(.insetGrouped)
+                        .scrollContentBackground(.hidden)
+                        .listRowBackground(HMColor.surface)
+                        .listRowSeparatorTint(HMColor.hairline)
                     }
                 }
             }
             .navigationTitle("远程")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar(.visible, for: .navigationBar)
+            .toolbarBackground(HMColor.canvas, for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
             .toolbar {
                 if !registry.profiles.isEmpty {
-                    ToolbarItem(placement: .topBarTrailing) { Button { showAdd = true } label: { Image(systemName: "plus") } }
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button { showAdd = true } label: {
+                            Image(systemName: "plus").font(.system(size: 14, weight: .semibold))
+                        }
+                        .accessibilityLabel("添加远程电脑")
+                    }
                 }
             }
             .sheet(isPresented: $showAdd) { AddRemoteConnectionView(registry: registry) }
+            .tint(HMColor.accent)
         }
     }
 }
@@ -115,32 +156,77 @@ private struct AddRemoteConnectionView: View {
     @State private var host = ""
     @State private var portText = "8765"
 
+    private var canSave: Bool {
+        !name.trimmingCharacters(in: .whitespaces).isEmpty && !host.trimmingCharacters(in: .whitespaces).isEmpty
+    }
+
+    private func sectionHeader(_ title: String) -> some View {
+        return Text(title)
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(HMColor.textSecondary)
+            .tracking(0.4)
+    }
+
     var body: some View {
         NavigationStack {
             Form {
-                Section("远程电脑档案") {
-                    TextField("名称（如 家里 PC）", text: $name)
-                    TextField("主机地址（IP 或域名）", text: $host).textInputAutocapitalization(.never).autocorrectionDisabled()
-                    TextField("端口", text: $portText).keyboardType(.numberPad)
-                }
                 Section {
-                    Text("当前版本只保存档案，不会连接该地址；远程协议与认证在 M3 接入。")
-                        .font(.footnote).foregroundStyle(.secondary)
+                    HStack(spacing: 10) {
+                        Image(systemName: "desktopcomputer")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(HMColor.textTertiary)
+                            .frame(width: 18)
+                        TextField("名称（如 家里 PC）", text: $name)
+                            .font(.system(size: 15))
+                    }
+                    HStack(spacing: 10) {
+                        Image(systemName: "globe")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(HMColor.textTertiary)
+                            .frame(width: 18)
+                        TextField("主机地址（IP 或域名）", text: $host)
+                            .font(.system(size: 15))
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    }
+                    HStack(spacing: 10) {
+                        Image(systemName: "number")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(HMColor.textTertiary)
+                            .frame(width: 18)
+                        TextField("端口", text: $portText)
+                            .font(.system(size: 15, weight: .medium, design: .monospaced))
+                            .keyboardType(.numberPad)
+                    }
+                } header: {
+                    sectionHeader("远程电脑档案")
+                }
+
+                Section {
+                    HMNotice(text: "当前版本只保存档案，不会连接该地址；远程协议与认证在 M3 接入。", tone: .info, icon: "info.circle")
+                        .listRowInsets(EdgeInsets(top: 6, leading: 4, bottom: 6, trailing: 4))
+                        .listRowBackground(Color.clear)
                 }
             }
+            .hmFormBackground()
             .navigationTitle("添加远程电脑")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar(.visible, for: .navigationBar)
+            .toolbarBackground(HMColor.canvas, for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) { Button("取消") { dismiss() } }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("保存") {
                         registry.add(name: name, host: host, port: Int(portText) ?? 8765)
+                        HMHaptics.success()
                         dismiss()
                     }
-                    .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty || host.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .fontWeight(.semibold)
+                    .disabled(!canSave)
                 }
             }
         }
+        .tint(HMColor.accent)
     }
 }
 
@@ -150,31 +236,77 @@ private struct RemoteConnectionDetailView: View {
     @ObservedObject var state: RemoteConnectionState
 
     var body: some View {
-        VStack(spacing: 16) {
-            VStack(spacing: 4) {
-                Text(profile.name).font(.headline)
-                Text("\(profile.host):\(profile.port) · \(state.status)").font(.caption.monospaced()).foregroundStyle(.secondary)
-            }
-            .padding(.top, 12)
-            Spacer()
-            VStack(spacing: 8) {
-                Image(systemName: "network.slash").font(.largeTitle).foregroundStyle(.secondary)
-                Text("远程协议将在 M3 接入").font(.subheadline.weight(.medium))
-                Text("这台电脑会拥有自己的工作区、会话列表、模型选择与草稿。")
-                    .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.horizontal, 30)
-            }
-            Spacer()
-            HStack(spacing: 8) {
-                TextField("发消息…（本连接的草稿）", text: $state.draft, axis: .vertical).lineLimit(1...4)
-                    .padding(.horizontal, 12).padding(.vertical, 9)
-                    .background(Color.gray.opacity(0.15), in: RoundedRectangle(cornerRadius: 18))
-                Button {} label: { Image(systemName: "arrow.up.circle.fill").font(.system(size: 30)) }
+        ZStack {
+            HMBackdrop()
+            VStack(spacing: 16) {
+                HStack(spacing: 12) {
+                    HMIconTile(systemName: "desktopcomputer", tint: HMColor.accent, size: 38, iconSize: 16)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(profile.name)
+                            .font(.system(size: 15.5, weight: .semibold))
+                            .foregroundStyle(HMColor.textPrimary)
+                            .lineLimit(1)
+                        Text("\(profile.host):\(profile.port)")
+                            .font(.system(size: 12, weight: .medium, design: .monospaced))
+                            .foregroundStyle(HMColor.textSecondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 6)
+                    HMBadge(text: state.status, tint: HMColor.textSecondary)
+                }
+                .padding(13)
+                .hmCard(radius: 18, fill: HMColor.surface, shadow: false)
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
+
+                Spacer(minLength: 12)
+
+                VStack(spacing: 12) {
+                    HMIconTile(systemName: "network.slash", tint: HMColor.textSecondary, size: 58, iconSize: 24)
+                    Text("远程协议将在 M3 接入")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(HMColor.textPrimary)
+                    Text("这台电脑会拥有自己的工作区、会话列表、模型选择与草稿。")
+                        .font(.system(size: 13))
+                        .foregroundStyle(HMColor.textSecondary)
+                        .multilineTextAlignment(.center)
+                        .lineSpacing(3)
+                        .padding(.horizontal, 30)
+                }
+
+                Spacer(minLength: 12)
+
+                HStack(alignment: .bottom, spacing: 8) {
+                    TextField("发消息…（本连接的草稿）", text: $state.draft, axis: .vertical)
+                        .lineLimit(1...4)
+                        .font(.system(size: 15))
+                        .foregroundStyle(HMColor.textPrimary)
+                        .padding(.leading, 14)
+                        .padding(.trailing, 4)
+                        .padding(.vertical, 10)
+                        .accessibilityLabel("远程连接草稿")
+                    Button {} label: {
+                        Image(systemName: "arrow.up")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundStyle(HMColor.textTertiary)
+                            .frame(width: 34, height: 34)
+                            .background(HMColor.surfaceMuted, in: Circle())
+                    }
                     .disabled(true)
+                    .padding(.trailing, 7)
+                    .padding(.bottom, 4)
                     .accessibilityLabel("发送（远程未接入）")
+                }
+                .background(HMColor.surface, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(HMColor.hairline, lineWidth: 0.9))
+                .padding(.horizontal, 12)
+                .padding(.bottom, 10)
             }
-            .padding(.horizontal, 12).padding(.bottom, 10)
         }
         .navigationTitle(profile.name)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.visible, for: .navigationBar)
+        .toolbarBackground(HMColor.canvas, for: .navigationBar)
+        .toolbarBackground(.visible, for: .navigationBar)
     }
 }

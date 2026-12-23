@@ -5,6 +5,7 @@ import SwiftUI
 struct ModelPanelView: View {
     @ObservedObject var store: ChatStore
     let onClose: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showModelList = false
     @State private var previewIndex: Double = 0
 
@@ -21,57 +22,128 @@ struct ModelPanelView: View {
         }
         .padding(14)
         .frame(width: 340, alignment: .leading)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Color.primary.opacity(0.08)))
-        .shadow(color: .black.opacity(0.18), radius: 18, y: 6)
+        .background {
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .fill(.ultraThinMaterial)
+                .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).fill(HMColor.composerTint))
+        }
+        .overlay(
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .strokeBorder(HMColor.stroke.opacity(0.75), lineWidth: 0.9)
+        )
+        .shadow(color: HMColor.panelShadow, radius: 28, x: 0, y: 14)
         .onAppear { syncPreview(current) }
         .onChange(of: store.selectedModel?.id) { _ in syncPreview(current) }
     }
 
     private var menu: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Button {
-                showModelList = true
-            } label: {
-                HStack(spacing: 8) {
-                    Text("模型").font(.headline)
-                    Spacer(minLength: 8)
-                    Text(current.map { "\($0.providerName) · \($0.name)" } ?? "选择模型")
-                        .font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
-                    Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
+            HStack(spacing: 8) {
+                Text("模型与推理")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(HMColor.textSecondary)
+                    .tracking(0.6)
+                Spacer(minLength: 6)
+                Button {
+                    HMHaptics.tap()
+                    onClose()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundStyle(HMColor.textSecondary)
+                        .frame(width: 26, height: 26)
+                        .background(HMColor.fillSoft, in: Circle())
+                        .contentShape(Circle())
                 }
-                .contentShape(Rectangle())
+                .buttonStyle(HMScaleButtonStyle())
+                .accessibilityLabel("关闭模型面板")
             }
-            .buttonStyle(.plain)
+
+            Button {
+                HMHaptics.tap()
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) { showModelList = true }
+            } label: {
+                HStack(spacing: 11) {
+                    HMIconTile(systemName: "cube.fill", tint: HMColor.accent, size: 36, iconSize: 15)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(current?.name ?? "选择模型")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(HMColor.textPrimary)
+                            .lineLimit(1)
+                        Text(current.map { "\($0.providerName) · 点按切换" } ?? "还没有选择模型")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(HMColor.textSecondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 6)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundStyle(HMColor.textTertiary)
+                }
+                .padding(.horizontal, 11)
+                .padding(.vertical, 10)
+                .background(HMColor.fillSoft, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(HMColor.hairline, lineWidth: 0.8))
+                .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            }
+            .buttonStyle(HMScaleButtonStyle())
             .disabled(store.isSending)
+            .opacity(store.isSending ? 0.6 : 1)
+            .accessibilityLabel("切换模型，当前 \(current?.name ?? "未选择")")
 
             if let current, !efforts.isEmpty {
                 reasoningBox(current)
             }
 
-            HStack(spacing: 8) {
-                Text("智能体团队协作").font(.subheadline.weight(.medium))
-                Spacer()
-                Text(store.teamEnabled ? "开启" : "关闭").font(.footnote).foregroundStyle(.secondary)
+            HStack(spacing: 10) {
+                HMIconTile(systemName: "person.2.fill", tint: HMColor.textSecondary, size: 32, iconSize: 12)
+                Text("智能体团队协作")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(HMColor.textPrimary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text(store.teamEnabled ? "已开启" : "关闭")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(store.teamEnabled ? HMColor.accent : HMColor.textTertiary)
                 Toggle("", isOn: Binding(
                     get: { store.teamEnabled },
-                    set: { value in Task { await store.setTeamEnabled(value) } }
+                    set: { value in
+                        HMHaptics.select()
+                        Task { await store.setTeamEnabled(value) }
+                    }
                 ))
                 .labelsHidden()
+                .tint(HMColor.accent)
                 .disabled(store.isSending || !store.isReady)
             }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 9)
+            .background(HMColor.fillSoft.opacity(0.6), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(HMColor.hairline, lineWidth: 0.8))
+            .opacity(store.isReady ? 1 : 0.6)
         }
     }
 
     @ViewBuilder
     private func reasoningBox(_ model: ModelChoice) -> some View {
+        let index = min(max(Int(previewIndex.rounded()), 0), max(efforts.count - 1, 0))
+        let currentEffort = efforts.isEmpty ? "" : efforts[index]
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("推理等级").font(.subheadline.weight(.medium))
-                Spacer()
-                Text(efforts[min(max(Int(previewIndex.rounded()), 0), efforts.count - 1)])
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.tint)
+            HStack(spacing: 6) {
+                Image(systemName: "slider.horizontal.3")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(HMColor.textSecondary)
+                Text("推理等级")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(HMColor.textPrimary)
+                Spacer(minLength: 6)
+                Text(currentEffort.uppercased())
+                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                    .foregroundStyle(HMColor.accent)
+                    .lineLimit(1)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(HMColor.accentSoft, in: Capsule())
             }
             if efforts.count > 1 {
                 Slider(
@@ -80,69 +152,169 @@ struct ModelPanelView: View {
                     step: 1
                 ) { editing in
                     if !editing {
-                        let index = min(max(Int(previewIndex.rounded()), 0), efforts.count - 1)
-                        let effort = efforts[index]
+                        let idx = min(max(Int(previewIndex.rounded()), 0), efforts.count - 1)
+                        let effort = efforts[idx]
+                        HMHaptics.select()
                         Task { await store.selectModel(model, effort: effort) }
                     }
                 }
-                .tint(.accentColor)
+                .tint(HMColor.accent)
                 HStack {
-                    Text(efforts.first ?? "").font(.caption2).foregroundStyle(.secondary)
+                    Text(efforts.first ?? "")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(HMColor.textTertiary)
                     Spacer()
-                    Text(efforts.last ?? "").font(.caption2).foregroundStyle(.secondary)
+                    Text(efforts.last ?? "")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(HMColor.textTertiary)
                 }
             }
         }
         .padding(12)
-        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.accentColor.opacity(0.18)))
+        .background(HMColor.fillSoft, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(HMColor.hairline, lineWidth: 0.8))
+        .accessibilityElement(children: .contain)
     }
 
     private var modelList: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Button { showModelList = false } label: { Image(systemName: "chevron.left") }
-                    .accessibilityLabel("返回")
-                Text("选择模型").font(.headline)
-                Spacer()
-                Button("完成") { onClose() }.font(.footnote)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Button {
+                    HMHaptics.tap()
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) { showModelList = false }
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 11.5, weight: .bold))
+                        .foregroundStyle(HMColor.textPrimary)
+                        .frame(width: 30, height: 30)
+                        .background(HMColor.fillSoft, in: Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(HMScaleButtonStyle())
+                .accessibilityLabel("返回")
+
+                Text("选择模型")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(HMColor.textPrimary)
+                Spacer(minLength: 6)
+                Button {
+                    HMHaptics.tap()
+                    onClose()
+                } label: {
+                    Text("完成")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(HMColor.textPrimary)
+                        .padding(.horizontal, 12)
+                        .frame(height: 30)
+                        .background(HMColor.fillSoft, in: Capsule())
+                        .overlay(Capsule().strokeBorder(HMColor.hairline, lineWidth: 0.8))
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(HMScaleButtonStyle())
             }
+
             if store.models.isEmpty {
-                Text("还没有可用模型。\n请到「设置 → 模型」添加供应商并获取模型。")
-                    .font(.footnote).foregroundStyle(.secondary)
-                    .padding(.vertical, 18)
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("还没有可用模型")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(HMColor.textPrimary)
+                    Text("请到「设置 → 模型」添加供应商并获取模型。")
+                        .font(.system(size: 12))
+                        .foregroundStyle(HMColor.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(HMColor.fillSoft, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 2) {
-                        ForEach(store.models) { choice in
-                            Button {
-                                Task {
-                                    await store.selectModel(choice, effort: choice.defaultEffort)
-                                    syncPreview(store.selectedModel ?? choice)
-                                    showModelList = false
-                                }
-                            } label: {
-                                HStack(spacing: 10) {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(choice.name).font(.subheadline).foregroundStyle(.primary).lineLimit(1)
-                                        Text(choice.providerName).font(.caption2).foregroundStyle(.secondary)
-                                    }
-                                    Spacer(minLength: 4)
-                                    if current?.id == choice.id {
-                                        Image(systemName: "checkmark").font(.caption.weight(.bold)).foregroundStyle(.tint)
+                ScrollView(showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        ForEach(groupedModels.indices, id: \.self) { groupIndex in
+                            let group = groupedModels[groupIndex]
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(group.name)
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(HMColor.textTertiary)
+                                    .tracking(0.4)
+                                    .padding(.leading, 2)
+                                VStack(spacing: 6) {
+                                    ForEach(group.choices) { choice in
+                                        modelRow(choice)
                                     }
                                 }
-                                .padding(.horizontal, 8).padding(.vertical, 7)
-                                .contentShape(Rectangle())
                             }
-                            .buttonStyle(.plain)
-                            .disabled(store.isSending)
                         }
                     }
+                    .padding(.vertical, 2)
                 }
                 .frame(maxHeight: 300)
             }
         }
+    }
+
+    private var groupedModels: [(name: String, choices: [ModelChoice])] {
+        var order: [String] = []
+        var buckets: [String: [ModelChoice]] = [:]
+        for choice in store.models {
+            if buckets[choice.providerName] == nil {
+                order.append(choice.providerName)
+                buckets[choice.providerName] = []
+            }
+            buckets[choice.providerName]?.append(choice)
+        }
+        return order.map { (name: $0, choices: buckets[$0] ?? []) }
+    }
+
+    @ViewBuilder
+    private func modelRow(_ choice: ModelChoice) -> some View {
+        let selected = current?.id == choice.id
+        Button {
+            HMHaptics.select()
+            Task {
+                await store.selectModel(choice, effort: choice.defaultEffort)
+                syncPreview(store.selectedModel ?? choice)
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) { showModelList = false }
+            }
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: "cube.fill")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(selected ? HMColor.accent : HMColor.textSecondary)
+                    .frame(width: 28, height: 28)
+                    .background(selected ? HMColor.accentSoft : HMColor.fillSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(choice.name)
+                        .font(.system(size: 13.5, weight: selected ? .semibold : .medium))
+                        .foregroundStyle(HMColor.textPrimary)
+                        .lineLimit(1)
+                    if !choice.efforts.isEmpty {
+                        Text("推理档位 " + choice.efforts.joined(separator: " / "))
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(HMColor.textTertiary)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 4)
+                if selected {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 9.5, weight: .heavy))
+                        .foregroundStyle(HMColor.accent)
+                        .frame(width: 20, height: 20)
+                        .background(HMColor.accentSoft, in: Circle())
+                }
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 8)
+            .background(selected ? HMColor.accentSurface : HMColor.fillSoft.opacity(0.55), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    .strokeBorder(selected ? HMColor.accent.opacity(0.28) : Color.clear, lineWidth: 0.9)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+        }
+        .buttonStyle(HMScaleButtonStyle())
+        .disabled(store.isSending)
+        .accessibilityLabel("\(choice.name)，\(choice.providerName)\(selected ? "，当前已选" : "")")
     }
 
     private func syncPreview(_ choice: ModelChoice?) {

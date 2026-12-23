@@ -13,7 +13,9 @@
 │   ├── HarnessMobileApp.swift               SwiftUI @main 入口
 │   ├── ContentView.swift                    启动封面 gating → 3 Tab（本机/远程/设置）；整页侧边栏 LocalSidebarPage；ChatDetailView
 │   ├── LaunchStatusView.swift               启动封面/引擎状态（无 Tab）
-│   ├── ChatView.swift                       聊天消息、思考/工具折叠与活动摘要、任务清单、目标栏、每轮用量时间、权限菜单、图片入口、底部会话统计条
+│   ├── Theme.swift                          HM 设计系统：动态配色/圆角/间距/字体令牌、卡片/按钮/图标底座/品牌标/触感/动效基元
+│   ├── MarkdownView.swift                   轻量 Markdown 渲染：标题/段落/列表/引用/分隔线/围栏代码块（复制+横滑）、行内样式、流式光标
+│   ├── ChatView.swift                       聊天页：去气泡化助手回复、悬浮输入卡、思考/工具折叠与活动摘要、任务/目标/文件改动卡、每轮用量时间、权限菜单、图片入口、底部统计条、自动跟随底部
 │   ├── ImageAttachment.swift                相册图缩略解码、白底 sRGB 渲染、预算内 JPEG 压缩
 │   ├── ModelPanelView.swift                 底栏模型小面板：模型列表、推理档位滑条（松手提交）、智能体团队协作开关
 │   ├── ProvidersView.swift                  模型管理：供应商列表 → 提供商编辑 → 获取/勾选模型 → 单模型能力/思考档位
@@ -40,6 +42,8 @@
 ```
 
 `HarnessMobile.xcodeproj`、`HarnessMobile/Info.plist`、`vendor/`、`nodejs-project/node_modules/` 为生成/下载产物，不入库；`_ref/` 是本地参考仓库克隆（Fish Pocket 等），也不入库。
+
+> build 19（本地未提交）起前端统一采用 `Theme.swift` 的设计令牌与通用组件；其余 SwiftUI 页面（侧栏、模型面板、设置、提供商、工作台、新建工作区、远程、启动封面）同步换肤。参考资料仅用于布局/交互/层级研究，不包含任何复制的源码或素材。
 
 ## 构建流程（build-HarnessMobile）
 
