@@ -42,6 +42,37 @@ struct ModelChoice: Identifiable, Equatable {
     var id: String { provider + "/" + model }
 }
 
+struct SessionRow: Identifiable, Equatable {
+    let id: String
+    let title: String
+    let running: Bool
+    let cwd: String?
+    let updatedAt: Double
+    let blank: Bool
+}
+
+struct WorkspaceRow: Identifiable, Equatable {
+    let id: String
+    let title: String
+    let path: String
+    let sessionIds: [String]
+}
+
+struct WorkspaceFileEntry: Identifiable, Equatable {
+    let name: String
+    let type: String
+    let size: Int?
+    let path: String
+    var id: String { path }
+    var isDirectory: Bool { type == "directory" }
+}
+
+struct WorkbenchContextRow: Identifiable, Equatable {
+    let title: String
+    let value: String
+    var id: String { title }
+}
+
 @MainActor
 final class ChatStore: ObservableObject {
     @Published private(set) var messages: [ChatMessage] = []
@@ -54,18 +85,30 @@ final class ChatStore: ObservableObject {
     @Published private(set) var models: [ModelChoice] = []
     @Published private(set) var selectedModel: ModelChoice?
     @Published private(set) var selectedEffort: String?
+    @Published private(set) var sessions: [SessionRow] = []
+    @Published private(set) var workspaces: [WorkspaceRow] = []
+    @Published private(set) var archivedSessionIDs: Set<String> = []
+    @Published private(set) var pinnedSessionIDs: [String] = []
+    @Published private(set) var currentTitle = "新会话"
+    @Published private(set) var teamEnabled = false
+    @Published private(set) var selectedPreset = "ios"
 
     private var client: WebEngineClient?
     private var mux: WebEngineStreamMux?
     private var sessionId: String?
     private var eventsTask: Task<Void, Never>?
     private var followTask: Task<Void, Never>?
+    private var workspaceTask: Task<Void, Never>?
     private var eventsClientId: String?
     private var liveAssistantId: UUID?
     private var toolCalls: [String: (name: String, detail: String)] = [:]
     private var didConfigure = false
+    private var defaultWorkspaceId: String?
 
     init() { hasAPIKey = KeychainStore.readAPIKey() != nil }
+
+    var currentSessionID: String? { sessionId }
+    var workspaceForNewSession: String? { defaultWorkspaceId ?? workspaces.first?.id }
 
     func refreshAPIKeyState() { hasAPIKey = KeychainStore.readAPIKey() != nil }
 
@@ -84,20 +127,29 @@ final class ChatStore: ObservableObject {
             guard let mux = client.makeMux() else { throw WebEngineError(message: "无法创建官方流式通道") }
             self.mux = mux
             try await openEvents(mux)
+            try await openWorkspaceFollow(mux)
 
             let catalog = try await client.call("models/catalog") as? JSONObject ?? [:]
             parseCatalog(catalog)
-            guard let choice = selectedModel else { throw WebEngineError(message: "没有可用模型，请先在设置中配置模型提供商") }
+            guard let choice = selectedModel else {
+                errorText = nil
+                return
+            }
 
             let workdir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
                 .appendingPathComponent("harness-mobile/workspace", isDirectory: true).path
-            let createArgs: JSONObject = ["request": ["cwd": workdir, "agentPreset": "chat"]]
+            let workspace = await ensureDefaultWorkspace(client, path: workdir)
+            defaultWorkspaceId = workspace?.id
+            var request: JSONObject = ["agentPreset": selectedPreset]
+            if let workspace { request["workspaceId"] = workspace.id } else { request["cwd"] = workdir }
+            let createArgs: JSONObject = ["request": request]
             let created = try await client.call("session/create", args: createArgs) as? JSONObject
             guard let sid = created?["sessionId"] as? String else { throw WebEngineError(message: "官方会话创建失败") }
             sessionId = sid
             try await applyModel(choice, effort: selectedEffort)
             try await openFollow(mux, sessionId: sid)
             isReady = true
+            await loadSessions()
         } catch {
             errorText = error.localizedDescription
         }
@@ -131,6 +183,18 @@ final class ChatStore: ObservableObject {
         }
     }
 
+    private func ensureDefaultWorkspace(_ client: WebEngineClient, path: String) async -> WorkspaceRow? {
+        do {
+            let value = try await client.call("workspace/create", args: ["request": ["path": path]]) as? JSONObject
+            if let workspace = value?["workspace"] as? JSONObject, let row = parseWorkspace(workspace) {
+                if let index = workspaces.firstIndex(where: { $0.id == row.id }) { workspaces[index] = row }
+                else { workspaces.append(row) }
+                return row
+            }
+        } catch { /* fallback to cwd session below */ }
+        return workspaces.first(where: { $0.path == path })
+    }
+
     private func openEvents(_ mux: WebEngineStreamMux) async throws {
         let stream = try await mux.open("$events", [:])
         eventsTask = Task { [weak self] in
@@ -141,6 +205,54 @@ final class ChatStore: ObservableObject {
                 }
             } catch { /* reconnection handled with session reconnect later */ }
         }
+    }
+
+    private func openWorkspaceFollow(_ mux: WebEngineStreamMux) async throws {
+        let stream = try await mux.open("workspace/follow", [:])
+        workspaceTask = Task { [weak self] in
+            do {
+                for try await frame in stream {
+                    guard let self else { return }
+                    await self.handleWorkspaceFrame(frame)
+                }
+            } catch { /* workspace list can be reloaded by reconnecting */ }
+        }
+    }
+
+    private func handleWorkspaceFrame(_ frame: JSONObject) {
+        switch frame["type"] as? String ?? "" {
+        case "baseline":
+            if let value = frame["value"] as? JSONObject { applyWorkspaceBaseline(value) }
+        case "replace":
+            if let value = frame["value"] as? JSONObject { applyWorkspaceBaseline(value) }
+        case "upsert":
+            if let view = frame["workspace"] as? JSONObject, let row = parseWorkspace(view) {
+                if let index = workspaces.firstIndex(where: { $0.id == row.id }) { workspaces[index] = row }
+                else { workspaces.append(row) }
+            }
+        case "remove":
+            if let id = frame["workspaceId"] as? String { workspaces.removeAll { $0.id == id } }
+        case "archived":
+            archivedSessionIDs = Set(frame["archivedSessionIds"] as? [String] ?? [])
+        case "pinned":
+            pinnedSessionIDs = frame["pinnedSessionIds"] as? [String] ?? []
+        default:
+            break
+        }
+    }
+
+    private func applyWorkspaceBaseline(_ value: JSONObject) {
+        workspaces = (value["items"] as? [JSONObject] ?? []).compactMap { parseWorkspace($0) }
+        archivedSessionIDs = Set(value["archivedSessionIds"] as? [String] ?? [])
+        pinnedSessionIDs = value["pinnedSessionIds"] as? [String] ?? []
+    }
+
+    private func parseWorkspace(_ view: JSONObject) -> WorkspaceRow? {
+        guard let id = view["workspaceId"] as? String else { return nil }
+        return WorkspaceRow(id: id,
+                            title: view["title"] as? String ?? "工作区",
+                            path: view["path"] as? String ?? "",
+                            sessionIds: view["sessionIds"] as? [String] ?? [])
     }
 
     private func handleEventFrame(_ frame: JSONObject) async {
@@ -213,6 +325,16 @@ final class ChatStore: ObservableObject {
         switch type {
         case "snapshot":
             messages = []; liveAssistantId = nil; toolCalls = [:]
+            if let projections = frame["projections"] as? JSONObject,
+               let values = projections["values"] as? JSONObject,
+               let team = values["agentTeam"] as? JSONObject {
+                teamEnabled = (team["enabled"] as? Bool) ?? false
+            }
+            if let projections = frame["projections"] as? JSONObject,
+               let values = projections["values"] as? JSONObject,
+               let preset = values["agentPreset"] as? String, !preset.isEmpty {
+                selectedPreset = preset
+            }
             for record in frame["records"] as? [JSONObject] ?? [] {
                 if let event = record["event"] as? JSONObject { applyEvent(event, fromSnapshot: true) }
             }
@@ -282,6 +404,14 @@ final class ChatStore: ObservableObject {
                 let error = reason?["error"] as? JSONObject
                 errorText = error?["message"] as? String ?? "本轮未正常完成（\(kind)）"
             }
+        case "session/title":
+            if let title = data["title"] as? String, !title.isEmpty {
+                currentTitle = title
+                if let sid = sessionId, let index = sessions.firstIndex(where: { $0.id == sid }) {
+                    let old = sessions[index]
+                    sessions[index] = SessionRow(id: old.id, title: title, running: old.running, cwd: old.cwd, updatedAt: old.updatedAt, blank: old.blank)
+                }
+            }
         default:
             break
         }
@@ -345,5 +475,272 @@ final class ChatStore: ObservableObject {
                 self.errorText = error.localizedDescription
             }
         }
+    }
+
+    // MARK: - 官方模型提供商管理（settings/update + credentials/set）
+
+    func saveProvider(id: String, displayName: String, api: String, baseURL: String, apiKey: String,
+                      modelIDs: [String], includeImages: Bool, reasoningLevels: [String]) async throws {
+        guard let client else { throw WebEngineError(message: "引擎未连接") }
+        let providerID = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !providerID.isEmpty, !modelIDs.isEmpty else { throw WebEngineError(message: "请填写提供商 ID 与至少一个模型") }
+        let keyRef = providerID.uppercased().replacingOccurrences(of: "-", with: "_") + "_API_KEY"
+        if !apiKey.isEmpty {
+            _ = try await client.call("credentials/set", args: ["ref": keyRef, "value": apiKey])
+        }
+        let described = try await client.call("settings/describe") as? JSONObject ?? [:]
+        var existingProviders: JSONObject = [:]
+        for ns in described["namespaces"] as? [JSONObject] ?? [] {
+            if ns["ns"] as? String == "llm-pi-ai", let value = ns["value"] as? JSONObject,
+               let providers = value["providers"] as? JSONObject {
+                existingProviders = providers
+            }
+        }
+        var models: [JSONObject] = []
+        for raw in modelIDs where !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let modelID = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            var model: JSONObject = ["id": modelID, "name": modelID, "input": includeImages ? ["text", "image"] : ["text"]]
+            if reasoningLevels.isEmpty {
+                model["reasoningEfforts"] = false
+            } else {
+                var efforts: JSONObject = [:]
+                for level in reasoningLevels { efforts[level] = level }
+                model["reasoningEfforts"] = efforts
+            }
+            models.append(model)
+        }
+        var provider: JSONObject = ["displayName": displayName.isEmpty ? providerID : displayName, "apiKeyEnv": keyRef, "api": api, "baseURL": baseURL, "models": models]
+        if api.isEmpty { provider.removeValue(forKey: "api") }
+        existingProviders[providerID] = provider
+        let patch: JSONObject = ["providers": existingProviders]
+        _ = try await client.call("settings/update", args: ["ns": "llm-pi-ai", "patch": patch])
+        await refreshAfterProviderChange()
+    }
+
+    func refreshAfterProviderChange() async {
+        guard let client, let mux else { return }
+        do {
+            let catalog = try await client.call("models/catalog") as? JSONObject ?? [:]
+            parseCatalog(catalog)
+            guard let choice = selectedModel else { isReady = false; return }
+            if let sid = sessionId {
+                try await applyModel(choice, effort: selectedEffort)
+                _ = sid
+            } else {
+                let workdir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+                    .appendingPathComponent("harness-mobile/workspace", isDirectory: true).path
+                let workspace = await ensureDefaultWorkspace(client, path: workdir)
+                defaultWorkspaceId = workspace?.id
+                var request: JSONObject = ["agentPreset": selectedPreset]
+                if let workspace { request["workspaceId"] = workspace.id } else { request["cwd"] = workdir }
+                let created = try await client.call("session/create", args: ["request": request]) as? JSONObject
+                guard let sid = created?["sessionId"] as? String else { throw WebEngineError(message: "官方会话创建失败") }
+                sessionId = sid
+                try await applyModel(choice, effort: selectedEffort)
+                try await openFollow(mux, sessionId: sid)
+            }
+            isReady = true
+            errorText = nil
+        } catch {
+            errorText = error.localizedDescription
+        }
+    }
+
+    func configuredProviders() async -> [String] {
+        guard let client, let described = try? await client.call("settings/describe") as? JSONObject else { return [] }
+        for ns in described["namespaces"] as? [JSONObject] ?? [] where ns["ns"] as? String == "llm-pi-ai" {
+            if let value = ns["value"] as? JSONObject, let providers = value["providers"] as? JSONObject {
+                return providers.keys.sorted()
+            }
+        }
+        return []
+    }
+
+    func loadSessions() async {
+        guard let client else { return }
+        do {
+            let args: JSONObject = ["_request": [:]]
+            let value = try await client.call("session/list", args: args) as? JSONObject
+            var rows: [SessionRow] = []
+            for item in value?["items"] as? [JSONObject] ?? [] {
+                guard let id = item["sessionId"] as? String else { continue }
+                var title = "新会话"
+                if let projections = item["projections"] as? JSONObject,
+                   let values = projections["values"] as? JSONObject,
+                   let t = values["title"] as? String, !t.isEmpty { title = t }
+                rows.append(SessionRow(id: id, title: title,
+                                       running: (item["running"] as? Bool) ?? false,
+                                       cwd: item["cwd"] as? String,
+                                       updatedAt: (item["updatedAt"] as? Double) ?? 0,
+                                       blank: (item["blank"] as? Bool) ?? false))
+            }
+            sessions = rows
+            if let sid = sessionId, let current = rows.first(where: { $0.id == sid }) { currentTitle = current.title }
+        } catch { errorText = error.localizedDescription }
+    }
+
+    func startNewSession(in workspace: WorkspaceRow? = nil) async {
+        guard let client, let mux, let choice = selectedModel, !isSending else { return }
+        do {
+            followTask?.cancel()
+            let workdir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent("harness-mobile/workspace", isDirectory: true).path
+            var request: JSONObject = ["agentPreset": selectedPreset]
+            let targetWorkspace = workspace ?? workspaces.first(where: { $0.id == defaultWorkspaceId }) ?? workspaces.first
+            if let targetWorkspace { request["workspaceId"] = targetWorkspace.id }
+            else { request["cwd"] = workdir }
+            let created = try await client.call("session/create", args: ["request": request]) as? JSONObject
+            guard let sid = created?["sessionId"] as? String else { throw WebEngineError(message: "官方会话创建失败") }
+            sessionId = sid; messages = []; toolCalls = [:]; liveAssistantId = nil; pendingApproval = nil; currentTitle = "新会话"
+            try await applyModel(choice, effort: selectedEffort)
+            try await openFollow(mux, sessionId: sid)
+            isReady = true
+            await loadSessions()
+        } catch { errorText = error.localizedDescription }
+    }
+
+    func switchSession(_ id: String) async {
+        guard let client, let mux, id != sessionId, !isSending else { return }
+        followTask?.cancel()
+        sessionId = id; messages = []; toolCalls = [:]; liveAssistantId = nil; pendingApproval = nil
+        currentTitle = sessions.first(where: { $0.id == id })?.title ?? "新会话"
+        do {
+            if let choice = selectedModel { try await applyModel(choice, effort: selectedEffort) }
+            try await openFollow(mux, sessionId: id)
+            isReady = true
+        } catch { errorText = error.localizedDescription }
+    }
+
+    // MARK: - 官方会话管理（rename / fork / archive / pin / search）
+
+    func renameSession(id: String, title: String) async {
+        guard let client else { return }
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        do {
+            let args: JSONObject = ["request": ["sessionId": id, "title": trimmed]]
+            _ = try await client.call("session/rename", args: args)
+            if let index = sessions.firstIndex(where: { $0.id == id }) {
+                let old = sessions[index]
+                sessions[index] = SessionRow(id: old.id, title: trimmed, running: old.running, cwd: old.cwd, updatedAt: old.updatedAt, blank: old.blank)
+            }
+            if sessionId == id { currentTitle = trimmed }
+        } catch { errorText = error.localizedDescription }
+    }
+
+    @discardableResult
+    func forkSession(id: String) async -> String? {
+        guard let client else { return nil }
+        do {
+            let args: JSONObject = ["request": ["sessionId": id]]
+            let value = try await client.call("session/fork", args: args) as? JSONObject
+            guard let child = value?["sessionId"] as? String else { return nil }
+            await loadSessions()
+            return child
+        } catch {
+            errorText = error.localizedDescription
+            return nil
+        }
+    }
+
+    func archiveSession(id: String, stopActivity: Bool = false) async {
+        guard let client else { return }
+        do {
+            var request: JSONObject = ["sessionId": id]
+            if stopActivity { request["stopActivity"] = true }
+            let value = try await client.call("workspace/archiveSession", args: ["request": request]) as? JSONObject
+            if let archived = value?["archivedSessionIds"] as? [String] { archivedSessionIDs = Set(archived) }
+            if sessionId == id {
+                // 当前会话归档后回到空白新会话状态
+                sessionId = nil; messages = []; currentTitle = "新会话"; isReady = false
+                followTask?.cancel()
+            }
+            await loadSessions()
+        } catch { errorText = error.localizedDescription }
+    }
+
+    func setPinned(id: String, pinned: Bool) async {
+        guard let client else { return }
+        do {
+            let value = try await client.call(pinned ? "workspace/pinSession" : "workspace/unpinSession", args: ["request": ["sessionId": id]]) as? JSONObject
+            if let ids = value?["pinnedSessionIds"] as? [String] { pinnedSessionIDs = ids }
+        } catch { errorText = error.localizedDescription }
+    }
+
+    func searchSessions(_ query: String) async -> [String] {
+        guard let client, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return [] }
+        do {
+            let value = try await client.call("session/search", args: ["request": ["query": query]]) as? JSONObject
+            return (value?["items"] as? [JSONObject] ?? []).compactMap { $0["sessionId"] as? String }
+        } catch { return [] }
+    }
+
+    /// 官方智能体团队协作开关：`agentTeams/setEnabled {agentId, enabled}`。
+    func setTeamEnabled(_ enabled: Bool) async {
+        guard let client, let sessionId else { return }
+        do {
+            let args: JSONObject = ["agentId": sessionId, "enabled": enabled]
+            _ = try await client.call("agentTeams/setEnabled", args: args)
+            teamEnabled = enabled
+        } catch { errorText = error.localizedDescription }
+    }
+
+    /// 空白页 Agent / 聊天 模式切换：Agent = 官方 iOS 安全 preset（文件工具 + 子代理），聊天 = 官方 chat preset。
+    func switchPreset(_ preset: String) async {
+        guard preset != selectedPreset, !isSending else { return }
+        selectedPreset = preset
+        if isReady { await startNewSession() }
+    }
+
+    // MARK: - 工作台（官方 workspaceFiles / session projections）
+
+    func listWorkspaceFiles(path: String = "") async -> [WorkspaceFileEntry] {
+        guard let client, let sessionId else { return [] }
+        do {
+            let args: JSONObject = ["workspaceFileScopeId": sessionId, "path": path.isEmpty ? "." : path]
+            let value = try await client.call("workspaceFiles/list", args: args) as? JSONObject
+            let base = value?["path"] as? String ?? path
+            return (value?["entries"] as? [JSONObject] ?? []).map { entry in
+                let name = entry["name"] as? String ?? ""
+                let childPath = base.isEmpty ? name : base + "/" + name
+                return WorkspaceFileEntry(name: name, type: entry["type"] as? String ?? "file", size: entry["size"] as? Int, path: childPath)
+            }
+        } catch { errorText = error.localizedDescription; return [] }
+    }
+
+    func workbenchContextRows() async -> [WorkbenchContextRow] {
+        guard let client, let sessionId else { return [] }
+        do {
+            let value = try await client.call("session/projections", args: ["request": ["sessionId": sessionId]]) as? JSONObject
+            let values = value?["values"] as? JSONObject ?? [:]
+            var rows: [WorkbenchContextRow] = []
+            if let preset = values["agentPreset"] as? String { rows.append(WorkbenchContextRow(title: "智能体模式", value: preset)) }
+            if let model = values["modelSelection"] as? JSONObject {
+                let next = model["next"] as? JSONObject
+                let provider = next?["provider"] as? String ?? "—"
+                let id = next?["model"] as? String ?? "—"
+                rows.append(WorkbenchContextRow(title: "当前模型", value: "\(provider)/\(id)"))
+            }
+            if let breakdown = values["contextBreakdown"] as? JSONObject {
+                for key in ["systemTokens", "toolsTokens", "messageTokens"] {
+                    if let n = breakdown[key] as? Int { rows.append(WorkbenchContextRow(title: key, value: "\(n) tok")) }
+                }
+            }
+            if let pressure = values["contextPressure"] as? JSONObject, let window = pressure["contextWindow"] as? Int {
+                rows.append(WorkbenchContextRow(title: "上下文窗口", value: "\(window) tok"))
+            }
+            if let usage = values["tokenUsage"] as? JSONObject {
+                for key in ["uncachedInputTokens", "cacheReadTokens", "outputTokens"] {
+                    if let n = usage[key] as? Int { rows.append(WorkbenchContextRow(title: key, value: "\(n)")) }
+                }
+            }
+            if let permissions = values["permissions"] as? JSONObject, let mode = permissions["currentValue"] as? String {
+                rows.append(WorkbenchContextRow(title: "权限模式", value: mode))
+            }
+            if let team = values["agentTeam"] as? JSONObject {
+                rows.append(WorkbenchContextRow(title: "团队协作", value: (team["enabled"] as? Bool) == true ? "开启" : "关闭"))
+            }
+            return rows
+        } catch { errorText = error.localizedDescription; return [] }
     }
 }

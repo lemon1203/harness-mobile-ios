@@ -3,9 +3,10 @@ import SwiftUI
 struct ChatView: View {
     @ObservedObject var store: ChatStore
     @State private var draft = ""
+    @State private var showModelPanel = false
 
     private var canSend: Bool {
-        !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !store.isSending && store.hasAPIKey
+        !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !store.isSending && store.isReady && store.selectedModel != nil
     }
 
     private var approvalBinding: Binding<ApprovalInfo?> {
@@ -36,6 +37,9 @@ struct ChatView: View {
             }
             .interactiveDismissDisabled(true)
         }
+        .sheet(isPresented: $showModelPanel) {
+            ModelPanelView(store: store)
+        }
     }
 
     private var messagesArea: some View {
@@ -43,19 +47,55 @@ struct ChatView: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
                     if store.messages.isEmpty && !store.isSending {
-                        VStack(spacing: 8) {
-                            Image(systemName: "bubble.left.and.bubble.right.fill")
-                                .font(.largeTitle)
-                                .foregroundStyle(.secondary)
-                            Text("在本机 DSH 上开始对话")
-                                .font(.headline)
-                            Text("可以让我读写工作区里的文件；写入前会先请你批准。回复由 \(EngineConfig.model) 生成，完成后显示在这里。")
-                                .font(.footnote)
-                                .multilineTextAlignment(.center)
-                                .foregroundStyle(.secondary)
+                        VStack(spacing: 18) {
+                            Text("探索未至之境")
+                                .font(.system(size: 34, weight: .bold))
+                                .padding(.top, 54)
+                            HStack(spacing: 4) {
+                                Button {
+                                    Task { await store.switchPreset("ios") }
+                                } label: {
+                                    Label("Agent", systemImage: "sparkles")
+                                        .font(.subheadline.weight(store.selectedPreset == "ios" ? .semibold : .medium))
+                                        .padding(.horizontal, 18).padding(.vertical, 10)
+                                        .foregroundStyle(store.selectedPreset == "ios" ? Color.white : Color.secondary)
+                                        .background(store.selectedPreset == "ios" ? AnyShapeStyle(.primary) : AnyShapeStyle(Color.clear), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                Button {
+                                    Task { await store.switchPreset("chat") }
+                                } label: {
+                                    Label("聊天", systemImage: "bubble.left")
+                                        .font(.subheadline.weight(store.selectedPreset == "chat" ? .semibold : .medium))
+                                        .padding(.horizontal, 18).padding(.vertical, 10)
+                                        .foregroundStyle(store.selectedPreset == "chat" ? Color.white : Color.secondary)
+                                        .background(store.selectedPreset == "chat" ? AnyShapeStyle(.primary) : AnyShapeStyle(Color.clear), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(4)
+                            .background(Color.gray.opacity(0.12), in: Capsule())
+                            .disabled(store.isSending)
+                            HStack(spacing: 10) {
+                                Label(store.workspaces.first(where: { $0.id == store.workspaceForNewSession })?.title ?? "默认工作区", systemImage: "folder")
+                                    .font(.footnote.weight(.medium))
+                                    .padding(.horizontal, 14).padding(.vertical, 9)
+                                    .background(Color.gray.opacity(0.12), in: Capsule())
+                                Label(store.selectedPreset == "ios" ? "Agent 模式" : "聊天模式", systemImage: "cpu")
+                                    .font(.footnote.weight(.medium))
+                                    .padding(.horizontal, 14).padding(.vertical, 9)
+                                    .background(Color.gray.opacity(0.12), in: Capsule())
+                            }
+                            .foregroundStyle(.secondary)
+                            if store.selectedModel == nil {
+                                Text("还没有可用模型，点击下方「选择模型」添加提供商。")
+                                    .font(.footnote)
+                                    .multilineTextAlignment(.center)
+                                    .foregroundStyle(.secondary)
+                                    .padding(.top, 8)
+                            }
                         }
                         .frame(maxWidth: .infinity)
-                        .padding(.top, 72)
                     }
                     ForEach(store.messages) { message in
                         switch message.role {
@@ -99,7 +139,7 @@ struct ChatView: View {
                     RoundedRectangle(cornerRadius: 18, style: .continuous)
                         .fill(Color.gray.opacity(0.15))
                 )
-                .disabled(!store.hasAPIKey)
+                .disabled(!store.isReady)
             Button {
                 sendDraft()
             } label: {
@@ -115,36 +155,27 @@ struct ChatView: View {
 
     private var modelBar: some View {
         HStack(spacing: 8) {
-            if let current = store.selectedModel {
-                Menu {
-                    ForEach(store.models) { choice in
-                        Button("\(choice.providerName) · \(choice.name)") {
-                            Task { await store.selectModel(choice, effort: choice.defaultEffort) }
-                        }
-                    }
-                } label: {
-                    Label(current.name, systemImage: "cpu")
-                        .font(.footnote)
-                        .lineLimit(1)
-                }
-                if !current.efforts.isEmpty {
-                    Menu {
-                        ForEach(current.efforts, id: \.self) { effort in
-                            Button(effort) {
-                                Task { await store.selectModel(current, effort: effort) }
-                            }
-                        }
-                    } label: {
-                        Text(store.selectedEffort ?? "默认")
+            Button {
+                showModelPanel = true
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "cpu")
+                    Text(store.selectedModel?.name ?? "选择模型").lineLimit(1)
+                    if let current = store.selectedModel, !current.efforts.isEmpty {
+                        Text(store.selectedEffort ?? current.defaultEffort ?? "")
                             .font(.footnote.monospaced())
+                            .foregroundStyle(.secondary)
                     }
+                    Image(systemName: "chevron.up.chevron.down").font(.caption2)
                 }
+                .font(.footnote)
             }
+            .buttonStyle(.plain)
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 6)
-        .disabled(store.isSending || !store.isReady)
+        .disabled(store.isSending)
     }
 
     private func sendDraft() {
