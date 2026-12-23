@@ -64,13 +64,13 @@ struct ChatView: View {
                                 .padding(.top, 54)
                             HStack(spacing: 4) {
                                 Button {
-                                    Task { await store.switchPreset("ios") }
+                                    Task { await store.switchPreset("standard") }
                                 } label: {
                                     Label("Agent", systemImage: "sparkles")
-                                        .font(.subheadline.weight(store.selectedPreset == "ios" ? .semibold : .medium))
+                                        .font(.subheadline.weight(store.selectedPreset == "standard" ? .semibold : .medium))
                                         .padding(.horizontal, 18).padding(.vertical, 10)
-                                        .foregroundStyle(store.selectedPreset == "ios" ? Color.white : Color.secondary)
-                                        .background(store.selectedPreset == "ios" ? AnyShapeStyle(.primary) : AnyShapeStyle(Color.clear), in: Capsule())
+                                        .foregroundStyle(store.selectedPreset == "standard" ? Color.white : Color.secondary)
+                                        .background(store.selectedPreset == "standard" ? AnyShapeStyle(.primary) : AnyShapeStyle(Color.clear), in: Capsule())
                                 }
                                 .buttonStyle(.plain)
                                 Button {
@@ -92,7 +92,7 @@ struct ChatView: View {
                                     .font(.footnote.weight(.medium))
                                     .padding(.horizontal, 14).padding(.vertical, 9)
                                     .background(Color.gray.opacity(0.12), in: Capsule())
-                                Label(store.selectedPreset == "ios" ? "Agent 模式" : "聊天模式", systemImage: "cpu")
+                                Label(store.selectedPreset == "standard" ? "Agent 模式" : "聊天模式", systemImage: "cpu")
                                     .font(.footnote.weight(.medium))
                                     .padding(.horizontal, 14).padding(.vertical, 9)
                                     .background(Color.gray.opacity(0.12), in: Capsule())

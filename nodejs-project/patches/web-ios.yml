@@ -1,7 +1,6 @@
 # Harness Mobile iOS overlay for the official `web` profile.
-# The stock `standard` preset mounts PTY-backed shell tools (tool-bash/tool-pwsh)
-# which cannot start on iOS. Use the official `chat` preset until an iOS-safe
-# preset with file tools is validated.
+# Agent（标准模式）直接使用官方原版 `standard` preset（与 Fish Pocket / 桌面版一致），
+# 不再自造精简 preset/提示词；聊天模式继续用官方 `chat` preset。
 - id: agent-preset-registry
   config:
     default: chat
@@ -11,78 +10,34 @@
 # Agent2API 自身已重试；关闭 DSH 侧再重试，避免一次发送被放大成多次上游请求。
 - id: llm-retry
   disabled: true
+# 以下与 Fish Pocket ios.patch.yml 对齐：手机不是官方 Web GUI，不下发开发上下文；
+# 关闭官方遥测/反馈/插件清单等仅桌面需要的行为，减少上游指纹与无关请求字段。
+- id: harness-dev-context
+  disabled: true
+- id: session-log-deepseek
+  disabled: true
+- id: ui-settings-session-log
+  disabled: true
+- id: message-feedback
+  disabled: true
+- id: ui-message-feedback
+  disabled: true
+- id: command-feedback
+  disabled: true
+- id: product-analytics
+  disabled: true
+- id: session-telemetry-otel
+  disabled: true
+- id: plugin-package-inventory-deepseek
+  disabled: true
+- id: office-kit
+  disabled: true
+- id: skill-office
+  disabled: true
 - insert:
     - id: ios-listener-recovery
       name: ./plugins/listener-recovery.mjs
-- insert:
-    - id: preset-ios
-      name: '@deepseek-ai/dsh-agent-preset'
-      config:
-        id: ios
-        order: 0
-        plugins:
-          - id: persona
-            name: '@deepseek-ai/dsh-persona'
-            config:
-              prefix: ""
-          - id: agent-instructions
-            name: '@deepseek-ai/dsh-agent-instructions'
-            config:
-              maxBytes: 65536
-          - id: time-context
-            name: '@deepseek-ai/dsh-time-context'
-          - id: tool-fs
-            name: '@deepseek-ai/dsh-tool-fs'
-          - id: tool-ask-user
-            name: '@deepseek-ai/dsh-tool-ask-user'
-          - id: tool-todo
-            name: '@deepseek-ai/dsh-tool-todo'
-            config:
-              allowParallelInProgress: true
-          - id: tool-web
-            name: '@deepseek-ai/dsh-tool-web'
-            config:
-              fetch: true
-              searchTimeoutMs: 60000
-          - id: compaction
-            name: cordis:group
-            group: true
-            isolate:
-              compaction: true
-              toolResultPruner: true
-            config:
-              - id: compaction-basic
-                name: '@deepseek-ai/dsh-compaction-basic'
-              - id: command-compact
-                name: '@deepseek-ai/dsh-command-compact'
-              - id: tool-result-pruner
-                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
-                config:
-                  thresholdChars: 8192
-                  headChars: 4096
-                  tailChars: 1024
-          - id: delegation
-            name: cordis:group
-            group: true
-            isolate:
-              workflowEngine: true
-            config:
-              - id: tool-subagent-control
-                name: '@deepseek-ai/dsh-tool-subagent-control'
-                config:
-                  interrupt: false
-              - id: tool-subagent
-                name: '@deepseek-ai/dsh-tool-subagent'
-                config:
-                  provider: spawn
-                  toolName: subagent
-                  modelSelection: true
-                  modelDiscovery: true
-              - id: tool-subagent-fork
-                name: '@deepseek-ai/dsh-tool-subagent'
-                config:
-                  provider: fork
-                  toolName: subagent_fork
+# 文件写入前仍由官方审批流程确认（官方权限预设 + approval ask）。
 - id: sandbox-policy
   config:
     mode: read-only

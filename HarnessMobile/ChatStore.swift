@@ -914,7 +914,7 @@ final class ChatStore: ObservableObject {
         return finalRow
     }
 
-    /// 空白页 Agent / 聊天 模式切换：Agent = 官方 iOS 安全 preset（文件工具 + 子代理），聊天 = 官方 chat preset。
+    /// 空白页 Agent / 聊天 模式切换：Agent = 官方原版 standard preset（与 Fish Pocket/桌面一致），聊天 = 官方 chat preset。
     func switchPreset(_ preset: String) async {
         guard preset != selectedPreset, !isSending else { return }
         selectedPreset = preset
