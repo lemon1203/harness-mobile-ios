@@ -37,8 +37,3 @@
 - insert:
     - id: ios-listener-recovery
       name: ./plugins/listener-recovery.mjs
-# 文件写入前仍由官方审批流程确认（官方权限预设 + approval ask）。
-- id: sandbox-policy
-  config:
-    mode: read-only
-    workspaceRoot: !!js process.cwd()

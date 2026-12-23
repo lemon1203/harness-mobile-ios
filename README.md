@@ -1,83 +1,86 @@
 # Harness Mobile
 
-仅自用的 iOS App：目标是在 iPhone 本机运行完整的 DeepSeek Harness（DSH）引擎，模型走自有 agent2api，后续加入自研协议的「远程电脑」页。
+仅自用的 iOS App：在 iPhone 本机运行 **官方 DeepSeek Harness（DSH）`web` profile**，SwiftUI 原生客户端直接调用官方 HTTP / WebSocket API；模型通过可配置的模型提供商（如自有 agent2api）接入，后续加入自研协议的「远程电脑」页。
 
-> **当前进度、架构、验证状态、参考来源、下一步与协作规则以工作区根目录的 `HANDOFF.md` 为唯一现行开发日志（本地文件，不随仓库提交）。** 本 README 仅保留项目简介、目录与构建/静态审查入口，不再另行维护进度流水账。
+> **当前进度、架构细节、验证状态、参考来源、下一步与协作规则以工作区根目录的 `HANDOFF.md` 为唯一现行开发日志（本地文件，不随仓库提交）。** 本 README 只保留简介、目录、构建与静态审查入口。
 
 ## 目录
 
 ```
 .
-├── project.yml                              XcodeGen 工程描述
+├── project.yml                              XcodeGen 工程描述（iOS 17.0，SWIFT_VERSION 5.0）
 ├── HarnessMobile/
 │   ├── HarnessMobileApp.swift               SwiftUI @main 入口
-│   ├── ContentView.swift                    根视图：未配 Key→SetupView；启动中→LaunchStatusView；就绪→ChatView
-│   ├── LaunchStatusView.swift               引擎启动/失败状态页
-│   ├── ChatView.swift                       聊天页：消息气泡、工具卡片、审批弹窗、输入框
-│   ├── SetupView.swift / SettingsView.swift 首次配置 Key；设置页替换/清除 Key
-│   ├── ChatStore.swift                      本机聊天 API 客户端、消息/工具卡片状态、审批应答
-│   ├── KeychainStore.swift                  Keychain 存取 API Key
-│   ├── EngineConfig.swift                   固定网关地址与模型名
-│   └── NodeHost.swift                       启动 NodeMobile、注入 Key 环境变量、轮询状态文件与 /health
+│   ├── ContentView.swift                    启动封面 gating → 3 Tab（本机/远程/设置）；整页侧边栏 LocalSidebarPage；ChatDetailView
+│   ├── LaunchStatusView.swift               启动封面/引擎状态（无 Tab）
+│   ├── ChatView.swift                       聊天消息、工具卡片、审批弹窗、底栏小悬浮模型面板入口
+│   ├── ModelPanelView.swift                 底栏模型小面板：模型列表、推理档位滑条（松手提交）、智能体团队协作开关
+│   ├── ProvidersView.swift                  模型管理：供应商列表 → 提供商编辑 → 获取/勾选模型 → 单模型能力/思考档位
+│   ├── SettingsView.swift                   设置 Tab：模型入口 + 诊断日志复制
+│   ├── AddWorkspaceView.swift               新建工作区（App 沙盒文件夹 + 官方 workspace/create、rename）
+│   ├── WorkbenchView.swift                  工作台 sheet：文件列表/文本预览、上下文摘要、改动占位
+│   ├── RemoteConnectionsView.swift          远程连接档案 + 每连接独立占位状态（M3 接协议）
+│   ├── ChatStore.swift                      官方会话/模型/工作区/流式/$events 审批/提供商/工作台状态机
+│   ├── WebEngine.swift                      官方 cookie 握手、POST /api/<method>、/api/remote.mux WebSocket mux
+│   ├── NodeHost.swift                       启动 NodeMobile、读 node-host.json、listener 检查 marker
+│   ├── Diagnostics.swift                    脱敏运行日志复制
+│   ├── KeychainStore.swift / EngineConfig.swift  旧固定配置/Keychain 兼容（部分遗留）
+│   └── ...
 ├── nodejs-project/
-│   ├── package.json                         ESM；依赖 @deepseek-ai/dsh、dsh-llm-pi-ai、require-builtin 的 iOS shim
-│   ├── main.mjs                             Node 入口：本机 HTTP API（/health、/api/chat、/api/chat/events）+ 宿主 DSH 引擎 + JSON-RPC
-│   ├── patches/agent2api.yml                sdk-minimal 启动补丁：agent2api 模型路由（不含 Key）；M1c 禁用持久 shell 工具
-│   ├── shims/node-addon-require-builtin-ios iOS 原生 addon 替身（--expose-internals 下的 requireBuiltin）
-│   └── shims/flock-ios.mjs                  iOS 原生 flock 替身（单进程内 tryLockExclusive 直接成功，经 module.registerHooks 映射）
-└── .github/workflows/ios-unsigned.yml       CI：取 NodeMobile → 安装引擎依赖 → XcodeGen → 构建 → 打 unsigned IPA
+│   ├── package.json                         依赖 @deepseek-ai/dsh 0.3.0-rc.4、dsh-fs-sandbox、dsh-llm-pi-ai、dsh-user-approval
+│   ├── main.mjs                             启动官方 dsh web profile；捕获 launchUrl；cookie 握手；按需写 provider；发布状态/日志
+│   ├── patches/web-ios.yml                  生效的 iOS overlay（默认 chat；关闭标题 LLM/retry；Fish Pocket 同款禁用项；listener 插件）
+│   ├── patches/plugins/listener-recovery.mjs 官方 webServer 监听恢复插件（同端口 close+listen）
+│   ├── patches/agent2api.yml                sdk-minimal 时代遗留（不再加载）
+│   └── shims/flock-ios.mjs                  iOS flock 替身（module.registerHooks）
+├── tools/dev_checks/check.py                本地静态审查（括号/JS 语法/JSON/YAML 等，非 Xcode 编译器）
+└── .github/workflows/ios-unsigned.yml       CI：NodeMobile → npm install (ios/arm64) → XcodeGen → unsigned IPA
 ```
 
-`HarnessMobile.xcodeproj`、`HarnessMobile/Info.plist`、`vendor/`、`nodejs-project/node_modules/` 均为生成/下载产物，不入库；`_ref/` 是本地参考仓库克隆，也不入库。
+`HarnessMobile.xcodeproj`、`HarnessMobile/Info.plist`、`vendor/`、`nodejs-project/node_modules/` 为生成/下载产物，不入库；`_ref/` 是本地参考仓库克隆（Fish Pocket 等），也不入库。
 
 ## 构建流程（build-HarnessMobile）
 
-1. `actions/checkout@v5`；
-2. `actions/setup-node@v5`（Node 24）；
-3. 缓存/下载 `digidem/nodejs-mobile` 的 `v24.24.0-0` iOS 预编译包（sha256 校验），解压出 `NodeMobile.xcframework` 到 `vendor/nodejs-mobile/ios/`；
-4. 在 `nodejs-project/` 执行 `npm install --omit=dev --os=ios --cpu=arm64 --ignore-scripts`，并断言 `node-addon-require-builtin` 解析到的是 iOS shim；
-5. runner `xcode-27`，切换 `/Applications/Xcode_27.2.app`；
-6. `brew install xcodegen`，`xcodegen generate`；
-7. `xcodebuild` 以 `Release`、`iphoneos`、关闭代码签名构建，并把 `NodeMobile.xcframework` 嵌入 App；
-8. `Payload/` + `zip -qr` 打出 `HarnessMobile.ipa`；
-9. artifact：`HarnessMobile-ipa`（安装包）、`build-log`（完整构建日志）。
+1. `actions/checkout@v5`、`actions/setup-node@v5`（Node 24）；
+2. 缓存/下载 `digidem/nodejs-mobile` `v24.24.0-0` iOS 预编译包（sha256 校验）→ `vendor/nodejs-mobile/ios/NodeMobile.xcframework`；
+3. `nodejs-project/` 执行 `npm install --omit=dev --os=ios --cpu=arm64 --ignore-scripts --no-audit --no-fund --loglevel=error`；
+4. `python3 tools/dev_checks/check.py`；
+5. runner `xcode-27`，`xcode-select -s /Applications/Xcode_27.2.app`，`brew install xcodegen`，`xcodegen generate`；
+6. `xcodebuild` Release/iphoneos 关闭签名构建并嵌入 `NodeMobile.xcframework`；打包 unsigned IPA；
+7. artifact：`HarnessMobile-ipa`、`build-log`；xcodebuild 的 `error:` 行写成 Actions annotations。
 
 产物是 unsigned IPA，用 SideStore / LiveContainer 等侧载安装，不是 App Store 签名。
 
-## 本地静态审查（没有 Xcode 时先跑这个）
+## 本地静态审查（没有 Xcode 时先跑）
 
 ```powershell
-python tools/dev_checks/check.py
+$repo='G:\IOS\Harness Mobile'
+& 'C:\Users\Administrator\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe' "$repo\tools\dev_checks\check.py" --root $repo
+& 'C:\Users\Administrator\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\node\bin\node.exe' --check "$repo\nodejs-project\main.mjs"
 ```
 
-`tools/dev_checks/check.py` 只用 Python 标准库，检查：
+脚本只做 Swift 括号配对/禁用错误小写 c char/import/重名、JS 语法、JSON/YAML 解析；**不是编译器**，SwiftUI 类型/API 错误需 CI 的 Xcode annotations。
 
-- Swift 注释/字符串/插值掩码后的括号配对；
-- Swift 中误写 C 的 `char`（应为 `c c har`）、指针泛型参数不是合法类型、未知 import、顶层类型重名、冲突标记；
-- `nodejs-project` 下 `.mjs`/`.js` 的 `node --check`、`.json` 解析；
-- `project.yml`、workflow、patches 的 YAML 解析（PyYAML 或 js-yaml 任一可用即可）。
+## 运行时数据（App 沙盒 `Application Support/harness-mobile/`）
 
-CI 在 `xcodegen generate` 之前也会跑同一脚本；`xcodebuild` 的 `error:` 行会写成 Actions annotations，并连同完整日志一起放在 `build-log` artifact。
+- `node-host.json`：官方 web 引擎状态与 `launchUrl`（含一次性 token，勿外传）。
+- `engine.log`：宿主与 DSH 引擎 stdout/stderr（token 脱敏）；含 `official web engine ready`、listener 插件日志。
+- `home/.dsh/`：`DSH_HOME`（官方 settings、sessions、profiles 等）。
+- `workspace/`：默认工作区；`workspaces/<uuid>/`：新建的工作区。
+- `tmp/`：TMPDIR。
+- `listener-recovery.request`：App 前台请求恢复监听的 marker。
 
-## 运行时数据（App 沙盒 Application Support/harness-mobile）
+## 架构要点
 
-- `node-host.json`：Node 宿主的实际 HTTP 地址、Node/V8 版本、平台、pid。
-- `engine.log`：宿主与 DSH 引擎的日志（含 initialize 结果、后续会话事件）。
-- `home/.dsh/`：`DSH_HOME`，profile 与之后的会话 JSONL。
-- `workspace/`：Agent 的工作目录。
-- `tmp/`：`TMPDIR`。
-- `listener-recovery.request`：App 请 Node 自检并恢复本地监听的一次性标记文件。
-
-## 聊天接口（M1c，只监听 127.0.0.1）
-
-- `POST /api/chat`，body `{sessionId, text, timeZone}`：校验 API Key 环境变量已存在后，向 DSH 发 JSON-RPC `session/query`（`contentBlocks:[{type:"text",text}]`）。
-- `GET /api/chat/events?sessionId=…&after=N`：返回序号大于 N 的归一化事件，以及 `approvals` 待审批列表：
-  - `{seq, type:"assistant", text}`：来自 `assistant/message`，文本取 `data.message.content` 中的 `text` 块；
-  - `{seq, type:"tool_call", callId, name, detail}`：来自 `tool/call`，`detail` 取 `arguments.file_path`；
-  - `{seq, type:"tool_result", callId, name, detail, isError, errorCode?}`：来自 `tool/result`；
-  - `{seq, type:"turn_end", reason, detail?}`：来自 `turn/end`，`reason` 取 `data.reason.kind`；
-  - `approvals: [{requestId, toolName, callId?, detail?, reason?, createdAt}]`：来自引擎的 `approval/request`，未决期间每轮都会返回。
-- `POST /api/chat/approval`，body `{sessionId, requestId, decision:"allow"|"reject"}`：把决定映射为 SDK 协议的 `allowed-once` / `rejected` 并回复引擎；请求不存在回 404 `approval_not_found`。
+- **启动**：`NodeHost` 在专用 Thread 调 `node_start(["node","--expose-internals", <bundle>/nodejs-project/main.mjs])`；`main.mjs` 通过官方 `runCli` 以 `--profile web --patch patches/web-ios.yml --no-open --host 127.0.0.1 --port 0` 启动；`dsh web` 打印带 token 的 launchUrl，`main.mjs` 认证后发布到 `node-host.json`。引擎就绪前 App 只显示封面，不显示 Tab。
+- **客户端**：`WebEngineClient` 用 cookie 调 `POST /api/<method>`（`client-request` envelope）；`WebEngineStreamMux` 走 `/api/remote.mux` WebSocket（`$events`、`workspace/follow`、`session/follow`）。
+- **会话/模型**：`models/catalog`、`session/create`、`session/selectModel`、`session/prompt`、`session/follow`（含 `assistant-stream`）、`session/list`、`session/rename`、`session/fork`、`session/search`、`workspace/*`、`agentTeams/setEnabled`；审批走 `$events` 的 `approval/request` → `$events/result`（`allowed-once`/`rejected`/`next`）。
+- **模型管理**：设置 → 模型 → 供应商列表 → 添加/编辑供应商（名称、Base URL、API Key）→ 获取 `/models` 弹窗勾选 → 逐模型配置文本/图片输入与思考档位 → `credentials/set` + `settings/update(llm-pi-ai)` 保存并刷新 catalog。
+- **工作台**：`workspaceFiles/list`（根 `path:"."`）、`workspaceFiles/read` 文本预览、`session/projections` 上下文；改动/终端占位（iOS 无 PTY）。
+- **息屏恢复**：`patches/plugins/listener-recovery.mjs` 通过官方 `webServer` 服务对象在原端口 close+listen；Swift 回前台写 marker 并重建 WebSocket 与逻辑流。真机验证状态见 HANDOFF。
+- **模型路由**：正式 `https://api.896698.xyz:8443/v1`（本地 Windows DNS 被丢弃时测试用 `http://192.168.123.2:3065/v1`）。测试 Key 只经环境变量运行时传入，不写入仓库/日志/文档；用户临时 Key 会删除。
+- **注意**：`AGENT2API_API_KEY` 环境变量缺失时 `main.mjs` 跳过自动 provider 配置，这是正常路径；用户在 Providers UI 里配置的 provider/Key 由官方凭据/设置保存。
+- **Agent/聊天 preset**：Agent 用官方原版 `standard`；聊天用官方 `chat`；不再有自造 `ios` preset。overlay 禁用了 Fish Pocket 同款的手机不适用项（`harness-dev-context`、遥测/反馈、插件清单、Office 桌面组件等），不影响上下文压缩/会话持久化/文件工具/子代理。
 
 ## 命名
 
@@ -87,36 +90,12 @@ CI 在 `xcodegen generate` 之前也会跑同一脚本；`xcodebuild` 的 `error
 | Target / Scheme | HarnessMobile |
 | Bundle ID | com.lemon1203.harnessmobile |
 | URL Scheme | harnessmobile |
-
-## 依据（不做无参考的决定）
-
-| 决定 | 参考来源 |
-|---|---|
-| XcodeGen `project.yml` 结构、target `scheme: {}`、`info:` 生成 Info.plist | Fish Pocket 仓库 `app/project.yml`（`imsai-sh/fish-pocket`，main） |
-| runner `xcode-27`、`xcode-select -s /Applications/Xcode_27.2.app`、`brew install xcodegen`、`actions/setup-node@v5` + Node 24 | Fish Pocket `.github/workflows/ios-build.yml` |
-| 最低 iOS 17.0、`SWIFT_VERSION: "5.0"`、`MARKETING_VERSION` / `CURRENT_PROJECT_VERSION` | Fish Pocket `app/project.yml` |
-| 关闭签名构建真机 `iphoneos`、`Payload/` + `zip -qr` 打 unsigned IPA、上传 artifact | 本机已验证的 MyPlayer 仓库 `.github/workflows/build.yml` |
-| Node 24 for iOS 预编译框架 | `digidem/nodejs-mobile` release `v24.24.0-0`，资产 `nodejs-mobile-ios-24.24.0-0.zip`，sha256 `79360cec946a2b1f5428da99ed184f21160260b73238a7ec8603a8d79e196341` |
-| `node_start(argc, argv)`、连续 argv 缓冲、在后台线程启动、Node 脚本作为 bundle 资源 | 官方样例 `JaneaSystems/nodejs-mobile-samples` 的 `ios/native-xcode-node-folder`（`NodeRunner.mm`、`AppDelegate.m`、README） |
-| 专用线程 16 MB 栈、通过数据目录文件发布运行状态、Swift 侧轮询、本地 HTTP 服务只监听 `127.0.0.1`（仅参考思路，代码独立编写） | Fish Pocket `docs/architecture.md` 及 `NodeEngine.swift` 的公开思路；本项目 `NodeHost.swift` 已重写为独立实现 |
-| `NSAllowsLocalNetworking` 允许本机明文 HTTP | Fish Pocket `app/project.yml` 的 `NSAppTransportSecurity` |
-| `@main struct ...: App` + `WindowGroup`、Info.plist 键 | MyPlayer `MyPlayerApp.swift` / `Info.plist`、Fish Pocket `app/project.yml` |
-| DSH 0.3.0-rc.4 官方启动方式、`sdk-minimal` profile 与默认工具 | 本机安装包 `@deepseek-ai/dsh/README.zh.md`、`dsh-sdk-minimal/README.zh.md` 与 `cordis.patch.yml`、`docs/user/guide/python-sdk.zh.md` |
-| 换行分帧 JSON-RPC 2.0、`initialize` / `session/query` / `session/prompt` 等消息形状 | `@deepseek-ai/dsh-sdk-protocol/README.zh.md`、`src/types.ts`；`dsh-sdk-jsonrpc-server/README.zh.md`、`src/index.ts`（传输默认 `process.stdin`/`process.stdout`） |
-| `agent2api` 自定义 provider：`api: openai-completions`、`baseURL`、`apiKeyEnv`、`models` | `@deepseek-ai/dsh-llm-pi-ai/README.zh.md`「配置提供方路由」示例与字段表 |
-| agent2api 开源实现 | `aimod-cc/Agent2API`（Rust，AGPL-3.0）：本地 AI 路由网关，统一 OpenAI / Anthropic / Images 接口；本项目只走它的 OpenAI 兼容 `/v1/chat/completions`。用局域网 `http://192.168.123.2:3065/v1/models` 实测返回唯一模型 `deepseek-v4.1-flash-1214-max`，经 DSH `sdk-minimal` 真实调用返回中文回复 |
-| 聊天事件：`session/query` 返回 `{kind:"prompt",messageId}`；`assistant/message` 携带完整助手文本；`turn/end.reason.kind`；`session.status` | 本机 `@deepseek-ai/dsh-sdk-protocol/src/types.ts`、`dsh-session/src/known-event-types.ts`、`docs/persistence-catalog.zh.md`；另用本地 mock OpenAI 兼容服务实测 DSH 0.3.0-rc.4 的真实事件流（`assistant/message` 在步骤结束后到达，含 `stream` 分片记录） |
-| iOS Keychain 存 API Key（`kSecClassGenericPassword`），Node 启动前用 `setenv` 注入环境变量 | Apple Security 框架公开接口；凭据须在 Node 启动前准备好（实测运行中改 `process.env` 后 DSH 凭据解析仍报 `MISSING_CREDENTIAL`） |
-| 用 `node-addon-require-builtin` 读 Node 内部模块；iOS 无法加载原生 addon | `node-addon-require-builtin/lib/index.js` 的 `requireBuiltin` 接口；本机 `--no-addons` 实测失败点为该原生绑定，替换为 shim 后初始化成功 |
-| iOS 上 DSH 会话持久化需要 `flock` | `@deepseek-ai/dsh-session-persistence-jsonl/lib/index.js` 写 Session 前调用 `@deepseek-ai/node-addon-system/flock` 的 `tryLockExclusive(fd)`；该包仅支持 linux/darwin 原生绑定，iOS 加载不到。App 内只有一个 Node 进程，跨进程互斥不需要，故 `shims/flock-ios.mjs` 对合法 fd 立即成功，并用 Node 24 的 `module.registerHooks` 重定向该导入。不同实现但同为单进程内放行的思路与参考项目 `engine/shims/flock.mjs` 一致，已注明 |
-| 官方文件工具 | `@deepseek-ai/dsh-tool-fs/README.zh.md`：`read`/`write`/`edit` 开关、snake_case 参数、`tool/call` 与 `tool/result` 载荷；`docs/persistence-catalog.zh.md` |
-| 文件写入沙箱与一次性审批 | `@deepseek-ai/dsh-fs-sandbox/README.zh.md`（`workspace-write` 限制写、读保持官方行为）；`@deepseek-ai/dsh-sandbox/lib/index.js`（`read-only` 默认、`sandbox_permissions` 升权须 `approval`）；`@deepseek-ai/dsh-user-approval/README.zh.md`（`approval/request` → `allowed-once`/`rejected`）；`@deepseek-ai/dsh-sdk-jsonrpc-server/src/server.ts`（把 `approval/request` 桥成 JSON-RPC 请求） |
-| 息屏/后台恢复本地监听 | Fish Pocket `docs/architecture.md` 记录「iOS 挂起后本机端口可能拒绝连接，需在 App 侧探测并让 Node 在原端口恢复监听」的现象与思路；本项目 `main.mjs` / `NodeHost.swift` / `ChatStore.swift` 用文件标记 + TCP 自检 + URLSession 重试独立实现 |
-| 本地/CI 静态审查脚本；xcodebuild 失败时把 `error:` 行打成 annotations | 本仓库自己的 `tools/dev_checks/check.py`；CI 报错暴露方式参考 MyPlayer `build.yml` 的 `::error title=Xcode compiler::` 注解思路 |
-| `.gitattributes` | MyPlayer `.gitattributes` |
+| 版本 | MARKETING_VERSION `1.0.0`；CURRENT_PROJECT_VERSION 以 `project.yml` 为准（最近 build 15） |
 
 ## 约束
 
-- API Key 只由用户在运行时输入并保存到 iOS Keychain，绝不进入仓库或 Actions。
-- 只参考 Fish Pocket / MyPlayer 的工程配置、架构与踩坑记录，不复制 Fish Pocket 的源码、图标、提示词或技能文件。
-- 未经明确含「推送」二字的指令，不 commit、不 push。
+- API Key/临时测试 Key 绝不进入仓库、README、HANDOFF、日志或 Actions；只经运行时环境/官方 credentials 保存。
+- 参考 Fish Pocket、官方 DSH、dsh-mobile-plugin、dsh-codex-effort-slider、WorkBuddy 等成熟项目，只参考思路/协议/交互，**不复制源码、注释、图标、提示词、技能或素材**。
+- 未经用户明确含「推送」二字的指令，不 commit、不 push；一次授权一次推送。
+- 高频重试上游模型可能导致风控/封号；先用本地 mock/单测/官方 API 冒烟验证，真实请求一次只发一个，不用正式 Key 做试验。
+- 其余交接细节见本地 `HANDOFF.md`。

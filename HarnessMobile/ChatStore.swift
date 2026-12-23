@@ -11,15 +11,18 @@ struct ChatMessage: Identifiable, Equatable {
     var toolDetail: String?
     var toolStatus: ToolStatus?
     var toolCallId: String?
+    var images: [Data]
 
-    init(role: Role, text: String) {
+    init(role: Role, text: String, images: [Data] = []) {
         self.id = UUID(); self.role = role; self.text = text
         self.toolName = nil; self.toolDetail = nil; self.toolStatus = nil; self.toolCallId = nil
+        self.images = images
     }
 
     init(toolName: String, detail: String?, callId: String) {
         self.id = UUID(); self.role = .tool; self.text = ""
         self.toolName = toolName; self.toolDetail = detail; self.toolStatus = .running; self.toolCallId = callId
+        self.images = []
     }
 }
 
@@ -30,6 +33,24 @@ struct ApprovalInfo: Identifiable, Equatable {
     let detail: String?
     let reason: String?
     var id: String { requestId }
+}
+
+struct ActivityItem: Identifiable, Equatable {
+    enum Kind: Equatable { case reasoning, tool }
+    let id: UUID
+    let kind: Kind
+    var name: String?
+    var detail: String?
+    var text: String
+    var status: ChatMessage.ToolStatus
+    var callId: String?
+}
+
+struct PermissionOption: Identifiable, Equatable {
+    let value: String
+    let name: String
+    let description: String?
+    var id: String { value }
 }
 
 struct ModelChoice: Identifiable, Equatable {
@@ -129,6 +150,12 @@ final class ChatStore: ObservableObject {
     // 默认沿用 build 8 已验证稳定的官方 chat preset。
     // Agent（含文件工具等）由空白页胶囊显式切换，避免默认多工具集与多步工具调用放大上游请求。
     @Published private(set) var selectedPreset = "chat"
+    @Published private(set) var activityItems: [ActivityItem] = []
+    @Published private(set) var turnStartedAt: Date?
+    @Published private(set) var turnEndedAt: Date?
+    @Published private(set) var lastTurnFailed = false
+    @Published private(set) var permissionOptions: [PermissionOption] = []
+    @Published private(set) var currentPermission = "workspace-write"
 
     private var client: WebEngineClient?
     private var mux: WebEngineStreamMux?
@@ -141,6 +168,8 @@ final class ChatStore: ObservableObject {
     private var eventsClientId: String?
     private var liveAssistantId: UUID?
     private var toolCalls: [String: (name: String, detail: String)] = [:]
+    private var activityIndexByCallId: [String: Int] = [:]
+    private var reasoningIndex: Int?
     private var didConfigure = false
     private var defaultWorkspaceId: String?
 
@@ -148,6 +177,10 @@ final class ChatStore: ObservableObject {
 
     var currentSessionID: String? { sessionId }
     var workspaceForNewSession: String? { defaultWorkspaceId ?? workspaces.first?.id }
+    var currentPermissionDisplayName: String {
+        if let match = permissionOptions.first(where: { $0.value == currentPermission }) { return match.name }
+        return ChatStore.permissionDisplayName(value: currentPermission, fallback: currentPermission)
+    }
 
     func refreshAPIKeyState() { hasAPIKey = KeychainStore.readAPIKey() != nil }
 
@@ -170,6 +203,7 @@ final class ChatStore: ObservableObject {
 
             let catalog = try await client.call("models/catalog") as? JSONObject ?? [:]
             parseCatalog(catalog)
+            await loadPermissionCatalog(client)
             guard let choice = selectedModel else {
                 errorText = nil
                 return
@@ -415,10 +449,18 @@ final class ChatStore: ObservableObject {
         switch type {
         case "snapshot":
             messages = []; liveAssistantId = nil; toolCalls = [:]
+            activityItems = []; activityIndexByCallId = [:]; reasoningIndex = nil
+            turnStartedAt = nil; turnEndedAt = nil; lastTurnFailed = false
             if let projections = frame["projections"] as? JSONObject,
                let values = projections["values"] as? JSONObject,
                let team = values["agentTeam"] as? JSONObject {
                 teamEnabled = (team["enabled"] as? Bool) ?? false
+            }
+            if let projections = frame["projections"] as? JSONObject,
+               let values = projections["values"] as? JSONObject,
+               let permissions = values["permissions"] as? JSONObject,
+               let current = permissions["currentValue"] as? String, !current.isEmpty {
+                currentPermission = current
             }
             if let projections = frame["projections"] as? JSONObject,
                let values = projections["values"] as? JSONObject,
@@ -442,7 +484,12 @@ final class ChatStore: ObservableObject {
         if type == "start" { liveAssistantId = nil; return }
         guard type == "chunk" else { return }
         let chunk = frame["chunk"] as? JSONObject ?? [:]
-        guard chunk["type"] as? String == "text-delta", let delta = chunk["text"] as? String, !delta.isEmpty else { return }
+        let chunkType = chunk["type"] as? String ?? ""
+        if chunkType == "reasoning-delta" {
+            if let delta = chunk["text"] as? String { appendReasoning(delta) }
+            return
+        }
+        guard chunkType == "text-delta", let delta = chunk["text"] as? String, !delta.isEmpty else { return }
         if let live = liveAssistantId, let index = messages.firstIndex(where: { $0.id == live }) {
             messages[index].text += delta
         } else {
@@ -456,6 +503,9 @@ final class ChatStore: ObservableObject {
         let type = event["type"] as? String ?? ""
         let data = event["data"] as? JSONObject ?? [:]
         switch type {
+        case "turn/start":
+            if fromSnapshot { resetActivity(at: eventDate(event)) }
+            else if turnStartedAt == nil { resetActivity() }
         case "user/message":
             if fromSnapshot, let source = data["source"] as? JSONObject, source["kind"] as? String == "user" {
                 let text = textBlocks(data["content"])
@@ -464,6 +514,14 @@ final class ChatStore: ObservableObject {
         case "assistant/message":
             let message = data["message"] as? JSONObject ?? [:]
             let text = textBlocks(message["content"])
+            if let blocks = message["content"] as? [JSONObject] {
+                let reasoning = blocks.compactMap { block -> String? in
+                    let kind = block["type"] as? String ?? ""
+                    guard kind == "reasoning" || kind == "thinking" else { return nil }
+                    return block["text"] as? String
+                }.joined()
+                if !reasoning.isEmpty, reasoningIndex == nil { appendReasoning(reasoning) }
+            }
             if !text.isEmpty {
                 if let live = liveAssistantId, let index = messages.firstIndex(where: { $0.id == live }) {
                     messages[index].text = text
@@ -477,23 +535,31 @@ final class ChatStore: ObservableObject {
             let name = data["name"] as? String ?? "tool"
             let detail = describeTool(data["arguments"] as? String)
             toolCalls[callId] = (name, detail)
-            messages.append(ChatMessage(toolName: name, detail: detail, callId: callId))
+            let item = ActivityItem(id: UUID(), kind: .tool, name: name, detail: detail, text: "", status: .running, callId: callId)
+            activityIndexByCallId[callId] = activityItems.count
+            activityItems.append(item)
         case "tool/result":
             let message = data["message"] as? JSONObject ?? [:]
             let callId = message["toolCallId"] as? String ?? ""
             let isError = (message["isError"] as? Bool) == true || data["error"] != nil
-            if let index = messages.lastIndex(where: { $0.role == .tool && $0.toolCallId == callId }) {
-                messages[index].toolStatus = isError ? .failed : .succeeded
+            if let index = activityIndexByCallId[callId], index < activityItems.count {
+                activityItems[index].status = isError ? .failed : .succeeded
             }
         case "turn/end":
             isSending = false
             pendingApproval = nil
+            turnEndedAt = fromSnapshot ? eventDate(event) : Date()
             let reason = data["reason"] as? JSONObject
             let kind = reason?["kind"] as? String ?? "unknown"
+            lastTurnFailed = kind != "completed"
             if kind != "completed" {
                 let error = reason?["error"] as? JSONObject
                 errorText = error?["message"] as? String ?? "本轮未正常完成（\(kind)）"
             }
+        case "permission/preset":
+            if let preset = data["preset"] as? String, !preset.isEmpty { currentPermission = preset }
+        case "sandbox/mode", "approval/policy":
+            break
         case "session/title":
             if let title = data["title"] as? String, !title.isEmpty {
                 currentTitle = title
@@ -524,6 +590,82 @@ final class ChatStore: ObservableObject {
         return ""
     }
 
+    // MARK: - 思考过程活动块 / 权限预设 / 取消
+
+    nonisolated static func permissionDisplayName(value: String, fallback: String) -> String {
+        switch value {
+        case "read-only": return "只读"
+        case "workspace-write": return "工作区内修改"
+        case "danger-full-access": return "完全访问"
+        case "auto": return "自动"
+        case "custom": return "自定义"
+        default: return fallback.isEmpty ? value : fallback
+        }
+    }
+
+    private func loadPermissionCatalog(_ client: WebEngineClient) async {
+        do {
+            let value = try await client.call("permissionPresets/catalog", args: [:]) as? JSONObject
+            let raw = value?["options"] as? [JSONObject] ?? []
+            let options = raw.compactMap { item -> PermissionOption? in
+                guard let rawValue = item["value"] as? String else { return nil }
+                let fallback = item["name"] as? String ?? rawValue
+                return PermissionOption(value: rawValue,
+                                        name: ChatStore.permissionDisplayName(value: rawValue, fallback: fallback),
+                                        description: item["description"] as? String)
+            }
+            if !options.isEmpty { permissionOptions = options }
+            if let def = value?["defaultPreset"] as? String, !def.isEmpty, turnStartedAt == nil {
+                currentPermission = def
+            }
+        } catch { /* 权限目录不可用时隐藏权限菜单，不影响聊天 */ }
+    }
+
+    func setPermission(_ value: String) async {
+        guard let client, let sessionId else { return }
+        do {
+            let args: JSONObject = ["request": ["sessionId": sessionId, "preset": value]]
+            let result = try await client.call("permissionPresets/set", args: args) as? JSONObject
+            currentPermission = result?["currentValue"] as? String ?? value
+            errorText = nil
+        } catch { errorText = error.localizedDescription }
+    }
+
+    private func resetActivity(at date: Date? = nil) {
+        activityItems = []
+        activityIndexByCallId = [:]
+        reasoningIndex = nil
+        turnStartedAt = date ?? Date()
+        turnEndedAt = nil
+        lastTurnFailed = false
+    }
+
+    private func appendReasoning(_ delta: String) {
+        guard !delta.isEmpty else { return }
+        if let index = reasoningIndex, index < activityItems.count {
+            activityItems[index].text += delta
+        } else {
+            reasoningIndex = activityItems.count
+            activityItems.append(ActivityItem(id: UUID(), kind: .reasoning, name: nil, detail: nil, text: delta, status: .succeeded, callId: nil))
+        }
+    }
+
+    private func eventDate(_ event: JSONObject) -> Date {
+        if let ms = event["time"] as? Double { return Date(timeIntervalSince1970: ms / 1000) }
+        return Date()
+    }
+
+    func cancelCurrentTurn() {
+        guard isSending, let client, let sessionId else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let args: JSONObject = ["request": ["sessionId": sessionId]]
+                _ = try await client.call("session/cancel", args: args)
+            } catch { self.errorText = error.localizedDescription }
+        }
+    }
+
     func selectModel(_ choice: ModelChoice, effort: String?) async {
         guard isReady, !isSending else { return }
         do {
@@ -544,24 +686,37 @@ final class ChatStore: ObservableObject {
         }
     }
 
-    func send(_ rawText: String) {
+    func send(_ rawText: String, images: [Data] = []) {
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, !isSending, isReady, let client, let sessionId else { return }
-        messages.append(ChatMessage(role: .user, text: text))
+        guard (!text.isEmpty || !images.isEmpty), !isSending, isReady, let client, let sessionId else { return }
+        messages.append(ChatMessage(role: .user, text: text, images: images))
+        resetActivity()
         isSending = true; errorText = nil; pendingApproval = nil; liveAssistantId = nil
         Task { [weak self] in
             guard let self else { return }
             do {
+                var content: [[String: Any]] = []
+                if !text.isEmpty { content.append(["type": "text", "text": text]) }
+                for (index, data) in images.enumerated() {
+                    content.append([
+                        "type": "image",
+                        "mediaType": "image/jpeg",
+                        "data": data.base64EncodedString(),
+                        "name": "photo-\(index + 1).jpg",
+                    ])
+                }
                 let request: JSONObject = [
                     "requestId": UUID().uuidString.lowercased(),
                     "sessionId": sessionId,
                     "mode": "queue",
-                    "content": [["type": "text", "text": text]],
+                    "content": content,
                     "clientTimeZone": TimeZone.current.identifier,
                 ]
                 _ = try await client.call("session/prompt", args: ["request": request])
             } catch {
                 self.isSending = false
+                self.turnEndedAt = Date()
+                self.lastTurnFailed = true
                 self.errorText = error.localizedDescription
             }
         }
@@ -796,6 +951,7 @@ final class ChatStore: ObservableObject {
             let created = try await client.call("session/create", args: ["request": request]) as? JSONObject
             guard let sid = created?["sessionId"] as? String else { throw WebEngineError(message: "官方会话创建失败") }
             sessionId = sid; messages = []; toolCalls = [:]; liveAssistantId = nil; pendingApproval = nil; currentTitle = "新会话"
+            activityItems = []; activityIndexByCallId = [:]; reasoningIndex = nil; turnStartedAt = nil; turnEndedAt = nil; lastTurnFailed = false
             try await applyModel(choice, effort: selectedEffort)
             try await openFollow(mux, sessionId: sid)
             isReady = true
@@ -807,6 +963,7 @@ final class ChatStore: ObservableObject {
         guard let client, let mux, id != sessionId, !isSending else { return }
         followTask?.cancel()
         sessionId = id; messages = []; toolCalls = [:]; liveAssistantId = nil; pendingApproval = nil
+        activityItems = []; activityIndexByCallId = [:]; reasoningIndex = nil; turnStartedAt = nil; turnEndedAt = nil; lastTurnFailed = false
         currentTitle = sessions.first(where: { $0.id == id })?.title ?? "新会话"
         do {
             if let choice = selectedModel { try await applyModel(choice, effort: selectedEffort) }
@@ -857,6 +1014,7 @@ final class ChatStore: ObservableObject {
             if sessionId == id {
                 // 当前会话归档后回到空白新会话状态
                 sessionId = nil; messages = []; currentTitle = "新会话"; isReady = false
+                activityItems = []; activityIndexByCallId = [:]; reasoningIndex = nil; turnStartedAt = nil; turnEndedAt = nil; lastTurnFailed = false
                 followTask?.cancel()
             }
             await loadSessions()
