@@ -34,6 +34,7 @@
 │   ├── main.mjs                             启动官方 dsh web profile；捕获 launchUrl；cookie 握手；按需写 provider；发布状态/日志
 │   ├── patches/web-ios.yml                  生效的 iOS overlay（默认 chat；关闭标题 LLM/retry；Fish Pocket 同款禁用项；listener 插件）
 │   ├── patches/plugins/listener-recovery.mjs 官方 webServer 监听恢复插件（同端口 close+listen）
+│   ├── patches/attachment-local-ios.mjs      iOS 补丁助手：对官方 dsh-attachment-local 0.3.0-rc.4 跳过会 EPERM 的目录 fsync（保留文件 fsync）
 │   ├── patches/agent2api.yml                sdk-minimal 时代遗留（不再加载）
 │   ├── shims/flock-ios.mjs                  iOS flock 替身（module.registerHooks）
 │   └── shims/sharp-ios.mjs                  iOS 纯 JS JPEG 兼容层（供官方附件存储校验/缩放/编码）

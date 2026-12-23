@@ -11,6 +11,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { registerHooks } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { isAttachmentLocalModuleURL, patchAttachmentLocalSource } from './patches/attachment-local-ios.mjs';
 
 const scriptDirectory = path.dirname(fileURLToPath(import.meta.url));
 const data = process.env.HARNESS_MOBILE_DATA;
@@ -79,6 +80,18 @@ registerHooks({
       return { shortCircuit: true, url: sharpStandInURL };
     }
     return nextResolve(specifier, context);
+  },
+  load(url, context, nextLoad) {
+    const loaded = nextLoad(url, context);
+    if (!isAttachmentLocalModuleURL(url) || loaded.source == null) return loaded;
+    const patched = patchAttachmentLocalSource(loaded.source);
+    if (patched === null) {
+      log('attachment-local iOS durability patch marker not found; check @deepseek-ai/dsh-attachment-local version');
+      return loaded;
+    }
+    if (typeof loaded.source === 'string' && patched === loaded.source) return loaded;
+    log('attachment-local iOS durability patch applied (directory fsync skipped for sandboxed ancestors)');
+    return { ...loaded, source: patched };
   },
 });
 
