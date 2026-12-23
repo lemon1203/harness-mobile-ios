@@ -8,7 +8,7 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("模型") {
+                Section {
                     NavigationLink {
                         ProvidersView(chat: chat, embedded: true)
                     } label: {
@@ -19,6 +19,8 @@ struct SettingsView: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
+                } header: {
+                    Text("模型")
                 } footer: {
                     Text("进入后显示已添加的模型供应商；点开供应商管理模型列表，再点单个模型设置文本/图片输入和思考档位。")
                 }

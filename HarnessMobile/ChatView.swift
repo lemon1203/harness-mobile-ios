@@ -41,7 +41,7 @@ struct ChatView: View {
                 }
                 .padding(.horizontal, 14)
                 .padding(.bottom, 96)
-                .transition(.opacity.combined(with: .scale(anchor: .bottom)))
+                .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .bottom)))
                 .zIndex(2)
             }
         }
