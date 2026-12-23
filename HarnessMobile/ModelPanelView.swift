@@ -146,19 +146,19 @@ struct ModelPanelView: View {
                     .background(HMColor.accentSoft, in: Capsule())
             }
             if efforts.count > 1 {
-                Slider(
-                    value: Binding(get: { previewIndex }, set: { previewIndex = $0.rounded() }),
-                    in: 0...Double(efforts.count - 1),
-                    step: 1
-                ) { editing in
-                    if !editing {
-                        let idx = min(max(Int(previewIndex.rounded()), 0), efforts.count - 1)
+                // 原生星尘滑条：拖动中只改预览档位（index），松手才调用 onCommit → selectModel。
+                // 手势被系统中断时 HMEffortSlider 会自行把预览恢复到已提交档位，不会误提交。
+                HMEffortSlider(
+                    efforts: efforts,
+                    index: $previewIndex,
+                    committedIndex: committedEffortIndex(for: model),
+                    onCommit: { step in
+                        let idx = min(max(step, 0), efforts.count - 1)
                         let effort = efforts[idx]
                         HMHaptics.select()
                         Task { await store.selectModel(model, effort: effort) }
                     }
-                }
-                .tint(HMColor.accent)
+                )
                 HStack {
                     Text(efforts.first ?? "")
                         .font(.system(size: 10.5, weight: .medium))
@@ -321,5 +321,12 @@ struct ModelPanelView: View {
         guard let choice else { previewIndex = 0; return }
         let selected = store.selectedEffort ?? choice.defaultEffort ?? ""
         previewIndex = Double(choice.efforts.firstIndex(of: selected) ?? 0)
+    }
+
+    /// 已提交/已应用的档位索引（手势中断时滑条回退到这里；不在 efforts 中时回退到 0，与现有逻辑一致）。
+    private func committedEffortIndex(for model: ModelChoice) -> Int {
+        guard !model.efforts.isEmpty else { return 0 }
+        let selected = store.selectedEffort ?? model.defaultEffort ?? ""
+        return min(max(model.efforts.firstIndex(of: selected) ?? 0, 0), model.efforts.count - 1)
     }
 }

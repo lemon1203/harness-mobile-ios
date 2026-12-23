@@ -433,3 +433,111 @@ struct HMStateCard: View {
         .hmCard(radius: 22, fill: HMColor.surface, shadow: false)
     }
 }
+
+/// 设置页使用的墨色选中胶囊分段控件（泛型：选项需 Hashable + Identifiable）。
+struct HMSegmentedPicker<Option: Hashable & Identifiable>: View {
+    let options: [Option]
+    @Binding var selection: Option
+    let title: (Option) -> String
+    var icon: ((Option) -> String)? = nil
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        HStack(spacing: 4) {
+            ForEach(options) { option in
+                let active = option == selection
+                Button {
+                    guard option != selection else { return }
+                    HMHaptics.select()
+                    withAnimation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.86)) {
+                        selection = option
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        if let icon {
+                            Image(systemName: icon(option))
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        Text(title(option))
+                            .font(.system(size: 13, weight: .semibold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                    }
+                    .foregroundStyle(active ? HMColor.onInk : HMColor.textSecondary)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 36)
+                    .background(active ? AnyShapeStyle(HMColor.ink) : AnyShapeStyle(Color.clear), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+                .buttonStyle(HMScaleButtonStyle())
+                .accessibilityLabel(title(option))
+                .accessibilityAddTraits(active ? [.isSelected] : [])
+            }
+        }
+        .padding(4)
+        .background(HMColor.surfaceMuted.opacity(0.85), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(HMColor.hairline, lineWidth: 0.8))
+    }
+}
+
+/// 设置行 / 底部面板中的“图标底座 + 标题 + 说明”行头。
+struct HMSettingRowHeader: View {
+    let icon: String
+    let title: String
+    let subtitle: String
+    var tint: Color = HMColor.textSecondary
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 11) {
+            HMIconTile(systemName: icon, tint: tint, size: 32, iconSize: 13)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 14.5, weight: .semibold))
+                    .foregroundStyle(HMColor.textPrimary)
+                Text(subtitle)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(HMColor.textSecondary)
+                    .lineSpacing(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+        }
+    }
+}
+
+/// 会话头部的身份标记：渐变圆角方块 + 当前工作方式图标 + 右下角状态点（生成中=强调色，空闲=绿色）。
+struct HMChatIdentityMark: View {
+    let symbol: String
+    var isActive: Bool = false
+    var size: CGFloat = 34
+
+    var body: some View {
+        ZStack(alignment: .bottomTrailing) {
+            ZStack {
+                RoundedRectangle(cornerRadius: size * 0.32, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [HMColor.bubbleStart, HMColor.bubbleEnd],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                Image(systemName: symbol)
+                    .font(.system(size: size * 0.42, weight: .bold))
+                    .foregroundStyle(.white)
+            }
+            .frame(width: size, height: size)
+            .overlay(
+                RoundedRectangle(cornerRadius: size * 0.32, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.2), lineWidth: 0.8)
+            )
+
+            Circle()
+                .fill(isActive ? HMColor.accent : HMColor.success)
+                .frame(width: 9, height: 9)
+                .overlay(Circle().strokeBorder(HMColor.canvas, lineWidth: 2))
+                .offset(x: 3, y: 3)
+        }
+        .frame(width: size + 3, height: size + 3)
+    }
+}

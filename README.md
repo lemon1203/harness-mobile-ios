@@ -11,15 +11,18 @@
 ├── project.yml                              XcodeGen 工程描述（iOS 17.0，SWIFT_VERSION 5.0）
 ├── HarnessMobile/
 │   ├── HarnessMobileApp.swift               SwiftUI @main 入口
-│   ├── ContentView.swift                    启动封面 gating → 3 Tab（本机/远程/设置）；整页侧边栏 LocalSidebarPage；ChatDetailView
+│   ├── ContentView.swift                    启动封面 gating → 3 Tab（本机/远程/设置）；侧栏大标题/工作区筛选chips/分组会话容器；ChatDetailView 自绘左对齐身份头部
 │   ├── LaunchStatusView.swift               启动封面/引擎状态（无 Tab）
 │   ├── Theme.swift                          HM 设计系统：动态配色/圆角/间距/字体令牌、卡片/按钮/图标底座/品牌标/触感/动效基元
 │   ├── MarkdownView.swift                   轻量 Markdown 渲染：标题/段落/列表/引用/分隔线/围栏代码块（复制+横滑）、行内样式、流式光标
-│   ├── ChatView.swift                       聊天页：去气泡化助手回复、悬浮输入卡、思考/工具折叠与活动摘要、任务/目标/文件改动卡、每轮用量时间、权限菜单、图片入口、底部统计条、自动跟随底部
-│   ├── ImageAttachment.swift                相册图缩略解码、白底 sRGB 渲染、预算内 JPEG 压缩
+│   ├── ChatView.swift                       聊天页：去气泡化助手回复、悬浮输入卡、思考/工具折叠与活动摘要、任务/目标/文件改动卡、每轮用量时间、权限菜单、+ 菜单/图片质量、斜杠命令面板、预设/目标 sheet、复制/分叉、底部统计条、自动跟随底部
+│   ├── CommandPaletteView.swift             斜杠命令面板、Agent 预设底部面板、目标操作 sheet、命令反馈条
+│   ├── AppSettings.swift                    本机偏好：外观（跟随系统/浅/深）、会话字号、步骤显示/展开、用量详细度、图片质量（UserDefaults）
+│   ├── SessionDisplaySheet.swift            聊天页 ⋯ 会话显示面板（步骤/展开/用量/繁忙发送占位）
+│   ├── ImageAttachment.swift                相册图缩略解码、白底 sRGB 渲染、标准/高质量预算内 JPEG 压缩
 │   ├── ModelPanelView.swift                 底栏模型小面板：模型列表、推理档位滑条（松手提交）、智能体团队协作开关
 │   ├── ProvidersView.swift                  模型管理：供应商列表 → 提供商编辑 → 获取/勾选模型 → 单模型能力/思考档位
-│   ├── SettingsView.swift                   设置 Tab：模型入口 + 诊断日志复制
+│   ├── SettingsView.swift                   设置 Tab：主题外观/会话字号/新会话默认权限/模型供应商/诊断日志/本机信息/桌面端暂缓项说明
 │   ├── AddWorkspaceView.swift               新建工作区（App 沙盒文件夹 + 官方 workspace/create、rename）
 │   ├── WorkbenchView.swift                  工作台 sheet：文件列表/文本预览、上下文摘要、改动占位
 │   ├── RemoteConnectionsView.swift          远程连接档案 + 每连接独立占位状态（M3 接协议）
@@ -30,9 +33,9 @@
 │   ├── KeychainStore.swift / EngineConfig.swift  旧固定配置/Keychain 兼容（部分遗留）
 │   └── ...
 ├── nodejs-project/
-│   ├── package.json                         依赖 @deepseek-ai/dsh 0.3.0-rc.4、dsh-fs-sandbox、dsh-llm-pi-ai、dsh-user-approval、jpeg-js
+│   ├── package.json                         依赖 @deepseek-ai/dsh 0.3.0-rc.4、dsh-fs-sandbox、dsh-llm-pi-ai、dsh-user-approval、schemastery、jpeg-js、@xrn1997/dsh-session-delete 0.23.0
 │   ├── main.mjs                             启动官方 dsh web profile；捕获 launchUrl；cookie 握手；按需写 provider；发布状态/日志
-│   ├── patches/web-ios.yml                  生效的 iOS overlay（默认 chat；关闭标题 LLM/retry；Fish Pocket 同款禁用项；listener 插件）
+│   ├── patches/web-ios.yml                  生效的 iOS overlay（默认 chat；关闭标题 LLM/retry；Fish Pocket 同款禁用项；listener 插件；插入第三方 session-delete 插件）
 │   ├── patches/plugins/listener-recovery.mjs 官方 webServer 监听恢复插件（同端口 close+listen）
 │   ├── patches/attachment-local-ios.mjs      iOS 补丁助手：对官方 dsh-attachment-local 0.3.0-rc.4 跳过会 EPERM 的目录 fsync（保留文件 fsync）
 │   ├── patches/agent2api.yml                sdk-minimal 时代遗留（不再加载）
@@ -83,6 +86,10 @@ $repo='G:\IOS\Harness Mobile'
 - **客户端**：`WebEngineClient` 用 cookie 调 `POST /api/<method>`（`client-request` envelope）；`WebEngineStreamMux` 走 `/api/remote.mux` WebSocket（`$events`、`workspace/follow`、`session/follow`）。
 - **会话/模型**：`models/catalog`、`session/create`、`session/selectModel`、`session/prompt`、`session/follow`（含 `assistant-stream`）、`session/list`、`session/rename`、`session/fork`、`session/search`、`workspace/*`、`agentTeams/setEnabled`；审批走 `$events` 的 `approval/request` → `$events/result`（`allowed-once`/`rejected`/`next`）。
 - **模型管理**：设置 → 模型 → 供应商列表 → 添加/编辑供应商（名称、Base URL、API Key）→ 获取 `/models` 弹窗勾选 → 逐模型配置文本/图片输入与思考档位 → `credentials/set` + `settings/update(llm-pi-ai)` 保存并刷新 catalog。
+- **全局外观与会话显示**：设置 Tab 提供跟随系统/浅色/深色、会话字号、新会话默认权限（官方 `settings/update` 持久化 `permission.defaultPreset`，只影响新会话）；聊天页右上角 `⋯` 打开会话显示面板（工作步骤完整/简洁/隐藏、默认折叠/自动收起/始终展开、用量简洁/详细、繁忙发送暂缓占位）。用户偏好保存在本机 UserDefaults。
+- **移动端对话/侧栏结构（build 21 本地）**：聊天页改为自绘专注头部（返回 + 预设身份标记 + 左对齐标题/运行状态 + 工作台/更多）；空白页提供 Agent/聊天两张模式卡、当前预设/工作区卡与可填入输入框的起步建议；输入区有聚焦高亮；侧栏提供整宽新建会话 Hero 卡、工作区筛选 chips 与按工作区分组的会话列表。长会话消息区用非懒加载 VStack + 最近 30 条尾窗，顶部可逐批加载更早消息，避免 LazyVStack 估算行高导致流式时清屏。
+- **斜杠命令 / 预设 / 目标操作**：`+` 菜单提供相册、图片标准/高质量（仍遵守官方预算，不提供原图直传）、动态命令快捷插入；输入 `/` 显示官方 `commands/list` 返回的命令，执行走 `commands/execute`（不经过模型，不改 messages/isSending）；空白态可查看官方 `agentPresets/list` 预设并复用 `switchPreset` 新建会话；目标栏可暂停/恢复/编辑/清除（`goals/*` 官方 RPC，仅成功后刷新投影）。助手回复底部支持复制与分支；重新生成/反馈暂缓。
+- **空白会话复用与会话删除**：App 启动/新建/切预设经 `createOrReuseBlankSession` 先刷新 `session/list`，把同工作区已有空白会话的 `sessionId` 传给官方 `session/create` 复用（官方支持同 id 切换 `agentPreset`），不再每次启动新铸空白；启动后 best-effort 归档本 App 工作区内重复 blank（保留一个）。官方无 `session/delete`，后端通过第三方 `@xrn1997/dsh-session-delete` 提供 `/api/dsh-session-delete-api/apply`（`delete` 移入回收站可恢复、`purge` 彻底删除），供侧栏长按删除会话调用。
 - **会话统计条**：聊天输入区下方显示官方投影计算出的轮次、步数、输出速度、总 token、缓存命中率和上下文占用；数据来自 `session/follow` snapshot 的 `projections.values` 与按需 `session/projections`，公式对齐官方桌面端统计视图。
 - **任务与目标**：同样从官方投影读取 `todos` 和 `goal`，输入区上方显示可折叠任务清单（已完成/进行中/待处理计数 + 条目）与未完成目标栏（进行中/已暂停/已阻塞 + 目标文本）；只读展示，不自行持久化。
 - **活动摘要与每轮用量**：运行中的过程标题按官方 `step-process` 同类规则，按工具类别计数取前三类组合摘要（如“已读取文件，已搜索代码，修改了文件等，正在思考下一步”）；完成后的最后一条助手消息下方显示该轮累计 token 与结束时间，来源为官方 `assistant/message` usage 与 `turn/end` 事件。
@@ -103,7 +110,7 @@ $repo='G:\IOS\Harness Mobile'
 | Target / Scheme | HarnessMobile |
 | Bundle ID | com.lemon1203.harnessmobile |
 | URL Scheme | harnessmobile |
-| 版本 | MARKETING_VERSION `1.0.0`；CURRENT_PROJECT_VERSION 以 `project.yml` 为准（最近 build 18，本地未提交） |
+| 版本 | MARKETING_VERSION `1.0.0`；CURRENT_PROJECT_VERSION 以 `project.yml` 为准（最近 build 21，本地未提交；已推送最新为 build 20） |
 
 ## 约束
 

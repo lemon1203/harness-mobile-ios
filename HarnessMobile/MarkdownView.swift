@@ -154,19 +154,18 @@ enum HMMarkdownParser {
 
 enum HMMarkdownInline {
     /// 把一段行内 Markdown 解析成 AttributedString；解析失败时退回纯文本。
-    static func attributed(_ text: String, baseFont: Font? = nil) -> AttributedString {
+    /// `fontSize` 来自设置里的会话字号（标准 = 17pt 正文）。
+    static func attributed(_ text: String, fontSize: CGFloat) -> AttributedString {
         let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
         var result = (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
-        if let baseFont {
-            result.font = baseFont
-        }
+        result.font = Font.system(size: fontSize)
         // 先收集范围再修改，避免在遍历 runs 时修改同一个 AttributedString。
         let codeRanges: [Range<AttributedString.Index>] = result.runs.compactMap { run in
             guard let intent = run.inlinePresentationIntent, intent.contains(.code) else { return nil }
             return run.range
         }
         for range in codeRanges {
-            result[range].font = Font.system(.body, design: .monospaced)
+            result[range].font = Font.system(size: max(11, fontSize * 0.92), design: .monospaced)
         }
         return result
     }
@@ -175,16 +174,25 @@ enum HMMarkdownInline {
 // MARK: - 渲染视图
 
 struct HMMarkdownText: View {
+    @EnvironmentObject private var settings: AppSettings
     let text: String
     var isStreaming: Bool = false
+    /// 解析结果缓存：只在文本真正变化时重新解析；父视图（例如流式输出时的 ChatView）重绘时，
+    /// 历史消息不会在每次 token 到达时被重复解析/重新排版，保证长会话 VStack 渲染仍然轻量。
+    @State private var blocks: [HMMarkdownBlock]
 
-    private var blocks: [HMMarkdownBlock] { HMMarkdownParser.parse(text) }
+    init(text: String, isStreaming: Bool = false) {
+        self.text = text
+        self.isStreaming = isStreaming
+        _blocks = State(initialValue: HMMarkdownParser.parse(text))
+    }
+
+    private var fontSize: CGFloat { 17 * settings.chatFontScale }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            let parsed = blocks
-            ForEach(parsed.indices, id: \.self) { index in
-                blockView(parsed[index])
+            ForEach(blocks.indices, id: \.self) { index in
+                blockView(blocks[index])
             }
             if isStreaming {
                 HMTypingCaret()
@@ -193,18 +201,21 @@ struct HMMarkdownText: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .textSelection(.enabled)
+        .onChange(of: text) { newValue in
+            blocks = HMMarkdownParser.parse(newValue)
+        }
     }
 
     @ViewBuilder
     private func blockView(_ block: HMMarkdownBlock) -> some View {
         switch block {
         case .paragraph(let content):
-            Text(HMMarkdownInline.attributed(content, baseFont: .system(.body)))
+            Text(HMMarkdownInline.attributed(content, fontSize: fontSize))
                 .foregroundStyle(HMColor.textPrimary)
                 .lineSpacing(5)
                 .fixedSize(horizontal: false, vertical: true)
         case .heading(let level, let content):
-            Text(HMMarkdownInline.attributed(content, baseFont: headingFont(level)))
+            Text(HMMarkdownInline.attributed(content, fontSize: headingSize(level)))
                 .foregroundStyle(HMColor.textPrimary)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.top, 2)
@@ -214,7 +225,7 @@ struct HMMarkdownText: View {
                     .fill(HMColor.textTertiary)
                     .frame(width: 5, height: 5)
                     .padding(.top, 8)
-                Text(HMMarkdownInline.attributed(content, baseFont: .system(.body)))
+                Text(HMMarkdownInline.attributed(content, fontSize: fontSize))
                     .foregroundStyle(HMColor.textPrimary)
                     .lineSpacing(4)
                     .fixedSize(horizontal: false, vertical: true)
@@ -223,16 +234,16 @@ struct HMMarkdownText: View {
         case .ordered(let marker, let content):
             HStack(alignment: .top, spacing: 8) {
                 Text(marker)
-                    .font(.system(size: 15, weight: .semibold).monospacedDigit())
+                    .font(.system(size: 15 * settings.chatFontScale, weight: .semibold).monospacedDigit())
                     .foregroundStyle(HMColor.textSecondary)
                     .frame(minWidth: 20, alignment: .trailing)
-                Text(HMMarkdownInline.attributed(content, baseFont: .system(.body)))
+                Text(HMMarkdownInline.attributed(content, fontSize: fontSize))
                     .foregroundStyle(HMColor.textPrimary)
                     .lineSpacing(4)
                     .fixedSize(horizontal: false, vertical: true)
             }
         case .quote(let content):
-            Text(HMMarkdownInline.attributed(content, baseFont: .system(.body)))
+            Text(HMMarkdownInline.attributed(content, fontSize: fontSize))
                 .foregroundStyle(HMColor.textSecondary)
                 .lineSpacing(4)
                 .fixedSize(horizontal: false, vertical: true)
@@ -251,18 +262,21 @@ struct HMMarkdownText: View {
         }
     }
 
-    private func headingFont(_ level: Int) -> Font {
+    private func headingSize(_ level: Int) -> CGFloat {
+        let base: CGFloat
         switch level {
-        case 1: return .system(size: 22, weight: .bold)
-        case 2: return .system(size: 20, weight: .semibold)
-        case 3: return .system(size: 18, weight: .semibold)
-        default: return .system(size: 16, weight: .semibold)
+        case 1: base = 22
+        case 2: base = 20
+        case 3: base = 18
+        default: base = 16
         }
+        return base * settings.chatFontScale
     }
 }
 
 /// 代码块：顶部语言标签 + 复制按钮，正文等宽可横向滚动、可选中。
 struct HMCodeBlockView: View {
+    @EnvironmentObject private var settings: AppSettings
     let language: String
     let content: String
     @State private var copied = false
@@ -309,7 +323,7 @@ struct HMCodeBlockView: View {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 Text(content.isEmpty ? " " : content)
-                    .font(.system(.footnote, design: .monospaced))
+                    .font(.system(size: 13 * settings.chatFontScale, design: .monospaced))
                     .foregroundStyle(HMColor.textPrimary)
                     .lineSpacing(3)
                     .textSelection(.enabled)

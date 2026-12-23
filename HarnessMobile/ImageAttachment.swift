@@ -10,12 +10,17 @@ enum ImageAttachmentPreparer {
     static let targetByteCount = 720 * 1024
     private static let compressionQualities: [CGFloat] = [0.82, 0.72, 0.62, 0.52, 0.42]
 
-    static func jpeg(from data: Data) -> Data? {
+    /// 按设置的图片档位预处理为 JPEG。默认 `.high` 与之前完全一致（2000px / ≤720KiB）；
+    /// `.standard` 使用 1600px / ≤420KiB 的阶梯。两档都留在官方 4MP 与单图预算以内，不发“原图直传”。
+    static func jpeg(from data: Data, quality: ImageSendQuality = .high) -> Data? {
+        let maxPixelSize = quality.maxPixelSize
+        let byteBudget = quality.targetByteCount
+        let ladder = quality.compressionQualities
         return autoreleasepool {
             guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
             let options: [CFString: Any] = [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceThumbnailMaxPixelSize: thumbnailMaxPixelSize,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
                 kCGImageSourceCreateThumbnailWithTransform: true,
                 kCGImageSourceShouldCacheImmediately: true,
             ]
@@ -35,9 +40,9 @@ enum ImageAttachmentPreparer {
             }
 
             var smallest: Data?
-            for quality in compressionQualities {
-                guard let encoded = rendered.jpegData(compressionQuality: quality) else { continue }
-                if encoded.count <= targetByteCount { return encoded }
+            for level in ladder {
+                guard let encoded = rendered.jpegData(compressionQuality: level) else { continue }
+                if encoded.count <= byteBudget { return encoded }
                 if let current = smallest {
                     if encoded.count < current.count { smallest = encoded }
                 } else {

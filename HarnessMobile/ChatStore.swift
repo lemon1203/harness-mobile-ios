@@ -71,6 +71,22 @@ struct SessionStatsSummary: Equatable {
     var totalTokens = 0
     var cacheHitPercent: Int?
     var contextPercent: Int?
+    // 明细弹层用（全部来自现有 session/projections 投影的增量解析，不改 RPC/刷新节奏）
+    var llmMs: Double = 0
+    var toolMs: Double = 0
+    var ttftMs: Double = 0
+    var ttftSteps: Int = 0
+    var decodeMs: Double = 0
+    var decodeTokens: Int = 0
+    var uncachedInputTokens: Int = 0
+    var cacheReadTokens: Int = 0
+    var cacheWriteTokens: Int = 0
+    var outputTokens: Int = 0
+    var contextUsedTokens: Int = 0
+    var contextWindow: Int = 0
+    var systemTokens: Int = 0
+    var toolsTokens: Int = 0
+    var messageTokens: Int = 0
 
     var hasVisibleStats: Bool {
         turns > 0 || steps > 0 || totalTokens > 0 || tokensPerSecond != nil || cacheHitPercent != nil || contextPercent != nil
@@ -89,6 +105,72 @@ struct SessionGoal: Equatable {
     let objective: String
     let phase: String
     let blockedMessage: String?
+}
+
+/// 官方 `agentPresets/list` 返回的预设条目（只展示官方名称/说明，不携带任何提示词或技能）。
+struct AgentPresetOption: Identifiable, Equatable {
+    let id: String
+    let name: String
+    let description: String?
+    let isDefault: Bool
+    let broken: String?
+}
+
+/// 官方 `commands/list` 返回的斜杠命令描述（按官方 name 排序）。
+struct SlashCommandOption: Identifiable, Equatable {
+    let name: String
+    let description: String
+    let hint: String?
+    let allowsAttachments: Bool
+    var id: String { name }
+
+    /// 菜单里用的短说明（完整说明在 `/` 面板里显示）。
+    var menuSummary: String {
+        let trimmed = description.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return "斜杠命令" }
+        return trimmed.count > 20 ? String(trimmed.prefix(20)) + "…" : trimmed
+    }
+}
+
+/// 官方 `commands/execute` 的归一化结果，用于聊天页底部反馈条。
+struct SlashCommandResult: Equatable {
+    enum Kind: Equatable { case success, error, unknown }
+    let kind: Kind
+    let text: String?
+}
+
+/// 会话移入回收站的结果（官方插件 `workspace/session-trash`；插件返回的 trashEntryId 可用于彻底清除）。
+struct SessionTrashOutcome: Equatable {
+    let sessionID: String
+    let trashEntryID: String
+    let title: String?
+    let sizeBytes: Int?
+}
+
+struct SessionPurgeOutcome: Equatable {
+    let trashEntryID: String
+    let removedCount: Int?
+    let freedBytes: Int?
+}
+
+/// 彻底删除的结果：先移入回收站（可恢复态），再按回收站条目 id 永久清除。
+/// 若移入成功但 purge 失败，`purged == false` 且 `purgeErrorMessage` 说明原因（不谎报永久删除成功）。
+struct SessionDeleteOutcome: Equatable {
+    let sessionID: String
+    let trashEntryID: String
+    let purged: Bool
+    let freedBytes: Int?
+    let removedCount: Int?
+    let purgeErrorMessage: String?
+}
+
+private struct SessionDeleteReceipt {
+    let id: String
+    let action: String
+    let ok: Bool
+    let value: JSONObject?
+    let errorCode: String?
+    let errorMessage: String?
 }
 
 struct PermissionOption: Identifiable, Equatable {
@@ -201,9 +283,16 @@ final class ChatStore: ObservableObject {
     @Published private(set) var lastTurnFailed = false
     @Published private(set) var permissionOptions: [PermissionOption] = []
     @Published private(set) var currentPermission = "workspace-write"
+    /// 新会话默认权限（官方 settings 命名空间 `permission` 的 `defaultPreset`，对之后新建的会话生效）。
+    @Published private(set) var defaultPermission = "workspace-write"
+    /// 可作为新会话默认值的权限选项（官方 `permissionPresets/catalog` 的 `defaultOptions`）。
+    @Published private(set) var defaultPermissionOptions: [PermissionOption] = []
     @Published private(set) var sessionStats = SessionStatsSummary()
     @Published private(set) var todos: [SessionTodoItem] = []
     @Published private(set) var goal: SessionGoal?
+    @Published private(set) var agentPresets: [AgentPresetOption] = []
+    @Published private(set) var agentPresetError: String?
+    @Published private(set) var slashCommands: [SlashCommandOption] = []
 
     private var client: WebEngineClient?
     private var mux: WebEngineStreamMux?
@@ -225,6 +314,9 @@ final class ChatStore: ObservableObject {
     private var turnFiles: [Int: TurnFileAccumulator] = [:]
     private var didConfigure = false
     private var defaultWorkspaceId: String?
+    private var didRunBlankCleanup = false
+    /// 已移入回收站/彻底删除的会话 id：在本进程内禁止 task-8 helper 再把它们当作可复用 blank。
+    private var excludedBlankSessionIDs: Set<String> = []
 
     private struct TurnUsageTotals {
         var uncachedInput = 0
@@ -287,6 +379,7 @@ final class ChatStore: ObservableObject {
             let catalog = try await client.call("models/catalog") as? JSONObject ?? [:]
             parseCatalog(catalog)
             await loadPermissionCatalog(client)
+            await refreshAgentPresets()
             guard let choice = selectedModel else {
                 errorText = nil
                 return
@@ -296,16 +389,18 @@ final class ChatStore: ObservableObject {
                 .appendingPathComponent("harness-mobile/workspace", isDirectory: true).path
             let workspace = await ensureDefaultWorkspace(client, path: workdir)
             defaultWorkspaceId = workspace?.id
-            var request: JSONObject = ["agentPreset": selectedPreset]
-            if let workspace { request["workspaceId"] = workspace.id } else { request["cwd"] = workdir }
-            let createArgs: JSONObject = ["request": request]
-            let created = try await client.call("session/create", args: createArgs) as? JSONObject
-            guard let sid = created?["sessionId"] as? String else { throw WebEngineError(message: "官方会话创建失败") }
+            // 复用仍空白、未归档的旧会话（不传 sessionId 时官方每次都会铸出新的 blank 行）。
+            let sid = try await createOrReuseBlankSession(client: client,
+                                                          requestedWorkspace: workspace,
+                                                          workdir: workdir,
+                                                          agentPreset: selectedPreset)
             sessionId = sid
             try await applyModel(choice, effort: selectedEffort)
             try await openFollow(mux, sessionId: sid)
             isReady = true
             await loadSessions()
+            await refreshSlashCommands()
+            await cleanupDuplicateBlankSessions()
         } catch {
             errorText = error.localizedDescription
         }
@@ -898,20 +993,31 @@ final class ChatStore: ObservableObject {
         let stats = values["sessionStats"] as? JSONObject ?? [:]
         summary.turns = integer(stats["turns"])
         summary.steps = integer(stats["steps"])
+        summary.llmMs = number(stats["llmMs"])
+        summary.toolMs = number(stats["toolMs"])
+        summary.ttftMs = number(stats["ttftMs"])
+        summary.ttftSteps = integer(stats["ttftSteps"])
         let decodeMs = number(stats["decodeMs"])
         let decodeTokens = number(stats["decodeTokens"])
+        summary.decodeMs = decodeMs
+        summary.decodeTokens = Int(decodeTokens.rounded())
         if summary.steps > 0, decodeMs > 0, decodeTokens > 0 {
             summary.tokensPerSecond = Int((decodeTokens / (decodeMs / 1000)).rounded())
         }
 
         let usage = values["tokenUsage"] as? JSONObject ?? [:]
+        let uncached = integer(usage["uncachedInputTokens"])
         let cacheRead = integer(usage["cacheReadTokens"])
         let cacheWrite = integer(usage["cacheWriteTokens"])
         let output = integer(usage["outputTokens"])
+        summary.uncachedInputTokens = uncached
+        summary.cacheReadTokens = cacheRead
+        summary.cacheWriteTokens = cacheWrite
+        summary.outputTokens = output
         var promptTokens = 0
-        promptTokens += integer(usage["uncachedInputTokens"])
-        promptTokens += integer(usage["cacheReadTokens"])
-        promptTokens += integer(usage["cacheWriteTokens"])
+        promptTokens += uncached
+        promptTokens += cacheRead
+        promptTokens += cacheWrite
         summary.totalTokens = promptTokens + output
         if summary.steps > 0, promptTokens > 0 {
             let ratio = min(1, Double(cacheRead) / Double(promptTokens))
@@ -926,8 +1032,14 @@ final class ChatStore: ObservableObject {
             if window > 0 {
                 let ratio = min(1, max(0, Double(used) / Double(window)))
                 summary.contextPercent = Int((ratio * 100).rounded())
+                summary.contextUsedTokens = max(0, used)
+                summary.contextWindow = window
             }
         }
+        let breakdown = values["contextBreakdown"] as? JSONObject ?? [:]
+        summary.systemTokens = integer(breakdown["systemTokens"])
+        summary.toolsTokens = integer(breakdown["toolsTokens"])
+        summary.messageTokens = integer(breakdown["messageTokens"])
         return summary
     }
 
@@ -1000,6 +1112,28 @@ final class ChatStore: ObservableObject {
             if let def = value?["defaultPreset"] as? String, !def.isEmpty, turnStartedAt == nil {
                 currentPermission = def
             }
+            // —— 增量：新会话默认权限。只解析 defaultOptions / defaultPreset，绝不改写当前会话的 currentPermission。 ——
+            let defaultRaw = value?["defaultOptions"] as? [JSONObject] ?? []
+            let defaultOptions = defaultRaw.compactMap { item -> PermissionOption? in
+                guard let rawValue = item["value"] as? String else { return nil }
+                let fallback = item["name"] as? String ?? rawValue
+                return PermissionOption(value: rawValue,
+                                        name: ChatStore.permissionDisplayName(value: rawValue, fallback: fallback),
+                                        description: item["description"] as? String)
+            }
+            if !defaultOptions.isEmpty { defaultPermissionOptions = defaultOptions }
+            if let effectiveDefault = value?["defaultPreset"] as? String, !effectiveDefault.isEmpty {
+                defaultPermission = effectiveDefault
+            }
+            // catalog.defaultPreset 是有效默认；实际持久化的用户值在官方 settings 命名空间 `permission` 的 `defaultPreset`。
+            // 读不到时保留上面的有效默认（安全回退），不影响聊天。
+            if let raw = try? await client.call("settings/describe"), let described = raw as? JSONObject {
+                for ns in described["namespaces"] as? [JSONObject] ?? [] where ns["ns"] as? String == "permission" {
+                    if let view = ns["value"] as? JSONObject, let def = view["defaultPreset"] as? String, !def.isEmpty {
+                        defaultPermission = def
+                    }
+                }
+            }
         } catch { /* 权限目录不可用时隐藏权限菜单，不影响聊天 */ }
     }
 
@@ -1011,6 +1145,161 @@ final class ChatStore: ObservableObject {
             currentPermission = result?["currentValue"] as? String ?? value
             errorText = nil
         } catch { errorText = error.localizedDescription }
+    }
+
+    /// 持久化新会话默认权限：官方 `settings/update {ns:"permission", patch:{defaultPreset}}`。
+    /// 只影响之后新建的会话，不修改当前会话的权限。
+    func setDefaultPermission(_ value: String) async throws {
+        guard let client else { throw WebEngineError(message: "引擎未连接") }
+        _ = try await client.call("settings/update", args: ["ns": "permission", "patch": ["defaultPreset": value]])
+        defaultPermission = value
+    }
+
+    // MARK: - 增量：Agent 预设目录 / 斜杠命令 / 目标操作（官方 typert remote RPC，不经过模型）
+
+    /// 读取官方 `agentPresets/list` 名册；失败保留旧列表并记录中文错误，不影响聊天。
+    func refreshAgentPresets() async {
+        guard let client else { return }
+        do {
+            let value = try await client.call("agentPresets/list", args: [:]) as? JSONObject
+            let raw = value?["presets"] as? [JSONObject] ?? []
+            let rows = raw.compactMap { item -> AgentPresetOption? in
+                guard let id = item["id"] as? String, !id.isEmpty else { return nil }
+                var displayName = id
+                if let name = item["name"] as? String, !name.isEmpty { displayName = name }
+                return AgentPresetOption(id: id,
+                                         name: displayName,
+                                         description: item["description"] as? String,
+                                         isDefault: (item["isDefault"] as? Bool) ?? false,
+                                         broken: item["broken"] as? String)
+            }
+            agentPresets = rows
+            agentPresetError = nil
+        } catch {
+            agentPresetError = "读取预设列表失败：\(error.localizedDescription)"
+        }
+    }
+
+    /// 读取当前会话可用的官方命令（agent-scoped）。失败时保持静默（保留旧列表或空列表），不打扰聊天错误条。
+    func refreshSlashCommands() async {
+        guard let client, let sid = sessionId else {
+            slashCommands = []
+            return
+        }
+        do {
+            let value = try await client.call("commands/list", args: ["agentId": sid])
+            let raw = value as? [JSONObject] ?? []
+            let parsed = raw.compactMap { item -> SlashCommandOption? in
+                guard let name = item["name"] as? String, !name.isEmpty else { return nil }
+                let input = item["input"] as? JSONObject
+                return SlashCommandOption(name: name,
+                                          description: item["description"] as? String ?? "",
+                                          hint: input?["hint"] as? String,
+                                          allowsAttachments: (input?["attachments"] as? Bool) ?? false)
+            }
+            guard sessionId == sid else { return }
+            slashCommands = parsed
+        } catch {
+            // 命令目录是增强能力；失败时保持现有列表。
+        }
+    }
+
+    /// 执行斜杠命令：官方 `commands/execute {agentId, line, submittedAttachments}`。
+    /// 命令不经过模型；不改 messages / isSending，成功后刷新投影（/goal 等）并把结果交给 UI 反馈条。
+    func executeSlashCommand(_ line: String, images: [Data] = []) async -> SlashCommandResult {
+        guard let client, let sid = sessionId else {
+            return SlashCommandResult(kind: .error, text: "引擎尚未就绪，无法执行命令")
+        }
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("/") else { return SlashCommandResult(kind: .unknown, text: nil) }
+        let commandName = trimmed.dropFirst()
+            .split(whereSeparator: { $0 == " " || $0 == "\n" || $0 == "\t" })
+            .first.map(String.init)?.lowercased() ?? ""
+        guard !commandName.isEmpty else { return SlashCommandResult(kind: .unknown, text: nil) }
+        // 仅当目标命令声明 input.attachments == true 时才附带图片；否则不提交任何附件。
+        var attachments: [JSONObject] = []
+        if !images.isEmpty {
+            guard let target = slashCommands.first(where: { $0.name.lowercased() == commandName }), target.allowsAttachments else {
+                return SlashCommandResult(kind: .error, text: "该命令不支持附带图片，请先移除图片再执行。")
+            }
+            for (index, data) in images.enumerated() {
+                attachments.append([
+                    "type": "image",
+                    "mediaType": "image/jpeg",
+                    "data": data.base64EncodedString(),
+                    "name": "photo-\(index + 1).jpg",
+                ])
+            }
+        }
+        let args: JSONObject = ["agentId": sid, "line": trimmed, "submittedAttachments": attachments]
+        do {
+            let raw = try await client.call("commands/execute", args: args)
+            guard let value = raw as? JSONObject else {
+                // undefined / null：官方未解析到命令（语法或名称不匹配）。
+                return SlashCommandResult(kind: .unknown, text: nil)
+            }
+            let result = value["result"] as? JSONObject ?? [:]
+            let kind = result["kind"] as? String ?? ""
+            let text = result["text"] as? String
+            if kind == "success" {
+                scheduleStatsRefresh()
+                return SlashCommandResult(kind: .success, text: text)
+            }
+            if kind == "error" { return SlashCommandResult(kind: .error, text: text) }
+            return SlashCommandResult(kind: .unknown, text: text)
+        } catch {
+            return SlashCommandResult(kind: .error, text: "命令执行失败：\(error.localizedDescription)")
+        }
+    }
+
+    private func goalTarget() throws -> (client: WebEngineClient, args: JSONObject) {
+        guard let client else { throw WebEngineError(message: "引擎未连接") }
+        guard let sid = sessionId else { throw WebEngineError(message: "当前没有活动会话") }
+        guard let goal else { throw WebEngineError(message: "当前会话没有可操作的目标") }
+        return (client, ["agentId": sid, "ref": ["id": goal.id, "revision": goal.revision]])
+    }
+
+    nonisolated static func goalErrorText(_ error: Error) -> String {
+        let raw = error.localizedDescription
+        let lower = raw.lowercased()
+        if lower.contains("revision") || lower.contains("stale") || lower.contains("conflict") {
+            return "目标版本已变化（stale revision），已刷新状态，请重试。原始信息：\(raw)"
+        }
+        if lower.contains("not found") || lower.contains("no goal") {
+            return "目标不存在或已被清除。原始信息：\(raw)"
+        }
+        return raw
+    }
+
+    private func runGoalAction(_ action: String, verb: String, request: JSONObject? = nil) async throws {
+        let target = try goalTarget()
+        var args = target.args
+        if let request { args["request"] = request }
+        do {
+            _ = try await target.client.call("goals/\(action)", args: args)
+            scheduleStatsRefresh()
+        } catch {
+            scheduleStatsRefresh()
+            throw WebEngineError(message: "\(verb)失败：\(ChatStore.goalErrorText(error))")
+        }
+    }
+
+    func pauseGoal() async throws {
+        try await runGoalAction("pause", verb: "暂停目标")
+    }
+
+    func resumeGoal() async throws {
+        try await runGoalAction("resume", verb: "恢复目标")
+    }
+
+    func editGoal(objective: String) async throws {
+        let trimmed = objective.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw WebEngineError(message: "目标内容不能为空") }
+        try await runGoalAction("edit", verb: "编辑目标", request: ["objective": trimmed])
+    }
+
+    func clearGoal() async throws {
+        try await runGoalAction("clear", verb: "清除目标")
     }
 
     private func resetActivity(at date: Date? = nil) {
@@ -1272,10 +1561,10 @@ final class ChatStore: ObservableObject {
                     .appendingPathComponent("harness-mobile/workspace", isDirectory: true).path
                 let workspace = await ensureDefaultWorkspace(client, path: workdir)
                 defaultWorkspaceId = workspace?.id
-                var request: JSONObject = ["agentPreset": selectedPreset]
-                if let workspace { request["workspaceId"] = workspace.id } else { request["cwd"] = workdir }
-                let created = try await client.call("session/create", args: ["request": request]) as? JSONObject
-                guard let sid = created?["sessionId"] as? String else { throw WebEngineError(message: "官方会话创建失败") }
+                let sid = try await createOrReuseBlankSession(client: client,
+                                                              requestedWorkspace: workspace,
+                                                              workdir: workdir,
+                                                              agentPreset: selectedPreset)
                 sessionId = sid
                 try await applyModel(choice, effort: selectedEffort)
                 try await openFollow(mux, sessionId: sid)
@@ -1285,6 +1574,179 @@ final class ChatStore: ObservableObject {
         } catch {
             errorText = error.localizedDescription
         }
+    }
+
+    // MARK: - 空白会话复用与遗留重复 blank 清理（只增量；不改 send / 事件解析 / 已有 RPC 语义）
+
+    /// 路径比较用的规范化：standardize + 解析符号链接（iOS 上 /var 与 /private/var 等别名统一），再去掉末尾斜杠。
+    nonisolated static func normalizedSessionPath(_ path: String) -> String {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        var value = (trimmed as NSString).standardizingPath
+        let resolved = URL(fileURLWithPath: value).resolvingSymlinksInPath().path
+        if !resolved.isEmpty { value = resolved }
+        while value.count > 1, value.hasSuffix("/") { value.removeLast() }
+        return value
+    }
+
+    /// 重新读取工作区视图（官方 workspace/create 对同一路径幂等，返回最新 sessionIds）并合并进 workspaces。
+    /// 用于在复用空白 / 清理前拿到准确的官方 workspace.sessionIds（session/list 项本身不带 workspaceId）。
+    private func refreshWorkspaceView(_ client: WebEngineClient, path: String) async -> WorkspaceRow? {
+        guard !path.isEmpty else { return nil }
+        guard let raw = try? await client.call("workspace/create", args: ["request": ["path": path]]),
+              let value = raw as? JSONObject,
+              let view = value["workspace"] as? JSONObject,
+              let row = parseWorkspace(view) else { return nil }
+        if let index = workspaces.firstIndex(where: { $0.id == row.id }) { workspaces[index] = row }
+        else { workspaces.append(row) }
+        return row
+    }
+
+    /// 会话是否属于目标工作区：优先官方 workspace.sessionIds，其次会话 cwd 与工作区路径一致。
+    private func sessionBelongsToWorkspace(_ row: SessionRow, workspace: WorkspaceRow) -> Bool {
+        if workspace.sessionIds.contains(row.id) { return true }
+        let target = ChatStore.normalizedSessionPath(workspace.path)
+        guard !target.isEmpty, let cwd = row.cwd else { return false }
+        return ChatStore.normalizedSessionPath(cwd) == target
+    }
+
+    /// 新鲜读取官方 session/list 并同步到 sessions（创建前拿最新 blank 标记 / 清理前核对）。
+    /// 失败返回 nil：不覆盖现有 sessions、不写 errorText，由调用方决定安全回退。
+    private func fetchFreshSessionRows(_ client: WebEngineClient) async -> [SessionRow]? {
+        do {
+            let args: JSONObject = ["_request": [:]]
+            guard let value = try await client.call("session/list", args: args) as? JSONObject else { return nil }
+            var rows: [SessionRow] = []
+            for item in value["items"] as? [JSONObject] ?? [] {
+                guard let id = item["sessionId"] as? String else { continue }
+                var title = "新会话"
+                if let projections = item["projections"] as? JSONObject,
+                   let values = projections["values"] as? JSONObject,
+                   let t = values["title"] as? String, !t.isEmpty { title = t }
+                rows.append(SessionRow(id: id, title: title,
+                                       running: (item["running"] as? Bool) ?? false,
+                                       cwd: item["cwd"] as? String,
+                                       updatedAt: (item["updatedAt"] as? Double) ?? 0,
+                                       blank: (item["blank"] as? Bool) ?? false))
+            }
+            sessions = rows
+            if let sid = sessionId, let current = rows.first(where: { $0.id == sid }) { currentTitle = current.title }
+            return rows
+        } catch {
+            return nil
+        }
+    }
+
+    /// 创建或复用空白会话（setUp / startNewSession / refreshAfterProviderChange 共用）：
+    /// 1. 先 fresh session/list 拿最新 blank 标记（已发过消息的会话不能靠陈旧数组判断）；
+    /// 2. 目标工作区：显式 requestedWorkspace 优先；否则若当前会话仍为 blank，沿用它所属工作区（切预设 / 新建复用当前空白）；
+    ///    否则回退默认工作区；
+    /// 3. 候选 = blank、未归档、未运行、属于目标工作区（workspace.sessionIds 优先，其次 cwd 匹配）；
+    ///    按「工作区成员优先 → 当前空白优先 → updatedAt 新优先」选择一个，把其 id 放入 request.sessionId；
+    /// 4. 官方对可复用空白返回同一 id（允许同时更新 agentPreset），不可复用时返回新 id；返回最终 sid。
+    /// 若 session/list 刷新失败，则本次不传 sessionId（安全回退为新铸一个），避免基于陈旧 blank 标记误复用。
+    private func createOrReuseBlankSession(client: WebEngineClient,
+                                           requestedWorkspace: WorkspaceRow?,
+                                           workdir: String,
+                                           agentPreset: String) async throws -> String {
+        let freshRows = await fetchFreshSessionRows(client)
+        let rows = freshRows ?? []
+        let currentRow = rows.first(where: { $0.id == sessionId })
+        let currentBlankWorkspace: WorkspaceRow? = {
+            guard let currentRow, currentRow.blank else { return nil }
+            if let byMember = workspaces.first(where: { $0.sessionIds.contains(currentRow.id) }) { return byMember }
+            let cwd = ChatStore.normalizedSessionPath(currentRow.cwd ?? "")
+            guard !cwd.isEmpty else { return nil }
+            return workspaces.first(where: { ChatStore.normalizedSessionPath($0.path) == cwd })
+        }()
+        let defaultWorkspace = workspaces.first(where: { $0.id == defaultWorkspaceId }) ?? workspaces.first
+        var targetWorkspace = requestedWorkspace ?? currentBlankWorkspace ?? defaultWorkspace
+        if let target = targetWorkspace, !target.path.isEmpty,
+           let refreshed = await refreshWorkspaceView(client, path: target.path) {
+            targetWorkspace = refreshed
+        }
+
+        var reusableID: String?
+        if freshRows != nil {
+            let archived = archivedSessionIDs
+            let members = Set(targetWorkspace?.sessionIds ?? [])
+            let candidates = rows.filter { row in
+                guard row.blank, !row.running, !archived.contains(row.id), !excludedBlankSessionIDs.contains(row.id) else { return false }
+                if let targetWorkspace { return sessionBelongsToWorkspace(row, workspace: targetWorkspace) }
+                // 没有任何工作区记录（cwd fallback）：只复用 cwd 与本次 workdir 一致的空白。
+                guard let cwd = row.cwd else { return false }
+                return ChatStore.normalizedSessionPath(cwd) == ChatStore.normalizedSessionPath(workdir)
+            }
+            reusableID = candidates.sorted { a, b in
+                let aMember = members.contains(a.id)
+                let bMember = members.contains(b.id)
+                if aMember != bMember { return aMember }
+                let aCurrent = a.id == sessionId
+                let bCurrent = b.id == sessionId
+                if aCurrent != bCurrent { return aCurrent }
+                return a.updatedAt > b.updatedAt
+            }.first?.id
+        }
+
+        var request: JSONObject = ["agentPreset": agentPreset]
+        if let targetWorkspace { request["workspaceId"] = targetWorkspace.id }
+        else { request["cwd"] = workdir }
+        if let reusableID { request["sessionId"] = reusableID }
+        let created = try await client.call("session/create", args: ["request": request]) as? JSONObject
+        guard let sid = created?["sessionId"] as? String, !sid.isEmpty else {
+            throw WebEngineError(message: "官方会话创建失败")
+        }
+        return sid
+    }
+
+    /// 启动加载后的 best-effort 清理：只归档本 App 默认工作区内多余的历史 blank。
+    /// 保留一个：优先当前 blank，否则 updatedAt 最新的；绝不归档非 blank / 运行中 / 其他工作区 / 当前会话。
+    /// 读取或归档失败都静默跳过（不阻塞启动、不写 errorText），只有成功的会话才计入 archivedSessionIDs。
+    private func cleanupDuplicateBlankSessions() async {
+        guard !didRunBlankCleanup, let client else { return }
+        didRunBlankCleanup = true
+        guard var workspace = workspaces.first(where: { $0.id == defaultWorkspaceId })
+            ?? workspaces.first(where: { $0.id == workspaceForNewSession }) else { return }
+        if !workspace.path.isEmpty, let refreshed = await refreshWorkspaceView(client, path: workspace.path) {
+            workspace = refreshed
+        }
+        guard let freshRows = await fetchFreshSessionRows(client) else { return }
+        let archivedBefore = archivedSessionIDs
+        let blanks = freshRows.filter { row in
+            row.blank && !row.running && !archivedBefore.contains(row.id)
+                && !excludedBlankSessionIDs.contains(row.id)
+                && sessionBelongsToWorkspace(row, workspace: workspace)
+        }
+        guard blanks.count > 1 else { return }
+        let keeper: SessionRow
+        if let current = blanks.first(where: { $0.id == sessionId }) {
+            keeper = current
+        } else {
+            keeper = blanks.max(by: { $0.updatedAt < $1.updatedAt }) ?? blanks[0]
+        }
+        let targets = blanks.filter { $0.id != keeper.id }
+        var archivedNow = archivedBefore
+        var archivedIDs: [String] = []
+        for row in targets {
+            // 任何时刻都不归档当前会话（清理等待期间用户可能已切到某个旧 blank）。
+            if row.id == sessionId { continue }
+            do {
+                let value = try await client.call("workspace/archiveSession", args: ["request": ["sessionId": row.id]]) as? JSONObject
+                if let archived = value?["archivedSessionIds"] as? [String] {
+                    archivedNow = Set(archived)
+                } else {
+                    archivedNow.insert(row.id)
+                }
+                archivedIDs.append(row.id)
+            } catch {
+                // best-effort：单条归档失败忽略，不影响其余与聊天。
+                continue
+            }
+        }
+        guard !archivedIDs.isEmpty else { return }
+        archivedSessionIDs = archivedNow
+        let removed = Set(archivedIDs)
+        sessions.removeAll { removed.contains($0.id) }
     }
 
     func configuredProviders() async -> [String] {
@@ -1326,19 +1788,21 @@ final class ChatStore: ObservableObject {
             followTask?.cancel()
             let workdir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
                 .appendingPathComponent("harness-mobile/workspace", isDirectory: true).path
-            var request: JSONObject = ["agentPreset": selectedPreset]
-            let targetWorkspace = workspace ?? workspaces.first(where: { $0.id == defaultWorkspaceId }) ?? workspaces.first
-            if let targetWorkspace { request["workspaceId"] = targetWorkspace.id }
-            else { request["cwd"] = workdir }
-            let created = try await client.call("session/create", args: ["request": request]) as? JSONObject
-            guard let sid = created?["sessionId"] as? String else { throw WebEngineError(message: "官方会话创建失败") }
+            // 显式指定工作区时以它为目标；否则由 helper 优先复用当前空白会话（含切预设场景），
+            // 当前不是空白时回退到默认工作区。已有空白会话时不会再多铸一行。
+            let sid = try await createOrReuseBlankSession(client: client,
+                                                          requestedWorkspace: workspace,
+                                                          workdir: workdir,
+                                                          agentPreset: selectedPreset)
             sessionId = sid; messages = []; toolCalls = [:]; liveAssistantId = nil; pendingApproval = nil; currentTitle = "新会话"
             activityItems = []; activityIndexByCallId = [:]; reasoningIndex = nil; turnStartedAt = nil; turnEndedAt = nil; lastTurnFailed = false
             resetSessionStats()
+            slashCommands = []
             try await applyModel(choice, effort: selectedEffort)
             try await openFollow(mux, sessionId: sid)
             isReady = true
             await loadSessions()
+            await refreshSlashCommands()
         } catch { errorText = error.localizedDescription }
     }
 
@@ -1348,11 +1812,13 @@ final class ChatStore: ObservableObject {
         sessionId = id; messages = []; toolCalls = [:]; liveAssistantId = nil; pendingApproval = nil
         activityItems = []; activityIndexByCallId = [:]; reasoningIndex = nil; turnStartedAt = nil; turnEndedAt = nil; lastTurnFailed = false
         resetSessionStats()
+        slashCommands = []
         currentTitle = sessions.first(where: { $0.id == id })?.title ?? "新会话"
         do {
             if let choice = selectedModel { try await applyModel(choice, effort: selectedEffort) }
             try await openFollow(mux, sessionId: id)
             isReady = true
+            await refreshSlashCommands()
         } catch { errorText = error.localizedDescription }
     }
 
@@ -1400,10 +1866,278 @@ final class ChatStore: ObservableObject {
                 sessionId = nil; messages = []; currentTitle = "新会话"; isReady = false
                 activityItems = []; activityIndexByCallId = [:]; reasoningIndex = nil; turnStartedAt = nil; turnEndedAt = nil; lastTurnFailed = false
                 resetSessionStats()
+                slashCommands = []
                 followTask?.cancel()
             }
             await loadSessions()
         } catch { errorText = error.localizedDescription }
+    }
+
+    // MARK: - 会话删除（后端 session-delete 插件：普通 HTTP 路由，非 client-request envelope）
+
+    private static let sessionDeletePingPath = "/api/dsh-session-delete-api/ping"
+    private static let sessionDeleteApplyPath = "/api/dsh-session-delete-api/apply"
+
+    /// 探测删除插件：GET ping 必须返回 pong；404/异常均给出中文「删除插件暂不可用」，绝不继续调用 apply。
+    private func ensureSessionDeleteAvailable(_ client: WebEngineClient) async throws {
+        do {
+            let value = try await client.rawRouteJSON(path: Self.sessionDeletePingPath, method: "GET", timeout: 8)
+            guard let pong = value as? String, pong == "pong" else {
+                throw WebEngineError(message: "删除插件暂不可用：ping 响应异常")
+            }
+        } catch let error as WebEngineError {
+            if error.statusCode == 404 || error.code == "not-found" {
+                throw WebEngineError(message: "删除插件暂不可用（后端未加载 session-delete）", statusCode: 404, code: "plugin-unavailable")
+            }
+            throw WebEngineError(message: "删除插件暂不可用：\(error.localizedDescription)", statusCode: error.statusCode, code: error.code)
+        } catch {
+            throw WebEngineError(message: "删除插件暂不可用：\(error.localizedDescription)")
+        }
+    }
+
+    private func parseSessionDeleteReceipts(_ raw: Any) -> [SessionDeleteReceipt] {
+        var items: [JSONObject] = []
+        if let list = raw as? [JSONObject] { items = list }
+        else if let single = raw as? JSONObject { items = [single] }
+        return items.map { item in
+            let value = item["value"] as? JSONObject
+            let error = item["error"] as? JSONObject
+            return SessionDeleteReceipt(id: item["id"] as? String ?? "",
+                                        action: item["action"] as? String ?? "",
+                                        ok: (item["ok"] as? Bool) ?? false,
+                                        value: value,
+                                        errorCode: (error?["code"] as? String) ?? (item["code"] as? String),
+                                        errorMessage: (error?["message"] as? String) ?? (item["message"] as? String))
+        }
+    }
+
+    /// 把插件/路由错误翻译为中文，保留关键信息（sessiondelete/live → 先停止；not-found 等）。
+    private func friendlySessionDeleteError(code: String?, message: String?, action: String) -> String {
+        let raw = (message ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let lowerCode = (code ?? "").lowercased()
+        let lowerMessage = raw.lowercased()
+        let isLive = lowerCode.contains("live") || lowerCode.contains("running") || lowerCode.contains("busy")
+            || lowerMessage.contains("sessiondelete/live") || lowerMessage.contains("is running") || lowerMessage.contains("currently running")
+        if isLive {
+            return "该会话正在运行，请先停止后再删除。\(raw.isEmpty ? "" : "（\(raw)）")"
+        }
+        let isMissing = lowerCode.contains("not-found") || lowerCode.contains("notfound") || lowerCode.contains("missing")
+            || lowerMessage.contains("not found") || lowerMessage.contains("no such")
+        if isMissing {
+            return "会话不存在或已被移走（可能已被删除），请刷新会话列表。\(raw.isEmpty ? "" : "（\(raw)）")"
+        }
+        let actionName = action == "purge" ? "彻底删除失败" : "移入回收站失败"
+        if !raw.isEmpty {
+            if let code, !code.isEmpty { return "\(actionName)：\(raw)（\(code)）" }
+            return "\(actionName)：\(raw)"
+        }
+        if let code, !code.isEmpty { return "\(actionName)：\(code)" }
+        return "\(actionName)，请稍后重试"
+    }
+
+    private func mappedSessionDeleteEngineError(_ error: WebEngineError, action: String) -> WebEngineError {
+        if error.statusCode == 404 || error.code == "not-found" || error.code == "plugin-unavailable" {
+            return WebEngineError(message: "删除插件暂不可用（后端未加载 session-delete）", statusCode: 404, code: "plugin-unavailable")
+        }
+        let alreadyFriendly = error.message.hasPrefix("删除插件暂不可用")
+            || error.message.hasPrefix("移入回收站失败")
+            || error.message.hasPrefix("彻底删除失败")
+            || error.message.hasPrefix("该会话正在运行")
+            || error.message.hasPrefix("会话不存在或已被移走")
+        if alreadyFriendly { return error }
+        return WebEngineError(message: friendlySessionDeleteError(code: error.code, message: error.localizedDescription, action: action),
+                              statusCode: error.statusCode,
+                              code: error.code)
+    }
+
+    /// 删除当前会话前先脱离活动状态（取消 follow、清 sessionId/messages 等），
+    /// 防止 task-8 的 createOrReuseBlankSession 把即将被删除的 id 当作可复用 blank。
+    private func detachActiveSessionForDelete() -> (id: String, title: String)? {
+        guard let id = sessionId else { return nil }
+        let previousTitle = currentTitle
+        followTask?.cancel()
+        followTask = nil
+        statsRefreshTask?.cancel()
+        statsRefreshTask = nil
+        sessionId = nil
+        messages = []
+        toolCalls = [:]
+        liveAssistantId = nil
+        pendingApproval = nil
+        currentTitle = "新会话"
+        isReady = false
+        activityItems = []
+        activityIndexByCallId = [:]
+        reasoningIndex = nil
+        turnStartedAt = nil
+        turnEndedAt = nil
+        lastTurnFailed = false
+        resetSessionStats()
+        slashCommands = []
+        return (id, previousTitle)
+    }
+
+    /// 删除失败（如插件拒绝运行中的会话）时恢复被脱离的当前会话：重新打开 follow 拉回历史快照与投影。
+    private func restoreActiveSessionAfterFailedDelete(id: String, title: String) async {
+        guard let client, let mux else { return }
+        followTask?.cancel()
+        followTask = nil
+        sessionId = id
+        currentTitle = title
+        messages = []
+        toolCalls = [:]
+        liveAssistantId = nil
+        pendingApproval = nil
+        activityItems = []
+        activityIndexByCallId = [:]
+        reasoningIndex = nil
+        turnStartedAt = nil
+        turnEndedAt = nil
+        lastTurnFailed = false
+        resetSessionStats()
+        slashCommands = []
+        do {
+            if let choice = selectedModel { try await applyModel(choice, effort: selectedEffort) }
+            try await openFollow(mux, sessionId: id)
+            isReady = true
+        } catch {
+            errorText = error.localizedDescription
+        }
+        await loadSessions()
+        await refreshSlashCommands()
+    }
+
+    /// 把会话（含其子会话组）移入本机回收站，可恢复。成功后从本地列表/工作区移除。
+    /// 当前会话：先从活动状态脱离（失败会恢复原会话），成功后自动新建/复用新的空白会话。
+    /// 失败（插件不可用 / 运行中 sessiondelete/live / 回执失败）一律 throw 中文错误，不把失败当成功、不误删本地行。
+    func moveSessionToTrash(id: String) async throws -> SessionTrashOutcome {
+        guard let client else { throw WebEngineError(message: "引擎未连接") }
+        let isCurrent = id == sessionId
+        if isCurrent, isSending {
+            throw WebEngineError(message: "当前会话正在生成，请先停止后再删除。")
+        }
+        let fallbackTitle = sessions.first(where: { $0.id == id })?.title ?? (isCurrent ? currentTitle : "会话")
+        try await ensureSessionDeleteAvailable(client)
+
+        var detached: (id: String, title: String)?
+        if isCurrent {
+            detached = detachActiveSessionForDelete()
+        }
+
+        var parsedReceipt: SessionDeleteReceipt?
+        do {
+            let raw = try await client.rawRouteJSON(path: Self.sessionDeleteApplyPath,
+                                                    method: "POST",
+                                                    body: ["action": "delete", "ids": [id]],
+                                                    timeout: 25)
+            let receipts = parseSessionDeleteReceipts(raw)
+            guard let receipt = receipts.first(where: { $0.id == id }) ?? receipts.first else {
+                throw WebEngineError(message: "移入回收站失败：接口未返回操作回执", code: "empty-receipt")
+            }
+            guard receipt.ok, receipt.action == "delete",
+                  let entryID = receipt.value?["id"] as? String, !entryID.isEmpty else {
+                throw WebEngineError(message: friendlySessionDeleteError(code: receipt.errorCode, message: receipt.errorMessage, action: "delete"),
+                                     code: receipt.errorCode)
+            }
+            parsedReceipt = receipt
+        } catch {
+            if let detached {
+                await restoreActiveSessionAfterFailedDelete(id: detached.id, title: detached.title)
+            }
+            if let engineError = error as? WebEngineError {
+                throw mappedSessionDeleteEngineError(engineError, action: "delete")
+            }
+            throw WebEngineError(message: "移入回收站失败：\(error.localizedDescription)")
+        }
+
+        guard let receipt = parsedReceipt, let trashEntryID = receipt.value?["id"] as? String, !trashEntryID.isEmpty else {
+            if let detached {
+                await restoreActiveSessionAfterFailedDelete(id: detached.id, title: detached.title)
+            }
+            throw WebEngineError(message: "移入回收站失败：接口未返回回收站条目 id", code: "empty-receipt")
+        }
+
+        // 只有确认回执 ok 后才更新本地状态；排除集防止 helper 在本进程内再次复用该 id。
+        excludedBlankSessionIDs.insert(id)
+        sessions.removeAll { $0.id == id }
+        pinnedSessionIDs.removeAll { $0 == id }
+        archivedSessionIDs.remove(id)
+        workspaces = workspaces.map { row in
+            guard row.sessionIds.contains(id) else { return row }
+            return WorkspaceRow(id: row.id,
+                                title: row.title,
+                                path: row.path,
+                                sessionIds: row.sessionIds.filter { $0 != id })
+        }
+
+        var resolvedTitle = fallbackTitle
+        if let rawTitle = receipt.value?["title"] as? String {
+            let trimmed = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { resolvedTitle = trimmed }
+        }
+        let sizeBytes = (receipt.value?["sizeBytes"] as? NSNumber)?.intValue
+
+        if isCurrent {
+            // 当前会话已被移入回收站：新建/复用新的空白会话并刷新列表。
+            await startNewSession()
+            if sessionId == nil { await loadSessions() }
+        } else {
+            await loadSessions()
+        }
+        return SessionTrashOutcome(sessionID: id, trashEntryID: trashEntryID, title: resolvedTitle, sizeBytes: sizeBytes)
+    }
+
+    /// 彻底清除回收站条目（不可恢复，调用方必须先做二次确认）。成功后条目 id 对应的会话已永久移除。
+    func purgeSession(trashEntryID: String) async throws -> SessionPurgeOutcome {
+        guard let client else { throw WebEngineError(message: "引擎未连接") }
+        let entryID = trashEntryID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !entryID.isEmpty else { throw WebEngineError(message: "回收站条目无效") }
+        try await ensureSessionDeleteAvailable(client)
+        do {
+            let raw = try await client.rawRouteJSON(path: Self.sessionDeleteApplyPath,
+                                                    method: "POST",
+                                                    body: ["action": "purge", "ids": [entryID]],
+                                                    timeout: 30)
+            let receipts = parseSessionDeleteReceipts(raw)
+            guard let receipt = receipts.first(where: { $0.id == entryID }) ?? receipts.first else {
+                throw WebEngineError(message: "彻底删除失败：接口未返回操作回执", code: "empty-receipt")
+            }
+            guard receipt.ok, receipt.action == "purge" else {
+                throw WebEngineError(message: friendlySessionDeleteError(code: receipt.errorCode, message: receipt.errorMessage, action: "purge"),
+                                     code: receipt.errorCode)
+            }
+            let removed = (receipt.value?["removed"] as? NSNumber)?.intValue
+            let freed = (receipt.value?["freedBytes"] as? NSNumber)?.intValue
+            return SessionPurgeOutcome(trashEntryID: entryID, removedCount: removed, freedBytes: freed)
+        } catch {
+            if let engineError = error as? WebEngineError {
+                throw mappedSessionDeleteEngineError(engineError, action: "purge")
+            }
+            throw WebEngineError(message: "彻底删除失败：\(error.localizedDescription)")
+        }
+    }
+
+    /// 彻底删除会话：先移入回收站拿 trashEntryId，再 purge。仅 UI 完成二次确认后调用。
+    /// 移入阶段失败 → throw（原会话保持/恢复）；移入成功但 purge 失败 → 返回 purged=false + purgeErrorMessage（不谎报成功）。
+    func deleteSessionPermanently(id: String) async throws -> SessionDeleteOutcome {
+        let trashed = try await moveSessionToTrash(id: id)
+        do {
+            let purged = try await purgeSession(trashEntryID: trashed.trashEntryID)
+            return SessionDeleteOutcome(sessionID: id,
+                                        trashEntryID: trashed.trashEntryID,
+                                        purged: true,
+                                        freedBytes: purged.freedBytes,
+                                        removedCount: purged.removedCount,
+                                        purgeErrorMessage: nil)
+        } catch {
+            let message = (error as? WebEngineError)?.message ?? error.localizedDescription
+            return SessionDeleteOutcome(sessionID: id,
+                                        trashEntryID: trashed.trashEntryID,
+                                        purged: false,
+                                        freedBytes: nil,
+                                        removedCount: nil,
+                                        purgeErrorMessage: message)
+        }
     }
 
     func setPinned(id: String, pinned: Bool) async {

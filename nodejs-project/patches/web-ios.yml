@@ -37,3 +37,6 @@
 - insert:
     - id: ios-listener-recovery
       name: ./plugins/listener-recovery.mjs
+    # 第三方 Apache-2.0 插件：官方无 session/delete，用它提供回收站/彻底删除 HTTP 接口，供 iOS 长按删除调用。
+    - id: session-delete
+      name: '@xrn1997/dsh-session-delete'

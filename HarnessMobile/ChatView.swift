@@ -11,6 +11,7 @@ struct PendingImageAttachment: Identifiable, Equatable {
 
 struct ChatView: View {
     @ObservedObject var store: ChatStore
+    @EnvironmentObject private var settings: AppSettings
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var draft = ""
     @State private var showModelPanel = false
@@ -19,10 +20,30 @@ struct ChatView: View {
     @State private var showPhotoPicker = false
     @State private var imageError: String?
     @State private var pendingPermission: PermissionOption?
+    /// 是否跟随最新输出。初次进入 / 发送消息时为 true；用户主动上翻阅读历史后置为 false，不再被流式输出强拉。
+    @State private var followBottom = true
+    /// 贴底补滚的调度令牌：新的调度或页面消失会让旧的延迟补滚自动作废。
+    @State private var settleToken = 0
+    /// 非懒加载消息列表的“最早可见消息”锚点。
+    /// nil = 跟随底部时只渲染最近 historyWindowSize 条；用户上翻/加载更早后固定在这个锚点上，
+    /// 新消息继续追加也不会把正在阅读的更早消息挤出窗口。
+    @State private var oldestVisibleID: UUID?
+    @State private var copiedMessageID: UUID?
+    @State private var copyResetToken = 0
+    @State private var commandNotice: HMChatCommandNotice?
+    @State private var commandNoticeToken = 0
+    @State private var isRunningCommand = false
+    @State private var showPresetPicker = false
+    @State private var showGoalSheet = false
+    @State private var showStatsDetail = false
+    @State private var statsDetailSection: StatsDetailSection = .session
+    @State private var showPermissionPicker = false
+    @State private var pendingPermissionChoice: PermissionOption?
+    @FocusState private var composerFocused: Bool
 
     private var canSend: Bool {
         (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingImages.isEmpty)
-            && !store.isSending && store.isReady && store.selectedModel != nil
+            && !store.isSending && !isRunningCommand && store.isReady && store.selectedModel != nil
     }
 
     private var lastAssistantID: UUID? {
@@ -44,6 +65,10 @@ struct ChatView: View {
         store.currentPermission == "danger-full-access" || store.currentPermission == "auto"
     }
 
+    private var composerActive: Bool {
+        composerFocused || !draft.isEmpty || !pendingImages.isEmpty
+    }
+
     var body: some View {
         ZStack(alignment: .bottom) {
             HMBackdrop()
@@ -55,14 +80,32 @@ struct ChatView: View {
                     errorBanner(errorText)
                 }
                 if let goal = store.goal {
-                    GoalBarView(goal: goal)
+                    GoalBarView(goal: goal, onOpen: {
+                        HMHaptics.tap()
+                        showGoalSheet = true
+                    })
                 }
                 if !store.todos.isEmpty {
                     TodoPanelView(todos: store.todos)
                 }
+                if let commandNotice {
+                    commandNoticeCard(commandNotice)
+                }
+                if showsSlashPanel {
+                    SlashCommandPanel(commands: filteredSlashCommands, query: slashQuery ?? "") { command in
+                        selectSlashCommand(command)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.top, 6)
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+                }
                 composer
                 if store.sessionStats.hasVisibleStats {
-                    SessionStatsBar(stats: store.sessionStats)
+                    SessionStatsBar(stats: store.sessionStats) { section in
+                        HMHaptics.tap()
+                        statsDetailSection = section
+                        showStatsDetail = true
+                    }
                 }
             }
 
@@ -87,6 +130,29 @@ struct ChatView: View {
                 store.respondApproval(allow: allow)
             }
             .interactiveDismissDisabled(true)
+        }
+        .sheet(isPresented: $showGoalSheet) {
+            GoalActionSheet(store: store)
+                .environmentObject(settings)
+        }
+        .sheet(isPresented: $showPresetPicker) {
+            PresetPickerSheet(store: store)
+                .environmentObject(settings)
+        }
+        .sheet(isPresented: $showStatsDetail) {
+            StatsDetailSheet(store: store, initialSection: statsDetailSection)
+                .environmentObject(settings)
+        }
+        .sheet(isPresented: $showPermissionPicker, onDismiss: { handlePendingPermissionChoice() }) {
+            PermissionPickerSheet(
+                title: "Agent 权限",
+                subtitle: "当前会话的权限，切换后立即生效（当前：\(store.currentPermissionDisplayName)）",
+                options: store.permissionOptions,
+                selectedValue: store.currentPermission,
+                footerNote: "权限只影响当前会话；新会话默认权限在「设置 → 权限」中配置。选择完全访问或自动前会再次确认。",
+                onChoose: { option in pendingPermissionChoice = option }
+            )
+            .environmentObject(settings)
         }
         .photosPicker(isPresented: $showPhotoPicker,
                       selection: Binding(get: { photoItems }, set: { items in
@@ -120,28 +186,52 @@ struct ChatView: View {
     private var messagesArea: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 18) {
+                // 注意：这里必须是 VStack（非懒加载），不能用 LazyVStack。
+                // LazyVStack 对屏幕外行只做估算高度，长会话中流式新增/不断增高的 assistant 行会让
+                // scrollTo(id, anchor: .bottom) 落在尚未布局的估算区域，表现为整屏只剩背景；
+                // 手动拖动触发重新布局后内容才回来。VStack 用真实行高定位，配合下方尾窗分段渲染控制行数。
+                VStack(alignment: .leading, spacing: 18) {
                     if store.messages.isEmpty && !store.isSending {
                         emptyState
                     }
 
-                    ForEach(store.messages) { message in
+                    if hiddenEarlierCount > 0 {
+                        earlierMessagesButton(proxy)
+                            .frame(maxWidth: .infinity)
+                    }
+
+                    ForEach(visibleMessages) { message in
                         if message.role != .tool {
+                            let isLastAssistant = message.role == .assistant && message.id == lastAssistantID
+                            let isStreamingMessage = store.isSending && isLastAssistant
+                            let showActions = isLastAssistant && !store.isSending && !message.text.isEmpty
                             if message.role == .assistant,
                                message.id == lastAssistantID,
-                               store.turnStartedAt != nil {
+                               store.turnStartedAt != nil,
+                               settings.showsActivityBlock {
                                 ActivityBlock(store: store)
                                     .id("activity-\(message.id.uuidString)")
                             }
-                            MessageBubble(
-                                message: message,
-                                isStreaming: store.isSending && message.role == .assistant && message.id == lastAssistantID
-                            )
+                            Group {
+                                if showActions {
+                                    MessageBubble(
+                                        message: message,
+                                        isStreaming: false,
+                                        showsActions: true,
+                                        copied: copiedMessageID == message.id,
+                                        onCopy: { copyMessageText(message) },
+                                        onFork: { forkCurrentConversation() }
+                                    )
+                                } else {
+                                    // 旧消息不携带每次重建的闭包，值保持稳定，避免流式期间整列重绘。
+                                    MessageBubble(message: message, isStreaming: isStreamingMessage)
+                                }
+                            }
                             .id(message.id)
                         }
                     }
 
-                    if store.turnStartedAt != nil, store.messages.last?.role != .assistant {
+                    if store.turnStartedAt != nil, store.messages.last?.role != .assistant, settings.showsActivityBlock {
                         ActivityBlock(store: store)
                             .id("activity-live")
                     }
@@ -153,10 +243,68 @@ struct ChatView: View {
                 .frame(maxWidth: .infinity)
             }
             .scrollDismissesKeyboard(.interactively)
-            .onChange(of: store.messages.count) { _ in
-                scrollToBottom(proxy, animated: true)
+            .overlay(alignment: .bottomTrailing) {
+                if !followBottom && !store.messages.isEmpty {
+                    backToBottomButton(proxy)
+                        .padding(.trailing, 14)
+                        .padding(.bottom, 10)
+                        .transition(.opacity.combined(with: .scale(scale: 0.9, anchor: .bottomTrailing)))
+                }
             }
-            .onChange(of: store.isSending) { _ in
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 12)
+                    .onChanged { value in
+                        // 手指向下拖 = 在看更早的内容：暂停自动跟随，改为显示“回到底部”。
+                        guard followBottom, !store.messages.isEmpty, value.translation.height > 18 else { return }
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
+                            // 冻结当前可见窗口的起点：之后追加的新消息不会把正在阅读的更早消息挤出窗口。
+                            if oldestVisibleID == nil { oldestVisibleID = visibleMessages.first?.id }
+                            followBottom = false
+                        }
+                    }
+            )
+            .onAppear {
+                // 进入已有会话时，switchSession 在 push 之前已等待 openFollow，snapshot 往往在 ChatView 出现前
+                // 就把 messages 填好了，messages.count 的 onChange 不会再触发，页面初始位置因此停在最顶部。
+                // 这里出现即无动画定位到底部，并在 push 动画 / 懒加载布局稳定前补几次。
+                performInitialScroll(proxy)
+                Task {
+                    await store.refreshAgentPresets()
+                    await store.refreshSlashCommands()
+                }
+            }
+            .onDisappear {
+                settleToken &+= 1
+            }
+            .onChange(of: store.currentSessionID) { _, _ in
+                performInitialScroll(proxy)
+                Task { await store.refreshSlashCommands() }
+            }
+            .onChange(of: store.selectedPreset) { _ in
+                Task { await store.refreshSlashCommands() }
+            }
+            .onChange(of: draft) { newValue in
+                if newValue == "/", store.slashCommands.isEmpty {
+                    Task { await store.refreshSlashCommands() }
+                }
+            }
+            .onChange(of: store.messages.count) { oldCount, newCount in
+                if oldCount == 0 && newCount > 0 {
+                    // 空消息区 → 首个快照批量填充：直接跳到底部，不播放从顶部滑到底部的长动画。
+                    oldestVisibleID = nil
+                    performInitialScroll(proxy)
+                } else if newCount == 0 {
+                    oldestVisibleID = nil
+                    followBottom = true
+                } else if followBottom {
+                    scrollToBottom(proxy, animated: true)
+                }
+            }
+            .onChange(of: store.isSending) { _, sending in
+                if sending {
+                    followBottom = true
+                    oldestVisibleID = nil
+                }
                 scrollToBottom(proxy, animated: true)
             }
             .onChange(of: store.messages.last?.text) { _ in
@@ -182,29 +330,147 @@ struct ChatView: View {
 
     private var emptyState: some View {
         VStack(spacing: 0) {
-            HMBrandMark(size: 66, iconSize: 28)
-                .shadow(color: HMColor.accent.opacity(0.32), radius: 22, x: 0, y: 10)
-                .padding(.top, 50)
-                .padding(.bottom, 22)
-
-            Text("探索未至之境")
-                .font(.system(size: 30, weight: .bold))
-                .foregroundStyle(HMColor.textPrimary)
-                .tracking(0.6)
-
-            Text("说出想法，交给 Harness 一步步推进")
-                .font(.system(size: 13.5, weight: .medium))
-                .foregroundStyle(HMColor.textSecondary)
-                .padding(.top, 10)
-
-            presetSwitch
-                .padding(.top, 28)
-
-            HStack(spacing: 8) {
-                infoChip(icon: "folder.fill", title: workspaceTitle)
-                infoChip(icon: store.selectedPreset == "standard" ? "cpu" : "bubble.left.fill", title: store.selectedPreset == "standard" ? "Agent 模式" : "聊天模式")
+            VStack(spacing: 0) {
+                HMBrandMark(size: 68, iconSize: 29)
+                    .shadow(color: HMColor.accent.opacity(0.34), radius: 24, x: 0, y: 10)
+                Text("HARNESS · 本机 AGENT")
+                    .font(.system(size: 10.5, weight: .bold))
+                    .tracking(1.8)
+                    .foregroundStyle(HMColor.textTertiary)
+                    .padding(.top, 18)
+                Text("探索未至之境")
+                    .font(.system(size: 31, weight: .bold))
+                    .foregroundStyle(HMColor.textPrimary)
+                    .tracking(0.4)
+                    .padding(.top, 7)
+                Text("选择一种工作方式，或者直接说出你的想法")
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(HMColor.textSecondary)
+                    .padding(.top, 8)
             }
-            .padding(.top, 14)
+            .padding(.top, 30)
+
+            HStack(alignment: .top, spacing: 10) {
+                modeCard(preset: "standard", title: "Agent", subtitle: "多步任务 · 工具调用 · 文件读写", icon: "sparkles")
+                modeCard(preset: "chat", title: "聊天", subtitle: "轻量对话 · 快速问答 · 即问即答", icon: "bubble.left.fill")
+            }
+            .padding(.top, 24)
+
+            HStack(spacing: 10) {
+                Button {
+                    HMHaptics.tap()
+                    showPresetPicker = true
+                    Task { await store.refreshAgentPresets() }
+                } label: {
+                    HStack(spacing: 8) {
+                        HMIconTile(systemName: "square.stack", tint: HMColor.textSecondary, size: 30, iconSize: 12)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("Agent 预设")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(HMColor.textTertiary)
+                            HStack(spacing: 4) {
+                                Text(currentPresetLabel)
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(HMColor.textPrimary)
+                                    .lineLimit(1)
+                                if !store.agentPresets.isEmpty {
+                                    Text("\(store.agentPresets.count)")
+                                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                        .foregroundStyle(HMColor.accent)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(HMColor.accentSoft, in: Capsule())
+                                }
+                            }
+                        }
+                        Spacer(minLength: 2)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(HMColor.textTertiary)
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(maxWidth: .infinity, minHeight: 48)
+                    .background(HMColor.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(HMColor.hairline, lineWidth: 0.8))
+                    .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                }
+                .buttonStyle(HMScaleButtonStyle())
+                .disabled(store.isSending)
+                .opacity(store.isSending ? 0.55 : 1)
+                .accessibilityLabel("切换 Agent 预设，当前 \(currentPresetLabel)")
+
+                HStack(spacing: 8) {
+                    HMIconTile(systemName: "folder.fill", tint: HMColor.textSecondary, size: 30, iconSize: 12)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("当前工作区")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(HMColor.textTertiary)
+                        Text(workspaceTitle)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(HMColor.textPrimary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 2)
+                }
+                .padding(.horizontal, 10)
+                .frame(maxWidth: .infinity, minHeight: 48)
+                .background(HMColor.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(HMColor.hairline, lineWidth: 0.8))
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel("当前工作区：\(workspaceTitle)")
+            }
+            .padding(.top, 10)
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(HMColor.textTertiary)
+                    Text("试试这样开始")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(HMColor.textSecondary)
+                        .tracking(0.3)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 4)
+
+                VStack(spacing: 0) {
+                    ForEach(welcomeSuggestions.indices, id: \.self) { index in
+                        let suggestion = welcomeSuggestions[index]
+                        Button {
+                            applyWelcomeSuggestion(suggestion.prompt)
+                        } label: {
+                            HStack(spacing: 10) {
+                                HMIconTile(systemName: suggestion.icon, tint: HMColor.textSecondary, size: 28, iconSize: 11.5)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(suggestion.title)
+                                        .font(.system(size: 13.5, weight: .semibold))
+                                        .foregroundStyle(HMColor.textPrimary)
+                                    Text(suggestion.prompt)
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .foregroundStyle(HMColor.textTertiary)
+                                        .lineLimit(1)
+                                }
+                                Spacer(minLength: 6)
+                                Image(systemName: "arrow.up.left")
+                                    .font(.system(size: 10.5, weight: .bold))
+                                    .foregroundStyle(HMColor.textTertiary)
+                            }
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 9)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(HMScaleButtonStyle(pressedScale: 0.99))
+                        .disabled(store.isSending)
+                        .accessibilityLabel("\(suggestion.title)：\(suggestion.prompt)")
+                        if index < welcomeSuggestions.count - 1 {
+                            HMDivider(leadingInset: 49)
+                        }
+                    }
+                }
+                .hmCard(radius: 18, fill: HMColor.surface, shadow: false)
+            }
+            .padding(.top, 22)
 
             if store.selectedModel == nil {
                 HStack(alignment: .top, spacing: 8) {
@@ -217,73 +483,96 @@ struct ChatView: View {
                         .foregroundStyle(HMColor.textSecondary)
                         .multilineTextAlignment(.leading)
                         .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
                 }
                 .padding(.horizontal, 13)
                 .padding(.vertical, 10)
                 .background(HMColor.warning.opacity(0.09), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(HMColor.warning.opacity(0.18), lineWidth: 0.8))
-                .padding(.top, 22)
-                .padding(.horizontal, 12)
+                .padding(.top, 16)
             }
         }
+        .frame(maxWidth: 560)
         .frame(maxWidth: .infinity)
-        .padding(.bottom, 12)
+        .padding(.bottom, 14)
     }
 
     private var workspaceTitle: String {
         store.workspaces.first(where: { $0.id == store.workspaceForNewSession })?.title ?? "默认工作区"
     }
 
-    private var presetSwitch: some View {
-        HStack(spacing: 4) {
-            presetSegment(title: "Agent", icon: "sparkles", preset: "standard")
-            presetSegment(title: "聊天", icon: "bubble.left.fill", preset: "chat")
+    private var currentPresetLabel: String {
+        if let match = store.agentPresets.first(where: { $0.id == store.selectedPreset }) { return match.name }
+        switch store.selectedPreset {
+        case "standard": return "Agent 模式"
+        case "chat": return "聊天模式"
+        default: return store.selectedPreset
         }
-        .padding(4)
-        .background(HMColor.surfaceMuted.opacity(0.85), in: Capsule())
-        .overlay(Capsule().strokeBorder(HMColor.hairline, lineWidth: 0.8))
-        .disabled(store.isSending)
-        .opacity(store.isSending ? 0.6 : 1)
     }
 
     @ViewBuilder
-    private func presetSegment(title: String, icon: String, preset: String) -> some View {
+    private func modeCard(preset: String, title: String, subtitle: String, icon: String) -> some View {
         let active = store.selectedPreset == preset
         Button {
             guard store.selectedPreset != preset else { return }
             HMHaptics.select()
             Task { await store.switchPreset(preset) }
         } label: {
-            HStack(spacing: 6) {
-                Image(systemName: icon)
-                    .font(.system(size: 12.5, weight: .semibold))
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .top) {
+                    HMIconTile(systemName: icon, tint: active ? HMColor.accent : HMColor.textSecondary, size: 32, iconSize: 14)
+                    Spacer(minLength: 4)
+                    if active {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(HMColor.accent)
+                    }
+                }
                 Text(title)
                     .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(HMColor.textPrimary)
+                Text(subtitle)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(HMColor.textSecondary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .foregroundStyle(active ? HMColor.onInk : HMColor.textSecondary)
-            .padding(.horizontal, 24)
-            .frame(height: 40)
-            .background(active ? AnyShapeStyle(HMColor.ink) : AnyShapeStyle(Color.clear), in: Capsule())
-            .contentShape(Capsule())
+            .padding(13)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(active ? HMColor.accentSurface : HMColor.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .strokeBorder(active ? HMColor.accent.opacity(0.45) : HMColor.hairline, lineWidth: active ? 1.4 : 0.8)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(HMScaleButtonStyle())
+        .disabled(store.isSending)
+        .opacity(store.isSending ? 0.55 : 1)
+        .accessibilityLabel("\(title)，\(subtitle)\(active ? "，当前模式" : "")")
         .animation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.86), value: store.selectedPreset)
     }
 
-    private func infoChip(icon: String, title: String) -> some View {
-        return HStack(spacing: 6) {
-            Image(systemName: icon)
-                .font(.system(size: 10.5, weight: .semibold))
-                .foregroundStyle(HMColor.textSecondary)
-            Text(title)
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(HMColor.textSecondary)
-                .lineLimit(1)
+    private var welcomeSuggestions: [(icon: String, title: String, prompt: String)] {
+        if store.selectedPreset == "standard" {
+            return [
+                (icon: "folder.fill", title: "整理工作区", prompt: "帮我看看当前工作区里有哪些文件，并整理出一份结构说明。"),
+                (icon: "list.bullet.rectangle", title: "制定分步计划", prompt: "帮我把这个想法拆解成可执行的分步计划："),
+                (icon: "doc.text.fill", title: "起草文档", prompt: "帮我起草一份结构清晰、可以直接修改的文档：")
+            ]
         }
-        .padding(.horizontal, 12)
-        .frame(height: 32)
-        .background(HMColor.surface, in: Capsule())
-        .overlay(Capsule().strokeBorder(HMColor.hairline, lineWidth: 0.8))
+        return [
+            (icon: "lightbulb.fill", title: "解释一个概念", prompt: "用通俗的语言和例子解释一下："),
+            (icon: "text.alignleft", title: "润色文字", prompt: "帮我润色下面这段文字，让它更自然、清晰："),
+            (icon: "list.bullet", title: "头脑风暴", prompt: "围绕这个主题帮我发散 5 个不同的想法：")
+        ]
+    }
+
+    private func applyWelcomeSuggestion(_ prompt: String) {
+        HMHaptics.select()
+        draft = prompt
+        composerFocused = true
     }
 
     private func errorBanner(_ text: String) -> some View {
@@ -331,7 +620,7 @@ struct ChatView: View {
             ZStack(alignment: .topLeading) {
                 if draft.isEmpty {
                     Text("发消息或创建任务，/ 调用指令，@ 文件或对话")
-                        .font(.system(.body))
+                        .font(.system(size: 17 * settings.chatFontScale))
                         .foregroundStyle(HMColor.textTertiary)
                         .padding(.horizontal, 4)
                         .padding(.top, 2)
@@ -341,12 +630,13 @@ struct ChatView: View {
                 TextField("", text: $draft, axis: .vertical)
                     .lineLimit(2...6)
                     .textFieldStyle(.plain)
-                    .font(.system(.body))
+                    .font(.system(size: 17 * settings.chatFontScale))
                     .foregroundStyle(HMColor.textPrimary)
                     .tint(HMColor.accent)
                     .padding(.horizontal, 4)
                     .padding(.top, 2)
                     .disabled(!store.isReady)
+                    .focused($composerFocused)
                     .accessibilityLabel("消息输入")
             }
             .frame(minHeight: 44, alignment: .topLeading)
@@ -375,9 +665,10 @@ struct ChatView: View {
         }
         .overlay(
             RoundedRectangle(cornerRadius: 28, style: .continuous)
-                .strokeBorder(HMColor.composerStroke, lineWidth: 1)
+                .strokeBorder(composerActive ? HMColor.accent.opacity(0.42) : HMColor.composerStroke, lineWidth: composerActive ? 1.3 : 1)
         )
-        .shadow(color: HMColor.shadow, radius: 20, x: 0, y: 8)
+        .shadow(color: composerActive ? HMColor.accent.opacity(0.16) : HMColor.shadow, radius: composerActive ? 24 : 20, x: 0, y: composerActive ? 10 : 8)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: composerActive)
         .padding(.horizontal, 12)
         .padding(.bottom, 8)
         .padding(.top, 4)
@@ -434,39 +725,67 @@ struct ChatView: View {
     }
 
     private var attachButton: some View {
-        Button {
-            HMHaptics.tap()
-            showPhotoPicker = true
+        Menu {
+            Button {
+                HMHaptics.tap()
+                showPhotoPicker = true
+            } label: {
+                Label("从相册选择图片", systemImage: "photo.on.rectangle")
+            }
+            Menu {
+                ForEach(ImageSendQuality.allCases) { quality in
+                    Button {
+                        settings.imageSendQuality = quality
+                        HMHaptics.select()
+                    } label: {
+                        if settings.imageSendQuality == quality {
+                            Label(quality.menuTitle, systemImage: "checkmark")
+                        } else {
+                            Text(quality.menuTitle)
+                        }
+                    }
+                }
+            } label: {
+                Label("图片质量：\(settings.imageSendQuality.title)", systemImage: "photo.on.rectangle.angled")
+            }
+            Divider()
+            if !store.slashCommands.isEmpty {
+                ForEach(Array(store.slashCommands.prefix(6))) { command in
+                    Button {
+                        HMHaptics.select()
+                        insertSlashCommand(command)
+                    } label: {
+                        Label("/\(command.name)\(command.hint.map { " \($0)" } ?? "") · \(command.menuSummary)", systemImage: slashCommandSymbol(command.name))
+                    }
+                }
+                Divider()
+            }
+            Button {
+            } label: {
+                Label("添加文件（暂未接入）", systemImage: "paperclip")
+            }
+            .disabled(true)
+            Button {
+            } label: {
+                Label("拍照（暂未接入）", systemImage: "camera")
+            }
+            .disabled(true)
         } label: {
             HMBarIcon(systemName: "plus", size: 36, iconSize: 16)
                 .opacity(store.isReady && !store.isSending ? 1 : 0.45)
         }
-        .buttonStyle(HMScaleButtonStyle())
+        .buttonStyle(.plain)
         .disabled(!store.isReady || store.isSending)
-        .accessibilityLabel("添加图片")
+        .accessibilityLabel("添加图片、命令或附件")
     }
 
     private var permissionControl: some View {
-        Menu {
-            ForEach(store.permissionOptions) { option in
-                Button {
-                    if option.value == "danger-full-access" || option.value == "auto" {
-                        pendingPermission = option
-                    } else {
-                        Task { await store.setPermission(option.value) }
-                    }
-                } label: {
-                    if store.currentPermission == option.value {
-                        Label(option.name, systemImage: "checkmark")
-                    } else {
-                        Text(option.name)
-                    }
-                }
-            }
+        Button {
+            HMHaptics.tap()
+            showPermissionPicker = true
         } label: {
             HStack(spacing: 5) {
-                Image(systemName: "checkmark.shield")
-                    .font(.system(size: 12, weight: .semibold))
+                HMPermissionGlyph(value: store.currentPermission, size: 24)
                 Text(store.currentPermissionDisplayName)
                     .font(.system(size: 12.5, weight: .medium))
                     .lineLimit(1)
@@ -474,16 +793,28 @@ struct ChatView: View {
                     .font(.system(size: 8.5, weight: .bold))
             }
             .foregroundStyle(isDangerPermission ? HMColor.warning : HMColor.textSecondary)
-            .padding(.horizontal, 10)
+            .padding(.leading, 5)
+            .padding(.trailing, 10)
             .frame(height: 34)
             .background(isDangerPermission ? HMColor.warning.opacity(0.12) : HMColor.fillSoft, in: Capsule())
             .overlay(Capsule().strokeBorder(isDangerPermission ? HMColor.warning.opacity(0.28) : HMColor.hairline, lineWidth: 0.8))
             .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(HMScaleButtonStyle())
         .disabled(store.isSending || !store.isReady)
         .opacity(store.isSending || !store.isReady ? 0.55 : 1)
-        .accessibilityLabel("Agent 权限：\(store.currentPermissionDisplayName)")
+        .accessibilityLabel("Agent 权限：\(store.currentPermissionDisplayName)，轻点切换")
+    }
+
+    /// 权限选择 sheet 完全收起后再处理选择：危险权限继续走原有 confirmationDialog 二次确认，其余直接调用原 setPermission。
+    private func handlePendingPermissionChoice() {
+        guard let option = pendingPermissionChoice else { return }
+        pendingPermissionChoice = nil
+        if option.value == "danger-full-access" || option.value == "auto" {
+            pendingPermission = option
+        } else {
+            Task { await store.setPermission(option.value) }
+        }
     }
 
     private var modelPill: some View {
@@ -549,6 +880,21 @@ struct ChatView: View {
             }
             .buttonStyle(HMScaleButtonStyle())
             .accessibilityLabel("停止生成")
+        } else if isRunningCommand {
+            ZStack {
+                Circle()
+                    .fill(HMColor.surfaceMuted)
+                    .frame(width: 38, height: 38)
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(HMColor.textSecondary)
+            }
+            .overlay(
+                Circle()
+                    .strokeBorder(HMColor.hairline, lineWidth: 0.8)
+                    .frame(width: 38, height: 38)
+            )
+            .accessibilityLabel("正在执行命令")
         } else {
             Button {
                 sendDraft()
@@ -589,7 +935,7 @@ struct ChatView: View {
         var loaded: [PendingImageAttachment] = []
         for item in items {
             guard let data = try? await item.loadTransferable(type: Data.self),
-                  let jpeg = ImageAttachmentPreparer.jpeg(from: data) else { continue }
+                  let jpeg = ImageAttachmentPreparer.jpeg(from: data, quality: settings.imageSendQuality) else { continue }
             loaded.append(PendingImageAttachment(data: jpeg, mediaType: "image/jpeg", name: "photo-\(pendingImages.count + loaded.count + 1).jpg"))
         }
         if loaded.isEmpty {
@@ -605,27 +951,333 @@ struct ChatView: View {
         guard canSend else { return }
         let text = draft
         let images = pendingImages.map(\.data)
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let command = matchedSlashCommand(in: trimmed) {
+            guard !isRunningCommand else { return }
+            if !images.isEmpty, !command.allowsAttachments {
+                HMHaptics.warning()
+                showCommandNotice("「/\(command.name)」不支持附带图片，请先移除图片再执行。", isError: true, autoDismiss: false)
+                return
+            }
+            draft = ""
+            pendingImages = []
+            imageError = nil
+            HMHaptics.tap()
+            closeModelPanel()
+            isRunningCommand = true
+            Task {
+                let result = await store.executeSlashCommand(trimmed, images: images)
+                isRunningCommand = false
+                presentCommandResult(result, commandName: command.name)
+            }
+            return
+        }
         draft = ""
         pendingImages = []
         imageError = nil
         HMHaptics.tap()
         closeModelPanel()
+        followBottom = true
+        oldestVisibleID = nil
+        commandNotice = nil
         store.send(text, images: images)
     }
 
+    // MARK: - 长会话尾窗分段渲染（VStack 真实行高 + 显式加载更早消息）
+
+    /// 跟随底部时只渲染最近 30 条；用户上翻或加载更早后从 oldestVisibleID 起渲染到最新。
+    private var historyWindowSize: Int { 30 }
+    private var historyPageSize: Int { 30 }
+
+    private var visibleMessages: [ChatMessage] {
+        let all = store.messages
+        guard !all.isEmpty else { return [] }
+        if let anchor = oldestVisibleID, let index = all.firstIndex(where: { $0.id == anchor }) {
+            return Array(all[index...])
+        }
+        if all.count <= historyWindowSize { return all }
+        return Array(all.suffix(historyWindowSize))
+    }
+
+    private var hiddenEarlierCount: Int {
+        guard let first = visibleMessages.first,
+              let index = store.messages.firstIndex(where: { $0.id == first.id }) else { return 0 }
+        return index
+    }
+
+    @ViewBuilder
+    private func earlierMessagesButton(_ proxy: ScrollViewProxy) -> some View {
+        let hidden = hiddenEarlierCount
+        let step = min(historyPageSize, hidden)
+        Button {
+            loadEarlierMessages(proxy)
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "chevron.up.circle.fill")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(HMColor.accent)
+                Text("显示更早的 \(step) 条消息")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(HMColor.textPrimary)
+                Text("还有 \(hidden) 条")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(HMColor.textTertiary)
+            }
+            .padding(.horizontal, 13)
+            .frame(height: 34)
+            .background(HMColor.surface, in: Capsule())
+            .overlay(Capsule().strokeBorder(HMColor.hairline, lineWidth: 0.8))
+            .shadow(color: HMColor.shadow, radius: 8, x: 0, y: 3)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(HMScaleButtonStyle())
+        .accessibilityLabel("显示更早的 \(step) 条消息，当前还有 \(hidden) 条更早消息未显示")
+    }
+
+    /// 向更早方向扩展窗口，并把原先第一条可见消息锚定在视口顶部，保持阅读位置不跳。
+    private func loadEarlierMessages(_ proxy: ScrollViewProxy) {
+        let all = store.messages
+        guard hiddenEarlierCount > 0,
+              let anchor = visibleMessages.first,
+              let anchorIndex = all.firstIndex(where: { $0.id == anchor.id }) else { return }
+        let newIndex = max(0, anchorIndex - historyPageSize)
+        guard newIndex < anchorIndex else { return }
+        HMHaptics.tap()
+        settleToken &+= 1
+        oldestVisibleID = all[newIndex].id
+        followBottom = false
+        DispatchQueue.main.async {
+            proxy.scrollTo(anchor.id, anchor: .top)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+            proxy.scrollTo(anchor.id, anchor: .top)
+        }
+    }
+
+    // MARK: - 斜杠命令面板 / 命令结果反馈
+
+    /// 仅当输入以 `/` 开头且还在输入命令名（尚未输入空格/参数）时返回查询串。
+    private var slashQuery: String? {
+        guard draft.hasPrefix("/") else { return nil }
+        let remainder = draft.dropFirst()
+        if remainder.contains(where: { $0 == " " || $0 == "\n" || $0 == "\t" }) { return nil }
+        return String(remainder).lowercased()
+    }
+
+    private var filteredSlashCommands: [SlashCommandOption] {
+        guard let query = slashQuery else { return [] }
+        let commands = store.slashCommands
+        guard !query.isEmpty else { return commands }
+        let prefixMatches = commands.filter { $0.name.lowercased().hasPrefix(query) }
+        if !prefixMatches.isEmpty { return prefixMatches }
+        return commands.filter {
+            $0.name.lowercased().contains(query) || $0.description.lowercased().contains(query)
+        }
+    }
+
+    private var showsSlashPanel: Bool {
+        slashQuery != nil && !store.slashCommands.isEmpty && !store.isSending && !isRunningCommand && store.isReady && !showModelPanel
+    }
+
+    private func selectSlashCommand(_ command: SlashCommandOption) {
+        HMHaptics.select()
+        draft = "/\(command.name) "
+    }
+
+    private func insertSlashCommand(_ command: SlashCommandOption) {
+        HMHaptics.select()
+        draft = "/\(command.name) "
+    }
+
+    /// 输入框里的 `/name ...` 是否对应官方 `commands/list` 返回的命令；未知 `/xxx` 仍按普通文本发送给模型。
+    private func matchedSlashCommand(in trimmed: String) -> SlashCommandOption? {
+        guard trimmed.hasPrefix("/") else { return nil }
+        let body = trimmed.dropFirst()
+        let name = body.split(whereSeparator: { $0 == " " || $0 == "\n" || $0 == "\t" })
+            .first.map(String.init)?.lowercased() ?? ""
+        guard !name.isEmpty else { return nil }
+        return store.slashCommands.first(where: { $0.name.lowercased() == name })
+    }
+
+    private func presentCommandResult(_ result: SlashCommandResult, commandName: String) {
+        switch result.kind {
+        case .success:
+            let text = (result.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            HMHaptics.success()
+            showCommandNotice(text.isEmpty ? "已执行 /\(commandName)" : text, isError: false, autoDismiss: true)
+        case .error:
+            let text = (result.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            HMHaptics.error()
+            showCommandNotice(text.isEmpty ? "命令 /\(commandName) 执行失败" : text, isError: true, autoDismiss: false)
+        case .unknown:
+            HMHaptics.warning()
+            showCommandNotice("未识别的命令：/\(commandName)。请检查命令名或参数，或重新输入 / 查看可用命令。", isError: true, autoDismiss: false)
+        }
+    }
+
+    private func showCommandNotice(_ text: String, isError: Bool, autoDismiss: Bool) {
+        commandNoticeToken &+= 1
+        let token = commandNoticeToken
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+            commandNotice = HMChatCommandNotice(text: text, isError: isError)
+        }
+        if autoDismiss {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
+                guard commandNoticeToken == token else { return }
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) { commandNotice = nil }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func commandNoticeCard(_ notice: HMChatCommandNotice) -> some View {
+        let tint = notice.isError ? HMColor.warning : HMColor.accent
+        HStack(alignment: .top, spacing: 9) {
+            Image(systemName: notice.isError ? "exclamationmark.triangle.fill" : "terminal.fill")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(tint)
+                .padding(.top, 1)
+            Text(notice.text)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(HMColor.textPrimary)
+                .lineSpacing(2)
+                .lineLimit(5)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            Button {
+                HMHaptics.tap()
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) { commandNotice = nil }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 8.5, weight: .bold))
+                    .foregroundStyle(HMColor.textSecondary)
+                    .frame(width: 24, height: 24)
+                    .background(HMColor.fillSoft, in: Circle())
+                    .contentShape(Circle())
+            }
+            .buttonStyle(HMScaleButtonStyle())
+            .accessibilityLabel("关闭命令结果")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(HMColor.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(tint.opacity(0.25), lineWidth: 0.9)
+        )
+        .padding(.horizontal, 12)
+        .padding(.top, 6)
+        .transition(.opacity.combined(with: .move(edge: .bottom)))
+    }
+
+    // MARK: - 消息操作（复制 / 分叉）
+
+    private func copyMessageText(_ message: ChatMessage) {
+        UIPasteboard.general.string = message.text
+        HMHaptics.success()
+        copyResetToken &+= 1
+        let token = copyResetToken
+        copiedMessageID = message.id
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
+            guard copyResetToken == token else { return }
+            copiedMessageID = nil
+        }
+    }
+
+    /// 分叉当前会话（官方 session/fork），成功后切到分支会话；仅非生成中可用。
+    private func forkCurrentConversation() {
+        guard !store.isSending, let sid = store.currentSessionID else { return }
+        HMHaptics.tap()
+        Task {
+            if let child = await store.forkSession(id: sid) {
+                await store.switchSession(child)
+            }
+        }
+    }
+
     private func scrollTarget() -> AnyHashable? {
-        if store.turnStartedAt != nil, store.messages.last?.role != .assistant {
+        if settings.showsActivityBlock, store.turnStartedAt != nil, store.messages.last?.role != .assistant {
             return AnyHashable("activity-live")
         }
         if let last = store.messages.last { return AnyHashable(last.id) }
-        if store.turnStartedAt != nil { return AnyHashable("activity-live") }
+        if settings.showsActivityBlock, store.turnStartedAt != nil { return AnyHashable("activity-live") }
         return nil
     }
 
+    /// 用户主动上翻后浮在消息区右下角的“回到底部”胶囊；生成中附带脉冲点提示仍在输出。
+    private func backToBottomButton(_ proxy: ScrollViewProxy) -> some View {
+        return Button {
+            resumeFollow(proxy)
+        } label: {
+            HStack(spacing: 5) {
+                if store.isSending {
+                    HMPulsingDot(color: HMColor.accent)
+                }
+                Image(systemName: "arrow.down")
+                    .font(.system(size: 11, weight: .bold))
+                Text("回到底部")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(HMColor.textPrimary)
+            .padding(.horizontal, 12)
+            .frame(height: 34)
+            .background {
+                Capsule()
+                    .fill(.ultraThinMaterial)
+                    .overlay(Capsule().fill(HMColor.composerTint))
+            }
+            .overlay(Capsule().strokeBorder(HMColor.composerStroke, lineWidth: 0.8))
+            .shadow(color: HMColor.shadow, radius: 12, x: 0, y: 4)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(HMScaleButtonStyle())
+        .accessibilityLabel(store.isSending ? "正在生成，回到底部并跟随最新输出" : "回到底部")
+    }
+
+    /// 无动画直接定位到底部，并在布局稳定前补滚若干次。
+    /// 覆盖：导航 push 动画、LazyVStack 懒加载行、图片解码、Markdown 代码块 / 文件改动卡片 / 用量尾部的后续高度变化。
+    private func performInitialScroll(_ proxy: ScrollViewProxy) {
+        followBottom = true
+        oldestVisibleID = nil
+        if let target = scrollTarget() {
+            proxy.scrollTo(target, anchor: .bottom)
+        }
+        settleBottom(proxy, delays: [0.0, 0.05, 0.16, 0.35, 0.7, 1.25])
+    }
+
+    /// 在接下来的若干时间点继续贴底（补滚）。新的调度会让旧调度作废；用户上翻后（followBottom == false）自动停止补滚。
+    private func settleBottom(_ proxy: ScrollViewProxy, delays: [Double]) {
+        settleToken &+= 1
+        let token = settleToken
+        for delay in delays {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                guard token == self.settleToken, self.followBottom else { return }
+                guard let target = self.scrollTarget() else { return }
+                proxy.scrollTo(target, anchor: .bottom)
+            }
+        }
+    }
+
+    /// 点击“回到底部”：恢复跟随并以短动画滑到底部，之后再补滚几次确保停在真正的末尾。
+    private func resumeFollow(_ proxy: ScrollViewProxy) {
+        HMHaptics.tap()
+        followBottom = true
+        oldestVisibleID = nil
+        if let target = scrollTarget() {
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.22)) {
+                proxy.scrollTo(target, anchor: .bottom)
+            }
+        }
+        settleBottom(proxy, delays: [0.1, 0.28, 0.55])
+    }
+
     private func scrollToBottom(_ proxy: ScrollViewProxy, animated: Bool) {
-        // 等 SwiftUI 完成这一轮布局后再滚动；结束时再补一次，覆盖用量/文件卡片等尾部内容的高度变化。
+        guard followBottom else { return }
+        // 等 SwiftUI 完成这一轮布局后再滚动。
         DispatchQueue.main.async {
-            guard let target = self.scrollTarget() else { return }
+            guard self.followBottom, let target = self.scrollTarget() else { return }
             if animated {
                 withAnimation(.easeOut(duration: 0.15)) {
                     proxy.scrollTo(target, anchor: .bottom)
@@ -634,11 +1286,9 @@ struct ChatView: View {
                 proxy.scrollTo(target, anchor: .bottom)
             }
         }
-        if animated && store.messages.last?.role == .assistant {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-                guard let target = self.scrollTarget() else { return }
-                proxy.scrollTo(target, anchor: .bottom)
-            }
+        if animated {
+            // 动画结束后继续补滚：覆盖用量 / 文件卡片 / 代码块等尾部内容的高度变化。
+            settleBottom(proxy, delays: [0.08, 0.24, 0.5])
         }
     }
 }
@@ -647,6 +1297,7 @@ struct ChatView: View {
 
 struct GoalBarView: View {
     let goal: SessionGoal
+    var onOpen: (() -> Void)? = nil
 
     private var phaseText: String {
         switch goal.phase {
@@ -675,34 +1326,47 @@ struct GoalBarView: View {
     }
 
     var body: some View {
-        HStack(spacing: 10) {
-            HMIconTile(systemName: phaseIcon, tint: phaseTint, size: 32, iconSize: 13)
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text("目标")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(HMColor.textSecondary)
-                        .tracking(0.4)
-                    Text(phaseText)
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(phaseTint)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(phaseTint.opacity(0.12), in: Capsule())
+        Button {
+            onOpen?()
+        } label: {
+            HStack(spacing: 10) {
+                HMIconTile(systemName: phaseIcon, tint: phaseTint, size: 32, iconSize: 13)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text("目标")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(HMColor.textSecondary)
+                            .tracking(0.4)
+                        Text(phaseText)
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(phaseTint)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(phaseTint.opacity(0.12), in: Capsule())
+                    }
+                    Text(goal.blockedMessage ?? goal.objective)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(HMColor.textPrimary)
+                        .lineLimit(1)
                 }
-                Text(goal.blockedMessage ?? goal.objective)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(HMColor.textPrimary)
-                    .lineLimit(1)
+                Spacer(minLength: 0)
+                if onOpen != nil {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(HMColor.textTertiary)
+                        .accessibilityHidden(true)
+                }
             }
-            Spacer(minLength: 0)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 8)
+            .hmCard(radius: 16, fill: HMColor.surface, shadow: false)
+            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         }
-        .padding(.horizontal, 11)
-        .padding(.vertical, 8)
-        .hmCard(radius: 16, fill: HMColor.surface, shadow: false)
+        .buttonStyle(HMScaleButtonStyle())
         .padding(.horizontal, 12)
         .padding(.top, 6)
-        .accessibilityElement(children: .combine)
+        .accessibilityLabel("目标：\(goal.blockedMessage ?? goal.objective)，\(phaseText)")
+        .accessibilityHint(onOpen != nil ? "轻点管理目标：暂停、恢复、编辑或清除" : "")
     }
 }
 
@@ -843,25 +1507,28 @@ struct TodoPanelView: View {
 // MARK: - 会话统计条（官方 sessionStats / tokenUsage / contextPressure）
 
 struct SessionStatsBar: View {
+    @EnvironmentObject private var settings: AppSettings
     let stats: SessionStatsSummary
+    let onOpen: (StatsDetailSection) -> Void
 
-    private var items: [(icon: String, text: String)] {
-        var out: [(icon: String, text: String)] = []
+    private var items: [(icon: String, text: String, section: StatsDetailSection)] {
+        var out: [(icon: String, text: String, section: StatsDetailSection)] = []
+        let detailed = settings.usageDetail == .detailed
         if stats.turns > 0 || stats.steps > 0 {
-            out.append((icon: "arrow.triangle.2.circlepath", text: "\(stats.turns) 轮"))
-            out.append((icon: "list.number", text: "\(stats.steps) 步"))
+            out.append((icon: "arrow.triangle.2.circlepath", text: "\(stats.turns) 轮", section: .session))
+            out.append((icon: "list.number", text: "\(stats.steps) 步", section: .session))
         }
-        if let tokensPerSecond = stats.tokensPerSecond {
-            out.append((icon: "bolt.fill", text: "\(tokensPerSecond) tok/s"))
+        if detailed, let tokensPerSecond = stats.tokensPerSecond {
+            out.append((icon: "bolt.fill", text: "\(tokensPerSecond) tok/s", section: .session))
         }
         if stats.totalTokens > 0 {
-            out.append((icon: "sum", text: "\(compactTokenCount(stats.totalTokens)) tok"))
+            out.append((icon: "sum", text: "\(HMStatsFormat.compact(stats.totalTokens)) tok", section: .tokens))
         }
-        if let cacheHitPercent = stats.cacheHitPercent {
-            out.append((icon: "square.stack", text: "缓存命中 \(cacheHitPercent)%"))
+        if detailed, let cacheHitPercent = stats.cacheHitPercent {
+            out.append((icon: "square.stack", text: "缓存命中 \(cacheHitPercent)%", section: .tokens))
         }
-        if let contextPercent = stats.contextPercent {
-            out.append((icon: "gauge", text: "上下文 \(contextPercent)%"))
+        if detailed, let contextPercent = stats.contextPercent {
+            out.append((icon: "gauge", text: "上下文 \(contextPercent)%", section: .context))
         }
         return out
     }
@@ -870,46 +1537,80 @@ struct SessionStatsBar: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
                 ForEach(items.indices, id: \.self) { index in
-                    HStack(spacing: 4) {
-                        Image(systemName: items[index].icon)
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(HMColor.textTertiary)
-                        Text(items[index].text)
-                            .font(.system(size: 11, weight: .medium).monospacedDigit())
-                            .foregroundStyle(HMColor.textSecondary)
-                            .lineLimit(1)
+                    Button {
+                        HMHaptics.tap()
+                        onOpen(items[index].section)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: items[index].icon)
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(HMColor.textTertiary)
+                            Text(items[index].text)
+                                .font(.system(size: 11, weight: .medium).monospacedDigit())
+                                .foregroundStyle(HMColor.textSecondary)
+                                .lineLimit(1)
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 7.5, weight: .bold))
+                                .foregroundStyle(HMColor.textTertiary.opacity(0.75))
+                        }
+                        .padding(.horizontal, 9)
+                        .frame(height: 25)
+                        .background(HMColor.surface.opacity(0.92), in: Capsule())
+                        .overlay(Capsule().strokeBorder(HMColor.hairline, lineWidth: 0.7))
+                        .contentShape(Capsule())
                     }
-                    .padding(.horizontal, 8)
-                    .frame(height: 24)
-                    .background(HMColor.fillSoft.opacity(0.7), in: Capsule())
+                    .buttonStyle(HMScaleButtonStyle(pressedScale: 0.95))
+                    .accessibilityLabel("\(items[index].text)，轻点查看明细")
                 }
+                Button {
+                    HMHaptics.tap()
+                    onOpen(.session)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "chart.bar.fill")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(HMColor.accent)
+                        Text("明细")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(HMColor.textSecondary)
+                    }
+                    .padding(.horizontal, 9)
+                    .frame(height: 25)
+                    .background(HMColor.accentSoft, in: Capsule())
+                    .overlay(Capsule().strokeBorder(HMColor.accent.opacity(0.2), lineWidth: 0.7))
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(HMScaleButtonStyle(pressedScale: 0.95))
+                .accessibilityLabel("查看会话统计、Token 用量与上下文明细")
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 2)
         }
-        .accessibilityElement(children: .combine)
         .padding(.bottom, 2)
     }
-}
-
-private func compactTokenCount(_ value: Int) -> String {
-    if value >= 1_000_000 {
-        let tenths = (value + 50_000) / 100_000
-        return "\(tenths / 10).\(tenths % 10)M"
-    }
-    if value >= 10_000 {
-        let tenths = (value + 500) / 1_000
-        return "\(tenths / 10).\(tenths % 10)K"
-    }
-    return "\(value)"
 }
 
 // MARK: - 可折叠思考 / 工具过程块
 
 struct ActivityBlock: View {
     @ObservedObject var store: ChatStore
+    @EnvironmentObject private var settings: AppSettings
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var expanded = false
+    /// nil = 遵循设置里的展开方式；非 nil = 用户在本轮内手动展开 / 收起过。
+    @State private var userExpanded: Bool?
+
+    /// 只有“完整”模式才展示并可展开详情；“简洁”只保留状态摘要。
+    private var canExpand: Bool { settings.allowsActivityExpansion }
+
+    private var effectiveExpanded: Bool {
+        guard canExpand else { return false }
+        if let userExpanded { return userExpanded }
+        switch settings.activityExpansion {
+        case .collapsed: return false
+        case .auto: return store.isSending
+        case .expanded: return true
+        }
+    }
 
     private var runningTool: ActivityItem? {
         store.activityItems.last(where: { $0.kind == .tool && $0.status == .running })
@@ -1032,9 +1733,10 @@ struct ActivityBlock: View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
             VStack(alignment: .leading, spacing: 0) {
                 Button {
+                    guard canExpand else { return }
                     HMHaptics.tap()
                     withAnimation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.88)) {
-                        expanded.toggle()
+                        userExpanded = !effectiveExpanded
                     }
                 } label: {
                     VStack(alignment: .leading, spacing: 7) {
@@ -1053,10 +1755,12 @@ struct ActivityBlock: View {
                                     .foregroundStyle(HMColor.textPrimary)
                                     .lineLimit(1)
                                 Spacer(minLength: 6)
-                                Image(systemName: "chevron.down")
-                                    .font(.system(size: 9.5, weight: .bold))
-                                    .foregroundStyle(HMColor.textTertiary)
-                                    .rotationEffect(.degrees(expanded ? 180 : 0))
+                                if canExpand {
+                                    Image(systemName: "chevron.down")
+                                        .font(.system(size: 9.5, weight: .bold))
+                                        .foregroundStyle(HMColor.textTertiary)
+                                        .rotationEffect(.degrees(effectiveExpanded ? 180 : 0))
+                                }
                             }
                             HStack(spacing: 7) {
                                 HMPulsingDot()
@@ -1076,10 +1780,12 @@ struct ActivityBlock: View {
                                     .foregroundStyle(HMColor.textSecondary)
                                     .lineLimit(1)
                                 Spacer(minLength: 6)
-                                Image(systemName: "chevron.down")
-                                    .font(.system(size: 9.5, weight: .bold))
-                                    .foregroundStyle(HMColor.textTertiary)
-                                    .rotationEffect(.degrees(expanded ? 180 : 0))
+                                if canExpand {
+                                    Image(systemName: "chevron.down")
+                                        .font(.system(size: 9.5, weight: .bold))
+                                        .foregroundStyle(HMColor.textTertiary)
+                                        .rotationEffect(.degrees(effectiveExpanded ? 180 : 0))
+                                }
                             }
                         }
                     }
@@ -1089,9 +1795,9 @@ struct ActivityBlock: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(store.isSending ? headline : "\(headline)，用时 \(durationText(elapsed(at: context.date)))")
-                .accessibilityHint(expanded ? "轻点收起过程详情" : "轻点查看思考过程与工具步骤")
+                .accessibilityHint(canExpand ? (effectiveExpanded ? "轻点收起过程详情" : "轻点查看思考过程与工具步骤") : "当前为简洁显示，可在设置中调整工作步骤显示")
 
-                if expanded {
+                if effectiveExpanded {
                     HMDivider(leadingInset: 12)
                     VStack(alignment: .leading, spacing: 10) {
                         if !reasoningText.isEmpty {
@@ -1104,7 +1810,7 @@ struct ActivityBlock: View {
                                 }
                                 .foregroundStyle(HMColor.textSecondary)
                                 Text(reasoningText)
-                                    .font(.system(size: 13))
+                                    .font(.system(size: 13 * settings.chatFontScale))
                                     .foregroundStyle(HMColor.textSecondary)
                                     .lineSpacing(4)
                                     .textSelection(.enabled)
@@ -1124,19 +1830,19 @@ struct ActivityBlock: View {
                                             .foregroundStyle(statusColor(item.status))
                                             .frame(width: 18)
                                         Text(toolDisplayName(item.name ?? "tool"))
-                                            .font(.system(size: 12.5, weight: .medium))
+                                            .font(.system(size: 12.5 * settings.chatFontScale, weight: .medium))
                                             .foregroundStyle(HMColor.textPrimary)
                                             .lineLimit(1)
                                         if let detail = item.detail, !detail.isEmpty {
                                             Text(shortenToolPath(detail))
-                                                .font(.system(size: 11.5, design: .monospaced))
+                                                .font(.system(size: 11.5 * settings.chatFontScale, design: .monospaced))
                                                 .foregroundStyle(HMColor.textTertiary)
                                                 .lineLimit(1)
                                                 .truncationMode(.middle)
                                         }
                                         Spacer(minLength: 4)
                                         Text(statusText(item.status))
-                                            .font(.system(size: 10.5, weight: .semibold))
+                                            .font(.system(size: max(10, 10.5 * settings.chatFontScale), weight: .semibold))
                                             .foregroundStyle(statusColor(item.status))
                                     }
                                     .padding(.vertical, 7)
@@ -1151,7 +1857,7 @@ struct ActivityBlock: View {
                         }
                         if reasoningText.isEmpty && toolItems.isEmpty {
                             Text("本轮没有额外工具或思考记录")
-                                .font(.system(size: 12.5))
+                                .font(.system(size: 12.5 * settings.chatFontScale))
                                 .foregroundStyle(HMColor.textTertiary)
                                 .padding(.vertical, 2)
                         }
@@ -1168,14 +1874,21 @@ struct ActivityBlock: View {
                     .strokeBorder(store.isSending ? HMColor.accent.opacity(0.24) : HMColor.hairline, lineWidth: 0.9)
             )
         }
+        .onChange(of: store.turnStartedAt) { _ in userExpanded = nil }
+        .onChange(of: settings.activityExpansion) { _ in userExpanded = nil }
     }
 }
 
 // MARK: - 消息：用户气泡 / 助手无气泡正文
 
 struct MessageBubble: View {
+    @EnvironmentObject private var settings: AppSettings
     let message: ChatMessage
     var isStreaming: Bool = false
+    var showsActions: Bool = false
+    var copied: Bool = false
+    var onCopy: (() -> Void)? = nil
+    var onFork: (() -> Void)? = nil
 
     private var isUser: Bool { message.role == .user }
 
@@ -1209,7 +1922,7 @@ struct MessageBubble: View {
                 }
                 if !message.text.isEmpty {
                     Text(message.text)
-                        .font(.system(.body))
+                        .font(.system(size: 17 * settings.chatFontScale))
                         .foregroundStyle(Color.white)
                         .lineSpacing(3)
                         .textSelection(.enabled)
@@ -1241,6 +1954,9 @@ struct MessageBubble: View {
                 if let footer = message.footer {
                     usageFooter(footer)
                 }
+                if showsActions && !isStreaming {
+                    messageActionsRow
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -1249,10 +1965,10 @@ struct MessageBubble: View {
 
     private func usageFooter(_ footer: TurnUsageFooter) -> some View {
         return HStack(spacing: 5) {
-            if footer.totalTokens > 0 {
+            if footer.totalTokens > 0, settings.usageDetail == .detailed {
                 Image(systemName: "sum")
                     .font(.system(size: 8.5, weight: .semibold))
-                Text("用量 \(compactTokenCount(footer.totalTokens)) tok")
+                Text("用量 \(HMStatsFormat.compact(footer.totalTokens)) tok")
                 Text("·")
             }
             Image(systemName: "clock")
@@ -1263,6 +1979,56 @@ struct MessageBubble: View {
         .foregroundStyle(HMColor.textTertiary)
         .padding(.leading, 2)
         .accessibilityElement(children: .combine)
+    }
+
+    /// 完成后的回复操作：复制与分叉（均为现有官方能力）。
+    /// 重新生成/点赞点踩暂未接入（官方移动端 overlay 已禁用 feedback 类插件，且无 regenerate RPC），故不放置假按钮。
+    private var messageActionsRow: some View {
+        HStack(spacing: 8) {
+            Button {
+                onCopy?()
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                        .font(.system(size: 10.5, weight: .semibold))
+                    Text(copied ? "已复制" : "复制")
+                        .font(.system(size: 11.5, weight: .semibold))
+                }
+                .foregroundStyle(copied ? HMColor.success : HMColor.textSecondary)
+                .padding(.horizontal, 10)
+                .frame(height: 28)
+                .background(HMColor.fillSoft.opacity(0.7), in: Capsule())
+                .overlay(Capsule().strokeBorder(copied ? HMColor.success.opacity(0.28) : HMColor.hairline, lineWidth: 0.8))
+                .contentShape(Capsule())
+            }
+            .buttonStyle(HMScaleButtonStyle())
+            .disabled(onCopy == nil)
+            .accessibilityLabel(copied ? "已复制回复" : "复制回复")
+
+            Button {
+                onFork?()
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "arrow.triangle.branch")
+                        .font(.system(size: 10.5, weight: .semibold))
+                    Text("分叉")
+                        .font(.system(size: 11.5, weight: .semibold))
+                }
+                .foregroundStyle(HMColor.textSecondary)
+                .padding(.horizontal, 10)
+                .frame(height: 28)
+                .background(HMColor.fillSoft.opacity(0.7), in: Capsule())
+                .overlay(Capsule().strokeBorder(HMColor.hairline, lineWidth: 0.8))
+                .contentShape(Capsule())
+            }
+            .buttonStyle(HMScaleButtonStyle())
+            .disabled(onFork == nil)
+            .opacity(onFork == nil ? 0.45 : 1)
+            .accessibilityLabel("分叉为新会话")
+
+            Spacer(minLength: 0)
+        }
+        .padding(.top, 1)
     }
 }
 

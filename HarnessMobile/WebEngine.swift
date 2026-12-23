@@ -4,6 +4,9 @@ typealias JSONObject = [String: Any]
 
 struct WebEngineError: LocalizedError {
     let message: String
+    /// 可选的结构化诊断信息（普通 HTTP 路由 / 插件回执的 HTTP 状态码与错误码）；既有 `WebEngineError(message:)` 调用不受影响。
+    var statusCode: Int? = nil
+    var code: String? = nil
     var errorDescription: String? { message }
 }
 
@@ -83,6 +86,54 @@ final class WebEngineClient {
         let error = (result?["error"] as? JSONObject) ?? (reply["error"] as? JSONObject)
         let message = error?["message"] as? String ?? "\(method) 调用失败"
         throw WebEngineError(message: message)
+    }
+
+    /// 普通 HTTP 路由（不是 `/api/<method>` 的 client-request envelope）：
+    /// 直接带登录 Cookie、可选 JSON body 请求 `origin + path`，解析 `{ok, value | error}` 并返回 `value`。
+    /// - 404：抛 `WebEngineError(statusCode: 404, code: "not-found")`（用于探测可选插件是否加载）；
+    /// - 顶层 `ok:false`：读取 `error.code / error.message` 抛错；
+    /// - 响应不可解析或缺少 `ok`：抛错（不把未知响应当成功）。
+    func rawRouteJSON(path: String, method: String = "GET", body: JSONObject? = nil, timeout: TimeInterval? = nil) async throws -> Any {
+        guard let cookieHeader else {
+            throw WebEngineError(message: "尚未连接引擎")
+        }
+        let normalized = path.hasPrefix("/") ? path : "/" + path
+        guard let url = URL(string: origin.absoluteString + normalized) else {
+            throw WebEngineError(message: "接口地址无效")
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = method.uppercased()
+        if let timeout { request.timeoutInterval = timeout }
+        request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+        request.setValue("application/json", forHTTPHeaderField: "content-type")
+        request.setValue("application/json", forHTTPHeaderField: "accept")
+        if let body {
+            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        }
+        let (data, response) = try await session.data(for: request)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if status == 404 {
+            throw WebEngineError(message: "接口不存在或插件未启用（HTTP 404）", statusCode: 404, code: "not-found")
+        }
+        guard let reply = (try? JSONSerialization.jsonObject(with: data)) as? JSONObject else {
+            throw WebEngineError(message: "\(normalized) 返回了无法解析的响应（HTTP \(status)）", statusCode: status)
+        }
+        if (reply["ok"] as? Bool) == true {
+            return reply["value"] ?? NSNull()
+        }
+        if let error = reply["error"] as? JSONObject {
+            let code = (error["code"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let message = (error["message"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let text: String
+            if let message, !message.isEmpty { text = message }
+            else if let code, !code.isEmpty { text = code }
+            else { text = "\(normalized) 调用失败（HTTP \(status)）" }
+            throw WebEngineError(message: text, statusCode: status, code: code)
+        }
+        if let message = reply["error"] as? String, !message.isEmpty {
+            throw WebEngineError(message: message, statusCode: status)
+        }
+        throw WebEngineError(message: "\(normalized) 调用失败（HTTP \(status)）", statusCode: status)
     }
 
     func makeMux() -> WebEngineStreamMux? {
