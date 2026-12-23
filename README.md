@@ -6,8 +6,8 @@
 
 ## 当前基线（2026-12-24）
 
-- 最新已推送：**build 21**（commit `c1d82de`，CI 成功；包含 task-1~9：第一/二轮 UI、设置与主题、命令/预设/目标、长会话清屏、统计弹层、权限图标、星尘滑条、空白会话复用、删除插件接入；真机确认图片发送正常）。
-- **工作区 build 22 已准备、待推送**：前端 task-10（草稿丢失修复、去紫配色、玻璃材质统一/开关、精致化重做）+ task-11（回收站/归档管理完整闭环）+ 后端删除插件解析修复 + **本机 bash 执行层 M1**（just-bash 3.6.2 自研 subprocess/sandbox provider；本地无 Key mock Agent 已跑通基础 bash 工具调用/真实文件写入/只读外目录拒绝/超时取消；未在 Xcode/真机运行）。所有改动尚未 commit/push，等用户明确“推送”。
+- 最新已推送：**build 22**（commit `e9f6a84`，CI success；包含 task-1~11、删除插件解析修复、本机 bash M1）；真机确认删除功能正常、bash M1 可用，同时暴露官方 `glob`/`grep` 启动打包 rg 失败（iOS 无 `@vscode/ripgrep` 原生包）。
+- **build 23 已就绪、待用户明确“推送”**：task-13（`@vscode/ripgrep` iOS shim + 自研只读 rg-tools，修 glob/grep）、task-15（`uname`/`id` + M2a 最小 `node`，worker 优先/同线程回退）、task-14（设置中心化 hub→二级页、**液态玻璃只作用于 Tab** 开关且其余全实底、繁忙发送 queue/steer 真实实现、聊天头/统计条回到底部、待发送/已发送图片预览与用户右侧归属）、task-16（会话长按菜单实底统一 + 全项 SF Symbols）。`check.py` PASS（30 Swift）；新增 `NSPhotoLibraryAddUsageDescription`；**未编译未真机**。
 - 团队分工：`lead`（产品经理 + 技术负责人：需求/接口/审查/集成/发布/答疑）、`frontend-ios`（`HarnessMobile/**`）、`backend-ios`（本机 bash 执行层 `nodejs-project` 新模块）。
 
 ## 目录
@@ -16,34 +16,37 @@
 .
 ├── project.yml                              XcodeGen 工程描述（iOS 17.0，SWIFT_VERSION 5.0）
 ├── HarnessMobile/
-│   ├── HarnessMobileApp.swift               App 入口、环境（玻璃开关）
-│   ├── ContentView.swift                    3 Tab（本机/远程/设置）、侧栏固定玻璃头/海港蓝新建 Hero/工作区筛选/分组会话/回收站与归档入口
-│   ├── ChatView.swift                       聊天页：去气泡助手回复、悬浮玻璃输入栏、任务/目标/文件改动/每轮用量、统计条（composer 上方）、草稿恢复、自动跟底、长会话尾窗
+│   ├── HarnessMobileApp.swift               App 入口、环境（液态玻璃 Tab 开关）
+│   ├── ContentView.swift                    3 Tab（原生液态玻璃 Tab 可切固定实底）、实底侧栏/海港蓝新建 Hero/工作区筛选/分组会话/回收站与归档入口/长按操作面板
+│   ├── ChatView.swift                       聊天页：去气泡助手回复、实底悬浮输入栏、任务/目标/文件改动/每轮用量、统计条（composer 下方）、待发送图片缩略图+X、已发送图片用户右侧、草稿恢复、自动跟底、长会话尾窗
 │   ├── ChatStore.swift                      官方 RPC 状态机：会话/流式/审批/模型/工作区/统计/草稿（drafts）/空白会话复用/删除与回收站/归档
 │   ├── WebEngine.swift                      Cookie 握手、POST /api/<method>、普通 HTTP rawRouteJSON、/api/remote.mux WebSocket mux
-│   ├── Theme.swift                          设计令牌（石白/石墨 + 海港蓝/青绿）+ 统一 Material 玻璃层 HMGlassRole/.hmGlass/HMSheetBackdrop 等
-│   ├── AppSettings.swift                    UserDefaults 偏好：外观、字号、步骤/用量显示、图片质量、玻璃材质开关
+│   ├── Theme.swift                          设计令牌（石白/石墨 + 海港蓝/青绿）+ hmSolid/hmCard 实底组件（除系统 Tab 外不再使用假 Material 玻璃）
+│   ├── AppSettings.swift                    UserDefaults 偏好：外观、字号、步骤/用量显示、图片质量、液态玻璃 Tab 开关
 │   ├── MarkdownView.swift                   轻量 Markdown 渲染、代码块、流式光标、blocks 缓存
 │   ├── ModelPanelView.swift / EffortStardustSlider.swift   模型面板与原生星尘推理滑条
 │   ├── CommandPaletteView.swift             斜杠命令面板、Agent 预设面板、目标操作、反馈条
 │   ├── StatsOverlayView.swift               统计明细三页：会话统计 / Token 用量 / 上下文构成
 │   ├── PermissionPickerView.swift           权限图标选择（盾牌+勾/铅笔/感叹号等）
-│   ├── SessionDisplaySheet.swift            聊天页 ⋯ 会话显示面板
 │   ├── SessionDeleteConfirmSheet.swift      彻底删除确认 sheet
 │   ├── SessionManagementView.swift          回收站 / 归档管理页（查看/恢复/彻底删除/取消归档/移入回收站）
+│   ├── SettingsDetailPages.swift            设置 4 个二级页（外观 / 对话与显示 / 模型与供应商 / 诊断与关于，含 busyEnter、原会话显示项）
+│   ├── HMSolidActionSheet.swift             实底统一操作面板（会话长按菜单，SF Symbols 图标）
+│   ├── ImagePreviewView.swift               图片全屏预览（关闭/分享/保存相册，待发送与已发送共用）
+│   ├── ComposerAttachmentSheet.swift        实底 + 菜单（相册/图片质量/斜杠命令/暂未接入项）
 │   ├── ImageAttachment.swift                相册图 ImageIO 缩略/方向/白底 sRGB JPEG 压缩
 │   ├── ProvidersView.swift                  模型供应商/模型配置
-│   ├── SettingsView.swift                   设置：外观/玻璃材质/字号/默认权限/模型/诊断/桌面暂缓项
+│   ├── SettingsView.swift                   设置首屏 hub（4 个分组入口，无超长单页/无桌面占位）
 │   ├── WorkbenchView.swift / AddWorkspaceView.swift / RemoteConnectionsView.swift / LaunchStatusView.swift / NodeHost.swift / Diagnostics.swift / KeychainStore.swift
 │   └── ...
 ├── nodejs-project/
 │   ├── package.json                         官方 @deepseek-ai/dsh 0.3.0-rc.4 及固定依赖、schemastery、@xrn1997/dsh-session-delete 0.23.0、jpeg-js、node-addon iOS shim
-│   ├── main.mjs                             启动官方 web profile、shims/补丁 hooks（flock/sharp/attachment-local/删除插件解析）、launchUrl 握手、provider 配置、状态/脱敏日志
+│   ├── main.mjs                             启动官方 web profile、shims/补丁 hooks（flock/sharp/attachment-local/删除插件解析/@vscode/ripgrep）、launchUrl 握手、provider 配置、状态/脱敏日志
 │   ├── patches/web-ios.yml                  生效 overlay：默认 chat、关闭手机不适用项、listener 恢复插件、删除插件、禁用官方 subprocess/sandbox 并插入自研 iOS bash providers
 │   ├── patches/attachment-local-ios.mjs     iOS 目录 fsync EPERM 窄补丁
 │   ├── patches/plugins/listener-recovery.mjs 官方 webServer 监听恢复插件
-│   ├── patches/plugins/ios-sandbox.mjs / ios-subprocess.mjs + ios-runtime/  自研 iOS subprocess/sandbox（just-bash，M1 离线白名单基础命令）
-│   └── shims/flock-ios.mjs / sharp-ios.mjs  iOS flock 替身；纯 JS JPEG sharp 兼容层（jpeg-js）
+│   ├── patches/plugins/ios-sandbox.mjs / ios-subprocess.mjs + ios-runtime/  自研 iOS subprocess/sandbox（just-bash；rg-tools 只读搜索、uname/id、M2a node worker/回退）
+│   └── shims/flock-ios.mjs / sharp-ios.mjs / ripgrep-ios.mjs  iOS flock / 纯 JS JPEG sharp 兼容 / @vscode/ripgrep 虚拟路径
 ├── tools/dev_checks/check.py                本地静态审查（非 Xcode 编译器）
 └── .github/workflows/ios-unsigned.yml       CI：NodeMobile → npm install (ios/arm64) → XcodeGen → unsigned IPA
 ```
@@ -86,11 +89,11 @@ $repo='G:\IOS\Harness Mobile'
 - **客户端**：`WebEngineClient` 用 Cookie 调 `POST /api/<method>`（`client-request` envelope）；普通 HTTP 插件路由用 `rawRouteJSON`；`WebEngineStreamMux` 走 `/api/remote.mux` WebSocket（`$events`、`workspace/follow`、`session/follow`）。
 - **会话/模型**：`models/catalog`、`session/create`（可带已有空白 `sessionId` 复用，支持同 id 切 preset）、`session/selectModel`、`session/prompt`、`session/follow`、`session/list/rename/fork/search`、`workspace/*`、`agentTeams/setEnabled`、审批 `$events` 等。Agent 用官方 `standard`，聊天用官方 `chat`。
 - **模型/图片**：供应商/模型/Key 在 Providers UI 配置（官方 credentials/settings）；图片经 Swift ImageIO 预压缩 + Node sharp-ios 纯 JS JPEG 兼容层 + attachment-local iOS 目录 fsync 补丁（build 20 真机确认可发）。
-- **设置/外观**：浅/深/跟随系统、会话字号、步骤/用量显示、默认权限（只影响新会话）、玻璃材质开关（默认开；关或系统 Reduce Transparency/Increase Contrast 时全量实底回退）。消息正文保持实底，避免长会话逐条 blur 掉帧。
+- **设置/外观**：首屏分组入口→二级页（外观 / 对话与显示 / 模型与供应商 / 诊断与关于）；**液态玻璃只控制底部 Tab**（ON 交给系统原生 Liquid Glass，OFF 固定实底）；其余 chrome 一律实底统一样式；浅/深/跟随系统、会话字号、步骤/展开/用量、默认权限、图片质量、繁忙发送 queue/steer。
 - **会话能力**：空白会话复用（启动/新建/切 preset 不堆积），旧重复 blank 启动清理一次归档隐藏；官方归档 + 第三方删除插件提供回收站/恢复/彻底删除；侧栏长按可移入回收站/彻底删除；底部「回收站与归档」可查看/恢复/取消归档。
 - **长会话**：消息区非懒加载 `VStack` + 最近 30 条尾窗 + 顶部逐批加载更早消息 + Markdown blocks 缓存，解决 LazyVStack 估算行高在流式时的清屏问题（待真机验收）。
 - **统计/任务/目标/文件改动**：来自官方 `session/follow` 投影与工具结果；统计明细三页（会话统计/Token 用量/上下文）；每轮用量/编辑文件卡片只读展示。
-- **本机 bash/Node 执行层（M1 本地验证通过）**：官方 `dsh-bash-sandbox` 通过可替换 `ctx.subprocess`/`ctx.sandbox` 执行；参考 Fish Pocket 用 just-bash 3.6.2 自研 iOS providers（不复制源码、不 fork/exec），支持离线白名单基础命令 + 工作区读写/其他只读 + 取消/超时 + 有界输出；M1 不做 Node/child_process、git、Python/ffmpeg、PTY/网络，后续 M2/M3；尚未真机验证。
+- **本机 bash/Node 执行层**：build 22 真机确认 M1（基础命令/读写/取消）可用；build 23 增加 glob/grep rg 适配、`uname`/`id` 与 M2a 最小 `node`（内置模块限制、worker 优先/同线程回退，日志 `[ios-node]` 探针）；Node 非安全沙箱；npm/git/curl/Python/ffmpeg/child_process/PTY 未做，网络默认关闭。
 - **Web 搜索**：官方 `web_search` 在当前 Agent2API 自定义模型路由下缺 DeepSeek 凭据而被隐藏；Agent2API 面板已提供搜索/视觉 MCP，后续可用官方 `@deepseek-ai/dsh-mcp-client` streamable-http 接入，无需自写 provider；用户说先不管。
 - **远程电脑**：Remote Tab 当前仅档案/占位，长期在本机 bash 之后实现。
 
@@ -102,7 +105,7 @@ $repo='G:\IOS\Harness Mobile'
 | Target / Scheme | HarnessMobile |
 | Bundle ID | com.lemon1203.harnessmobile |
 | URL Scheme | harnessmobile |
-| 版本 | MARKETING_VERSION `1.0.0`；CURRENT_PROJECT_VERSION 以 `project.yml` 为准（已推送最新 build 21；工作区已升 build 22，待用户“推送”后提交） |
+| 版本 | MARKETING_VERSION `1.0.0`；CURRENT_PROJECT_VERSION 以 `project.yml` 为准（已推送最新 build 22 e9f6a84；工作区已升 build 23，待用户“推送”后提交） |
 
 ## 约束与开发原则
 

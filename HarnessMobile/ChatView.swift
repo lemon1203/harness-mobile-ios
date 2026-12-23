@@ -13,11 +13,15 @@ struct ChatView: View {
     @ObservedObject var store: ChatStore
     @EnvironmentObject private var settings: AppSettings
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @StateObject private var imagePreview = ChatImagePreviewCoordinator()
     @State private var showModelPanel = false
     @State private var photoItems: [PhotosPickerItem] = []
     @State private var showPhotoPicker = false
+    @State private var showAttachmentMenu = false
     @State private var imageError: String?
     @State private var pendingPermission: PermissionOption?
+    /// 本次繁忙发送的临时模式覆盖（默认跟随设置里的 busyEnter；点模式胶囊可切换为相反模式）。
+    @State private var busyModeOverride: BusyEnterMode?
     /// 是否跟随最新输出。初次进入 / 发送消息时为 true；用户主动上翻阅读历史后置为 false，不再被流式输出强拉。
     @State private var followBottom = true
     /// 贴底补滚的调度令牌：新的调度或页面消失会让旧的延迟补滚自动作废。
@@ -50,9 +54,26 @@ struct ChatView: View {
         )
     }
 
+    private var hasDraftContent: Bool {
+        !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingImages.isEmpty
+    }
+
     private var canSend: Bool {
-        (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingImages.isEmpty)
-            && !store.isSending && !isRunningCommand && store.isReady && store.selectedModel != nil
+        hasDraftContent && !store.isSending && !isRunningCommand && store.isReady && store.selectedModel != nil
+    }
+
+    private var canSendBusy: Bool {
+        hasDraftContent && store.isSending && !isRunningCommand && store.isReady
+            && store.selectedModel != nil && !store.busySendInFlight
+    }
+
+    private var effectiveBusyMode: BusyEnterMode {
+        busyModeOverride ?? store.busyEnterMode
+    }
+
+    private var pendingForCurrentSession: [PendingBusySend] {
+        let sid = store.currentSessionID
+        return store.pendingBusySends.filter { $0.sessionID == sid }
     }
 
     private var lastAssistantID: UUID? {
@@ -100,14 +121,6 @@ struct ChatView: View {
                 if let commandNotice {
                     commandNoticeCard(commandNotice)
                 }
-                // 统计信息紧贴对话输出与输入栏之间（内容上下文），输入栏始终占据拇指最舒适的底部位置。
-                if store.sessionStats.hasVisibleStats {
-                    SessionStatsBar(stats: store.sessionStats) { section in
-                        HMHaptics.tap()
-                        statsDetailSection = section
-                        showStatsDetail = true
-                    }
-                }
                 if showsSlashPanel {
                     SlashCommandPanel(commands: filteredSlashCommands, query: slashQuery ?? "") { command in
                         selectSlashCommand(command)
@@ -116,7 +129,18 @@ struct ChatView: View {
                     .padding(.top, 6)
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
                 }
+                if !pendingForCurrentSession.isEmpty {
+                    pendingBusyStrip
+                }
                 composer
+                // 统计条回到 composer 正下方（用户确认的底部布局），点开明细弹层能力保留。
+                if store.sessionStats.hasVisibleStats {
+                    SessionStatsBar(stats: store.sessionStats) { section in
+                        HMHaptics.tap()
+                        statsDetailSection = section
+                        showStatsDetail = true
+                    }
+                }
             }
 
             if showModelPanel {
@@ -159,9 +183,17 @@ struct ChatView: View {
                 subtitle: "当前会话的权限，切换后立即生效（当前：\(store.currentPermissionDisplayName)）",
                 options: store.permissionOptions,
                 selectedValue: store.currentPermission,
-                footerNote: "权限只影响当前会话；新会话默认权限在「设置 → 权限」中配置。选择完全访问或自动前会再次确认。",
+                footerNote: "权限只影响当前会话；新会话默认权限在「设置 → 对话与显示」中配置。选择完全访问或自动前会再次确认。",
                 onChoose: { option in pendingPermissionChoice = option }
             )
+            .environmentObject(settings)
+        }
+        .sheet(isPresented: $showAttachmentMenu) {
+            ComposerAttachmentSheet(store: store, onPickPhoto: {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { showPhotoPicker = true }
+            }, onInsertCommand: { command in
+                insertSlashCommand(command)
+            })
             .environmentObject(settings)
         }
         .photosPicker(isPresented: $showPhotoPicker,
@@ -182,10 +214,17 @@ struct ChatView: View {
         } message: {
             Text("更高权限可能允许模型修改工作区之外的文件或执行更多操作，请确认。")
         }
+        .fullScreenCover(item: $imagePreview.item) { item in
+            ChatImagePreviewView(item: item)
+        }
+        .onChange(of: store.pendingBusySends.count) { _, _ in
+            busyModeOverride = nil
+        }
+        .environmentObject(imagePreview)
     }
 
     private var floatingPanelBottomPadding: CGFloat {
-        // 统计条在 composer 正上方，仍占用底部高度；目标/待办条继续按其高度上移面板。
+        // 统计条已回到 composer 正下方；模型面板底部留白需覆盖 composer + 统计条（以及目标/待办条）。
         var padding: CGFloat = store.sessionStats.hasVisibleStats ? 164 : 140
         if store.goal != nil { padding += 52 }
         if !store.todos.isEmpty { padding += 50 }
@@ -306,6 +345,7 @@ struct ChatView: View {
                 Task { await store.refreshSlashCommands() }
             }
             .onChange(of: draft) { newValue in
+                if newValue.isEmpty { busyModeOverride = nil }
                 if newValue == "/", store.slashCommands.isEmpty {
                     Task { await store.refreshSlashCommands() }
                 }
@@ -663,26 +703,33 @@ struct ChatView: View {
             }
             .frame(minHeight: 44, alignment: .topLeading)
 
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 attachButton
 
-                if store.selectedPreset != "chat", !store.permissionOptions.isEmpty {
+                if store.selectedPreset != "chat", !store.permissionOptions.isEmpty,
+                   !(store.isSending && hasDraftContent) {
                     permissionControl
                 }
 
-                Spacer(minLength: 4)
+                Spacer(minLength: 2)
 
-                modelPill
-                sendOrStopButton
+                if store.isSending && hasDraftContent && !isRunningCommand {
+                    busyModeChip
+                    busySendButton
+                    stopButton
+                } else {
+                    modelPill
+                    sendOrStopButton
+                }
             }
             .animation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.82), value: store.isSending)
         }
         .padding(.horizontal, 12)
         .padding(.top, 10)
         .padding(.bottom, 10)
-        .hmGlass(in: RoundedRectangle(cornerRadius: 26, style: .continuous), role: .floating, shadow: false)
+        .hmSolid(in: RoundedRectangle(cornerRadius: 24, style: .continuous), fill: HMColor.surface, stroke: HMColor.hairline, shadow: false)
         .overlay(
-            RoundedRectangle(cornerRadius: 26, style: .continuous)
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
                 .strokeBorder(composerActive ? HMColor.accent.opacity(0.46) : Color.clear, lineWidth: composerActive ? 1.4 : 0)
         )
         .shadow(color: composerActive ? HMColor.accent.opacity(0.14) : HMColor.shadow, radius: composerActive ? 22 : 16, x: 0, y: composerActive ? 9 : 7)
@@ -694,27 +741,35 @@ struct ChatView: View {
 
     private var attachmentTray: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 10) {
+            HStack(spacing: 12) {
                 ForEach(pendingImages) { item in
                     ZStack(alignment: .topTrailing) {
-                        Group {
-                            if let image = UIImage(data: item.data) {
-                                Image(uiImage: image)
-                                    .resizable()
-                                    .scaledToFill()
-                            } else {
-                                Rectangle()
-                                    .fill(HMColor.surfaceMuted)
-                                    .overlay(
-                                        Image(systemName: "photo")
-                                            .font(.system(size: 16, weight: .medium))
-                                            .foregroundStyle(HMColor.textTertiary)
-                                    )
+                        Button {
+                            HMHaptics.tap()
+                            imagePreview.present(data: item.data, name: item.name)
+                        } label: {
+                            Group {
+                                if let image = UIImage(data: item.data) {
+                                    Image(uiImage: image)
+                                        .resizable()
+                                        .scaledToFill()
+                                } else {
+                                    Rectangle()
+                                        .fill(HMColor.surfaceMuted)
+                                        .overlay(
+                                            Image(systemName: "photo")
+                                                .font(.system(size: 18, weight: .medium))
+                                                .foregroundStyle(HMColor.textTertiary)
+                                        )
+                                }
                             }
+                            .frame(width: 68, height: 68)
+                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(HMColor.hairline, lineWidth: 0.8))
+                            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                         }
-                        .frame(width: 58, height: 58)
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(HMColor.hairline, lineWidth: 0.8))
+                        .buttonStyle(HMScaleButtonStyle())
+                        .accessibilityLabel("预览待发送图片 \(item.name)")
 
                         Button {
                             HMHaptics.tap()
@@ -723,80 +778,39 @@ struct ChatView: View {
                             }
                         } label: {
                             Image(systemName: "xmark")
-                                .font(.system(size: 8, weight: .heavy))
-                                .foregroundStyle(.white)
-                                .frame(width: 18, height: 18)
-                                .background(Color.black.opacity(0.72), in: Circle())
-                                .overlay(Circle().strokeBorder(Color.white.opacity(0.35), lineWidth: 0.6))
+                                .font(.system(size: 9, weight: .heavy))
+                                .foregroundStyle(Color.white)
+                                .frame(width: 24, height: 24)
+                                .background(Color.black.opacity(0.82), in: Circle())
+                                .overlay(Circle().strokeBorder(Color.white.opacity(0.28), lineWidth: 0.7))
+                                .contentShape(Circle())
                         }
                         .buttonStyle(HMScaleButtonStyle())
-                        .offset(x: 5, y: -5)
-                        .accessibilityLabel("移除图片")
+                        .offset(x: 7, y: -7)
+                        .accessibilityLabel("移除图片 \(item.name)")
                     }
-                    .padding(.top, 5)
-                    .padding(.trailing, 4)
+                    .padding(.top, 7)
+                    .padding(.trailing, 7)
                 }
             }
             .padding(.horizontal, 4)
         }
-        .frame(height: 64)
+        .frame(height: 80)
     }
 
     private var attachButton: some View {
-        Menu {
-            Button {
-                HMHaptics.tap()
-                showPhotoPicker = true
-            } label: {
-                Label("从相册选择图片", systemImage: "photo.on.rectangle")
-            }
-            Menu {
-                ForEach(ImageSendQuality.allCases) { quality in
-                    Button {
-                        settings.imageSendQuality = quality
-                        HMHaptics.select()
-                    } label: {
-                        if settings.imageSendQuality == quality {
-                            Label(quality.menuTitle, systemImage: "checkmark")
-                        } else {
-                            Text(quality.menuTitle)
-                        }
-                    }
-                }
-            } label: {
-                Label("图片质量：\(settings.imageSendQuality.title)", systemImage: "photo.on.rectangle.angled")
-            }
-            Divider()
-            if !store.slashCommands.isEmpty {
-                ForEach(Array(store.slashCommands.prefix(6))) { command in
-                    Button {
-                        HMHaptics.select()
-                        insertSlashCommand(command)
-                    } label: {
-                        Label("/\(command.name)\(command.hint.map { " \($0)" } ?? "") · \(command.menuSummary)", systemImage: slashCommandSymbol(command.name))
-                    }
-                }
-                Divider()
-            }
-            Button {
-            } label: {
-                Label("添加文件（暂未接入）", systemImage: "paperclip")
-            }
-            .disabled(true)
-            Button {
-            } label: {
-                Label("拍照（暂未接入）", systemImage: "camera")
-            }
-            .disabled(true)
+        Button {
+            HMHaptics.tap()
+            showAttachmentMenu = true
         } label: {
             HMBarIcon(systemName: "plus", size: 36, iconSize: 16)
                 .opacity(store.isReady && !store.isSending ? 1 : 0.45)
                 .frame(width: 44, height: 44)
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(HMScaleButtonStyle())
         .disabled(!store.isReady || store.isSending)
-        .accessibilityLabel("添加图片、命令或附件")
+        .accessibilityLabel("添加图片、图片质量或斜杠命令")
     }
 
     private var permissionControl: some View {
@@ -881,26 +895,124 @@ struct ChatView: View {
         .accessibilityLabel("模型：\(store.selectedModel?.name ?? "未选择")，点击打开模型面板")
     }
 
+    private var pendingBusyStrip: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(pendingForCurrentSession) { item in
+                HStack(spacing: 8) {
+                    Image(systemName: item.mode == .steer ? "bolt.fill" : "hourglass")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(HMColor.accent)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(item.mode == .steer ? "已请求立即插话 · 等待引擎中断当前回复" : "已排队 · 当前回复结束后发送")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(HMColor.textPrimary)
+                        Text(item.previewText)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(HMColor.textSecondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    Image(systemName: item.mode == .steer ? "arrow.down.right" : "clock")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(HMColor.textTertiary)
+                }
+                .padding(.horizontal, 11)
+                .padding(.vertical, 8)
+                .background(HMColor.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(HMColor.hairline, lineWidth: 0.8))
+                .accessibilityElement(children: .combine)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.bottom, 4)
+    }
+
+    private var stopButton: some View {
+        Button {
+            HMHaptics.press()
+            store.cancelCurrentTurn()
+        } label: {
+            ZStack {
+                Circle()
+                    .fill(HMColor.ink)
+                    .frame(width: 38, height: 38)
+                RoundedRectangle(cornerRadius: 3, style: .continuous)
+                    .fill(HMColor.onInk)
+                    .frame(width: 11, height: 11)
+            }
+            .contentShape(Circle())
+            .frame(width: 44, height: 44)
+        }
+        .buttonStyle(HMScaleButtonStyle())
+        .accessibilityLabel("停止生成")
+    }
+
+    private var busyModeChip: some View {
+        let mode = effectiveBusyMode
+        return Button {
+            HMHaptics.select()
+            busyModeOverride = mode.opposite
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: mode.icon)
+                    .font(.system(size: 9.5, weight: .semibold))
+                Text(mode.shortTitle)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .lineLimit(1)
+                Image(systemName: "arrow.left.arrow.right")
+                    .font(.system(size: 8, weight: .bold))
+                    .opacity(0.65)
+            }
+            .foregroundStyle(busyModeOverride == nil ? HMColor.textSecondary : HMColor.accent)
+            .padding(.horizontal, 8)
+            .frame(height: 34)
+            .background(busyModeOverride == nil ? HMColor.fillSoft : HMColor.accentSoft, in: Capsule())
+            .overlay(Capsule().strokeBorder(busyModeOverride == nil ? HMColor.hairline : HMColor.accent.opacity(0.28), lineWidth: 0.8))
+            .padding(.vertical, 5)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(HMScaleButtonStyle())
+        .disabled(store.busySendInFlight)
+        .opacity(store.busySendInFlight ? 0.5 : 1)
+        .accessibilityLabel("本次繁忙发送方式：\(mode.title)")
+        .accessibilityHint("当前默认：\(store.busyEnterMode.title)；轻点切换为\(mode.opposite.title)")
+    }
+
+    private var busySendButton: some View {
+        Button {
+            sendBusyDraft()
+        } label: {
+            ZStack {
+                Circle()
+                    .fill(canSendBusy ? HMColor.accent : HMColor.surfaceMuted)
+                    .frame(width: 38, height: 38)
+                if store.busySendInFlight {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(HMColor.accent)
+                } else {
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(canSendBusy ? Color.white : HMColor.textTertiary)
+                }
+            }
+            .overlay(
+                Circle()
+                    .strokeBorder(canSendBusy || store.busySendInFlight ? Color.clear : HMColor.hairline, lineWidth: 0.8)
+                    .frame(width: 38, height: 38)
+            )
+            .frame(width: 44, height: 44)
+            .contentShape(Circle())
+        }
+        .buttonStyle(HMScaleButtonStyle())
+        .disabled(!canSendBusy)
+        .accessibilityLabel("以\(effectiveBusyMode.title)方式发送当前草稿")
+    }
+
     @ViewBuilder
     private var sendOrStopButton: some View {
         if store.isSending {
-            Button {
-                HMHaptics.press()
-                store.cancelCurrentTurn()
-            } label: {
-                ZStack {
-                    Circle()
-                        .fill(HMColor.ink)
-                        .frame(width: 38, height: 38)
-                    RoundedRectangle(cornerRadius: 3, style: .continuous)
-                        .fill(HMColor.onInk)
-                        .frame(width: 11, height: 11)
-                }
-                .contentShape(Circle())
-                .frame(width: 44, height: 44)
-            }
-            .buttonStyle(HMScaleButtonStyle())
-            .accessibilityLabel("停止生成")
+            stopButton
         } else if isRunningCommand {
             ZStack {
                 Circle()
@@ -1003,6 +1115,24 @@ struct ChatView: View {
         commandNotice = nil
         // 草稿由 ChatStore.send 在确认接受后清空；session/prompt 失败时自动还原到原会话草稿。
         store.send(text, images: images)
+    }
+
+    private func sendBusyDraft() {
+        guard canSendBusy else { return }
+        let text = draft
+        let images = pendingImages.map(\.data)
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty && images.isEmpty { return }
+        if matchedSlashCommand(in: trimmed) != nil {
+            HMHaptics.warning()
+            showCommandNotice("生成中暂不能执行斜杠命令，请先停止或等当前回复完成后再发送。", isError: true, autoDismiss: false)
+            return
+        }
+        HMHaptics.tap()
+        closeModelPanel()
+        followBottom = true
+        oldestVisibleID = nil
+        store.send(text, images: images, busyMode: effectiveBusyMode)
     }
 
     // MARK: - 长会话尾窗分段渲染（VStack 真实行高 + 显式加载更早消息）
@@ -1245,7 +1375,7 @@ struct ChatView: View {
             .foregroundStyle(HMColor.textPrimary)
             .padding(.horizontal, 12)
             .frame(height: 34)
-            .hmGlass(in: Capsule(), role: .control)
+            .hmSolid(in: Capsule(), fill: HMColor.surface, stroke: HMColor.hairline, shadow: true)
             .contentShape(Capsule())
         }
         .buttonStyle(HMScaleButtonStyle())
@@ -1899,6 +2029,7 @@ struct ActivityBlock: View {
 
 struct MessageBubble: View {
     @EnvironmentObject private var settings: AppSettings
+    @EnvironmentObject private var imagePreview: ChatImagePreviewCoordinator
     let message: ChatMessage
     var isStreaming: Bool = false
     var showsActions: Bool = false
@@ -1921,20 +2052,7 @@ struct MessageBubble: View {
             Spacer(minLength: 48)
             VStack(alignment: .trailing, spacing: 6) {
                 if !message.images.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            ForEach(message.images.indices, id: \.self) { index in
-                                if let image = UIImage(data: message.images[index]) {
-                                    Image(uiImage: image)
-                                        .resizable()
-                                        .scaledToFill()
-                                        .frame(width: 152, height: 152)
-                                        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                                        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Color.white.opacity(0.18), lineWidth: 0.8))
-                                }
-                            }
-                        }
-                    }
+                    userImagesView
                 }
                 if !message.text.isEmpty {
                     Text(message.text)
@@ -1953,6 +2071,84 @@ struct MessageBubble: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .trailing)
+    }
+
+    /// 已发送图片固定贴在用户消息右侧（不再用会撑满宽度的横向 ScrollView 导致视觉漂到左侧）。
+    @ViewBuilder
+    private var userImagesView: some View {
+        let images = message.images
+        if images.count == 1 {
+            userImageCell(images[0], size: 176)
+        } else if images.count == 2 {
+            HStack(spacing: 6) {
+                ForEach(images) { attachment in userImageCell(attachment, size: 124) }
+            }
+        } else if images.count == 3 {
+            HStack(spacing: 6) {
+                ForEach(images) { attachment in userImageCell(attachment, size: 96) }
+            }
+        } else {
+            let rows = stride(from: 0, to: images.count, by: 2).map { start in
+                Array(images[start..<min(start + 2, images.count)])
+            }
+            VStack(alignment: .trailing, spacing: 6) {
+                ForEach(rows.indices, id: \.self) { rowIndex in
+                    HStack(spacing: 6) {
+                        ForEach(rows[rowIndex]) { attachment in userImageCell(attachment, size: 112) }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .trailing)
+        }
+    }
+
+    @ViewBuilder
+    private func userImageCell(_ attachment: ChatImageAttachment, size: CGFloat) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        if let data = attachment.data, let image = UIImage(data: data) {
+            Button {
+                HMHaptics.tap()
+                imagePreview.present(data: data, name: attachment.name)
+            } label: {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: size, height: size)
+                    .clipShape(shape)
+                    .overlay(shape.strokeBorder(HMColor.hairline, lineWidth: 0.8))
+                    .contentShape(shape)
+            }
+            .buttonStyle(HMScaleButtonStyle())
+            .accessibilityLabel("查看已发送图片")
+        } else if attachment.failed {
+            ZStack {
+                shape.fill(HMColor.surfaceMuted)
+                VStack(spacing: 4) {
+                    Image(systemName: "photo.badge.exclamationmark")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(HMColor.textTertiary)
+                    Text("图片不可用")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(HMColor.textSecondary)
+                }
+            }
+            .frame(width: size, height: size)
+            .overlay(shape.strokeBorder(HMColor.hairline, lineWidth: 0.8))
+            .accessibilityLabel("历史图片暂不可用")
+        } else {
+            ZStack {
+                shape.fill(HMColor.surfaceMuted)
+                VStack(spacing: 5) {
+                    ProgressView().controlSize(.mini).tint(HMColor.textSecondary)
+                    Text("图片加载中…")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(HMColor.textTertiary)
+                }
+            }
+            .frame(width: size, height: size)
+            .overlay(shape.strokeBorder(HMColor.hairline, lineWidth: 0.8))
+            .accessibilityLabel("历史图片加载中")
+        }
     }
 
     private var assistantMessage: some View {
@@ -2267,8 +2463,8 @@ struct ApprovalSheet: View {
                 .padding(.bottom, 18)
             }
         }
-        .background(HMSheetBackdrop())
-        .hmSheetChrome()
+        .background(HMSheetSurface())
+        .hmSolidSheet()
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.hidden)
     }

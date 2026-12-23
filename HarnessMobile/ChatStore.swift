@@ -13,6 +13,47 @@ struct TurnChangedFile: Identifiable, Equatable {
     var id: String { path }
 }
 
+/// 一条已发送（或历史恢复）的图片：本地乐观消息直接带 data；历史消息通过 attachmentId 调官方
+/// `session/attachment` 按 Gateway 权限范围读取，读取中/失败都保留占位，不串位到 Agent 侧。
+struct ChatImageAttachment: Identifiable, Equatable {
+    let id: String
+    let attachmentId: String?
+    let mediaType: String
+    let name: String?
+    let width: Int?
+    let height: Int?
+    let bytes: Int?
+    var data: Data?
+    var failed: Bool = false
+
+    var isLoading: Bool { data == nil && !failed }
+
+    var refPayload: JSONObject? {
+        guard let attachmentId, !attachmentId.isEmpty else { return nil }
+        var payload: JSONObject = [
+            "attachmentId": attachmentId,
+            "mediaType": mediaType,
+            "bytes": bytes ?? data?.count ?? 0,
+            "width": width ?? 0,
+            "height": height ?? 0,
+        ]
+        if let name, !name.isEmpty { payload["name"] = name }
+        return payload
+    }
+
+    static func local(data: Data, name: String? = nil, mediaType: String = "image/jpeg") -> ChatImageAttachment {
+        ChatImageAttachment(id: UUID().uuidString,
+                            attachmentId: nil,
+                            mediaType: mediaType,
+                            name: name,
+                            width: nil,
+                            height: nil,
+                            bytes: data.count,
+                            data: data,
+                            failed: false)
+    }
+}
+
 struct ChatMessage: Identifiable, Equatable {
     enum Role: Equatable { case user, assistant, tool }
     enum ToolStatus: Equatable { case running, succeeded, failed }
@@ -23,14 +64,22 @@ struct ChatMessage: Identifiable, Equatable {
     var toolDetail: String?
     var toolStatus: ToolStatus?
     var toolCallId: String?
-    var images: [Data]
+    var images: [ChatImageAttachment]
     var footer: TurnUsageFooter?
     var changedFiles: [TurnChangedFile]
 
     init(role: Role, text: String, images: [Data] = []) {
         self.id = UUID(); self.role = role; self.text = text
         self.toolName = nil; self.toolDetail = nil; self.toolStatus = nil; self.toolCallId = nil
-        self.images = images
+        self.images = images.map { ChatImageAttachment.local(data: $0) }
+        self.footer = nil
+        self.changedFiles = []
+    }
+
+    init(role: Role, text: String, imageAttachments: [ChatImageAttachment]) {
+        self.id = UUID(); self.role = role; self.text = text
+        self.toolName = nil; self.toolDetail = nil; self.toolStatus = nil; self.toolCallId = nil
+        self.images = imageAttachments
         self.footer = nil
         self.changedFiles = []
     }
@@ -239,6 +288,61 @@ struct ChatDraft: Equatable {
     var isEmpty: Bool { text.isEmpty && images.isEmpty }
 }
 
+/// 官方 `ui-conversation.busyEnter` 的两种真实取值，以及 `session/prompt` 的 `mode`。
+enum BusyEnterMode: String, CaseIterable, Identifiable, Equatable {
+    case queue
+    case steer
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .queue: return "排队发送"
+        case .steer: return "立即插话"
+        }
+    }
+
+    var shortTitle: String {
+        switch self {
+        case .queue: return "排队"
+        case .steer: return "插话"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .queue: return "hourglass"
+        case .steer: return "bolt.fill"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .queue: return "把消息排到当前回复之后发送，不打断正在生成的内容。"
+        case .steer: return "请求官方引擎中断当前回复，把你的消息优先送进对话；由引擎执行中断语义。"
+        }
+    }
+
+    var opposite: BusyEnterMode { self == .queue ? .steer : .queue }
+}
+
+/// 生成中已被官方 `session/prompt` 回执接受的发送（尚未在对话流中出现；等下一轮 turn/start 或 live user/message 时落位）。
+struct PendingBusySend: Identifiable, Equatable {
+    let id: String
+    let sessionID: String
+    let text: String
+    let images: [ChatImageAttachment]
+    let mode: BusyEnterMode
+    let createdAt: Date
+
+    var previewText: String {
+        if !text.isEmpty {
+            return text.count > 42 ? String(text.prefix(42)) + "…" : text
+        }
+        return images.isEmpty ? "消息" : "图片 ×\(images.count)"
+    }
+}
+
 private struct SessionDeleteReceipt {
     let id: String
     let action: String
@@ -371,6 +475,14 @@ final class ChatStore: ObservableObject {
     @Published private(set) var slashCommands: [SlashCommandOption] = []
     /// 按会话 id 保存的草稿；未创建会话 id 时使用 pendingDraftKey。
     @Published private(set) var drafts: [String: ChatDraft] = [:]
+    /// 官方 `ui-conversation.busyEnter`（queue | steer，默认 queue）。
+    @Published private(set) var busyEnterMode: BusyEnterMode = .queue
+    @Published private(set) var busyEnterSaving = false
+    @Published private(set) var busyEnterError: String?
+    /// 已被官方接受、等待下一轮开始落位的繁忙发送（queue / steer）。
+    @Published private(set) var pendingBusySends: [PendingBusySend] = []
+    /// 繁忙发送的 session/prompt 请求在途（等待官方回执；期间保留草稿）。
+    @Published private(set) var busySendInFlight = false
 
     private var client: WebEngineClient?
     private var mux: WebEngineStreamMux?
@@ -397,6 +509,10 @@ final class ChatStore: ObservableObject {
     private var excludedBlankSessionIDs: Set<String> = []
     private var draftFocusKey: String?
     static let pendingDraftKey = "__hm_pending_new_session_draft__"
+    /// 历史图片缓存（attachmentId → 原始 JPEG/PNG 数据）与在途/失败标记，避免重复读取。
+    private var attachmentCache: [String: Data] = [:]
+    private var attachmentLoading: Set<String> = []
+    private var attachmentFailed: Set<String> = []
 
     private struct TurnUsageTotals {
         var uncachedInput = 0
@@ -523,6 +639,7 @@ final class ChatStore: ObservableObject {
             let catalog = try await client.call("models/catalog") as? JSONObject ?? [:]
             parseCatalog(catalog)
             await loadPermissionCatalog(client)
+            await refreshBusyEnterSetting()
             await refreshAgentPresets()
             guard let choice = selectedModel else {
                 errorText = nil
@@ -795,6 +912,14 @@ final class ChatStore: ObservableObject {
             for record in frame["records"] as? [JSONObject] ?? [] {
                 if let event = record["event"] as? JSONObject { applyEvent(event, fromSnapshot: true) }
             }
+            if let sid = sessionId {
+                // 快照若已包含某条待落位繁忙发送的正文，说明它已经进入对话流，清掉待落位条目避免重复落位。
+                let snapshotUserTexts = Set(messages.filter { $0.role == .user && !$0.text.isEmpty }.map(\.text))
+                if !snapshotUserTexts.isEmpty {
+                    pendingBusySends.removeAll { $0.sessionID == sid && !$0.text.isEmpty && snapshotUserTexts.contains($0.text) }
+                }
+                loadMissingAttachments(sessionID: sid)
+            }
             scheduleStatsRefresh()
         case "event":
             if let event = frame["event"] as? JSONObject { applyEvent(event, fromSnapshot: false) }
@@ -833,12 +958,22 @@ final class ChatStore: ObservableObject {
             if let turnNumber = data["turn"] as? NSNumber {
                 fileAccumulator(for: turnNumber.intValue).complete = true
             }
-            if fromSnapshot { resetActivity(at: eventDate(event)) }
-            else if turnStartedAt == nil { resetActivity() }
+            if fromSnapshot {
+                resetActivity(at: eventDate(event))
+            } else {
+                // 排队/插话被接受后，官方开始下一轮时恢复“生成中”并把最早一条待落位消息放进对话。
+                isSending = true
+                liveAssistantId = nil
+                let materialized = sessionId.map { materializePendingBusySend(for: $0) } ?? false
+                if turnStartedAt == nil || materialized { resetActivity() }
+            }
         case "user/message":
-            if fromSnapshot, let source = data["source"] as? JSONObject, source["kind"] as? String == "user" {
-                let text = textBlocks(data["content"])
-                if !text.isEmpty { messages.append(ChatMessage(role: .user, text: text)) }
+            guard let source = data["source"] as? JSONObject, source["kind"] as? String == "user" else { break }
+            if fromSnapshot {
+                if let message = parseUserMessageEvent(data) { messages.append(message) }
+            } else if let sid = sessionId, pendingBusySends.contains(where: { $0.sessionID == sid }) {
+                // 繁忙发送已接受：用本地内容落位（保留本地图片数据），不依赖事件里的附件读取。
+                _ = materializePendingBusySend(for: sid)
             }
         case "assistant/message":
             let message = data["message"] as? JSONObject ?? [:]
@@ -919,6 +1054,12 @@ final class ChatStore: ObservableObject {
                 }
             }
             if !fromSnapshot { scheduleStatsRefresh() }
+            if !fromSnapshot, let sid = sessionId, pendingBusySends.contains(where: { $0.sessionID == sid }) {
+                Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(1.0))
+                    await self?.reconcilePendingBusySends(sessionID: sid)
+                }
+            }
         case "permission/preset":
             if let preset = data["preset"] as? String, !preset.isEmpty { currentPermission = preset }
         case "sandbox/mode", "approval/policy":
@@ -933,6 +1074,119 @@ final class ChatStore: ObservableObject {
             }
         default:
             break
+        }
+    }
+
+    /// 解析 user/message 事件正文中的文本与图片块：图片块是 `{type:"image", attachment:{attachmentId,...}}`，
+    /// 历史图片按 attachmentId 调官方 `session/attachment` 读取；读取前/失败保持占位，不归到 Agent 侧。
+    private func parseUserMessageEvent(_ data: JSONObject) -> ChatMessage? {
+        let text = textBlocks(data["content"])
+        let blocks = data["content"] as? [JSONObject] ?? []
+        var images: [ChatImageAttachment] = []
+        for block in blocks where (block["type"] as? String) == "image" {
+            if let attachment = block["attachment"] as? JSONObject,
+               let attachmentId = attachment["attachmentId"] as? String,
+               !attachmentId.isEmpty {
+                let mediaType = attachment["mediaType"] as? String ?? "image/jpeg"
+                let rawName = (attachment["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                images.append(ChatImageAttachment(
+                    id: UUID().uuidString,
+                    attachmentId: attachmentId,
+                    mediaType: mediaType,
+                    name: rawName.isEmpty ? nil : rawName,
+                    width: (attachment["width"] as? NSNumber)?.intValue,
+                    height: (attachment["height"] as? NSNumber)?.intValue,
+                    bytes: (attachment["bytes"] as? NSNumber)?.intValue,
+                    data: attachmentCache[attachmentId],
+                    failed: attachmentFailed.contains(attachmentId)
+                ))
+            } else if let base64 = block["data"] as? String, let decoded = Data(base64Encoded: base64) {
+                let mediaType = block["mediaType"] as? String ?? "image/jpeg"
+                let rawName = (block["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                images.append(ChatImageAttachment.local(data: decoded,
+                                                        name: rawName.isEmpty ? nil : rawName,
+                                                        mediaType: mediaType))
+            }
+        }
+        guard !text.isEmpty || !images.isEmpty else { return nil }
+        return ChatMessage(role: .user, text: text, imageAttachments: images)
+    }
+
+    /// 一轮结束后若仍有已接受的繁忙发送待落位，稍后读官方 `session/state`：
+    /// 若既非 running 且 queue 为空（事件缺失但回执已接受），把待落位条目落位到对话流；否则继续等待 live turn/start。
+    private func reconcilePendingBusySends(sessionID: String) async {
+        guard let client, pendingBusySends.contains(where: { $0.sessionID == sessionID }) else { return }
+        do {
+            let value = try await client.call("session/state", args: ["request": ["sessionId": sessionID]]) as? JSONObject
+            let running = (value?["running"] as? Bool) ?? false
+            let queue = value?["queue"] as? [JSONObject] ?? []
+            if !running, queue.isEmpty {
+                while materializePendingBusySend(for: sessionID) {}
+            }
+        } catch {
+            // 保留待落位条目，等待官方事件或下一次结束再核对。
+        }
+    }
+
+    /// 为当前会话消息里尚未读取的历史图片逐个调官方 `session/attachment`；结果进缓存并回填消息。
+    private func loadMissingAttachments(sessionID: String) {
+        guard let client else { return }
+        for messageIndex in messages.indices where messages[messageIndex].role == .user {
+            for attachment in messages[messageIndex].images {
+                guard let attachmentId = attachment.attachmentId, !attachmentId.isEmpty,
+                      attachmentCache[attachmentId] == nil,
+                      !attachmentFailed.contains(attachmentId),
+                      !attachmentLoading.contains(attachmentId),
+                      let payload = attachment.refPayload else { continue }
+                attachmentLoading.insert(attachmentId)
+                Task { [weak self] in
+                    guard let self else { return }
+                    do {
+                        let value = try await client.call("session/attachment", args: [
+                            "request": ["sessionId": sessionID, "attachment": payload],
+                        ]) as? JSONObject
+                        guard let base64 = value?["data"] as? String,
+                              let data = Data(base64Encoded: base64), !data.isEmpty else {
+                            throw WebEngineError(message: "图片数据为空")
+                        }
+                        self.attachmentLoading.remove(attachmentId)
+                        self.attachmentCache[attachmentId] = data
+                        self.attachmentFailed.remove(attachmentId)
+                        self.applyLoadedAttachment(attachmentId: attachmentId, data: data, sessionID: sessionID)
+                    } catch {
+                        self.attachmentLoading.remove(attachmentId)
+                        self.attachmentFailed.insert(attachmentId)
+                        self.applyFailedAttachment(attachmentId: attachmentId, sessionID: sessionID)
+                    }
+                }
+            }
+        }
+    }
+
+    private func applyLoadedAttachment(attachmentId: String, data: Data, sessionID: String) {
+        guard sessionId == sessionID else { return }
+        for messageIndex in messages.indices where messages[messageIndex].role == .user {
+            var images = messages[messageIndex].images
+            var changed = false
+            for imageIndex in images.indices where images[imageIndex].attachmentId == attachmentId {
+                images[imageIndex].data = data
+                images[imageIndex].failed = false
+                changed = true
+            }
+            if changed { messages[messageIndex].images = images }
+        }
+    }
+
+    private func applyFailedAttachment(attachmentId: String, sessionID: String) {
+        guard sessionId == sessionID else { return }
+        for messageIndex in messages.indices where messages[messageIndex].role == .user {
+            var images = messages[messageIndex].images
+            var changed = false
+            for imageIndex in images.indices where images[imageIndex].attachmentId == attachmentId {
+                images[imageIndex].failed = true
+                changed = true
+            }
+            if changed { messages[messageIndex].images = images }
         }
     }
 
@@ -1299,6 +1553,60 @@ final class ChatStore: ObservableObject {
         defaultPermission = value
     }
 
+    // MARK: - 繁忙时发送行为（官方 settings 命名空间 ui-conversation.busyEnter）
+
+    /// 读取官方 `settings/describe` 中 `ui-conversation.value.busyEnter`；未返回该命名空间/字段时按官方默认 queue。
+    private func readBusyEnterFromSettings(_ client: WebEngineClient) async throws -> BusyEnterMode {
+        let raw = try await client.call("settings/describe") as? JSONObject ?? [:]
+        for ns in raw["namespaces"] as? [JSONObject] ?? [] where ns["ns"] as? String == "ui-conversation" {
+            if let view = ns["value"] as? JSONObject,
+               let value = view["busyEnter"] as? String,
+               let mode = BusyEnterMode(rawValue: value) {
+                return mode
+            }
+        }
+        return .queue
+    }
+
+    /// 设置页打开时刷新当前值；失败保留旧值并记录中文错误。
+    func refreshBusyEnterSetting() async {
+        guard let client else { return }
+        do {
+            busyEnterMode = try await readBusyEnterFromSettings(client)
+            busyEnterError = nil
+        } catch {
+            busyEnterError = "读取繁忙发送方式失败：\(error.localizedDescription)"
+        }
+    }
+
+    /// 保存官方 `settings/update {ns:"ui-conversation", patch:{busyEnter}}`，随后回读 settings/describe 确认；
+    /// 失败或不一致保留旧值并抛中文错误，绝不乐观改本地选择。
+    func setBusyEnterMode(_ mode: BusyEnterMode) async throws {
+        guard let client else { throw WebEngineError(message: "引擎未连接") }
+        guard !busyEnterSaving else { return }
+        busyEnterSaving = true
+        busyEnterError = nil
+        defer { busyEnterSaving = false }
+        do {
+            _ = try await client.call("settings/update", args: ["ns": "ui-conversation", "patch": ["busyEnter": mode.rawValue]])
+            let confirmed = try await readBusyEnterFromSettings(client)
+            busyEnterMode = confirmed
+            guard confirmed == mode else {
+                let message = "保存后回读为「\(confirmed.title)」，与所选的「\(mode.title)」不一致；已保留实际值，请重试。"
+                busyEnterError = message
+                throw WebEngineError(message: message)
+            }
+            busyEnterError = nil
+        } catch let error as WebEngineError {
+            if busyEnterError == nil { busyEnterError = "保存繁忙发送方式失败：\(error.localizedDescription)" }
+            throw error
+        } catch {
+            let message = "保存繁忙发送方式失败：\(error.localizedDescription)"
+            busyEnterError = message
+            throw WebEngineError(message: message)
+        }
+    }
+
     // MARK: - 增量：Agent 预设目录 / 斜杠命令 / 目标操作（官方 typert remote RPC，不经过模型）
 
     /// 读取官方 `agentPresets/list` 名册；失败保留旧列表并记录中文错误，不影响聊天。
@@ -1501,37 +1809,50 @@ final class ChatStore: ObservableObject {
         }
     }
 
-    func send(_ rawText: String, images: [Data] = []) {
+    private func promptContent(text: String, images: [Data]) -> [[String: Any]] {
+        var content: [[String: Any]] = []
+        if !text.isEmpty { content.append(["type": "text", "text": text]) }
+        for (index, data) in images.enumerated() {
+            content.append([
+                "type": "image",
+                "mediaType": "image/jpeg",
+                "data": data.base64EncodedString(),
+                "name": "photo-\(index + 1).jpg",
+            ])
+        }
+        return content
+    }
+
+    /// 空闲发送：发送后先清空草稿并保留快照（失败恢复）。生成中走 sendWhileBusy。
+    func send(_ rawText: String, images: [Data] = [], busyMode: BusyEnterMode? = nil) {
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard (!text.isEmpty || !images.isEmpty), !isSending, isReady, let client, let sessionId else { return }
-        // 真正被接受发送后才清空原会话草稿；快照留到失败时还原（发送失败必须保留草稿）。
+        guard (!text.isEmpty || !images.isEmpty), isReady, let client, let sid = sessionId else { return }
+        if isSending {
+            sendWhileBusy(text: text, images: images, mode: busyMode ?? busyEnterMode, client: client, sid: sid)
+            return
+        }
         let draftKey = currentDraftKey
         let draftSnapshot = drafts[draftKey] ?? ChatDraft()
         if !draftSnapshot.isEmpty { clearDraft(for: draftKey) }
         messages.append(ChatMessage(role: .user, text: text, images: images))
         resetActivity()
         isSending = true; errorText = nil; pendingApproval = nil; liveAssistantId = nil
+        let requestId = UUID().uuidString.lowercased()
+        let content = promptContent(text: text, images: images)
         Task { [weak self] in
             guard let self else { return }
             do {
-                var content: [[String: Any]] = []
-                if !text.isEmpty { content.append(["type": "text", "text": text]) }
-                for (index, data) in images.enumerated() {
-                    content.append([
-                        "type": "image",
-                        "mediaType": "image/jpeg",
-                        "data": data.base64EncodedString(),
-                        "name": "photo-\(index + 1).jpg",
-                    ])
-                }
                 let request: JSONObject = [
-                    "requestId": UUID().uuidString.lowercased(),
-                    "sessionId": sessionId,
-                    "mode": "queue",
+                    "requestId": requestId,
+                    "sessionId": sid,
+                    "mode": BusyEnterMode.queue.rawValue,
                     "content": content,
                     "clientTimeZone": TimeZone.current.identifier,
                 ]
-                _ = try await client.call("session/prompt", args: ["request": request])
+                let value = try await client.call("session/prompt", args: ["request": request]) as? JSONObject
+                guard (value?["accepted"] as? Bool) == true else {
+                    throw WebEngineError(message: "官方未确认接受本次发送")
+                }
             } catch {
                 self.isSending = false
                 self.turnEndedAt = Date()
@@ -1540,6 +1861,71 @@ final class ChatStore: ObservableObject {
                 self.restoreFailedDraft(draftSnapshot, for: draftKey)
             }
         }
+    }
+
+    /// 生成中发送：在官方回执 accepted=true 前保留草稿；不改变当前 isSending / 当前回复流 / 活动状态。
+    /// 接受后进入待落位队列，等下一轮 turn/start 或 live user/message 才作为用户消息落位。
+    private func sendWhileBusy(text: String, images: [Data], mode: BusyEnterMode, client: WebEngineClient, sid: String) {
+        guard !busySendInFlight else { return }
+        busySendInFlight = true
+        let draftKey = currentDraftKey
+        let draftSnapshot = drafts[draftKey] ?? ChatDraft()
+        let localImages: [ChatImageAttachment] = images.enumerated().map { index, data in
+            let name = draftSnapshot.images.indices.contains(index) ? draftSnapshot.images[index].name : "photo-\(index + 1).jpg"
+            return ChatImageAttachment.local(data: data, name: name)
+        }
+        let requestId = UUID().uuidString.lowercased()
+        let content = promptContent(text: text, images: images)
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.busySendInFlight = false }
+            do {
+                let request: JSONObject = [
+                    "requestId": requestId,
+                    "sessionId": sid,
+                    "mode": mode.rawValue,
+                    "content": content,
+                    "clientTimeZone": TimeZone.current.identifier,
+                ]
+                let value = try await client.call("session/prompt", args: ["request": request]) as? JSONObject
+                guard (value?["accepted"] as? Bool) == true else {
+                    throw WebEngineError(message: "官方未确认接受本次发送")
+                }
+                self.consumeAcceptedDraft(draftSnapshot, for: draftKey)
+                self.pendingBusySends.append(PendingBusySend(id: requestId,
+                                                             sessionID: sid,
+                                                             text: text,
+                                                             images: localImages,
+                                                             mode: mode,
+                                                             createdAt: Date()))
+                self.errorText = nil
+            } catch {
+                self.errorText = "发送失败：\(error.localizedDescription)"
+                self.restoreFailedDraft(draftSnapshot, for: draftKey)
+            }
+        }
+    }
+
+    /// 接受回执后仅移除被确认发送的部分；保留等待回执期间用户新输入的文字/图片。
+    private func consumeAcceptedDraft(_ snapshot: ChatDraft, for key: String) {
+        guard var current = drafts[key] else { return }
+        if current.text == snapshot.text {
+            current.text = ""
+        } else if !snapshot.text.isEmpty, current.text.hasPrefix(snapshot.text) {
+            current.text = String(current.text.dropFirst(snapshot.text.count))
+        }
+        let sentImageIDs = Set(snapshot.images.map(\.id))
+        current.images.removeAll { sentImageIDs.contains($0.id) }
+        if current.isEmpty { drafts.removeValue(forKey: key) } else { drafts[key] = current }
+    }
+
+    /// 下一轮开始时把最早一条已接受的繁忙发送落位为用户消息（带本地图片数据）。
+    @discardableResult
+    private func materializePendingBusySend(for sid: String) -> Bool {
+        guard let index = pendingBusySends.firstIndex(where: { $0.sessionID == sid }) else { return false }
+        let item = pendingBusySends.remove(at: index)
+        messages.append(ChatMessage(role: .user, text: item.text, imageAttachments: item.images))
+        return true
     }
 
     // MARK: - 官方模型提供商管理（settings/update + credentials/set）
@@ -1945,6 +2331,7 @@ final class ChatStore: ObservableObject {
                                                           workdir: workdir,
                                                           agentPreset: selectedPreset)
             sessionId = sid; messages = []; toolCalls = [:]; liveAssistantId = nil; pendingApproval = nil; currentTitle = "新会话"
+            pendingBusySends.removeAll()
             activityItems = []; activityIndexByCallId = [:]; reasoningIndex = nil; turnStartedAt = nil; turnEndedAt = nil; lastTurnFailed = false
             resetSessionStats()
             slashCommands = []
@@ -1960,6 +2347,7 @@ final class ChatStore: ObservableObject {
         guard let client, let mux, id != sessionId, !isSending else { return }
         followTask?.cancel()
         sessionId = id; messages = []; toolCalls = [:]; liveAssistantId = nil; pendingApproval = nil
+        pendingBusySends.removeAll()
         activityItems = []; activityIndexByCallId = [:]; reasoningIndex = nil; turnStartedAt = nil; turnEndedAt = nil; lastTurnFailed = false
         resetSessionStats()
         slashCommands = []
@@ -2013,6 +2401,7 @@ final class ChatStore: ObservableObject {
             if let archived = value?["archivedSessionIds"] as? [String] { archivedSessionIDs = Set(archived) }
             // 归档会话（无论是否当前）对应草稿一并清理。
             clearDraft(for: id)
+            pendingBusySends.removeAll { $0.sessionID == id }
             if sessionId == id {
                 // 当前会话归档后回到空白新会话状态
                 sessionId = nil; messages = []; currentTitle = "新会话"; isReady = false
@@ -2128,6 +2517,7 @@ final class ChatStore: ObservableObject {
         let previousTitle = currentTitle
         followTask?.cancel()
         followTask = nil
+        pendingBusySends.removeAll { $0.sessionID == id }
         statsRefreshTask?.cancel()
         statsRefreshTask = nil
         sessionId = nil
@@ -2231,6 +2621,7 @@ final class ChatStore: ObservableObject {
         // 只有确认回执 ok 后才更新本地状态；排除集防止 helper 在本进程内再次复用该 id。
         excludedBlankSessionIDs.insert(id)
         clearDraft(for: id)
+        pendingBusySends.removeAll { $0.sessionID == id }
         sessions.removeAll { $0.id == id }
         pinnedSessionIDs.removeAll { $0 == id }
         archivedSessionIDs.remove(id)

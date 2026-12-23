@@ -22,7 +22,7 @@ struct ModelPanelView: View {
         }
         .padding(14)
         .frame(width: 340, alignment: .leading)
-        .hmGlass(in: RoundedRectangle(cornerRadius: 24, style: .continuous), role: .floating)
+        .hmSolid(in: RoundedRectangle(cornerRadius: 24, style: .continuous), fill: HMColor.surface, stroke: HMColor.hairline, shadow: true)
         .onAppear { syncPreview(current) }
         .onChange(of: store.selectedModel?.id) { _ in syncPreview(current) }
     }

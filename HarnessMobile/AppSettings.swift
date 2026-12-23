@@ -240,7 +240,8 @@ final class AppSettings: ObservableObject {
         didSet { defaults.set(imageSendQuality.rawValue, forKey: Self.imageQualityKey) }
     }
 
-    /// 统一玻璃材质开关（默认开启）。关闭后所有 chrome / sheet 改为纯色卡片；系统降低透明度/增强对比度时始终回退实底。
+    /// 「液态玻璃 Tab」开关（默认开启，持久化键沿用兼容旧偏好）：只控制底部 Tab 使用系统原生液态玻璃或固定实底；
+    /// 非 Tab 的界面统一实底卡片；系统降低透明度/增强对比度时 Tab 也自动回退实底。
     @Published var glassMaterialEnabled: Bool {
         didSet { defaults.set(glassMaterialEnabled, forKey: Self.glassMaterialKey) }
     }

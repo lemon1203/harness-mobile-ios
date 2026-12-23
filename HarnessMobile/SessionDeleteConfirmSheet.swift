@@ -10,7 +10,7 @@ struct SessionDeleteConfirmSheet: View {
 
     var body: some View {
         ZStack {
-            HMSheetBackdrop()
+            HMSheetSurface()
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     header
@@ -26,7 +26,7 @@ struct SessionDeleteConfirmSheet: View {
                 .frame(maxWidth: .infinity)
             }
         }
-        .hmSheetChrome()
+        .hmSolidSheet()
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
     }

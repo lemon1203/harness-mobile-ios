@@ -63,6 +63,39 @@ struct RemoteConnectionsView: View {
     @StateObject private var registry = ConnectionRegistry()
     @State private var showAdd = false
 
+    private var remoteHeader: some View {
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text("远程")
+                    .font(.system(size: 17, weight: .bold))
+                    .foregroundStyle(HMColor.textPrimary)
+                Text("远程电脑连接档案 · 仅本机保存")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(HMColor.textSecondary)
+            }
+            Spacer(minLength: 6)
+            if !registry.profiles.isEmpty {
+                Button {
+                    HMHaptics.tap()
+                    showAdd = true
+                } label: {
+                    HMBarIcon(systemName: "plus", size: 36, iconSize: 14)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(HMScaleButtonStyle())
+                .accessibilityLabel("添加远程电脑")
+            }
+        }
+        .padding(.horizontal, HMMetrics.pagePadding)
+        .padding(.top, 4)
+        .padding(.bottom, 8)
+        .background {
+            HMHeaderBarBackdrop(fill: HMColor.canvas, hairlineOnBottom: true)
+                .ignoresSafeArea(edges: .top)
+        }
+    }
+
     var body: some View {
         NavigationStack {
             ZStack {
@@ -128,21 +161,8 @@ struct RemoteConnectionsView: View {
                     }
                 }
             }
-            .navigationTitle("远程")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar(.visible, for: .navigationBar)
-            .hmNavigationBarChrome()
-            .toolbarBackground(.visible, for: .navigationBar)
-            .toolbar {
-                if !registry.profiles.isEmpty {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button { showAdd = true } label: {
-                            Image(systemName: "plus").font(.system(size: 14, weight: .semibold))
-                        }
-                        .accessibilityLabel("添加远程电脑")
-                    }
-                }
-            }
+            .safeAreaInset(edge: .top, spacing: 0) { remoteHeader }
+            .toolbar(.hidden, for: .navigationBar)
             .sheet(isPresented: $showAdd) { AddRemoteConnectionView(registry: registry) }
             .tint(HMColor.accent)
         }
@@ -165,6 +185,58 @@ private struct AddRemoteConnectionView: View {
             .font(.system(size: 12, weight: .semibold))
             .foregroundStyle(HMColor.textSecondary)
             .tracking(0.4)
+    }
+
+    private var addHeader: some View {
+        HStack(spacing: 8) {
+            Button {
+                HMHaptics.tap()
+                dismiss()
+            } label: {
+                Text("取消")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(HMColor.textPrimary)
+                    .frame(width: 60, height: 34)
+                    .background(HMColor.surface, in: Capsule())
+                    .overlay(Capsule().strokeBorder(HMColor.hairline, lineWidth: 0.8))
+                    .padding(.vertical, 5)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(HMScaleButtonStyle())
+            .accessibilityLabel("取消添加远程电脑")
+
+            Spacer(minLength: 4)
+            Text("添加远程电脑")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(HMColor.textPrimary)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+
+            Button {
+                registry.add(name: name, host: host, port: Int(portText) ?? 8765)
+                HMHaptics.success()
+                dismiss()
+            } label: {
+                Text("保存")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(canSave ? HMColor.accent : HMColor.textTertiary)
+                    .frame(width: 60, height: 34)
+                    .background(canSave ? HMColor.accentSoft : HMColor.fillSoft, in: Capsule())
+                    .overlay(Capsule().strokeBorder(canSave ? HMColor.accent.opacity(0.25) : HMColor.hairline, lineWidth: 0.8))
+                    .padding(.vertical, 5)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(HMScaleButtonStyle())
+            .disabled(!canSave)
+            .accessibilityLabel("保存远程电脑")
+        }
+        .padding(.horizontal, 10)
+        .padding(.top, 2)
+        .padding(.bottom, 4)
+        .background {
+            HMHeaderBarBackdrop(fill: HMColor.canvas, hairlineOnBottom: true)
+                .ignoresSafeArea(edges: .top)
+        }
     }
 
     var body: some View {
@@ -208,23 +280,8 @@ private struct AddRemoteConnectionView: View {
                 }
             }
             .hmFormBackground()
-            .navigationTitle("添加远程电脑")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar(.visible, for: .navigationBar)
-            .hmNavigationBarChrome()
-            .toolbarBackground(.visible, for: .navigationBar)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) { Button("取消") { dismiss() } }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("保存") {
-                        registry.add(name: name, host: host, port: Int(portText) ?? 8765)
-                        HMHaptics.success()
-                        dismiss()
-                    }
-                    .fontWeight(.semibold)
-                    .disabled(!canSave)
-                }
-            }
+            .safeAreaInset(edge: .top, spacing: 0) { addHeader }
+            .toolbar(.hidden, for: .navigationBar)
         }
         .tint(HMColor.accent)
     }
@@ -234,6 +291,37 @@ private struct AddRemoteConnectionView: View {
 private struct RemoteConnectionDetailView: View {
     let profile: ConnectionProfile
     @ObservedObject var state: RemoteConnectionState
+
+    @Environment(\.dismiss) private var dismiss
+
+    private var detailHeader: some View {
+        HStack(spacing: 8) {
+            Button {
+                HMHaptics.tap()
+                dismiss()
+            } label: {
+                HMBarIcon(systemName: "chevron.left", size: 34, iconSize: 14)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(HMScaleButtonStyle())
+            .accessibilityLabel("返回远程列表")
+            Spacer(minLength: 4)
+            Text(profile.name)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(HMColor.textPrimary)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            Color.clear.frame(width: 44, height: 44)
+        }
+        .padding(.horizontal, 10)
+        .padding(.top, 2)
+        .padding(.bottom, 4)
+        .background {
+            HMHeaderBarBackdrop(fill: HMColor.canvas, hairlineOnBottom: true)
+                .ignoresSafeArea(edges: .top)
+        }
+    }
 
     var body: some View {
         ZStack {
@@ -303,10 +391,7 @@ private struct RemoteConnectionDetailView: View {
                 .padding(.bottom, 10)
             }
         }
-        .navigationTitle(profile.name)
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar(.visible, for: .navigationBar)
-        .hmNavigationBarChrome()
-        .toolbarBackground(.visible, for: .navigationBar)
+        .safeAreaInset(edge: .top, spacing: 0) { detailHeader }
+        .toolbar(.hidden, for: .navigationBar)
     }
 }

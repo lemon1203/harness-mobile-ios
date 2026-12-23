@@ -46,6 +46,16 @@ struct ProvidersView: View {
                         HStack(spacing: 8) {
                             HMSectionLabel(title: "已添加 \(providers.count) 个供应商")
                             Spacer(minLength: 0)
+                            Button {
+                                HMHaptics.tap()
+                                showAdd = true
+                            } label: {
+                                HMBarIcon(systemName: "plus", size: 30, iconSize: 12)
+                                    .frame(width: 44, height: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(HMScaleButtonStyle())
+                            .accessibilityLabel("添加模型供应商")
                         }
                         .padding(.top, 2)
 
@@ -95,21 +105,6 @@ struct ProvidersView: View {
                 .frame(maxWidth: .infinity)
             }
             .refreshable { await reload() }
-        }
-        .navigationTitle("模型")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar(.visible, for: .navigationBar)
-        .hmNavigationBarChrome()
-        .toolbarBackground(.visible, for: .navigationBar)
-        .toolbar {
-            if !providers.isEmpty {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button { showAdd = true } label: {
-                        Image(systemName: "plus").font(.system(size: 14, weight: .semibold))
-                    }
-                    .accessibilityLabel("添加模型供应商")
-                }
-            }
         }
         .task { await reload() }
         .onAppear { Task { await reload() } }
@@ -273,19 +268,8 @@ struct ProviderEditorView: View {
             }
         }
         .hmFormBackground()
-        .navigationTitle(existing == nil ? "添加模型供应商" : "编辑模型供应商")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar(.visible, for: .navigationBar)
-        .hmNavigationBarChrome()
-        .toolbarBackground(.visible, for: .navigationBar)
-        .toolbar {
-            ToolbarItem(placement: .topBarLeading) { Button("取消") { dismiss() } }
-            ToolbarItem(placement: .topBarTrailing) {
-                Button(saving ? "保存中…" : "保存") { save() }
-                    .fontWeight(.semibold)
-                    .disabled(saving || displayName.trimmingCharacters(in: .whitespaces).isEmpty || baseURL.trimmingCharacters(in: .whitespaces).isEmpty || models.isEmpty || (existing == nil && apiKey.trimmingCharacters(in: .whitespaces).isEmpty))
-            }
-        }
+        .safeAreaInset(edge: .top, spacing: 0) { editorHeader }
+        .toolbar(.hidden, for: .navigationBar)
         .onAppear {
             guard !initialized else { return }
             initialized = true
@@ -308,6 +292,64 @@ struct ProviderEditorView: View {
                     if let index = models.firstIndex(where: { $0.id == updated.id }) { models[index] = updated }
                 }
             }
+        }
+    }
+
+    private var editorCanSave: Bool {
+        !saving
+            && !displayName.trimmingCharacters(in: .whitespaces).isEmpty
+            && !baseURL.trimmingCharacters(in: .whitespaces).isEmpty
+            && !models.isEmpty
+            && (existing != nil || !apiKey.trimmingCharacters(in: .whitespaces).isEmpty)
+    }
+
+    private var editorHeader: some View {
+        HStack(spacing: 8) {
+            Button {
+                HMHaptics.tap()
+                dismiss()
+            } label: {
+                Text("取消")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(HMColor.textPrimary)
+                    .frame(width: 60, height: 34)
+                    .background(HMColor.surface, in: Capsule())
+                    .overlay(Capsule().strokeBorder(HMColor.hairline, lineWidth: 0.8))
+                    .padding(.vertical, 5)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(HMScaleButtonStyle())
+            .accessibilityLabel("取消")
+
+            Spacer(minLength: 4)
+            Text(existing == nil ? "添加模型供应商" : "编辑模型供应商")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(HMColor.textPrimary)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+
+            Button {
+                save()
+            } label: {
+                Text(saving ? "保存中…" : "保存")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(editorCanSave ? HMColor.accent : HMColor.textTertiary)
+                    .frame(width: 68, height: 34)
+                    .background(editorCanSave ? HMColor.accentSoft : HMColor.fillSoft, in: Capsule())
+                    .overlay(Capsule().strokeBorder(editorCanSave ? HMColor.accent.opacity(0.25) : HMColor.hairline, lineWidth: 0.8))
+                    .padding(.vertical, 5)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(HMScaleButtonStyle())
+            .disabled(!editorCanSave)
+            .accessibilityLabel(saving ? "正在保存供应商" : "保存供应商")
+        }
+        .padding(.horizontal, 10)
+        .padding(.top, 2)
+        .padding(.bottom, 4)
+        .background {
+            HMHeaderBarBackdrop(fill: HMColor.canvas, hairlineOnBottom: true)
+                .ignoresSafeArea(edges: .top)
         }
     }
 
@@ -360,6 +402,65 @@ struct FetchModelsView: View {
 
     private var allSelected: Bool { !modelIDs.isEmpty && selected.count == modelIDs.count }
 
+    private var fetchHeader: some View {
+        HStack(spacing: 8) {
+            Button {
+                HMHaptics.tap()
+                dismiss()
+            } label: {
+                HMBarIcon(systemName: "xmark", size: 36, iconSize: 13)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(HMScaleButtonStyle())
+            .accessibilityLabel("取消选择模型")
+
+            Text("选择模型")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(HMColor.textPrimary)
+                .lineLimit(1)
+
+            Spacer(minLength: 4)
+
+            Button(allSelected ? "取消全选" : "全选") {
+                HMHaptics.select()
+                selected = allSelected ? [] : Set(modelIDs)
+            }
+            .font(.system(size: 12.5, weight: .semibold))
+            .foregroundStyle(HMColor.textSecondary)
+            .padding(.horizontal, 8)
+            .frame(height: 34)
+            .contentShape(Rectangle())
+
+            Button {
+                HMHaptics.tap()
+                onConfirm(modelIDs.filter { selected.contains($0) })
+                dismiss()
+            } label: {
+                Text("添加(\(selected.count))")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(selected.isEmpty ? HMColor.textTertiary : HMColor.accent)
+                    .padding(.horizontal, 10)
+                    .frame(height: 34)
+                    .background(selected.isEmpty ? HMColor.fillSoft : HMColor.accentSoft, in: Capsule())
+                    .overlay(Capsule().strokeBorder(selected.isEmpty ? HMColor.hairline : HMColor.accent.opacity(0.25), lineWidth: 0.8))
+                    .padding(.vertical, 5)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(HMScaleButtonStyle())
+            .disabled(selected.isEmpty)
+            .accessibilityLabel("添加已选模型")
+        }
+        .padding(.horizontal, 10)
+        .padding(.top, 2)
+        .padding(.bottom, 4)
+        .background {
+            HMHeaderBarBackdrop(fill: HMColor.canvas, hairlineOnBottom: true)
+                .ignoresSafeArea(edges: .top)
+        }
+    }
+
+
     var body: some View {
         NavigationStack {
             ZStack {
@@ -400,35 +501,8 @@ struct FetchModelsView: View {
                 }
             }
             .tint(HMColor.accent)
-            .navigationTitle("选择模型")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar(.visible, for: .navigationBar)
-            .hmNavigationBarChrome()
-            .toolbarBackground(.visible, for: .navigationBar)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button { dismiss() } label: {
-                        Image(systemName: "xmark").font(.system(size: 13, weight: .semibold))
-                    }
-                    .accessibilityLabel("取消")
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    HStack(spacing: 14) {
-                        Button(allSelected ? "取消全选" : "全选") {
-                            HMHaptics.select()
-                            selected = allSelected ? [] : Set(modelIDs)
-                        }
-                        .font(.system(size: 14, weight: .medium))
-                        Button("添加(\(selected.count))") {
-                            HMHaptics.tap()
-                            onConfirm(modelIDs.filter { selected.contains($0) })
-                            dismiss()
-                        }
-                        .disabled(selected.isEmpty)
-                        .font(.system(size: 14, weight: .semibold))
-                    }
-                }
-            }
+            .safeAreaInset(edge: .top, spacing: 0) { fetchHeader }
+            .toolbar(.hidden, for: .navigationBar)
         }
         .task { await fetch() }
     }
@@ -586,26 +660,67 @@ struct ModelConfigView: View {
             }
         }
         .hmFormBackground()
-        .navigationTitle("模型设置")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar(.visible, for: .navigationBar)
-        .hmNavigationBarChrome()
-        .toolbarBackground(.visible, for: .navigationBar)
-        .toolbar {
-            ToolbarItem(placement: .topBarLeading) { Button("取消") { dismiss() } }
-            ToolbarItem(placement: .topBarTrailing) {
-                Button("保存") {
-                    var value = model
-                    if !value.includeText && !value.includeImage { value.includeText = true }
-                    value.efforts = value.efforts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-                    if value.reasoningEnabled && value.efforts.isEmpty { value.efforts = ["low", "medium", "high"] }
-                    HMHaptics.select()
-                    onSave(value)
-                    dismiss()
-                }
-                .fontWeight(.semibold)
+        .safeAreaInset(edge: .top, spacing: 0) { modelConfigHeader }
+        .toolbar(.hidden, for: .navigationBar)
+    }
+
+    private var modelConfigHeader: some View {
+        HStack(spacing: 8) {
+            Button {
+                HMHaptics.tap()
+                dismiss()
+            } label: {
+                Text("取消")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(HMColor.textPrimary)
+                    .frame(width: 60, height: 34)
+                    .background(HMColor.surface, in: Capsule())
+                    .overlay(Capsule().strokeBorder(HMColor.hairline, lineWidth: 0.8))
+                    .padding(.vertical, 5)
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(HMScaleButtonStyle())
+            .accessibilityLabel("取消模型设置")
+
+            Spacer(minLength: 4)
+            Text("模型设置")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(HMColor.textPrimary)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+
+            Button {
+                saveEditedModel()
+            } label: {
+                Text("保存")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(HMColor.accent)
+                    .frame(width: 60, height: 34)
+                    .background(HMColor.accentSoft, in: Capsule())
+                    .overlay(Capsule().strokeBorder(HMColor.accent.opacity(0.25), lineWidth: 0.8))
+                    .padding(.vertical, 5)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(HMScaleButtonStyle())
+            .accessibilityLabel("保存模型设置")
         }
+        .padding(.horizontal, 10)
+        .padding(.top, 2)
+        .padding(.bottom, 4)
+        .background {
+            HMHeaderBarBackdrop(fill: HMColor.canvas, hairlineOnBottom: true)
+                .ignoresSafeArea(edges: .top)
+        }
+    }
+
+    private func saveEditedModel() {
+        var value = model
+        if !value.includeText && !value.includeImage { value.includeText = true }
+        value.efforts = value.efforts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        if value.reasoningEnabled && value.efforts.isEmpty { value.efforts = ["low", "medium", "high"] }
+        HMHaptics.select()
+        onSave(value)
+        dismiss()
     }
 
     private func nextEffortName() -> String {

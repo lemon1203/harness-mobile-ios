@@ -17,6 +17,11 @@ private struct SidebarNotice: Identifiable, Equatable {
     let isError: Bool
 }
 
+private struct PendingSessionMenuAction {
+    let session: SessionRow
+    let action: String
+}
+
 struct ContentView: View {
     @StateObject private var node = NodeHost.shared
     @StateObject private var chat = ChatStore()
@@ -63,10 +68,10 @@ struct MainTabView: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
 
-    /// 底部 Tab 与全局材质开关/辅助功能一致：开启为毛玻璃，关闭或减弱透明时为不透明纯色。
-    private var tabBarBackground: AnyShapeStyle {
-        let active = glassEnabled && !reduceTransparency && contrast != .increased
-        return active ? AnyShapeStyle(Material.ultraThinMaterial) : AnyShapeStyle(HMColor.surface)
+    /// 液态玻璃只留给底部 Tab：ON（且系统未开启降低透明度/增强对比度）时不加任何覆盖，让
+    /// iOS 26+ 原生 TabView 呈现系统 Liquid Glass；OFF 或辅助功能回退时固定为不透明实底。
+    private var usesNativeGlassTabBar: Bool {
+        glassEnabled && !reduceTransparency && contrast != .increased
     }
 
     var body: some View {
@@ -74,20 +79,33 @@ struct MainTabView: View {
             LocalRootView(node: node, chat: chat, selectedTab: $tab)
                 .tabItem { Label("本机", systemImage: "iphone") }
                 .tag(0)
-                .toolbarBackground(.visible, for: .tabBar)
-                .toolbarBackground(tabBarBackground, for: .tabBar)
+                .modifier(HMTabBarChrome(solid: !usesNativeGlassTabBar))
             RemoteConnectionsView()
                 .tabItem { Label("远程", systemImage: "desktopcomputer") }
                 .tag(1)
-                .toolbarBackground(.visible, for: .tabBar)
-                .toolbarBackground(tabBarBackground, for: .tabBar)
+                .modifier(HMTabBarChrome(solid: !usesNativeGlassTabBar))
             SettingsView(chat: chat)
                 .tabItem { Label("设置", systemImage: "gearshape") }
                 .tag(2)
-                .toolbarBackground(.visible, for: .tabBar)
-                .toolbarBackground(tabBarBackground, for: .tabBar)
+                .modifier(HMTabBarChrome(solid: !usesNativeGlassTabBar))
         }
         .tint(HMColor.accent)
+    }
+}
+
+/// Tab 栏两态修饰器：实底时仅覆盖 Tab 栏背景为纯色；原生液态玻璃态不加任何 toolbarBackground/Material。
+private struct HMTabBarChrome: ViewModifier {
+    let solid: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if solid {
+            content
+                .toolbarBackground(.visible, for: .tabBar)
+                .toolbarBackground(HMColor.surface, for: .tabBar)
+        } else {
+            content
+        }
     }
 }
 
@@ -114,7 +132,6 @@ struct ChatDetailView: View {
     @EnvironmentObject private var settings: AppSettings
     @Environment(\.dismiss) private var dismiss
     @State private var showWorkbench = false
-    @State private var showSessionOptions = false
 
     private var presetTitle: String {
         if let match = chat.agentPresets.first(where: { $0.id == chat.selectedPreset }) { return match.name }
@@ -154,77 +171,78 @@ struct ChatDetailView: View {
         .toolbar(.hidden, for: .navigationBar)
         .toolbar(.hidden, for: .tabBar)
         .sheet(isPresented: $showWorkbench) { WorkbenchView(store: chat) }
-        .sheet(isPresented: $showSessionOptions) { SessionDisplaySheet().environmentObject(settings) }
     }
 
-    /// 会话头部（替代系统居中导航标题，参考 Agents Anywhere 的左对齐身份标题 + Fish Pocket 的专注对话栏）：
-    /// 左起返回 → 渐变身份标记（状态点）→ 左对齐标题 + 状态副标题 → 右侧工作台 / ⋯ 两个拇指可达圆钮。
+    /// 会话头部：左侧返回（视觉/热区 44/48pt）+ 居中身份标题胶囊（实底）+ 右侧工作台（44/48pt）。
+    /// 会话显示设置已整体迁入「设置 → 对话与显示」，此处不再保留「⋯」入口。
     private var chatHeader: some View {
-        HStack(alignment: .center, spacing: 10) {
+        HStack(alignment: .center, spacing: 8) {
             Button {
                 HMHaptics.tap()
                 dismiss()
             } label: {
-                HMBarIcon(systemName: "chevron.left", size: 36, iconSize: 14.5)
-                    .frame(width: 44, height: 44)
+                HMBarIcon(systemName: "chevron.left", size: 44, iconSize: 17)
+                    .frame(width: 48, height: 48)
                     .contentShape(Rectangle())
             }
             .buttonStyle(HMScaleButtonStyle())
             .accessibilityLabel("返回侧边栏")
 
-            HMChatIdentityMark(symbol: identitySymbol, isActive: chat.isSending, size: 32)
-                .accessibilityHidden(true)
+            Spacer(minLength: 4)
 
-            VStack(alignment: .leading, spacing: 1) {
-                Text(chat.currentTitle)
-                    .font(.system(size: 15.5, weight: .semibold))
-                    .foregroundStyle(HMColor.textPrimary)
-                    .lineLimit(1)
-                HStack(spacing: 4) {
-                    if chat.isSending {
-                        HMPulsingDot(color: chat.pendingApproval != nil ? HMColor.warning : HMColor.accent)
-                    }
-                    Text(statusText)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(chat.isSending ? (chat.pendingApproval != nil ? HMColor.warning : HMColor.accent) : HMColor.textSecondary)
+            HStack(spacing: 7) {
+                HMChatIdentityMark(symbol: identitySymbol, isActive: chat.isSending, size: 28)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(chat.currentTitle)
+                        .font(.system(size: 14.5, weight: .semibold))
+                        .foregroundStyle(HMColor.textPrimary)
                         .lineLimit(1)
+                    HStack(spacing: 4) {
+                        if chat.isSending {
+                            HMPulsingDot(color: chat.pendingApproval != nil ? HMColor.warning : HMColor.accent)
+                        }
+                        Text(statusText)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(chat.isSending ? (chat.pendingApproval != nil ? HMColor.warning : HMColor.accent) : HMColor.textSecondary)
+                            .lineLimit(1)
+                    }
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .frame(maxWidth: 300)
+            .background(HMColor.surface, in: Capsule())
+            .overlay(Capsule().strokeBorder(HMColor.hairline, lineWidth: 0.8))
+            .layoutPriority(1)
             .accessibilityElement(children: .combine)
 
-            HStack(spacing: 6) {
-                if chat.isReady {
-                    Button {
-                        HMHaptics.tap()
-                        showWorkbench = true
-                    } label: {
-                        HMBarIcon(systemName: "rectangle.3.group", size: 36, iconSize: 13.5)
-                            .frame(width: 44, height: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(HMScaleButtonStyle())
-                    .accessibilityLabel("工作台")
-                }
+            Spacer(minLength: 4)
+
+            if chat.isReady {
                 Button {
                     HMHaptics.tap()
-                    showSessionOptions = true
+                    showWorkbench = true
                 } label: {
-                    HMBarIcon(systemName: "ellipsis", size: 36, iconSize: 14)
-                        .frame(width: 44, height: 44)
+                    HMBarIcon(systemName: "rectangle.3.group", size: 44, iconSize: 16)
+                        .frame(width: 48, height: 48)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(HMScaleButtonStyle())
-                .accessibilityLabel("会话显示与更多")
+                .accessibilityLabel("工作台")
+            } else {
+                Color.clear
+                    .frame(width: 48, height: 48)
+                    .accessibilityHidden(true)
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.top, 4)
+        .padding(.horizontal, 8)
+        .padding(.top, 2)
         .padding(.bottom, 6)
         .frame(maxWidth: 900)
         .frame(maxWidth: .infinity)
         .background {
-            HMGlassBarBackdrop(role: .chrome, hairlineOnBottom: true)
+            HMHeaderBarBackdrop(fill: HMColor.canvas, hairlineOnBottom: true)
                 .ignoresSafeArea(edges: .top)
         }
     }
@@ -248,6 +266,8 @@ struct LocalSidebarPage: View {
     @State private var deleteInProgressID: String?
     @State private var deleteNoticeToken = 0
     @State private var showSessionManagement = false
+    @State private var actionSession: SessionRow?
+    @State private var pendingSessionMenuAction: PendingSessionMenuAction?
 
     private var visibleSessions: [SessionRow] {
         chat.sessions.filter { row in
@@ -305,7 +325,7 @@ struct LocalSidebarPage: View {
                     .frame(maxWidth: 720)
                     .frame(maxWidth: .infinity)
                     .background {
-                        HMGlassBarBackdrop(role: .chrome, hairlineOnBottom: true)
+                        HMHeaderBarBackdrop(fill: HMColor.canvas, hairlineOnBottom: true)
                             .ignoresSafeArea(edges: .top)
                     }
                 ScrollView {
@@ -349,6 +369,21 @@ struct LocalSidebarPage: View {
         }
         .sheet(isPresented: $showAddWorkspace) { AddWorkspaceView(chat: chat) }
         .sheet(isPresented: $showSessionManagement) { SessionManagementView(chat: chat) }
+        .sheet(item: $actionSession, onDismiss: { executePendingSessionMenuAction() }) { row in
+            let blocked = deleteInProgressID != nil || row.running
+                || (row.id == chat.currentSessionID && chat.isSending)
+            HMSolidActionSheet(
+                title: "会话操作",
+                subject: row.title,
+                items: sessionMenuItems(for: row),
+                footerNote: blocked
+                    ? "该会话正在运行；请先停止后再移入回收站或彻底删除。"
+                    : "彻底删除会先移入回收站，再永久清除条目，并会再次确认。",
+                onSelect: { actionID in
+                    pendingSessionMenuAction = PendingSessionMenuAction(session: row, action: actionID)
+                }
+            )
+        }
         .sheet(item: $deletePrompt) { prompt in
             SessionDeleteConfirmSheet(title: prompt.session.title,
                                       isCurrent: prompt.session.id == chat.currentSessionID,
@@ -476,7 +511,7 @@ struct LocalSidebarPage: View {
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(HMColor.textPrimary)
                 .frame(width: 44, height: 44)
-                .hmGlass(in: RoundedRectangle(cornerRadius: 14, style: .continuous), role: .control, shadow: false)
+                .hmSolid(in: RoundedRectangle(cornerRadius: 14, style: .continuous), fill: HMColor.surface, stroke: HMColor.hairline, shadow: false)
                 .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
         .buttonStyle(HMScaleButtonStyle())
@@ -580,7 +615,7 @@ struct LocalSidebarPage: View {
         }
         .padding(.horizontal, 12)
         .frame(height: 44)
-        .hmGlass(in: RoundedRectangle(cornerRadius: 14, style: .continuous), role: .control, shadow: false)
+        .hmSolid(in: RoundedRectangle(cornerRadius: 14, style: .continuous), fill: HMColor.surface, stroke: HMColor.hairline, shadow: false)
     }
 
     // MARK: 工作区与会话
@@ -685,6 +720,7 @@ struct LocalSidebarPage: View {
         let isPinned = chat.pinnedSessionIDs.contains(row.id)
         let icon: String = row.running ? "waveform" : (row.blank ? "plus.bubble" : "bubble.left.fill")
         Button {
+            guard actionSession == nil, deleteInProgressID == nil else { return }
             HMHaptics.select()
             Task {
                 await chat.switchSession(row.id)
@@ -768,39 +804,88 @@ struct LocalSidebarPage: View {
         }
         .buttonStyle(HMScaleButtonStyle(pressedScale: 0.995))
         .disabled(deleteInProgressID == row.id)
-        .contextMenu {
-            Button("重命名") { renameTarget = row; renameText = row.title }
-            Button("分叉会话") {
-                Task {
-                    if let child = await chat.forkSession(id: row.id) {
-                        await chat.switchSession(child)
-                        onOpenChat()
-                    }
+        .simultaneousGesture(
+            LongPressGesture(minimumDuration: 0.42, maximumDistance: 26)
+                .onEnded { _ in
+                    guard deleteInProgressID == nil else { return }
+                    HMHaptics.press()
+                    actionSession = row
                 }
-            }
-            Button(chat.pinnedSessionIDs.contains(row.id) ? "取消置顶" : "置顶") {
-                Task { await chat.setPinned(id: row.id, pinned: !chat.pinnedSessionIDs.contains(row.id)) }
-            }
-            Button("归档会话") { Task { await chat.archiveSession(id: row.id) } }
-            Button("导出运行日志") { Diagnostics.copyToPasteboard() }
-            Button("复制会话 ID") { UIPasteboard.general.string = row.id }
-            Divider()
-            Button {
-                requestTrash(row)
-            } label: {
-                Label("移入回收站", systemImage: "trash")
-            }
-            .disabled(deleteInProgressID != nil || row.running || (row.id == chat.currentSessionID && chat.isSending))
-            Button(role: .destructive) {
-                requestPermanentDelete(row)
-            } label: {
-                Label("彻底删除…", systemImage: "trash.fill")
-            }
-            .disabled(deleteInProgressID != nil || row.running || (row.id == chat.currentSessionID && chat.isSending))
+        )
+        .accessibilityHint("轻点打开会话，长按打开操作菜单")
+        .accessibilityAction(named: Text("更多操作")) {
+            guard deleteInProgressID == nil else { return }
+            HMHaptics.press()
+            actionSession = row
         }
     }
 
     // MARK: 会话删除（移入回收站 / 彻底删除）
+
+    private func sessionMenuItems(for row: SessionRow) -> [HMSolidActionItem] {
+        let pinned = chat.pinnedSessionIDs.contains(row.id)
+        let deleteBlocked = deleteInProgressID != nil || row.running
+            || (row.id == chat.currentSessionID && chat.isSending)
+        return [
+            HMSolidActionItem(id: "pin",
+                              title: pinned ? "取消置顶" : "置顶会话",
+                              icon: pinned ? "pin.fill" : "pin"),
+            HMSolidActionItem(id: "rename", title: "重命名", icon: "square.and.pencil"),
+            HMSolidActionItem(id: "fork", title: "分叉会话", icon: "arrow.triangle.branch"),
+            HMSolidActionItem(id: "copyID", title: "复制会话 ID", icon: "doc.on.doc", startsGroup: true),
+            HMSolidActionItem(id: "exportLog", title: "导出运行日志", icon: "square.and.arrow.up"),
+            HMSolidActionItem(id: "archive", title: "归档会话", icon: "archivebox", startsGroup: true),
+            HMSolidActionItem(id: "trash",
+                              title: "移入回收站",
+                              icon: "trash",
+                              tone: .warning,
+                              isDisabled: deleteBlocked,
+                              startsGroup: true),
+            HMSolidActionItem(id: "permanent",
+                              title: "彻底删除…",
+                              icon: "trash.fill",
+                              tone: .destructive,
+                              isDisabled: deleteBlocked)
+        ]
+    }
+
+    /// 动作菜单完全收起后再执行所选动作，避免 renameTarget 的 alert / deletePrompt 的确认 sheet 与菜单收起冲突。
+    private func executePendingSessionMenuAction() {
+        guard let pending = pendingSessionMenuAction else { return }
+        pendingSessionMenuAction = nil
+        let row = pending.session
+        switch pending.action {
+        case "pin":
+            let target = !chat.pinnedSessionIDs.contains(row.id)
+            Task { await chat.setPinned(id: row.id, pinned: target) }
+        case "rename":
+            renameText = row.title
+            renameTarget = row
+        case "fork":
+            HMHaptics.tap()
+            Task {
+                if let child = await chat.forkSession(id: row.id) {
+                    await chat.switchSession(child)
+                    onOpenChat()
+                }
+            }
+        case "copyID":
+            UIPasteboard.general.string = row.id
+            HMHaptics.success()
+        case "exportLog":
+            Diagnostics.copyToPasteboard()
+            HMHaptics.success()
+        case "archive":
+            HMHaptics.tap()
+            Task { await chat.archiveSession(id: row.id) }
+        case "trash":
+            requestTrash(row)
+        case "permanent":
+            requestPermanentDelete(row)
+        default:
+            break
+        }
+    }
 
     private func requestTrash(_ row: SessionRow) {
         guard deleteInProgressID == nil else { return }

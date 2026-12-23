@@ -127,7 +127,7 @@ struct SlashCommandPanel: View {
             }
         }
         .frame(maxWidth: 640, alignment: .leading)
-        .hmGlass(in: RoundedRectangle(cornerRadius: 20, style: .continuous), role: .floating)
+        .hmSolid(in: RoundedRectangle(cornerRadius: 20, style: .continuous), fill: HMColor.surface, stroke: HMColor.hairline, shadow: true)
     }
 }
 
@@ -141,7 +141,7 @@ struct PresetPickerSheet: View {
 
     var body: some View {
         ZStack {
-            HMSheetBackdrop()
+            HMSheetSurface()
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     header
@@ -198,7 +198,7 @@ struct PresetPickerSheet: View {
                 .frame(maxWidth: .infinity)
             }
         }
-        .hmSheetChrome()
+        .hmSolidSheet()
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
         .task { await reload() }
@@ -372,7 +372,7 @@ struct GoalActionSheet: View {
 
     var body: some View {
         ZStack {
-            HMSheetBackdrop()
+            HMSheetSurface()
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     header
@@ -419,7 +419,7 @@ struct GoalActionSheet: View {
                 .frame(maxWidth: .infinity)
             }
         }
-        .hmSheetChrome()
+        .hmSolidSheet()
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
         .confirmationDialog("清除当前目标？", isPresented: $confirmClear, titleVisibility: .visible) {

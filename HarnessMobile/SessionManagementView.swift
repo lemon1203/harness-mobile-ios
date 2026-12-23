@@ -60,7 +60,7 @@ struct SessionManagementView: View {
 
     var body: some View {
         ZStack {
-            HMSheetBackdrop()
+            HMSheetSurface()
             VStack(spacing: 0) {
                 header
                     .padding(.horizontal, HMMetrics.pagePadding)
@@ -97,7 +97,7 @@ struct SessionManagementView: View {
                 .refreshable { await refreshCurrent() }
             }
         }
-        .hmSheetChrome()
+        .hmSolidSheet()
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
         .task { await loadTrash() }
@@ -145,7 +145,7 @@ struct SessionManagementView: View {
                     }
                 }
                 .frame(width: 36, height: 36)
-                .hmGlass(in: Circle(), role: .control, shadow: false)
+                .hmSolid(in: Circle(), fill: HMColor.surface, stroke: HMColor.hairline, shadow: false)
                 .frame(width: 44, height: 44)
                 .contentShape(Rectangle())
             }
@@ -746,7 +746,7 @@ private struct TrashPurgeConfirmSheet: View {
 
     var body: some View {
         ZStack {
-            HMSheetBackdrop()
+            HMSheetSurface()
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     header
@@ -762,7 +762,7 @@ private struct TrashPurgeConfirmSheet: View {
                 .frame(maxWidth: .infinity)
             }
         }
-        .hmSheetChrome()
+        .hmSolidSheet()
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
     }

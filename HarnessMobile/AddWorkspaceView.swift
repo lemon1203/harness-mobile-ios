@@ -15,7 +15,7 @@ struct AddWorkspaceView: View {
     var body: some View {
         NavigationStack {
             ZStack {
-                HMSheetBackdrop()
+                HMSheetSurface()
                 ScrollView {
                     VStack(alignment: .leading, spacing: 18) {
                         HStack(alignment: .top, spacing: 12) {
@@ -84,22 +84,61 @@ struct AddWorkspaceView: View {
                     .frame(maxWidth: .infinity)
                 }
             }
-            .navigationTitle("新建工作区")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar(.visible, for: .navigationBar)
-            .hmNavigationBarChrome()
-            .toolbarBackground(.visible, for: .navigationBar)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) { Button("取消") { dismiss() } }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button(busy ? "创建中…" : "创建") { create() }
-                        .fontWeight(.semibold)
-                        .disabled(!canCreate)
-                }
-            }
+            .safeAreaInset(edge: .top, spacing: 0) { customHeader }
+            .toolbar(.hidden, for: .navigationBar)
         }
         .tint(HMColor.accent)
-        .hmSheetChrome()
+        .hmSolidSheet()
+    }
+
+    private var customHeader: some View {
+        HStack(spacing: 8) {
+            Button {
+                HMHaptics.tap()
+                dismiss()
+            } label: {
+                Text("取消")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(HMColor.textPrimary)
+                    .frame(width: 60, height: 34)
+                    .background(HMColor.surface, in: Capsule())
+                    .overlay(Capsule().strokeBorder(HMColor.hairline, lineWidth: 0.8))
+                    .padding(.vertical, 5)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(HMScaleButtonStyle())
+            .accessibilityLabel("取消新建工作区")
+
+            Spacer(minLength: 4)
+            Text("新建工作区")
+                .font(.system(size: 16.5, weight: .semibold))
+                .foregroundStyle(HMColor.textPrimary)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+
+            Button {
+                create()
+            } label: {
+                Text(busy ? "创建中…" : "创建")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(canCreate ? HMColor.accent : HMColor.textTertiary)
+                    .frame(width: 64, height: 34)
+                    .background(canCreate ? HMColor.accentSoft : HMColor.fillSoft, in: Capsule())
+                    .overlay(Capsule().strokeBorder(canCreate ? HMColor.accent.opacity(0.25) : HMColor.hairline, lineWidth: 0.8))
+                    .padding(.vertical, 5)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(HMScaleButtonStyle())
+            .disabled(!canCreate)
+            .accessibilityLabel(busy ? "正在创建" : "创建工作区")
+        }
+        .padding(.horizontal, 10)
+        .padding(.top, 2)
+        .padding(.bottom, 4)
+        .background {
+            HMHeaderBarBackdrop(fill: HMColor.canvas, hairlineOnBottom: true)
+                .ignoresSafeArea(edges: .top)
+        }
     }
 
     private func create() {

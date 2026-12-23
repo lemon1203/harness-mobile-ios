@@ -51,13 +51,6 @@ enum HMColor {
     static let composerTint = dynamic(light: 0xFFFFFF, dark: 0x15171A, lightAlpha: 0.58, darkAlpha: 0.60)
     static let composerStroke = dynamic(light: 0x000000, dark: 0xFFFFFF, lightAlpha: 0.09, darkAlpha: 0.16)
 
-    // 玻璃材质令牌（Material 上的着色层 / 高光描边 / 阴影边）
-    static let glassChromeTint = dynamic(light: 0xFFFFFF, dark: 0x1A1C20, lightAlpha: 0.42, darkAlpha: 0.42)
-    static let glassFloatingTint = dynamic(light: 0xFFFFFF, dark: 0x1D2024, lightAlpha: 0.56, darkAlpha: 0.54)
-    static let glassControlTint = dynamic(light: 0xFFFFFF, dark: 0x24272C, lightAlpha: 0.34, darkAlpha: 0.36)
-    static let sheetGlassTint = dynamic(light: 0xF7F7F4, dark: 0x15171A, lightAlpha: 0.76, darkAlpha: 0.78)
-    static let glassHighlight = dynamic(light: 0xFFFFFF, dark: 0xFFFFFF, lightAlpha: 0.78, darkAlpha: 0.16)
-    static let glassStroke = dynamic(light: 0xFFFFFF, dark: 0xFFFFFF, lightAlpha: 0.80, darkAlpha: 0.20)
     static let solidStroke = dynamic(light: 0x000000, dark: 0xFFFFFF, lightAlpha: 0.10, darkAlpha: 0.14)
 
     private static func dynamic(light: UInt32, dark: UInt32, lightAlpha: CGFloat = 1, darkAlpha: CGFloat = 1) -> Color {
@@ -236,233 +229,81 @@ extension View {
     }
 }
 
-// MARK: - 统一玻璃材质系统（Material + 高光描边，iOS 17+ 稳定可用）
+// MARK: - 实底界面系统（仅底部 Tab 保留可选的系统原生 Liquid Glass）
 //
 // 设计原则：
-// - 全局开关由 AppSettings.glassMaterialEnabled 经环境值 hmGlassEnabled 下发；
-// - 关闭 / Reduce Transparency / Increase Contrast 时，所有 chrome 统一回退为不透明纯色表面；
-// - 只用于 chrome 与少量浮层（Tab、导航头、悬浮输入栏、模型面板、底部 sheets、工具按钮），
-//   消息正文 / 设置卡片 / 代码块始终使用实底，确保可读性与滚动性能（不逐条消息实时 blur）。
+// - 除 Tab 栏外，所有 chrome / 浮层 / 面板 / 弹层统一使用干净不透明实底 + 发丝描边；
+//   不再使用 Material 或自绘高光假玻璃；
+// - hmGlassEnabled 仅用于底部 Tab 两态（ON = 系统原生 Tab；OFF = 固定实底 Tab）；
+// - 内容卡片、消息与代码块始终实底，保证长会话滚动性能与可读性。
 
 private struct HMGlassEnabledKey: EnvironmentKey {
     static let defaultValue = true
 }
 
 extension EnvironmentValues {
-    /// 用户是否启用「玻璃材质」。由 HarnessMobileApp 根注入；默认开启以贴合 iOS 26/27 观感。
+    /// 是否启用「液态玻璃 Tab」。只控制底部 Tab；由 HarnessMobileApp 根注入。
     var hmGlassEnabled: Bool {
         get { self[HMGlassEnabledKey.self] }
         set { self[HMGlassEnabledKey.self] = newValue }
     }
 }
 
-enum HMGlassRole {
-    case chrome      // 导航栏 / 标签栏 / 页头
-    case floating    // 悬浮输入栏 / 模型面板 / 弹出命令面板
-    case sheet       // 底部 sheet 背景
-    case control     // 工具按钮 / 胶囊小控件
-
-    var material: Material {
-        switch self {
-        case .chrome: return .ultraThinMaterial
-        case .floating: return .regularMaterial
-        case .sheet: return .regularMaterial
-        case .control: return .ultraThinMaterial
-        }
-    }
-
-    var tint: Color {
-        switch self {
-        case .chrome: return HMColor.glassChromeTint
-        case .floating: return HMColor.glassFloatingTint
-        case .sheet: return HMColor.sheetGlassTint
-        case .control: return HMColor.glassControlTint
-        }
-    }
-
-    /// 关闭玻璃 / 降低透明度 / 增强对比度时的不透明表面。
-    var solidFill: Color {
-        switch self {
-        case .chrome: return HMColor.surface
-        case .floating: return HMColor.surface
-        case .sheet: return HMColor.canvas
-        case .control: return HMColor.surface
-        }
-    }
-
-    var shadowRadius: CGFloat {
-        switch self {
-        case .chrome: return 10
-        case .floating: return 26
-        case .sheet: return 0
-        case .control: return 8
-        }
-    }
-
-    var shadowY: CGFloat {
-        switch self {
-        case .chrome: return 4
-        case .floating: return 12
-        case .sheet: return 0
-        case .control: return 3
-        }
-    }
-
-    var shadowColor: Color {
-        switch self {
-        case .floating: return HMColor.panelShadow
-        case .chrome, .sheet: return HMColor.shadow
-        case .control: return HMColor.shadow
-        }
-    }
-}
-
-/// 是否真正呈现玻璃（用户开关 + 系统降低透明度 + 增强对比度）。纯辅助读取。
-struct HMGlassGate {
-    let enabled: Bool
-    let reduceTransparency: Bool
-    let contrast: ColorSchemeContrast
-
-    var isActive: Bool {
-        enabled && !reduceTransparency && contrast != .increased
-    }
-}
-
-private struct HMGlassSurface<S: InsettableShape>: ViewModifier {
+private struct HMSolidSurface<S: InsettableShape>: ViewModifier {
     let shape: S
-    var role: HMGlassRole = .chrome
+    var fill: Color = HMColor.surface
+    var stroke: Color = HMColor.hairline
     var shadow: Bool = true
-    @Environment(\.hmGlassEnabled) private var glassEnabled
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.colorSchemeContrast) private var contrast
-
-    private var gate: HMGlassGate {
-        HMGlassGate(enabled: glassEnabled, reduceTransparency: reduceTransparency, contrast: contrast)
-    }
-
-    private var active: Bool { gate.isActive }
 
     func body(content: Content) -> some View {
         return content
-            .background {
-                ZStack {
-                    if active {
-                        shape.fill(role.material)
-                        shape.fill(role.tint)
-                    } else {
-                        shape.fill(role.solidFill)
-                    }
-                }
-            }
-            .overlay {
-                if active {
-                    shape.strokeBorder(
-                        LinearGradient(colors: [HMColor.glassHighlight, HMColor.glassStroke.opacity(0.45)],
-                                       startPoint: .topLeading, endPoint: .bottomTrailing),
-                        lineWidth: 1
-                    )
-                } else {
-                    shape.strokeBorder(HMColor.solidStroke, lineWidth: 1)
-                }
-            }
-            .shadow(color: shadow ? (active ? role.shadowColor : HMColor.shadow) : Color.clear,
-                    radius: active ? role.shadowRadius : (shadow ? 8 : 0),
+            .background(shape.fill(fill))
+            .overlay(shape.strokeBorder(stroke, lineWidth: 1))
+            .shadow(color: shadow ? HMColor.shadow : Color.clear,
+                    radius: shadow ? 8 : 0,
                     x: 0,
-                    y: active ? role.shadowY : (shadow ? 3 : 0))
+                    y: shadow ? 3 : 0)
     }
 }
 
 extension View {
-    /// 给任意形状的 chrome 套上统一玻璃材质（自动处理开关 / Reduce Transparency / Increase Contrast 的实底回退）。
-    func hmGlass<S: InsettableShape>(in shape: S, role: HMGlassRole = .chrome, shadow: Bool = true) -> some View {
-        return modifier(HMGlassSurface(shape: shape, role: role, shadow: shadow))
+    /// 统一实底控件/浮层表面：纯色 + 发丝描边 + 克制阴影（无 Material、无高光假玻璃）。
+    func hmSolid<S: InsettableShape>(in shape: S,
+                                     fill: Color = HMColor.surface,
+                                     stroke: Color = HMColor.hairline,
+                                     shadow: Bool = true) -> some View {
+        return modifier(HMSolidSurface(shape: shape, fill: fill, stroke: stroke, shadow: shadow))
+    }
+
+    /// sheet 页面统一纯色底，不依赖系统半透明呈现。
+    func hmSolidSheet() -> some View {
+        return self.presentationBackground(HMColor.canvas)
     }
 }
 
-private struct HMNavigationBarChrome: ViewModifier {
-    @Environment(\.hmGlassEnabled) private var glassEnabled
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.colorSchemeContrast) private var contrast
-
-    private var active: Bool {
-        HMGlassGate(enabled: glassEnabled, reduceTransparency: reduceTransparency, contrast: contrast).isActive
-    }
-
-    func body(content: Content) -> some View {
-        return content
-            .toolbarBackground(.visible, for: .navigationBar)
-            .toolbarBackground(active ? AnyShapeStyle(Material.ultraThinMaterial) : AnyShapeStyle(HMColor.canvas), for: .navigationBar)
-    }
-}
-
-extension View {
-    /// 二级页面导航栏的统一 chrome：开启玻璃为材质，关闭/减弱透明为纯色画布。
-    func hmNavigationBarChrome() -> some View {
-        return modifier(HMNavigationBarChrome())
-    }
-}
-
-/// 导航头 / 页头 / 标签栏类通栏背景：玻璃开启时为材质条 + 高光发丝线；关闭时统一为不透明 surface。
-struct HMGlassBarBackdrop: View {
-    var role: HMGlassRole = .chrome
+/// 通栏页头背景：不透明画布色 + 可选底部发丝线。
+struct HMHeaderBarBackdrop: View {
+    var fill: Color = HMColor.canvas
     var hairlineOnBottom: Bool = true
-    @Environment(\.hmGlassEnabled) private var glassEnabled
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.colorSchemeContrast) private var contrast
-
-    private var active: Bool {
-        HMGlassGate(enabled: glassEnabled, reduceTransparency: reduceTransparency, contrast: contrast).isActive
-    }
 
     private var alignment: Alignment { hairlineOnBottom ? .bottom : .top }
 
     var body: some View {
         ZStack(alignment: alignment) {
-            if active {
-                Rectangle().fill(role.material)
-                Rectangle().fill(role.tint)
-            } else {
-                Rectangle().fill(role.solidFill)
-            }
+            Rectangle().fill(fill)
             Rectangle()
-                .fill(active ? HMColor.glassStroke.opacity(0.65) : HMColor.hairline)
+                .fill(HMColor.hairline)
                 .frame(height: 0.5)
                 .frame(maxHeight: .infinity, alignment: alignment)
         }
     }
 }
 
-/// 底部 sheet 的统一背景：开启玻璃时为材质 + 冷调半透明着色 + 顶部柔光；关闭或减弱透明时回退为纯色画布。
-/// 与 `.presentationBackground(.clear)` 搭配可透出背后的页面（只作用于 sheet 根容器一次，不给消息列表加 blur）。
-struct HMSheetBackdrop: View {
-    @Environment(\.hmGlassEnabled) private var glassEnabled
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.colorSchemeContrast) private var contrast
-    @Environment(\.colorScheme) private var colorScheme
-
+/// 所有底部 sheet 的统一背景：不透明画布色（无 Material / 高光 / 渐变）。
+struct HMSheetSurface: View {
     var body: some View {
-        let active = HMGlassGate(enabled: glassEnabled, reduceTransparency: reduceTransparency, contrast: contrast).isActive
-        return ZStack {
-            if active {
-                Rectangle().fill(.regularMaterial)
-                Rectangle().fill(HMColor.sheetGlassTint)
-                LinearGradient(
-                    colors: [HMColor.glassHighlight.opacity(colorScheme == .dark ? 0.22 : 0.5), Color.clear],
-                    startPoint: .top,
-                    endPoint: .center
-                )
-            } else {
-                HMColor.canvas
-            }
-        }
-        .ignoresSafeArea()
-    }
-}
-
-extension View {
-    /// sheet 页面使用：清透系统底色 + 统一材质背景。只在 sheet 根容器调用。
-    func hmSheetChrome() -> some View {
-        return self.presentationBackground(.clear)
+        HMColor.canvas
+            .ignoresSafeArea()
     }
 }
 
@@ -577,7 +418,7 @@ struct HMBarIcon: View {
             .font(.system(size: iconSize, weight: .semibold))
             .foregroundStyle(HMColor.textPrimary)
             .frame(width: size, height: size)
-            .hmGlass(in: Circle(), role: .control, shadow: false)
+            .hmSolid(in: Circle(), fill: HMColor.surface, stroke: HMColor.hairline, shadow: false)
             .contentShape(Circle())
     }
 }

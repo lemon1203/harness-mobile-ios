@@ -71,6 +71,10 @@ process.on('unhandledRejection', (error) => {
 // to our in-process stand-in before the engine loads its persistence plugins.
 const flockStandInURL = new URL('./shims/flock-ios.mjs', import.meta.url).href;
 const sharpStandInURL = new URL('./shims/sharp-ios.mjs', import.meta.url).href;
+// @vscode/ripgrep ships native binaries only for desktop platforms. The official
+// glob/grep tools only need its `rgPath`; point it at our in-process read-only
+// search executable handled by ios-subprocess.mjs (see patches/plugins/ios-runtime/rg-tools.mjs).
+const ripgrepStandInURL = new URL('./shims/ripgrep-ios.mjs', import.meta.url).href;
 // DSH's loader (with --expose-internals) resolves plugin package names from the
 // generated profile baseUrl, not from this bundle's node_modules. Official
 // @deepseek-ai plugins are resolved by the loader's own layout; third-party
@@ -85,6 +89,9 @@ registerHooks({
     }
     if (specifier === 'sharp') {
       return { shortCircuit: true, url: sharpStandInURL };
+    }
+    if (specifier === '@vscode/ripgrep') {
+      return { shortCircuit: true, url: ripgrepStandInURL };
     }
     if (specifier === sessionDeletePrefix) {
       return { shortCircuit: true, url: sessionDeleteEntryURL };

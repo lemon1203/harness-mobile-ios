@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { loadOfficial } from './ios-runtime/official.mjs';
+import { IOS_RG_PATH, runRipgrepSearch } from './ios-runtime/rg-tools.mjs';
 import {
   COMMAND_NAMES,
   CONFINE,
@@ -129,6 +130,33 @@ function parseConfinedArgv(argv) {
   return { writable, inner };
 }
 
+function makeHandle({ input, out, err, abort, done }) {
+  return {
+    ...(input?.stream ? { stdin: input.stream } : {}),
+    ...(out.stream ? { stdout: out.stream } : {}),
+    ...(err.stream ? { stderr: err.stream } : {}),
+    collected: {
+      ...(out.collector ? { stdout: out.collector } : {}),
+      ...(err.collector ? { stderr: err.collector } : {}),
+    },
+    done,
+    terminate: () => abort.abort(),
+    waitForExit: (signal) => new Promise((resolve) => {
+      if (signal?.aborted) return resolve(false);
+      let settled = false;
+      const finish = (value) => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener('abort', onAbort);
+        resolve(value);
+      };
+      const onAbort = () => finish(false);
+      signal?.addEventListener('abort', onAbort, { once: true });
+      done.then(() => finish(true), () => finish(true));
+    }),
+  };
+}
+
 export class IosSubprocessRuntime extends SubprocessRuntime {
   running = new Set();
 
@@ -167,6 +195,10 @@ export class IosSubprocessRuntime extends SubprocessRuntime {
 
   spawn(spec) {
     if (spec.signal?.aborted) throw spec.signal.reason ?? new Error('aborted');
+    // Official glob/grep resolve @vscode/ripgrep to this virtual executable
+    // (main.mjs hook -> shims/ripgrep-ios.mjs). They spawn it unconfined by
+    // design; it runs our read-only, in-process search instead of a binary.
+    if (Array.isArray(spec.argv) && spec.argv[0] === IOS_RG_PATH) return this.spawnRipgrepSearch(spec);
     const { writable, inner } = parseConfinedArgv(spec.argv);
     const plan = planArgv(inner);
 
@@ -236,30 +268,45 @@ export class IosSubprocessRuntime extends SubprocessRuntime {
       }
     })();
 
-    const handle = {
-      ...(input.stream ? { stdin: input.stream } : {}),
-      ...(out.stream ? { stdout: out.stream } : {}),
-      ...(err.stream ? { stderr: err.stream } : {}),
-      collected: {
-        ...(out.collector ? { stdout: out.collector } : {}),
-        ...(err.collector ? { stderr: err.collector } : {}),
-      },
-      done,
-      terminate: () => abort.abort(),
-      waitForExit: (signal) => new Promise((resolve) => {
-        if (signal?.aborted) return resolve(false);
-        let settled = false;
-        const finish = (value) => {
-          if (settled) return;
-          settled = true;
-          signal?.removeEventListener('abort', onAbort);
-          resolve(value);
-        };
-        const onAbort = () => finish(false);
-        signal?.addEventListener('abort', onAbort, { once: true });
-        done.then(() => finish(true), () => finish(true));
-      }),
-    };
+    const handle = makeHandle({ input, out, err, abort, done });
+    this.running.add(handle);
+    done.then(() => this.running.delete(handle), () => this.running.delete(handle));
+    return handle;
+  }
+
+  /** In-process read-only rg for the official glob/grep search tools (M1.1). */
+  spawnRipgrepSearch(spec) {
+    const stdio = spec.stdio ?? { stdout: 'ignore', stderr: 'ignore' };
+    const out = createOutputSink(stdio.stdout, process.stdout);
+    const err = createOutputSink(stdio.stderr, process.stderr);
+    const abort = new AbortController();
+    const onAbort = () => abort.abort();
+    spec.signal?.addEventListener('abort', onAbort, { once: true });
+    const abortedOutcome = { exitCode: null, signal: 'SIGTERM' };
+    let hostCwd = spec.cwd ?? process.cwd();
+    try { hostCwd = fs.realpathSync.native(hostCwd); } catch { /* keep configured path */ }
+
+    const done = (async () => {
+      try {
+        const result = await runRipgrepSearch(spec.argv.slice(1), {
+          stdout: (text) => out.write(Buffer.from(text, 'utf8')),
+          stderr: (text) => err.write(Buffer.from(text, 'utf8')),
+        }, { cwd: hostCwd, signal: abort.signal });
+        if (abort.signal.aborted) return abortedOutcome;
+        return { exitCode: result.exitCode, signal: null };
+      } catch (error) {
+        if (abort.signal.aborted) return abortedOutcome;
+        const message = String(error?.message ?? error);
+        err.write(Buffer.from(message.startsWith('rg: ') ? `${message}\n` : `rg: ${message}\n`, 'utf8'));
+        return { exitCode: 2, signal: null };
+      } finally {
+        out.end();
+        err.end();
+        spec.signal?.removeEventListener('abort', onAbort);
+      }
+    })();
+
+    const handle = makeHandle({ input: undefined, out, err, abort, done });
     this.running.add(handle);
     done.then(() => this.running.delete(handle), () => this.running.delete(handle));
     return handle;

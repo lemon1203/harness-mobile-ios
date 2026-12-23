@@ -28,8 +28,37 @@ struct WorkbenchView: View {
     var body: some View {
         NavigationStack {
             ZStack {
-                HMSheetBackdrop()
+                HMSheetSurface()
                 VStack(spacing: 0) {
+                    HStack(spacing: 8) {
+                        Text("工作台")
+                            .font(.system(size: 16.5, weight: .semibold))
+                            .foregroundStyle(HMColor.textPrimary)
+                        Spacer(minLength: 6)
+                        Button {
+                            HMHaptics.tap()
+                            dismiss()
+                        } label: {
+                            Text("完成")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(HMColor.textPrimary)
+                                .padding(.horizontal, 12)
+                                .frame(width: 64, height: 34)
+                                .background(HMColor.surface, in: Capsule())
+                                .overlay(Capsule().strokeBorder(HMColor.hairline, lineWidth: 0.8))
+                                .padding(.vertical, 5)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(HMScaleButtonStyle())
+                        .accessibilityLabel("关闭工作台")
+                    }
+                    .padding(.horizontal, HMMetrics.pagePadding)
+                    .padding(.top, 2)
+                    .padding(.bottom, 4)
+                    .background {
+                        HMHeaderBarBackdrop(fill: HMColor.canvas, hairlineOnBottom: true)
+                            .ignoresSafeArea(edges: .top)
+                    }
                     segmentedControl
                     Group {
                         if tab == 0 { filesTab } else if tab == 1 { contextTab } else { changesTab }
@@ -37,24 +66,14 @@ struct WorkbenchView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
-            .navigationTitle("工作台")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar(.visible, for: .navigationBar)
-            .hmNavigationBarChrome()
-            .toolbarBackground(.visible, for: .navigationBar)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("完成") { dismiss() }
-                        .font(.system(size: 14.5, weight: .semibold))
-                }
-            }
+            .toolbar(.hidden, for: .navigationBar)
             .task { await reload() }
             .sheet(item: $selectedFile) { entry in
                 FilePreviewView(store: store, entry: entry)
             }
         }
         .tint(HMColor.accent)
-        .hmSheetChrome()
+        .hmSolidSheet()
     }
 
     private var segmentedControl: some View {
@@ -281,10 +300,67 @@ struct FilePreviewView: View {
     @State private var errorText: String?
     @State private var copied = false
 
+    private var previewHeader: some View {
+        HStack(spacing: 8) {
+            Button {
+                HMHaptics.tap()
+                dismiss()
+            } label: {
+                Text("关闭")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(HMColor.textPrimary)
+                    .frame(width: 60, height: 34)
+                    .background(HMColor.surface, in: Capsule())
+                    .overlay(Capsule().strokeBorder(HMColor.hairline, lineWidth: 0.8))
+                    .padding(.vertical, 5)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(HMScaleButtonStyle())
+            .accessibilityLabel("关闭文件预览")
+
+            Spacer(minLength: 4)
+            Text(entry.name)
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(HMColor.textPrimary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Spacer(minLength: 4)
+
+            if let preview, !preview.text.isEmpty {
+                Button {
+                    UIPasteboard.general.string = preview.text
+                    HMHaptics.success()
+                    copied = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
+                } label: {
+                    Text(copied ? "已复制" : "复制")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(copied ? HMColor.success : HMColor.textPrimary)
+                        .frame(width: 60, height: 34)
+                        .background(HMColor.surface, in: Capsule())
+                        .overlay(Capsule().strokeBorder(HMColor.hairline, lineWidth: 0.8))
+                        .padding(.vertical, 5)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(HMScaleButtonStyle())
+                .accessibilityLabel(copied ? "已复制文件内容" : "复制文件内容")
+            } else {
+                Color.clear.frame(width: 60, height: 44)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.top, 2)
+        .padding(.bottom, 4)
+        .background {
+            HMHeaderBarBackdrop(fill: HMColor.canvas, hairlineOnBottom: true)
+                .ignoresSafeArea(edges: .top)
+        }
+    }
+
     var body: some View {
         NavigationStack {
             ZStack {
-                HMSheetBackdrop()
+                HMSheetSurface()
                 Group {
                     if loading {
                         VStack(spacing: 12) {
@@ -341,25 +417,8 @@ struct FilePreviewView: View {
                     }
                 }
             }
-            .navigationTitle(entry.name)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar(.visible, for: .navigationBar)
-            .hmNavigationBarChrome()
-            .toolbarBackground(.visible, for: .navigationBar)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) { Button("关闭") { dismiss() } }
-                ToolbarItem(placement: .topBarTrailing) {
-                    if let preview, !preview.text.isEmpty {
-                        Button(copied ? "已复制" : "复制") {
-                            UIPasteboard.general.string = preview.text
-                            HMHaptics.success()
-                            copied = true
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
-                        }
-                        .fontWeight(.semibold)
-                    }
-                }
-            }
+            .safeAreaInset(edge: .top, spacing: 0) { previewHeader }
+            .toolbar(.hidden, for: .navigationBar)
             .task {
                 loading = true; errorText = nil
                 do {
@@ -369,6 +428,6 @@ struct FilePreviewView: View {
             }
         }
         .tint(HMColor.accent)
-        .hmSheetChrome()
+        .hmSolidSheet()
     }
 }

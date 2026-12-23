@@ -9,7 +9,7 @@ options:
 settings:
   base:
     MARKETING_VERSION: "1.0.0"
-    CURRENT_PROJECT_VERSION: "22"
+    CURRENT_PROJECT_VERSION: "23"
     SWIFT_VERSION: "5.0"
 
 targets:
@@ -62,3 +62,4 @@ targets:
         # The embedded Node host serves plain HTTP on 127.0.0.1 only.
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
+        NSPhotoLibraryAddUsageDescription: "需要相册「仅添加」权限，把聊天图片保存到系统相册（不读取相册）。"
