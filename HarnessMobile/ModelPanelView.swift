@@ -22,16 +22,7 @@ struct ModelPanelView: View {
         }
         .padding(14)
         .frame(width: 340, alignment: .leading)
-        .background {
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .fill(.ultraThinMaterial)
-                .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).fill(HMColor.composerTint))
-        }
-        .overlay(
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .strokeBorder(HMColor.stroke.opacity(0.75), lineWidth: 0.9)
-        )
-        .shadow(color: HMColor.panelShadow, radius: 28, x: 0, y: 14)
+        .hmGlass(in: RoundedRectangle(cornerRadius: 24, style: .continuous), role: .floating)
         .onAppear { syncPreview(current) }
         .onChange(of: store.selectedModel?.id) { _ in syncPreview(current) }
     }

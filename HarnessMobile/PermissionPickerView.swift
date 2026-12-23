@@ -100,7 +100,7 @@ struct PermissionPickerSheet: View {
 
     var body: some View {
         ZStack {
-            HMBackdrop()
+            HMSheetBackdrop()
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     header
@@ -134,6 +134,7 @@ struct PermissionPickerSheet: View {
                 .frame(maxWidth: .infinity)
             }
         }
+        .hmSheetChrome()
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
     }

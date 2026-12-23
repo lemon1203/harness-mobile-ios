@@ -131,7 +131,7 @@ struct RemoteConnectionsView: View {
             .navigationTitle("远程")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar(.visible, for: .navigationBar)
-            .toolbarBackground(HMColor.canvas, for: .navigationBar)
+            .hmNavigationBarChrome()
             .toolbarBackground(.visible, for: .navigationBar)
             .toolbar {
                 if !registry.profiles.isEmpty {
@@ -211,7 +211,7 @@ private struct AddRemoteConnectionView: View {
             .navigationTitle("添加远程电脑")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar(.visible, for: .navigationBar)
-            .toolbarBackground(HMColor.canvas, for: .navigationBar)
+            .hmNavigationBarChrome()
             .toolbarBackground(.visible, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) { Button("取消") { dismiss() } }
@@ -306,7 +306,7 @@ private struct RemoteConnectionDetailView: View {
         .navigationTitle(profile.name)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.visible, for: .navigationBar)
-        .toolbarBackground(HMColor.canvas, for: .navigationBar)
+        .hmNavigationBarChrome()
         .toolbarBackground(.visible, for: .navigationBar)
     }
 }

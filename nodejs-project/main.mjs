@@ -71,6 +71,13 @@ process.on('unhandledRejection', (error) => {
 // to our in-process stand-in before the engine loads its persistence plugins.
 const flockStandInURL = new URL('./shims/flock-ios.mjs', import.meta.url).href;
 const sharpStandInURL = new URL('./shims/sharp-ios.mjs', import.meta.url).href;
+// DSH's loader (with --expose-internals) resolves plugin package names from the
+// generated profile baseUrl, not from this bundle's node_modules. Official
+// @deepseek-ai plugins are resolved by the loader's own layout; third-party
+// plugins installed in nodejs-project/node_modules need an explicit mapping.
+const sessionDeleteRoot = path.join(scriptDirectory, 'node_modules', '@xrn1997', 'dsh-session-delete');
+const sessionDeletePrefix = '@xrn1997/dsh-session-delete';
+const sessionDeleteEntryURL = pathToFileURL(path.join(sessionDeleteRoot, 'lib', 'index.js')).href;
 registerHooks({
   resolve(specifier, context, nextResolve) {
     if (specifier === '@deepseek-ai/node-addon-system/flock') {
@@ -78,6 +85,15 @@ registerHooks({
     }
     if (specifier === 'sharp') {
       return { shortCircuit: true, url: sharpStandInURL };
+    }
+    if (specifier === sessionDeletePrefix) {
+      return { shortCircuit: true, url: sessionDeleteEntryURL };
+    }
+    if (specifier.startsWith(sessionDeletePrefix + '/')) {
+      return {
+        shortCircuit: true,
+        url: pathToFileURL(path.join(sessionDeleteRoot, specifier.slice(sessionDeletePrefix.length + 1))).href,
+      };
     }
     return nextResolve(specifier, context);
   },

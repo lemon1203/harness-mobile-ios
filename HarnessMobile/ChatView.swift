@@ -13,9 +13,7 @@ struct ChatView: View {
     @ObservedObject var store: ChatStore
     @EnvironmentObject private var settings: AppSettings
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var draft = ""
     @State private var showModelPanel = false
-    @State private var pendingImages: [PendingImageAttachment] = []
     @State private var photoItems: [PhotosPickerItem] = []
     @State private var showPhotoPicker = false
     @State private var imageError: String?
@@ -40,6 +38,17 @@ struct ChatView: View {
     @State private var showPermissionPicker = false
     @State private var pendingPermissionChoice: PermissionOption?
     @FocusState private var composerFocused: Bool
+
+    // 草稿提升到 ChatStore（按会话 id 隔离；视图销毁/切 Tab/切侧栏后仍保留）。
+    private var draftKey: String { store.currentDraftKey }
+    private var draft: String { store.draftText(for: draftKey) }
+    private var pendingImages: [PendingImageAttachment] { store.draftImages(for: draftKey) }
+    private var draftBinding: Binding<String> {
+        Binding(
+            get: { store.draftText(for: draftKey) },
+            set: { store.setDraftText($0, for: draftKey) }
+        )
+    }
 
     private var canSend: Bool {
         (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingImages.isEmpty)
@@ -91,6 +100,14 @@ struct ChatView: View {
                 if let commandNotice {
                     commandNoticeCard(commandNotice)
                 }
+                // 统计信息紧贴对话输出与输入栏之间（内容上下文），输入栏始终占据拇指最舒适的底部位置。
+                if store.sessionStats.hasVisibleStats {
+                    SessionStatsBar(stats: store.sessionStats) { section in
+                        HMHaptics.tap()
+                        statsDetailSection = section
+                        showStatsDetail = true
+                    }
+                }
                 if showsSlashPanel {
                     SlashCommandPanel(commands: filteredSlashCommands, query: slashQuery ?? "") { command in
                         selectSlashCommand(command)
@@ -100,13 +117,6 @@ struct ChatView: View {
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
                 }
                 composer
-                if store.sessionStats.hasVisibleStats {
-                    SessionStatsBar(stats: store.sessionStats) { section in
-                        HMHaptics.tap()
-                        statsDetailSection = section
-                        showStatsDetail = true
-                    }
-                }
             }
 
             if showModelPanel {
@@ -175,6 +185,7 @@ struct ChatView: View {
     }
 
     private var floatingPanelBottomPadding: CGFloat {
+        // 统计条在 composer 正上方，仍占用底部高度；目标/待办条继续按其高度上移面板。
         var padding: CGFloat = store.sessionStats.hasVisibleStats ? 164 : 140
         if store.goal != nil { padding += 52 }
         if !store.todos.isEmpty { padding += 50 }
@@ -268,6 +279,14 @@ struct ChatView: View {
                 // 就把 messages 填好了，messages.count 的 onChange 不会再触发，页面初始位置因此停在最顶部。
                 // 这里出现即无动画定位到底部，并在 push 动画 / 懒加载布局稳定前补几次。
                 performInitialScroll(proxy)
+                // 回到同一会话且草稿非空时，尽量恢复输入焦点与光标（切 Tab / 侧栏再回来不丢编辑状态）。
+                let key = draftKey
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.32) {
+                    guard store.consumeDraftFocus(for: key) else { return }
+                    if !store.draftText(for: key).isEmpty || !store.draftImages(for: key).isEmpty {
+                        composerFocused = true
+                    }
+                }
                 Task {
                     await store.refreshAgentPresets()
                     await store.refreshSlashCommands()
@@ -275,6 +294,9 @@ struct ChatView: View {
             }
             .onDisappear {
                 settleToken &+= 1
+                if composerFocused || !draft.isEmpty || !pendingImages.isEmpty {
+                    store.noteDraftFocus(for: draftKey)
+                }
             }
             .onChange(of: store.currentSessionID) { _, _ in
                 performInitialScroll(proxy)
@@ -332,16 +354,16 @@ struct ChatView: View {
         VStack(spacing: 0) {
             VStack(spacing: 0) {
                 HMBrandMark(size: 68, iconSize: 29)
-                    .shadow(color: HMColor.accent.opacity(0.34), radius: 24, x: 0, y: 10)
+                    .shadow(color: HMColor.bubbleEnd.opacity(0.18), radius: 18, x: 0, y: 8)
                 Text("HARNESS · 本机 AGENT")
                     .font(.system(size: 10.5, weight: .bold))
                     .tracking(1.8)
                     .foregroundStyle(HMColor.textTertiary)
                     .padding(.top, 18)
                 Text("探索未至之境")
-                    .font(.system(size: 31, weight: .bold))
+                    .font(.system(size: 30, weight: .bold))
                     .foregroundStyle(HMColor.textPrimary)
-                    .tracking(0.4)
+                    .tracking(-0.2)
                     .padding(.top, 7)
                 Text("选择一种工作方式，或者直接说出你的想法")
                     .font(.system(size: 13.5, weight: .medium))
@@ -571,7 +593,7 @@ struct ChatView: View {
 
     private func applyWelcomeSuggestion(_ prompt: String) {
         HMHaptics.select()
-        draft = prompt
+        store.setDraftText(prompt, for: draftKey)
         composerFocused = true
     }
 
@@ -627,7 +649,7 @@ struct ChatView: View {
                         .allowsHitTesting(false)
                         .accessibilityHidden(true)
                 }
-                TextField("", text: $draft, axis: .vertical)
+                TextField("", text: draftBinding, axis: .vertical)
                     .lineLimit(2...6)
                     .textFieldStyle(.plain)
                     .font(.system(size: 17 * settings.chatFontScale))
@@ -658,16 +680,12 @@ struct ChatView: View {
         .padding(.horizontal, 12)
         .padding(.top, 10)
         .padding(.bottom, 10)
-        .background {
-            RoundedRectangle(cornerRadius: 28, style: .continuous)
-                .fill(.ultraThinMaterial)
-                .overlay(RoundedRectangle(cornerRadius: 28, style: .continuous).fill(HMColor.composerTint))
-        }
+        .hmGlass(in: RoundedRectangle(cornerRadius: 26, style: .continuous), role: .floating, shadow: false)
         .overlay(
-            RoundedRectangle(cornerRadius: 28, style: .continuous)
-                .strokeBorder(composerActive ? HMColor.accent.opacity(0.42) : HMColor.composerStroke, lineWidth: composerActive ? 1.3 : 1)
+            RoundedRectangle(cornerRadius: 26, style: .continuous)
+                .strokeBorder(composerActive ? HMColor.accent.opacity(0.46) : Color.clear, lineWidth: composerActive ? 1.4 : 0)
         )
-        .shadow(color: composerActive ? HMColor.accent.opacity(0.16) : HMColor.shadow, radius: composerActive ? 24 : 20, x: 0, y: composerActive ? 10 : 8)
+        .shadow(color: composerActive ? HMColor.accent.opacity(0.14) : HMColor.shadow, radius: composerActive ? 22 : 16, x: 0, y: composerActive ? 9 : 7)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: composerActive)
         .padding(.horizontal, 12)
         .padding(.bottom, 8)
@@ -701,7 +719,7 @@ struct ChatView: View {
                         Button {
                             HMHaptics.tap()
                             withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
-                                pendingImages.removeAll { $0.id == item.id }
+                                store.removeDraftImage(id: item.id, for: draftKey)
                             }
                         } label: {
                             Image(systemName: "xmark")
@@ -773,6 +791,8 @@ struct ChatView: View {
         } label: {
             HMBarIcon(systemName: "plus", size: 36, iconSize: 16)
                 .opacity(store.isReady && !store.isSending ? 1 : 0.45)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(!store.isReady || store.isSending)
@@ -877,6 +897,7 @@ struct ChatView: View {
                         .frame(width: 11, height: 11)
                 }
                 .contentShape(Circle())
+                .frame(width: 44, height: 44)
             }
             .buttonStyle(HMScaleButtonStyle())
             .accessibilityLabel("停止生成")
@@ -894,6 +915,7 @@ struct ChatView: View {
                     .strokeBorder(HMColor.hairline, lineWidth: 0.8)
                     .frame(width: 38, height: 38)
             )
+            .frame(width: 44, height: 44)
             .accessibilityLabel("正在执行命令")
         } else {
             Button {
@@ -913,6 +935,7 @@ struct ChatView: View {
                         .frame(width: 38, height: 38)
                 )
                 .contentShape(Circle())
+                .frame(width: 44, height: 44)
             }
             .buttonStyle(HMScaleButtonStyle())
             .disabled(!canSend)
@@ -931,19 +954,20 @@ struct ChatView: View {
     @MainActor
     private func loadPhotos(_ items: [PhotosPickerItem]) async {
         guard !items.isEmpty else { return }
+        let key = draftKey
         imageError = nil
         var loaded: [PendingImageAttachment] = []
         for item in items {
             guard let data = try? await item.loadTransferable(type: Data.self),
                   let jpeg = ImageAttachmentPreparer.jpeg(from: data, quality: settings.imageSendQuality) else { continue }
-            loaded.append(PendingImageAttachment(data: jpeg, mediaType: "image/jpeg", name: "photo-\(pendingImages.count + loaded.count + 1).jpg"))
+            loaded.append(PendingImageAttachment(data: jpeg, mediaType: "image/jpeg", name: "photo-\(store.draftImages(for: key).count + loaded.count + 1).jpg"))
         }
         if loaded.isEmpty {
             imageError = "无法读取所选图片"
         } else {
             HMHaptics.select()
         }
-        pendingImages.append(contentsOf: loaded)
+        store.appendDraftImages(loaded, for: key)
         photoItems = []
     }
 
@@ -959,8 +983,7 @@ struct ChatView: View {
                 showCommandNotice("「/\(command.name)」不支持附带图片，请先移除图片再执行。", isError: true, autoDismiss: false)
                 return
             }
-            draft = ""
-            pendingImages = []
+            store.clearDraft(for: draftKey)
             imageError = nil
             HMHaptics.tap()
             closeModelPanel()
@@ -972,14 +995,13 @@ struct ChatView: View {
             }
             return
         }
-        draft = ""
-        pendingImages = []
         imageError = nil
         HMHaptics.tap()
         closeModelPanel()
         followBottom = true
         oldestVisibleID = nil
         commandNotice = nil
+        // 草稿由 ChatStore.send 在确认接受后清空；session/prompt 失败时自动还原到原会话草稿。
         store.send(text, images: images)
     }
 
@@ -1081,12 +1103,12 @@ struct ChatView: View {
 
     private func selectSlashCommand(_ command: SlashCommandOption) {
         HMHaptics.select()
-        draft = "/\(command.name) "
+        store.setDraftText("/\(command.name) ", for: draftKey)
     }
 
     private func insertSlashCommand(_ command: SlashCommandOption) {
         HMHaptics.select()
-        draft = "/\(command.name) "
+        store.setDraftText("/\(command.name) ", for: draftKey)
     }
 
     /// 输入框里的 `/name ...` 是否对应官方 `commands/list` 返回的命令；未知 `/xxx` 仍按普通文本发送给模型。
@@ -1223,13 +1245,7 @@ struct ChatView: View {
             .foregroundStyle(HMColor.textPrimary)
             .padding(.horizontal, 12)
             .frame(height: 34)
-            .background {
-                Capsule()
-                    .fill(.ultraThinMaterial)
-                    .overlay(Capsule().fill(HMColor.composerTint))
-            }
-            .overlay(Capsule().strokeBorder(HMColor.composerStroke, lineWidth: 0.8))
-            .shadow(color: HMColor.shadow, radius: 12, x: 0, y: 4)
+            .hmGlass(in: Capsule(), role: .control)
             .contentShape(Capsule())
         }
         .buttonStyle(HMScaleButtonStyle())
@@ -2251,7 +2267,8 @@ struct ApprovalSheet: View {
                 .padding(.bottom, 18)
             }
         }
-        .background(HMBackdrop())
+        .background(HMSheetBackdrop())
+        .hmSheetChrome()
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.hidden)
     }

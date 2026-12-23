@@ -9,7 +9,7 @@ struct SessionDisplaySheet: View {
 
     var body: some View {
         ZStack {
-            HMBackdrop()
+            HMSheetBackdrop()
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     header
@@ -112,6 +112,7 @@ struct SessionDisplaySheet: View {
                 .frame(maxWidth: .infinity)
             }
         }
+        .hmSheetChrome()
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
     }

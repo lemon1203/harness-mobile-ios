@@ -15,7 +15,7 @@ struct AddWorkspaceView: View {
     var body: some View {
         NavigationStack {
             ZStack {
-                HMBackdrop()
+                HMSheetBackdrop()
                 ScrollView {
                     VStack(alignment: .leading, spacing: 18) {
                         HStack(alignment: .top, spacing: 12) {
@@ -87,7 +87,7 @@ struct AddWorkspaceView: View {
             .navigationTitle("新建工作区")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar(.visible, for: .navigationBar)
-            .toolbarBackground(HMColor.canvas, for: .navigationBar)
+            .hmNavigationBarChrome()
             .toolbarBackground(.visible, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) { Button("取消") { dismiss() } }
@@ -99,6 +99,7 @@ struct AddWorkspaceView: View {
             }
         }
         .tint(HMColor.accent)
+        .hmSheetChrome()
     }
 
     private func create() {

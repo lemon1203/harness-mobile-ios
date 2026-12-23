@@ -12,6 +12,7 @@
     "@deepseek-ai/schemastery": "~3.20.1",
     "@xrn1997/dsh-session-delete": "0.23.0",
     "jpeg-js": "0.4.4",
+    "just-bash": "3.6.2",
     "node-addon-require-builtin": "file:./shims/node-addon-require-builtin-ios"
   },
   "overrides": {

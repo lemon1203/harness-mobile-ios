@@ -164,11 +164,87 @@ struct SessionDeleteOutcome: Equatable {
     let purgeErrorMessage: String?
 }
 
+/// 回收站条目（插件 GET /list；`id` 是 trashEntryId，restore/purge 都用它）。
+struct TrashSessionRow: Identifiable, Equatable {
+    let id: String
+    let sessionID: String
+    let projectDir: String
+    let workspaceID: String?
+    let wasArchived: Bool
+    let deletedAt: Double?
+    let title: String
+    let sizeBytes: Int?
+    let groupBytes: Int?
+    let subagentCount: Int?
+    let strandedSubagents: Int?
+    let workspaceMissing: Bool
+
+    var displayTitle: String {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "未命名会话" : trimmed
+    }
+}
+
+/// 归档会话行（插件 GET /archive-list 的 value.rows；子代理行由 `subagent` 标注）。
+struct ArchivedSessionRow: Identifiable, Equatable {
+    let sessionID: String
+    let projectDir: String
+    let title: String
+    let label: String?
+    let updatedAt: Double?
+    let updatedAtSource: String?
+    let sizeBytes: Int?
+    let subagent: Bool
+    let projectRank: Int?
+    let cold: Bool
+
+    var id: String { sessionID }
+    var displayTitle: String {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        if let label = label?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty { return label }
+        return "未命名会话"
+    }
+}
+
+struct ArchivedSessionsPayload: Equatable {
+    let available: Bool
+    let rows: [ArchivedSessionRow]
+    let totalBytes: Int?
+    let missingSizeCount: Int?
+
+    func removing(sessionID: String) -> ArchivedSessionsPayload {
+        ArchivedSessionsPayload(available: available,
+                                rows: rows.filter { $0.sessionID != sessionID },
+                                totalBytes: totalBytes,
+                                missingSizeCount: missingSizeCount)
+    }
+}
+
+struct SessionRestoreOutcome: Equatable {
+    let trashEntryID: String
+    let sessionID: String?
+}
+
+struct SessionUnarchiveOutcome: Equatable {
+    let sessionID: String
+    let restoredCount: Int?
+}
+
+/// 每个会话独立的输入草稿（文字 + 待发送图片）。保存在 ChatStore，ChatView 销毁重建后仍可恢复。
+struct ChatDraft: Equatable {
+    var text: String = ""
+    var images: [PendingImageAttachment] = []
+
+    var isEmpty: Bool { text.isEmpty && images.isEmpty }
+}
+
 private struct SessionDeleteReceipt {
     let id: String
     let action: String
     let ok: Bool
     let value: JSONObject?
+    let rawValue: Any?
     let errorCode: String?
     let errorMessage: String?
 }
@@ -293,6 +369,8 @@ final class ChatStore: ObservableObject {
     @Published private(set) var agentPresets: [AgentPresetOption] = []
     @Published private(set) var agentPresetError: String?
     @Published private(set) var slashCommands: [SlashCommandOption] = []
+    /// 按会话 id 保存的草稿；未创建会话 id 时使用 pendingDraftKey。
+    @Published private(set) var drafts: [String: ChatDraft] = [:]
 
     private var client: WebEngineClient?
     private var mux: WebEngineStreamMux?
@@ -317,6 +395,8 @@ final class ChatStore: ObservableObject {
     private var didRunBlankCleanup = false
     /// 已移入回收站/彻底删除的会话 id：在本进程内禁止 task-8 helper 再把它们当作可复用 blank。
     private var excludedBlankSessionIDs: Set<String> = []
+    private var draftFocusKey: String?
+    static let pendingDraftKey = "__hm_pending_new_session_draft__"
 
     private struct TurnUsageTotals {
         var uncachedInput = 0
@@ -358,6 +438,70 @@ final class ChatStore: ObservableObject {
     }
 
     func refreshAPIKeyState() { hasAPIKey = KeychainStore.readAPIKey() != nil }
+
+    // MARK: - 会话草稿（按 sessionId 隔离；未创建 id 时用 pendingDraftKey）
+
+    var currentDraftKey: String { sessionId ?? Self.pendingDraftKey }
+
+    func draftText(for key: String) -> String { drafts[key]?.text ?? "" }
+
+    func draftImages(for key: String) -> [PendingImageAttachment] { drafts[key]?.images ?? [] }
+
+    func setDraftText(_ text: String, for key: String? = nil) {
+        let target = key ?? currentDraftKey
+        var draft = drafts[target] ?? ChatDraft()
+        draft.text = text
+        if draft.isEmpty { drafts.removeValue(forKey: target) } else { drafts[target] = draft }
+    }
+
+    func appendDraftImages(_ images: [PendingImageAttachment], for key: String? = nil) {
+        guard !images.isEmpty else { return }
+        let target = key ?? currentDraftKey
+        var draft = drafts[target] ?? ChatDraft()
+        draft.images.append(contentsOf: images)
+        drafts[target] = draft
+    }
+
+    func removeDraftImage(id: UUID, for key: String? = nil) {
+        let target = key ?? currentDraftKey
+        guard var draft = drafts[target] else { return }
+        draft.images.removeAll { $0.id == id }
+        if draft.isEmpty { drafts.removeValue(forKey: target) } else { drafts[target] = draft }
+    }
+
+    func clearDraft(for key: String? = nil) {
+        let target = key ?? currentDraftKey
+        drafts.removeValue(forKey: target)
+        if draftFocusKey == target { draftFocusKey = nil }
+    }
+
+    /// 记录离开聊天页时输入框是否仍有焦点（按草稿 key），回到同一会话时用于尽量恢复光标。
+    func noteDraftFocus(for key: String) {
+        draftFocusKey = key
+    }
+
+    func consumeDraftFocus(for key: String) -> Bool {
+        guard draftFocusKey == key else { return false }
+        draftFocusKey = nil
+        return true
+    }
+
+    /// 发送失败：把快照还原到原会话草稿 key；若用户已重新输入，则保留新内容并把失败原文放回前面，不覆盖新输入。
+    private func restoreFailedDraft(_ snapshot: ChatDraft, for key: String) {
+        guard !snapshot.isEmpty else { return }
+        var current = drafts[key] ?? ChatDraft()
+        if !snapshot.text.isEmpty {
+            if current.text.isEmpty {
+                current.text = snapshot.text
+            } else if !current.text.hasPrefix(snapshot.text) {
+                current.text = snapshot.text + (snapshot.text.hasSuffix("\n") ? "" : "\n") + current.text
+            }
+        }
+        for image in snapshot.images where !current.images.contains(where: { $0.id == image.id }) {
+            current.images.append(image)
+        }
+        if !current.isEmpty { drafts[key] = current }
+    }
 
     func configure(launchURL: String) {
         guard !didConfigure else { return }
@@ -1360,6 +1504,10 @@ final class ChatStore: ObservableObject {
     func send(_ rawText: String, images: [Data] = []) {
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard (!text.isEmpty || !images.isEmpty), !isSending, isReady, let client, let sessionId else { return }
+        // 真正被接受发送后才清空原会话草稿；快照留到失败时还原（发送失败必须保留草稿）。
+        let draftKey = currentDraftKey
+        let draftSnapshot = drafts[draftKey] ?? ChatDraft()
+        if !draftSnapshot.isEmpty { clearDraft(for: draftKey) }
         messages.append(ChatMessage(role: .user, text: text, images: images))
         resetActivity()
         isSending = true; errorText = nil; pendingApproval = nil; liveAssistantId = nil
@@ -1389,6 +1537,7 @@ final class ChatStore: ObservableObject {
                 self.turnEndedAt = Date()
                 self.lastTurnFailed = true
                 self.errorText = error.localizedDescription
+                self.restoreFailedDraft(draftSnapshot, for: draftKey)
             }
         }
     }
@@ -1745,6 +1894,7 @@ final class ChatStore: ObservableObject {
         }
         guard !archivedIDs.isEmpty else { return }
         archivedSessionIDs = archivedNow
+        for archivedID in archivedIDs { clearDraft(for: archivedID) }
         let removed = Set(archivedIDs)
         sessions.removeAll { removed.contains($0.id) }
     }
@@ -1861,6 +2011,8 @@ final class ChatStore: ObservableObject {
             if stopActivity { request["stopActivity"] = true }
             let value = try await client.call("workspace/archiveSession", args: ["request": request]) as? JSONObject
             if let archived = value?["archivedSessionIds"] as? [String] { archivedSessionIDs = Set(archived) }
+            // 归档会话（无论是否当前）对应草稿一并清理。
+            clearDraft(for: id)
             if sessionId == id {
                 // 当前会话归档后回到空白新会话状态
                 sessionId = nil; messages = []; currentTitle = "新会话"; isReady = false
@@ -1877,6 +2029,8 @@ final class ChatStore: ObservableObject {
 
     private static let sessionDeletePingPath = "/api/dsh-session-delete-api/ping"
     private static let sessionDeleteApplyPath = "/api/dsh-session-delete-api/apply"
+    private static let sessionDeleteListPath = "/api/dsh-session-delete-api/list"
+    private static let sessionDeleteArchiveListPath = "/api/dsh-session-delete-api/archive-list"
 
     /// 探测删除插件：GET ping 必须返回 pong；404/异常均给出中文「删除插件暂不可用」，绝不继续调用 apply。
     private func ensureSessionDeleteAvailable(_ client: WebEngineClient) async throws {
@@ -1900,12 +2054,14 @@ final class ChatStore: ObservableObject {
         if let list = raw as? [JSONObject] { items = list }
         else if let single = raw as? JSONObject { items = [single] }
         return items.map { item in
-            let value = item["value"] as? JSONObject
+            let rawValue = item["value"]
+            let value = rawValue as? JSONObject
             let error = item["error"] as? JSONObject
             return SessionDeleteReceipt(id: item["id"] as? String ?? "",
                                         action: item["action"] as? String ?? "",
                                         ok: (item["ok"] as? Bool) ?? false,
                                         value: value,
+                                        rawValue: rawValue,
                                         errorCode: (error?["code"] as? String) ?? (item["code"] as? String),
                                         errorMessage: (error?["message"] as? String) ?? (item["message"] as? String))
         }
@@ -1919,14 +2075,27 @@ final class ChatStore: ObservableObject {
         let isLive = lowerCode.contains("live") || lowerCode.contains("running") || lowerCode.contains("busy")
             || lowerMessage.contains("sessiondelete/live") || lowerMessage.contains("is running") || lowerMessage.contains("currently running")
         if isLive {
-            return "该会话正在运行，请先停止后再删除。\(raw.isEmpty ? "" : "（\(raw)）")"
+            let verb: String
+            switch action {
+            case "restore": verb = "恢复"
+            case "unarchive": verb = "取消归档"
+            default: verb = "删除"
+            }
+            return "该会话正在运行，请先停止后再\(verb)。\(raw.isEmpty ? "" : "（\(raw)）")"
         }
         let isMissing = lowerCode.contains("not-found") || lowerCode.contains("notfound") || lowerCode.contains("missing")
             || lowerMessage.contains("not found") || lowerMessage.contains("no such")
         if isMissing {
             return "会话不存在或已被移走（可能已被删除），请刷新会话列表。\(raw.isEmpty ? "" : "（\(raw)）")"
         }
-        let actionName = action == "purge" ? "彻底删除失败" : "移入回收站失败"
+        let actionName: String
+        switch action {
+        case "purge": actionName = "彻底删除失败"
+        case "restore": actionName = "恢复失败"
+        case "unarchive": actionName = "取消归档失败"
+        case "delete": actionName = "移入回收站失败"
+        default: actionName = "操作失败"
+        }
         if !raw.isEmpty {
             if let code, !code.isEmpty { return "\(actionName)：\(raw)（\(code)）" }
             return "\(actionName)：\(raw)"
@@ -1942,6 +2111,8 @@ final class ChatStore: ObservableObject {
         let alreadyFriendly = error.message.hasPrefix("删除插件暂不可用")
             || error.message.hasPrefix("移入回收站失败")
             || error.message.hasPrefix("彻底删除失败")
+            || error.message.hasPrefix("恢复失败")
+            || error.message.hasPrefix("取消归档失败")
             || error.message.hasPrefix("该会话正在运行")
             || error.message.hasPrefix("会话不存在或已被移走")
         if alreadyFriendly { return error }
@@ -2059,6 +2230,7 @@ final class ChatStore: ObservableObject {
 
         // 只有确认回执 ok 后才更新本地状态；排除集防止 helper 在本进程内再次复用该 id。
         excludedBlankSessionIDs.insert(id)
+        clearDraft(for: id)
         sessions.removeAll { $0.id == id }
         pinnedSessionIDs.removeAll { $0 == id }
         archivedSessionIDs.remove(id)
@@ -2137,6 +2309,208 @@ final class ChatStore: ObservableObject {
                                         freedBytes: nil,
                                         removedCount: nil,
                                         purgeErrorMessage: message)
+        }
+    }
+
+    // MARK: - 回收站与归档管理（GET /list、GET /archive-list、apply restore/unarchive）
+
+    private func mappedListEngineError(_ error: WebEngineError, label: String) -> WebEngineError {
+        if error.statusCode == 404 || error.code == "not-found" || error.code == "plugin-unavailable"
+            || error.message.hasPrefix("删除插件暂不可用") {
+            return mappedSessionDeleteEngineError(error, action: "list")
+        }
+        return WebEngineError(message: "\(label)：\(error.localizedDescription)", statusCode: error.statusCode, code: error.code)
+    }
+
+    private func parseTrashRow(_ item: JSONObject) -> TrashSessionRow? {
+        let rawID = (item["id"] as? String) ?? (item["trashEntryId"] as? String) ?? ""
+        let id = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty else { return nil }
+        let rawSession = (item["sessionId"] as? String) ?? ""
+        let sessionID = rawSession.trimmingCharacters(in: .whitespacesAndNewlines)
+        let workspaceRaw = (item["workspaceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return TrashSessionRow(
+            id: id,
+            sessionID: sessionID.isEmpty ? id : sessionID,
+            projectDir: (item["projectDir"] as? String) ?? "",
+            workspaceID: workspaceRaw.isEmpty ? nil : workspaceRaw,
+            wasArchived: (item["wasArchived"] as? Bool) ?? false,
+            deletedAt: (item["deletedAt"] as? NSNumber)?.doubleValue,
+            title: (item["title"] as? String) ?? "",
+            sizeBytes: (item["sizeBytes"] as? NSNumber)?.intValue,
+            groupBytes: (item["groupBytes"] as? NSNumber)?.intValue,
+            subagentCount: (item["subagentCount"] as? NSNumber)?.intValue,
+            strandedSubagents: (item["strandedSubagents"] as? NSNumber)?.intValue,
+            workspaceMissing: (item["workspaceMissing"] as? Bool) ?? false
+        )
+    }
+
+    private func parseArchivedRow(_ item: JSONObject) -> ArchivedSessionRow? {
+        let sid = ((item["sessionId"] as? String) ?? (item["id"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !sid.isEmpty else { return nil }
+        let rawLabel = (item["label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return ArchivedSessionRow(
+            sessionID: sid,
+            projectDir: (item["projectDir"] as? String) ?? "",
+            title: (item["title"] as? String) ?? "",
+            label: rawLabel.isEmpty ? nil : rawLabel,
+            updatedAt: (item["updatedAt"] as? NSNumber)?.doubleValue,
+            updatedAtSource: item["updatedAtSource"] as? String,
+            sizeBytes: (item["sizeBytes"] as? NSNumber)?.intValue,
+            subagent: (item["subagent"] as? Bool) ?? false,
+            projectRank: (item["projectRank"] as? NSNumber)?.intValue,
+            cold: (item["cold"] as? Bool) ?? false
+        )
+    }
+
+    /// GET /list → 回收站条目数组。`id` 即 trashEntryId。
+    func listTrashedSessions() async throws -> [TrashSessionRow] {
+        guard let client else { throw WebEngineError(message: "引擎未连接") }
+        try await ensureSessionDeleteAvailable(client)
+        do {
+            let raw = try await client.rawRouteJSON(path: Self.sessionDeleteListPath, method: "GET", timeout: 15)
+            var items: [JSONObject] = []
+            if raw is NSNull {
+                items = []
+            } else if let list = raw as? [JSONObject] {
+                items = list
+            } else if let object = raw as? JSONObject {
+                if let list = object["items"] as? [JSONObject] { items = list }
+                else if let list = object["rows"] as? [JSONObject] { items = list }
+                else { throw WebEngineError(message: "读取回收站失败：返回格式异常") }
+            } else {
+                throw WebEngineError(message: "读取回收站失败：返回格式异常")
+            }
+            return items.compactMap { parseTrashRow($0) }
+        } catch let error as WebEngineError {
+            if error.message.hasPrefix("读取回收站失败") { throw error }
+            throw mappedListEngineError(error, label: "读取回收站失败")
+        } catch {
+            throw WebEngineError(message: "读取回收站失败：\(error.localizedDescription)")
+        }
+    }
+
+    /// GET /archive-list → 规范为 `value:{available, rows, totalBytes, missingSizeCount}`；容错 value 直接为数组，
+    /// 以及 available=false 的降级态（rows 为空）。
+    func listArchivedSessions() async throws -> ArchivedSessionsPayload {
+        guard let client else { throw WebEngineError(message: "引擎未连接") }
+        try await ensureSessionDeleteAvailable(client)
+        do {
+            let raw = try await client.rawRouteJSON(path: Self.sessionDeleteArchiveListPath, method: "GET", timeout: 20)
+            var payload: ArchivedSessionsPayload?
+            if raw is NSNull {
+                payload = ArchivedSessionsPayload(available: true, rows: [], totalBytes: nil, missingSizeCount: nil)
+            } else if let list = raw as? [JSONObject] {
+                // 容错：万一旧版/兼容层直接返回数组。
+                payload = ArchivedSessionsPayload(available: true,
+                                                   rows: list.compactMap { parseArchivedRow($0) },
+                                                   totalBytes: nil,
+                                                   missingSizeCount: nil)
+            } else if let object = raw as? JSONObject {
+                let available = (object["available"] as? Bool) ?? true
+                let rowObjects = (object["rows"] as? [JSONObject]) ?? (object["items"] as? [JSONObject]) ?? []
+                payload = ArchivedSessionsPayload(
+                    available: available,
+                    rows: available ? rowObjects.compactMap { parseArchivedRow($0) } : [],
+                    totalBytes: (object["totalBytes"] as? NSNumber)?.intValue,
+                    missingSizeCount: (object["missingSizeCount"] as? NSNumber)?.intValue
+                )
+            }
+            guard let payload else { throw WebEngineError(message: "读取归档列表失败：返回格式异常") }
+            return payload
+        } catch let error as WebEngineError {
+            if error.message.hasPrefix("读取归档列表失败") { throw error }
+            throw mappedListEngineError(error, label: "读取归档列表失败")
+        } catch {
+            throw WebEngineError(message: "读取归档列表失败：\(error.localizedDescription)")
+        }
+    }
+
+    /// 恢复/取消归档后刷新本地活动会话与对应工作区成员列表（不覆盖 errorText）。
+    private func refreshLocalStateAfterRestore(sessionID: String?) async {
+        guard let client else { return }
+        _ = await fetchFreshSessionRows(client)
+        guard let sid = sessionID, let row = sessions.first(where: { $0.id == sid }) else { return }
+        let cwd = ChatStore.normalizedSessionPath(row.cwd ?? "")
+        guard !cwd.isEmpty,
+              let workspace = workspaces.first(where: { ChatStore.normalizedSessionPath($0.path) == cwd }) else { return }
+        _ = await refreshWorkspaceView(client, path: workspace.path)
+    }
+
+    /// 从回收站恢复（POST apply restore，ids 用 trashEntryId）。逐条 receipt 必须 ok 才视为成功；
+    /// 失败 throw 中文错误（如 sessiondelete/io「目标已存在」），不改本地 archived/sessions，由页面保留该行可重试。
+    func restoreTrashedSession(trashEntryID: String, originalSessionID: String? = nil) async throws -> SessionRestoreOutcome {
+        guard let client else { throw WebEngineError(message: "引擎未连接") }
+        let entryID = trashEntryID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !entryID.isEmpty else { throw WebEngineError(message: "回收站条目无效") }
+        try await ensureSessionDeleteAvailable(client)
+        do {
+            let raw = try await client.rawRouteJSON(path: Self.sessionDeleteApplyPath,
+                                                    method: "POST",
+                                                    body: ["action": "restore", "ids": [entryID]],
+                                                    timeout: 30)
+            let receipts = parseSessionDeleteReceipts(raw)
+            guard let receipt = receipts.first(where: { $0.id == entryID }) ?? receipts.first else {
+                throw WebEngineError(message: "恢复失败：接口未返回操作回执", code: "empty-receipt")
+            }
+            let actionOK = receipt.action.isEmpty || receipt.action == "restore"
+            guard receipt.ok, actionOK else {
+                throw WebEngineError(message: friendlySessionDeleteError(code: receipt.errorCode, message: receipt.errorMessage, action: "restore"),
+                                     code: receipt.errorCode)
+            }
+            var restoredSessionID = originalSessionID
+            if let value = receipt.value {
+                if let sid = (value["sessionId"] as? String) ?? (value["restoredSessionId"] as? String), !sid.isEmpty {
+                    restoredSessionID = sid
+                }
+            } else if let rawID = receipt.rawValue as? String, !rawID.isEmpty {
+                restoredSessionID = rawID
+            }
+            if let sid = restoredSessionID { excludedBlankSessionIDs.remove(sid) }
+            excludedBlankSessionIDs.remove(entryID)
+            await refreshLocalStateAfterRestore(sessionID: restoredSessionID)
+            return SessionRestoreOutcome(trashEntryID: entryID, sessionID: restoredSessionID)
+        } catch let error as WebEngineError {
+            throw mappedSessionDeleteEngineError(error, action: "restore")
+        } catch {
+            throw WebEngineError(message: "恢复失败：\(error.localizedDescription)")
+        }
+    }
+
+    /// 取消归档（POST apply unarchive，ids 用 sessionId）。成功后移除 archivedSessionIDs 并刷新 sessions/工作区；
+    /// 不重置 didRunBlankCleanup，恢复的旧 blank 不会被 task-8 清理再次归档。
+    func unarchiveSession(sessionId: String) async throws -> SessionUnarchiveOutcome {
+        guard let client else { throw WebEngineError(message: "引擎未连接") }
+        let sid = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !sid.isEmpty else { throw WebEngineError(message: "归档会话无效") }
+        try await ensureSessionDeleteAvailable(client)
+        do {
+            let raw = try await client.rawRouteJSON(path: Self.sessionDeleteApplyPath,
+                                                    method: "POST",
+                                                    body: ["action": "unarchive", "ids": [sid]],
+                                                    timeout: 30)
+            let receipts = parseSessionDeleteReceipts(raw)
+            guard let receipt = receipts.first(where: { $0.id == sid }) ?? receipts.first else {
+                throw WebEngineError(message: "取消归档失败：接口未返回操作回执", code: "empty-receipt")
+            }
+            let actionOK = receipt.action.isEmpty || receipt.action == "unarchive"
+            guard receipt.ok, actionOK else {
+                throw WebEngineError(message: friendlySessionDeleteError(code: receipt.errorCode, message: receipt.errorMessage, action: "unarchive"),
+                                     code: receipt.errorCode)
+            }
+            var restoredCount: Int?
+            if let number = receipt.rawValue as? NSNumber { restoredCount = number.intValue }
+            if restoredCount == nil, let value = receipt.value {
+                restoredCount = (value["count"] as? NSNumber)?.intValue ?? (value["restored"] as? NSNumber)?.intValue
+            }
+            archivedSessionIDs.remove(sid)
+            excludedBlankSessionIDs.remove(sid)
+            await refreshLocalStateAfterRestore(sessionID: sid)
+            return SessionUnarchiveOutcome(sessionID: sid, restoredCount: restoredCount)
+        } catch let error as WebEngineError {
+            throw mappedSessionDeleteEngineError(error, action: "unarchive")
+        } catch {
+            throw WebEngineError(message: "取消归档失败：\(error.localizedDescription)")
         }
     }
 

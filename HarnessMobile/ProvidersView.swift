@@ -99,7 +99,7 @@ struct ProvidersView: View {
         .navigationTitle("模型")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.visible, for: .navigationBar)
-        .toolbarBackground(HMColor.canvas, for: .navigationBar)
+        .hmNavigationBarChrome()
         .toolbarBackground(.visible, for: .navigationBar)
         .toolbar {
             if !providers.isEmpty {
@@ -276,7 +276,7 @@ struct ProviderEditorView: View {
         .navigationTitle(existing == nil ? "添加模型供应商" : "编辑模型供应商")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.visible, for: .navigationBar)
-        .toolbarBackground(HMColor.canvas, for: .navigationBar)
+        .hmNavigationBarChrome()
         .toolbarBackground(.visible, for: .navigationBar)
         .toolbar {
             ToolbarItem(placement: .topBarLeading) { Button("取消") { dismiss() } }
@@ -403,7 +403,7 @@ struct FetchModelsView: View {
             .navigationTitle("选择模型")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar(.visible, for: .navigationBar)
-            .toolbarBackground(HMColor.canvas, for: .navigationBar)
+            .hmNavigationBarChrome()
             .toolbarBackground(.visible, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -589,7 +589,7 @@ struct ModelConfigView: View {
         .navigationTitle("模型设置")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.visible, for: .navigationBar)
-        .toolbarBackground(HMColor.canvas, for: .navigationBar)
+        .hmNavigationBarChrome()
         .toolbarBackground(.visible, for: .navigationBar)
         .toolbar {
             ToolbarItem(placement: .topBarLeading) { Button("取消") { dismiss() } }

@@ -19,7 +19,7 @@ struct LaunchStatusView: View {
 
                 VStack(spacing: 16) {
                     HMBrandMark(size: 78, iconSize: 32)
-                        .shadow(color: HMColor.accent.opacity(0.38), radius: 26, x: 0, y: 12)
+            .shadow(color: HMColor.bubbleEnd.opacity(0.20), radius: 20, x: 0, y: 9)
                     VStack(spacing: 8) {
                         Text("Harness Mobile")
                             .font(.system(size: 28, weight: .bold))

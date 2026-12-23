@@ -34,9 +34,28 @@
   disabled: true
 - id: skill-office
   disabled: true
+# iOS 不能 fork/exec：官方 subprocess（spawn 子进程）与 sandbox（内核/ACL 包装器）都不可用，
+# 改用进程内 just-bash 执行层（ios-runtime/，按 sandbox policy 的 writableRoots 挂载真实目录）。
+- id: subprocess
+  disabled: true
+- id: sandbox
+  disabled: true
+# 固定 shell 执行器选择：iOS 上 base 本来就启用 bash-sandbox；这里显式覆盖，
+# 让 Windows 本地宿主测试也装配 bash-sandbox（而不是 pwsh-sandbox）。
+- id: bash-sandbox
+  disabled: false
+- id: pwsh-sandbox
+  disabled: true
+# 不重开 host-plane 的 tool-bash/tool-pwsh：web-app 已把模型工具下放到各 preset（standard 内的
+# tool-bash 在 iOS 上按 process.platform 自动启用）；重开 host 行只会多挂一个无 preset realm 的工具。
+# Windows 本地要用 standard 的 bash，用测试专用 overlay 覆盖 preset-standard（不随包发布）。
 - insert:
     - id: ios-listener-recovery
       name: ./plugins/listener-recovery.mjs
     # 第三方 Apache-2.0 插件：官方无 session/delete，用它提供回收站/彻底删除 HTTP 接口，供 iOS 长按删除调用。
     - id: session-delete
       name: '@xrn1997/dsh-session-delete'
+    - id: ios-sandbox
+      name: ./plugins/ios-sandbox.mjs
+    - id: ios-subprocess
+      name: ./plugins/ios-subprocess.mjs

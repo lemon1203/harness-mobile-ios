@@ -212,6 +212,7 @@ final class AppSettings: ObservableObject {
     static let activityExpansionKey = "harness-mobile.settings.activity-expansion.v1"
     static let usageDetailKey = "harness-mobile.settings.usage-detail.v1"
     static let imageQualityKey = "harness-mobile.settings.image-quality.v1"
+    static let glassMaterialKey = "harness-mobile.settings.glass-material.v1"
 
     private let defaults: UserDefaults
 
@@ -239,6 +240,11 @@ final class AppSettings: ObservableObject {
         didSet { defaults.set(imageSendQuality.rawValue, forKey: Self.imageQualityKey) }
     }
 
+    /// 统一玻璃材质开关（默认开启）。关闭后所有 chrome / sheet 改为纯色卡片；系统降低透明度/增强对比度时始终回退实底。
+    @Published var glassMaterialEnabled: Bool {
+        didSet { defaults.set(glassMaterialEnabled, forKey: Self.glassMaterialKey) }
+    }
+
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         self.appearance = AppAppearance(rawValue: defaults.string(forKey: Self.appearanceKey) ?? "") ?? .system
@@ -247,6 +253,11 @@ final class AppSettings: ObservableObject {
         self.activityExpansion = ActivityExpansion(rawValue: defaults.string(forKey: Self.activityExpansionKey) ?? "") ?? .collapsed
         self.usageDetail = UsageDetail(rawValue: defaults.string(forKey: Self.usageDetailKey) ?? "") ?? .detailed
         self.imageSendQuality = ImageSendQuality(rawValue: defaults.string(forKey: Self.imageQualityKey) ?? "") ?? .high
+        if defaults.object(forKey: Self.glassMaterialKey) == nil {
+            self.glassMaterialEnabled = true
+        } else {
+            self.glassMaterialEnabled = defaults.bool(forKey: Self.glassMaterialKey)
+        }
     }
 
     /// 应用到根视图的 `preferredColorScheme`；nil 表示跟随系统。

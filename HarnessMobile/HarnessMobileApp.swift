@@ -9,6 +9,7 @@ struct HarnessMobileApp: App {
         WindowGroup {
             ContentView()
                 .environmentObject(settings)
+                .environment(\.hmGlassEnabled, settings.glassMaterialEnabled)
                 .preferredColorScheme(settings.preferredColorScheme)
                 .background(HMWindowAppearance(style: settings.appearance.interfaceStyle))
                 .tint(HMColor.accent)

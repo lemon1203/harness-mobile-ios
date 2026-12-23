@@ -151,6 +151,34 @@ struct SettingsView: View {
                     .font(.system(size: 11.5))
                     .foregroundStyle(HMColor.textTertiary)
                     .lineSpacing(2)
+                HMDivider()
+                    .padding(.vertical, 2)
+                HStack(spacing: 11) {
+                    HMIconTile(systemName: "rectangle.on.rectangle", tint: HMColor.accent, size: 34, iconSize: 14)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("玻璃材质")
+                            .font(.system(size: 14.5, weight: .semibold))
+                            .foregroundStyle(HMColor.textPrimary)
+                        Text(settings.glassMaterialEnabled
+                             ? "通透毛玻璃：标签栏、导航头、悬浮输入栏、模型面板与弹层统一材质"
+                             : "纯色卡片：所有 chrome 与弹层使用干净不透明实底")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(HMColor.textSecondary)
+                            .lineSpacing(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 6)
+                    Toggle("", isOn: $settings.glassMaterialEnabled)
+                        .labelsHidden()
+                        .tint(HMColor.accent)
+                        .accessibilityLabel("玻璃材质")
+                        .accessibilityValue(settings.glassMaterialEnabled ? "已开启" : "已关闭")
+                }
+                Text("默认开启并保存在本机。关闭后 Tab、页头、输入栏、模型面板与 Sheet 全部统一切换为纯色实底；系统开启「降低透明度」或「增强对比度」时也会自动回退纯色。")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(HMColor.textTertiary)
+                    .lineSpacing(2)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             .padding(13)
             .hmCard(radius: 18, fill: HMColor.surface, shadow: false)

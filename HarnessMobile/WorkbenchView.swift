@@ -28,7 +28,7 @@ struct WorkbenchView: View {
     var body: some View {
         NavigationStack {
             ZStack {
-                HMBackdrop()
+                HMSheetBackdrop()
                 VStack(spacing: 0) {
                     segmentedControl
                     Group {
@@ -40,7 +40,7 @@ struct WorkbenchView: View {
             .navigationTitle("工作台")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar(.visible, for: .navigationBar)
-            .toolbarBackground(HMColor.canvas, for: .navigationBar)
+            .hmNavigationBarChrome()
             .toolbarBackground(.visible, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -54,6 +54,7 @@ struct WorkbenchView: View {
             }
         }
         .tint(HMColor.accent)
+        .hmSheetChrome()
     }
 
     private var segmentedControl: some View {
@@ -283,7 +284,7 @@ struct FilePreviewView: View {
     var body: some View {
         NavigationStack {
             ZStack {
-                HMBackdrop()
+                HMSheetBackdrop()
                 Group {
                     if loading {
                         VStack(spacing: 12) {
@@ -343,7 +344,7 @@ struct FilePreviewView: View {
             .navigationTitle(entry.name)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar(.visible, for: .navigationBar)
-            .toolbarBackground(HMColor.canvas, for: .navigationBar)
+            .hmNavigationBarChrome()
             .toolbarBackground(.visible, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) { Button("关闭") { dismiss() } }
@@ -368,5 +369,6 @@ struct FilePreviewView: View {
             }
         }
         .tint(HMColor.accent)
+        .hmSheetChrome()
     }
 }
