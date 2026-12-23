@@ -26,6 +26,7 @@ struct ChatView: View {
                     .padding(.horizontal, 16)
                     .padding(.bottom, 6)
             }
+            modelBar
             Divider()
             inputBar
         }
@@ -110,6 +111,40 @@ struct ChatView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
+    }
+
+    private var modelBar: some View {
+        HStack(spacing: 8) {
+            if let current = store.selectedModel {
+                Menu {
+                    ForEach(store.models) { choice in
+                        Button("\(choice.providerName) · \(choice.name)") {
+                            Task { await store.selectModel(choice, effort: choice.defaultEffort) }
+                        }
+                    }
+                } label: {
+                    Label(current.name, systemImage: "cpu")
+                        .font(.footnote)
+                        .lineLimit(1)
+                }
+                if !current.efforts.isEmpty {
+                    Menu {
+                        ForEach(current.efforts, id: \.self) { effort in
+                            Button(effort) {
+                                Task { await store.selectModel(current, effort: effort) }
+                            }
+                        }
+                    } label: {
+                        Text(store.selectedEffort ?? "默认")
+                            .font(.footnote.monospaced())
+                    }
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 6)
+        .disabled(store.isSending || !store.isReady)
     }
 
     private func sendDraft() {

@@ -5,15 +5,9 @@ struct ContentView: View {
     @StateObject private var chat = ChatStore()
     @State private var showSettings = false
     @State private var hasStoredKey: Bool = KeychainStore.readAPIKey() != nil
-    @Environment(\.scenePhase) private var scenePhase
 
     private var engineReady: Bool {
-        if case .running(_, let probe) = node.phase,
-           let probe,
-           let engine = probe.engine,
-           engine.state == "ready" {
-            return true
-        }
+        if case .running(let record) = node.phase, record.engine?.state == "ready" { return true }
         return false
     }
 
@@ -33,43 +27,22 @@ struct ContentView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     if engineReady {
-                        Button {
-                            showSettings = true
-                        } label: {
-                            Image(systemName: "gearshape")
-                        }
-                        .accessibilityLabel("设置")
+                        Button { showSettings = true } label: { Image(systemName: "gearshape") }
+                            .accessibilityLabel("设置")
                     }
                 }
             }
         }
-        .sheet(isPresented: $showSettings) {
-            SettingsView(chat: chat)
-        }
+        .sheet(isPresented: $showSettings) { SettingsView(chat: chat) }
         .onAppear {
             hasStoredKey = KeychainStore.readAPIKey() != nil
-            if let url = node.baseURL {
-                chat.configure(baseURL: url)
-            }
-            if hasStoredKey {
-                node.start()
-            }
+            if hasStoredKey { node.start() }
         }
-        .onChange(of: node.baseURL) { value in
-            if let value {
-                chat.configure(baseURL: value)
-            }
-        }
-        .onChange(of: scenePhase) { phase in
-            if phase == .active {
-                Task {
-                    await node.checkLocalListenerOnForeground()
-                }
-            }
+        .onChange(of: node.launchURL) { value in
+            if let value { chat.configure(launchURL: value) }
         }
     }
 
-    /// 首次配置 Key 后调用：Keychain 已有 Key，NodeHost.start() 会把它注入环境后再启动 Node。
     private func startEngine() {
         hasStoredKey = KeychainStore.readAPIKey() != nil
         node.start()
