@@ -67,45 +67,95 @@ struct MainTabView: View {
     @Environment(\.hmGlassEnabled) private var glassEnabled
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
+    @State private var hidesSolidTabBar = false
 
-    /// 液态玻璃只留给底部 Tab：ON（且系统未开启降低透明度/增强对比度）时不加任何覆盖，让
-    /// iOS 26+ 原生 TabView 呈现系统 Liquid Glass；OFF 或辅助功能回退时固定为不透明实底。
+    /// 液态玻璃只留给 Tab：ON（且系统未开启降低透明度/增强对比度）时完全交给系统原生 TabView；
+    /// OFF 或辅助功能回退时隐藏原生 Tab bar，并绘制固定不透明实底 Tab（不再试图用 toolbarBackground 压住系统玻璃）。
     private var usesNativeGlassTabBar: Bool {
         glassEnabled && !reduceTransparency && contrast != .increased
     }
 
     var body: some View {
         TabView(selection: $tab) {
-            LocalRootView(node: node, chat: chat, selectedTab: $tab)
+            LocalRootView(node: node, chat: chat, selectedTab: $tab, hidesSolidTabBar: $hidesSolidTabBar)
                 .tabItem { Label("本机", systemImage: "iphone") }
                 .tag(0)
-                .modifier(HMTabBarChrome(solid: !usesNativeGlassTabBar))
+                .modifier(HMTabBarNativeVisibility(hidden: !usesNativeGlassTabBar))
             RemoteConnectionsView()
                 .tabItem { Label("远程", systemImage: "desktopcomputer") }
                 .tag(1)
-                .modifier(HMTabBarChrome(solid: !usesNativeGlassTabBar))
+                .modifier(HMTabBarNativeVisibility(hidden: !usesNativeGlassTabBar))
             SettingsView(chat: chat)
                 .tabItem { Label("设置", systemImage: "gearshape") }
                 .tag(2)
-                .modifier(HMTabBarChrome(solid: !usesNativeGlassTabBar))
+                .modifier(HMTabBarNativeVisibility(hidden: !usesNativeGlassTabBar))
         }
         .tint(HMColor.accent)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if !usesNativeGlassTabBar && !hidesSolidTabBar {
+                HMSolidTabBar(selection: $tab)
+            }
+        }
     }
 }
 
-/// Tab 栏两态修饰器：实底时仅覆盖 Tab 栏背景为纯色；原生液态玻璃态不加任何 toolbarBackground/Material。
-private struct HMTabBarChrome: ViewModifier {
-    let solid: Bool
+/// OFF/辅助功能回退时隐藏原生 Tab bar（ChatDetailView 仍保留原生隐藏以覆盖 ON 态进入聊天的场景）。
+private struct HMTabBarNativeVisibility: ViewModifier {
+    let hidden: Bool
 
-    @ViewBuilder
     func body(content: Content) -> some View {
-        if solid {
-            content
-                .toolbarBackground(.visible, for: .tabBar)
-                .toolbarBackground(HMColor.surface, for: .tabBar)
-        } else {
-            content
+        return content.toolbar(hidden ? .hidden : .automatic, for: .tabBar)
+    }
+}
+
+/// 固定不透明实底 Tab 栏（仅由非液态玻璃模式使用）：三栏图标+文字、选中淡强调底、顶部发丝线、底部安全区延展、56pt 热区。
+private struct HMSolidTabBar: View {
+    @Binding var selection: Int
+    private let items: [(title: String, icon: String, selectedIcon: String)] = [
+        (title: "本机", icon: "iphone", selectedIcon: "iphone"),
+        (title: "远程", icon: "desktopcomputer", selectedIcon: "desktopcomputer"),
+        (title: "设置", icon: "gearshape", selectedIcon: "gearshape.fill")
+    ]
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Rectangle()
+                .fill(HMColor.hairline)
+                .frame(height: 0.5)
+            HStack(spacing: 0) {
+                ForEach(items.indices, id: \.self) { index in
+                    let item = items[index]
+                    let active = selection == index
+                    Button {
+                        guard selection != index else { return }
+                        HMHaptics.select()
+                        selection = index
+                    } label: {
+                        VStack(spacing: 3) {
+                            Image(systemName: active ? item.selectedIcon : item.icon)
+                                .font(.system(size: 18, weight: active ? .semibold : .medium))
+                                .foregroundStyle(active ? HMColor.accent : HMColor.textSecondary)
+                                .frame(width: 54, height: 30)
+                                .background(active ? HMColor.accentSoft : Color.clear, in: Capsule())
+                            Text(item.title)
+                                .font(.system(size: 10.5, weight: active ? .semibold : .medium))
+                                .foregroundStyle(active ? HMColor.accent : HMColor.textSecondary)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 56)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(HMScaleButtonStyle(pressedScale: 0.96))
+                    .accessibilityLabel(item.title)
+                    .accessibilityAddTraits(active ? [.isSelected] : [])
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.top, 2)
+            .padding(.bottom, 2)
         }
+        .background(HMColor.surface.ignoresSafeArea(edges: .bottom))
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("底部导航")
     }
 }
 
@@ -114,13 +164,15 @@ struct LocalRootView: View {
     @ObservedObject var node: NodeHost
     @ObservedObject var chat: ChatStore
     @Binding var selectedTab: Int
+    @Binding var hidesSolidTabBar: Bool
     @State private var path: [ChatRoute] = []
 
     var body: some View {
         NavigationStack(path: $path) {
             LocalSidebarPage(chat: chat, onOpenChat: { path.append(.conversation) }, onOpenSettings: { selectedTab = 2 })
+                .hmEnableInteractivePop()
                 .navigationDestination(for: ChatRoute.self) { _ in
-                    ChatDetailView(chat: chat)
+                    ChatDetailView(chat: chat, hidesSolidTabBar: $hidesSolidTabBar)
                 }
         }
     }
@@ -129,6 +181,7 @@ struct LocalRootView: View {
 /// 聊天详情：顶部仅返回/标题/按需工作台入口；进入后立即隐藏底部 Tab，返回整页侧边栏恢复 Tab。
 struct ChatDetailView: View {
     @ObservedObject var chat: ChatStore
+    @Binding var hidesSolidTabBar: Bool
     @EnvironmentObject private var settings: AppSettings
     @Environment(\.dismiss) private var dismiss
     @State private var showWorkbench = false
@@ -170,11 +223,13 @@ struct ChatDetailView: View {
         .navigationBarBackButtonHidden(true)
         .toolbar(.hidden, for: .navigationBar)
         .toolbar(.hidden, for: .tabBar)
+        .onAppear { hidesSolidTabBar = true }
+        .onDisappear { hidesSolidTabBar = false }
         .sheet(isPresented: $showWorkbench) { WorkbenchView(store: chat) }
     }
 
     /// 会话头部：左侧返回（视觉/热区 44/48pt）+ 居中身份标题胶囊（实底）+ 右侧工作台（44/48pt）。
-    /// 会话显示设置已整体迁入「设置 → 对话与显示」，此处不再保留「⋯」入口。
+    /// 会话显示设置已整体迁入「设置 → 会话显示」，此处不再保留「⋯」入口。
     private var chatHeader: some View {
         HStack(alignment: .center, spacing: 8) {
             Button {

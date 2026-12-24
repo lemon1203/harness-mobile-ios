@@ -1,12 +1,23 @@
 import SwiftUI
 import UIKit
 import PhotosUI
+import Combine
 
 struct PendingImageAttachment: Identifiable, Equatable {
     let id = UUID()
     let data: Data
     let mediaType: String
     let name: String
+}
+
+/// 聊天滚动内容顶部在滚动坐标系中的位置（负值表示内容向上滚出视口；用于区分“上翻历史”与短会话回弹/交互式收键盘）。
+private struct ChatContentTopPreferenceKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+}
+
+private final class ChatScrollMetrics {
+    var contentMinY: CGFloat = 0
 }
 
 struct ChatView: View {
@@ -24,6 +35,8 @@ struct ChatView: View {
     @State private var busyModeOverride: BusyEnterMode?
     /// 是否跟随最新输出。初次进入 / 发送消息时为 true；用户主动上翻阅读历史后置为 false，不再被流式输出强拉。
     @State private var followBottom = true
+    /// 只读滚动度量（引用类型，不触发 SwiftUI 重绘）：记录内容顶部是否已滚出视口，用于区分上翻与短会话回弹。
+    @State private var scrollMetrics = ChatScrollMetrics()
     /// 贴底补滚的调度令牌：新的调度或页面消失会让旧的延迟补滚自动作废。
     @State private var settleToken = 0
     /// 非懒加载消息列表的“最早可见消息”锚点。
@@ -183,7 +196,7 @@ struct ChatView: View {
                 subtitle: "当前会话的权限，切换后立即生效（当前：\(store.currentPermissionDisplayName)）",
                 options: store.permissionOptions,
                 selectedValue: store.currentPermission,
-                footerNote: "权限只影响当前会话；新会话默认权限在「设置 → 对话与显示」中配置。选择完全访问或自动前会再次确认。",
+                footerNote: "权限只影响当前会话；新会话默认权限在「设置 → 默认权限」中配置。选择完全访问或自动前会再次确认。",
                 onChoose: { option in pendingPermissionChoice = option }
             )
             .environmentObject(settings)
@@ -234,8 +247,9 @@ struct ChatView: View {
     // MARK: - 消息区域
 
     private var messagesArea: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
+        GeometryReader { viewport in
+            ScrollViewReader { proxy in
+                ScrollView {
                 // 注意：这里必须是 VStack（非懒加载），不能用 LazyVStack。
                 // LazyVStack 对屏幕外行只做估算高度，长会话中流式新增/不断增高的 assistant 行会让
                 // scrollTo(id, anchor: .bottom) 落在尚未布局的估算区域，表现为整屏只剩背景；
@@ -291,6 +305,25 @@ struct ChatView: View {
                 .padding(.bottom, 20)
                 .frame(maxWidth: HMMetrics.readableWidth, alignment: .leading)
                 .frame(maxWidth: .infinity)
+                .background(
+                    GeometryReader { geometry in
+                        Color.clear.preference(
+                            key: ChatContentTopPreferenceKey.self,
+                            value: geometry.frame(in: .named("hmChatScroll")).minY
+                        )
+                    }
+                )
+                // 短会话（含仅一条长回复）底部锚定：内容不足一屏时贴在 composer 上方而不是视口顶部；
+                // 键盘弹出/收起、统计条出现使 messagesArea 高度变化时，内容随之贴底，不留大块空白。
+                // 空会话欢迎页保持顶部对齐；长会话内容高度超过视口时此 minHeight 不产生额外空白。
+                .frame(
+                    minHeight: max(viewport.size.height, 1),
+                    alignment: (store.messages.isEmpty && !store.isSending) ? .top : .bottom
+                )
+            }
+            .coordinateSpace(name: "hmChatScroll")
+            .onPreferenceChange(ChatContentTopPreferenceKey.self) { minY in
+                scrollMetrics.contentMinY = minY
             }
             .scrollDismissesKeyboard(.interactively)
             .overlay(alignment: .bottomTrailing) {
@@ -305,7 +338,13 @@ struct ChatView: View {
                 DragGesture(minimumDistance: 12)
                     .onChanged { value in
                         // 手指向下拖 = 在看更早的内容：暂停自动跟随，改为显示“回到底部”。
-                        guard followBottom, !store.messages.isEmpty, value.translation.height > 18 else { return }
+                        // 短会话/已到顶部时向下拖只是橡皮筋或交互式收起键盘，不视为上翻历史；
+                        // 键盘弹起时提高阈值，避免轻扫收键盘就退出跟随。
+                        guard followBottom, !store.messages.isEmpty else { return }
+                        let pauseThreshold: CGFloat = composerFocused ? 44 : 18
+                        guard value.translation.height > pauseThreshold,
+                              value.translation.height > abs(value.translation.width) * 1.15,
+                              scrollMetrics.contentMinY < -8 else { return }
                         withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
                             // 冻结当前可见窗口的起点：之后追加的新消息不会把正在阅读的更早消息挤出窗口。
                             if oldestVisibleID == nil { oldestVisibleID = visibleMessages.first?.id }
@@ -387,6 +426,42 @@ struct ChatView: View {
             .onChange(of: store.goal) { _ in
                 scrollToBottom(proxy, animated: false)
             }
+            .onChange(of: composerFocused) { _, focused in
+                // 焦点变化早于/伴随键盘动画：布局稳定前多阶段补滚；仅 followBottom 时生效。
+                guard followBottom else { return }
+                if focused {
+                    settleBottom(proxy, delays: [0.05, 0.16, 0.32, 0.55, 0.85])
+                } else {
+                    settleBottom(proxy, delays: [0.0, 0.05, 0.12, 0.22, 0.35, 0.55, 0.8, 1.05, 1.35])
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
+                guard followBottom else { return }
+                settleBottom(proxy, delays: [0.03, 0.12, 0.26, 0.45, 0.7])
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) { _ in
+                guard followBottom else { return }
+                settleBottom(proxy, delays: [0.0, 0.08, 0.2, 0.4])
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { _ in
+                guard followBottom else { return }
+                settleBottom(proxy, delays: [0.04, 0.16, 0.35, 0.6])
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+                guard followBottom else { return }
+                // 键盘收起：SwiftUI 的键盘动画与安全区回弹需要若干帧；多阶段补滚直到新视口稳定。
+                settleBottom(proxy, delays: [0.0, 0.05, 0.12, 0.22, 0.35, 0.55, 0.8, 1.05, 1.35])
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidHideNotification)) { _ in
+                guard followBottom else { return }
+                settleBottom(proxy, delays: [0.0, 0.06, 0.16, 0.3, 0.5, 0.75])
+            }
+            .onChange(of: store.sessionStats.hasVisibleStats) { _, _ in
+                // 统计条出现在 composer 下方会改变消息区高度；短会话由 minHeight 锚定，长会话补滚保持贴底。
+                guard followBottom else { return }
+                settleBottom(proxy, delays: [0.02, 0.1, 0.25, 0.45])
+            }
+        }
         }
     }
 

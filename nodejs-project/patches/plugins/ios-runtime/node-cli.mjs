@@ -10,10 +10,12 @@
 // Not a security sandbox: worker scripts run with app privileges (like the
 // host). child_process, worker_threads and network modules are refused by the
 // M2a require wrapper; child_process/git are M2b.
+import fs from 'node:fs';
 import path from 'node:path';
 import util from 'node:util';
 import vm from 'node:vm';
 import { createRequire, builtinModules, isBuiltin } from 'node:module';
+import { workerHarnessMain } from './node-worker-harness.mjs';
 
 const nodeRequire = createRequire(import.meta.url);
 const OUTPUT_LIMIT_BYTES = 1024 * 1024;
@@ -119,6 +121,9 @@ function isAllowedBuiltin(id, fallback) {
     return { allowed: false, reason: `Cannot find module '${id}' (iOS node M2a supports Node built-in modules only)` };
   }
   const base = builtinName(id);
+  if (fallback && base === 'child_process') {
+    return { allowed: false, reason: "Cannot load module 'child_process' in same-thread fallback (child_process requires the worker runtime)" };
+  }
   if (BLOCKED_BUILTINS.has(base)) {
     return { allowed: false, reason: `Cannot load module '${id}': blocked in iOS node M2a (child_process/network/worker modules are not enabled)` };
   }
@@ -176,16 +181,20 @@ async function probeWorkerThreads() {
         };
         timer = setTimeout(() => finish({ available: false, reason: 'probe_timeout' }), PROBE_TIMEOUT_MS);
         try {
-          worker = new Worker(
-            'const { parentPort } = require("node:worker_threads"); parentPort.postMessage("ready");',
-            { eval: true },
-          );
+          const probeScript = 'const { parentPort, receiveMessageOnPort } = require("node:worker_threads"); '
+            + 'const caps = { sab: typeof SharedArrayBuffer === "function", atomicsWait: false, receive: typeof receiveMessageOnPort === "function" }; '
+            + 'try { const ia = new Int32Array(new SharedArrayBuffer(4)); const r = Atomics.wait(ia, 0, 1, 1); caps.atomicsWait = r === "timed-out" || r === "not-equal" || r === "ok"; } catch (e) { caps.atomicsWait = false; } '
+            + 'parentPort.postMessage({ type: "ready", caps });';
+          worker = new Worker(probeScript, { eval: true });
         } catch (error) {
-          finish({ available: false, reason: errorBrief(error) });
+          finish({ available: false, reason: errorBrief(error), syncRpc: false });
           return;
         }
         worker.once('message', (message) => {
-          if (message === 'ready') finish({ available: true, reason: null });
+          if (message && message.type === 'ready') {
+            const caps = message.caps || {};
+            finish({ available: true, reason: null, syncRpc: Boolean(caps.sab && caps.atomicsWait && caps.receive) });
+          }
         });
         worker.once('error', (error) => finish({ available: false, reason: errorBrief(error) }));
         worker.once('exit', (code) => {
@@ -209,7 +218,9 @@ function capabilityText(capability) {
   return `worker_threads=${capability.probe.available ? 'available' : 'unavailable'} `
     + `forcedFallback=${capability.forced} `
     + `execution=${capability.useWorker ? 'worker' : 'thread-fallback'} `
-    + `node=${process.version}`
+    + `node=${process.version} `
+    + `sync_rpc=${capability.probe.syncRpc ? 'available' : 'unavailable'} `
+    + `child_process=${capability.useWorker && capability.probe.syncRpc ? 'sync+async' : 'unavailable'}`
     + (capability.probe.reason ? ` reason=${capability.probe.reason}` : '');
 }
 
@@ -279,155 +290,112 @@ function parseNodeArgs(args) {
 }
 
 // ---------------------------------------------------------------------------
-// Worker harness (stringified and evaluated inside the worker thread)
+// Parent-side child_process RPC (worker -> confined just-bash on host)
 // ---------------------------------------------------------------------------
 
-function workerHarnessMain() {
-  const { parentPort, workerData } = require('node:worker_threads');
-  const vm = require('node:vm');
-  const util = require('node:util');
-  const Module = require('node:module');
-  const { code, filename, dirname, argv, env, cwd } = workerData;
-  const moduleObject = { exports: {} };
-  let finished = false;
+const MAX_NODE_DEPTH = 2;
 
-  class ExitSignal extends Error {
-    constructor(value) { super('process.exit'); this.name = 'ExitSignal'; this.exitCode = value; }
+async function runChildRequest(job, request, extraSignal) {
+  if (typeof job.runShell !== 'function') {
+    return { ok: false, errorCode: 'ENOTSUP', errorMessage: 'child_process is not available in this execution mode', stdout: '', stderr: '' };
   }
-
-  function post(message) { try { parentPort.postMessage(message); } catch { /* parent gone */ } }
-  function finish(value) {
-    if (finished) return;
-    finished = true;
-    const codeValue = Number.isFinite(value) ? Math.trunc(value) : 0;
-    post({ type: 'done', exitCode: codeValue & 0xff });
-    // Keep this worker alive until the parent consumes `done` and terminates it.
-    setInterval(() => {}, 100000);
+  const controller = new AbortController();
+  const signals = [job.signal, extraSignal].filter(Boolean);
+  let timedOut = false;
+  let timer = null;
+  const onAbort = () => { if (!controller.signal.aborted) controller.abort(); };
+  const cleanup = () => {
+    if (timer !== null) { clearTimeout(timer); timer = null; }
+    for (const signal of signals) signal.removeEventListener('abort', onAbort);
+  };
+  for (const signal of signals) {
+    if (signal.aborted) onAbort();
+    else signal.addEventListener('abort', onAbort, { once: true });
   }
-  function write(stream, text) {
-    if (text === undefined || text === null) return;
-    const value = String(text);
-    if (value.length > 0) post({ type: 'output', stream, text: value });
+  const timeoutMs = typeof request.timeout === 'number' && Number.isFinite(request.timeout) && request.timeout > 0 ? request.timeout : null;
+  if (timeoutMs !== null) {
+    timer = setTimeout(() => {
+      timedOut = true;
+      if (!controller.signal.aborted) controller.abort();
+    }, timeoutMs);
   }
-  function report(error) {
-    if (error instanceof ExitSignal) { finish(error.exitCode); return; }
-    let text;
-    try { text = error && typeof error.stack === 'string' ? error.stack : String(error); } catch { text = 'Error'; }
-    write('stderr', `${text}\n`);
-    finish(1);
-  }
-
-  try { process.argv = argv.slice(); } catch { /* ignore */ }
+  let hostCwd = request.cwd || job.cwd;
+  let canonicalCwd;
   try {
-    for (const key of Object.keys(process.env)) delete process.env[key];
-    Object.assign(process.env, env);
-  } catch { /* ignore */ }
-  try { process.cwd = () => cwd; } catch { /* ignore */ }
-  process.exitCode = 0;
-  process.exit = (value) => {
-    const current = Number.isFinite(process.exitCode) ? process.exitCode : 0;
-    throw new ExitSignal(value === undefined ? current : (Number(value) || 0));
-  };
-
-  const streamWrite = (stream) => (chunk, encoding, callback) => {
-    let text;
-    if (typeof chunk === 'string') text = chunk;
-    else if (chunk instanceof Uint8Array) text = Buffer.from(chunk).toString(typeof encoding === 'string' ? encoding : 'utf8');
-    else text = String(chunk);
-    write(stream, text);
-    if (typeof encoding === 'function') encoding();
-    else if (typeof callback === 'function') callback();
-    return true;
-  };
-  process.stdout.write = streamWrite('stdout');
-  process.stderr.write = streamWrite('stderr');
-
-  const format = (...values) => {
-    try { return util.format(...values); } catch { return values.map(String).join(' '); }
-  };
-  const consoleObject = {};
-  for (const method of ['log', 'info', 'debug', 'dir', 'dirxml', 'table', 'trace', 'group']) {
-    consoleObject[method] = (...values) => write('stdout', `${format(...values)}\n`);
-  }
-  for (const method of ['warn', 'error', 'assert']) {
-    consoleObject[method] = (...values) => write('stderr', `${format(...values)}\n`);
-  }
-  consoleObject.groupEnd = () => {};
-  consoleObject.time = () => {};
-  consoleObject.timeEnd = () => {};
-  consoleObject.count = () => {};
-  try { globalThis.console = consoleObject; } catch { /* ignore */ }
-
-  const builtinNames = new Set(Module.builtinModules || []);
-  function isBuiltinRequest(request) {
-    if (typeof Module.isBuiltin === 'function') return Module.isBuiltin(request);
-    if (request.startsWith('node:')) return builtinNames.has(request.slice(5));
-    return builtinNames.has(request);
-  }
-  const BLOCKED = new Set([
-    'child_process', 'cluster', 'worker_threads', 'module', 'vm',
-    'net', 'tls', 'http', 'http2', 'https', 'dgram', 'dns', 'inspector',
-    'repl', 'trace_events', 'wasi',
-  ]);
-  function safeRequire(request) {
-    const text = String(request);
-    const base = text.startsWith('node:') ? text.slice(5) : text;
-    if (!isBuiltinRequest(text)) {
-      const error = new Error(`Cannot find module '${text}' (iOS node M2a supports Node built-in modules only)`);
-      error.code = 'MODULE_NOT_FOUND';
-      throw error;
-    }
-    if (BLOCKED.has(base)) {
-      const error = new Error(`Cannot load module '${text}': blocked in iOS node M2a (child_process/network/worker modules are not enabled)`);
-      error.code = 'ERR_MODULE_BLOCKED';
-      throw error;
-    }
-    return require(text);
-  }
-  safeRequire.resolve = (request) => require.resolve(String(request));
-  safeRequire.cache = require.cache;
-
-  post({ type: 'started' });
-  process.on('uncaughtException', report);
-  process.on('unhandledRejection', report);
-
-  let userFunction;
-  try {
-    userFunction = vm.compileFunction(code, ['exports', 'require', 'module', '__filename', '__dirname'], { filename });
+    canonicalCwd = fs.realpathSync.native(hostCwd);
   } catch (error) {
-    report(error);
-    return;
+    cleanup();
+    const code = error?.code || 'ENOENT';
+    return { ok: false, spawnError: { code, message: `spawn ${String(request.script ?? '').slice(0, 80)} ${hostCwd} ${code}` }, stdout: '', stderr: '' };
   }
-
-  // Node exits when the event loop drains; beforeExit fires after timers/microtasks.
-  process.once('beforeExit', () => {
-    if (finished) return;
-    finish(Number.isFinite(process.exitCode) ? process.exitCode : 0);
-  });
-
+  let stats;
   try {
-    const returned = userFunction.call(moduleObject.exports, moduleObject.exports, safeRequire, moduleObject, filename, dirname);
-    if (returned && typeof returned.then === 'function') returned.then(undefined, report);
+    stats = fs.statSync(canonicalCwd);
   } catch (error) {
-    report(error);
+    cleanup();
+    const code = error?.code || 'ENOENT';
+    return { ok: false, spawnError: { code, message: `spawn ${String(request.script ?? '').slice(0, 80)} ${hostCwd} ${code}` }, stdout: '', stderr: '' };
+  }
+  if (!stats.isDirectory()) {
+    cleanup();
+    return { ok: false, spawnError: { code: 'ENOTDIR', message: `spawn ${String(request.script ?? '').slice(0, 80)} ${hostCwd} ENOTDIR` }, stdout: '', stderr: '' };
+  }
+  const virtualCwd = path.posix.resolve('/', canonicalCwd.replace(/\\/g, '/'));
+  const childEnv = {};
+  for (const [key, value] of Object.entries(request.env && typeof request.env === 'object' ? request.env : {})) {
+    if (value !== undefined && value !== null) childEnv[key] = String(value);
+  }
+  delete childEnv.PWD;
+  delete childEnv.OLDPWD;
+  // Internal nesting guard: top-level node has depth 0; first nested node depth 1; etc.
+  childEnv.HARNESS_IOS_NODE_DEPTH = String(job.childDepth);
+  try {
+    const result = await job.runShell(String(request.script ?? ''), {
+      cwd: virtualCwd,
+      env: childEnv,
+      stdin: typeof request.input === 'string' ? request.input : '',
+      signal: controller.signal,
+    });
+    const stdout = typeof result?.stdout === 'string' ? result.stdout : '';
+    const stderr = typeof result?.stderr === 'string' ? result.stderr : '';
+    if (timedOut) return { ok: true, timedOut: true, exitCode: null, signal: 'SIGTERM', stdout, stderr };
+    if (job.signal?.aborted) return { ok: true, aborted: true, exitCode: null, signal: 'SIGTERM', stdout, stderr };
+    if (extraSignal?.aborted || controller.signal.aborted) return { ok: true, aborted: true, exitCode: null, signal: 'SIGTERM', stdout, stderr };
+    return { ok: true, exitCode: typeof result?.exitCode === 'number' ? result.exitCode : 1, signal: null, stdout, stderr };
+  } catch (error) {
+    if (timedOut) return { ok: true, timedOut: true, exitCode: null, signal: 'SIGTERM', stdout: '', stderr: '' };
+    if (job.signal?.aborted || extraSignal?.aborted) return { ok: true, aborted: true, exitCode: null, signal: 'SIGTERM', stdout: '', stderr: '' };
+    // The interpreter throws on refused redirects (EROFS/EACCES/etc.); expose that
+    // as an ordinary failed command so execSync gets status 1 + stderr EROFS.
+    if (error?.code === 'EROFS' || error?.code === 'EACCES' || error?.code === 'EPERM' || error?.code === 'ENOENT' || error?.code === 'ENOTDIR') {
+      return { ok: true, exitCode: 1, signal: null, stdout: '', stderr: `${error?.message ?? String(error)}\n` };
+    }
+    return { ok: false, errorCode: error?.code || 'ERR_CHILD_PROCESS', errorMessage: String(error?.message ?? error), stdout: '', stderr: '' };
+  } finally {
+    cleanup();
   }
 }
 
-// ---------------------------------------------------------------------------
-// Worker execution
-// ---------------------------------------------------------------------------
-
 async function executeInWorker(job) {
   let Worker = null;
+  let MessageChannel = null;
   try {
     const module = await import('node:worker_threads');
     Worker = module.Worker ?? module.default?.Worker;
+    MessageChannel = module.MessageChannel ?? module.default?.MessageChannel;
   } catch (error) {
     return { startFailed: error };
   }
   if (typeof Worker !== 'function') return { startFailed: new Error('Worker is not a constructor') };
+  if (typeof MessageChannel !== 'function') return { startFailed: new Error('MessageChannel is not available') };
 
+  const syncChannel = new MessageChannel();
+  const asyncChannel = new MessageChannel();
+  const syncParent = syncChannel.port1;
+  const asyncParent = asyncChannel.port1;
+  const asyncControllers = new Map();
   const source = `(${workerHarnessMain.toString()})();`;
+
   return await new Promise((resolve) => {
     let worker = null;
     let started = false;
@@ -437,6 +405,12 @@ async function executeInWorker(job) {
       if (settled) return;
       settled = true;
       signal?.removeEventListener('abort', onAbort);
+      for (const controller of asyncControllers.values()) {
+        try { controller.abort(); } catch { /* ignore */ }
+      }
+      asyncControllers.clear();
+      try { syncParent.close(); } catch { /* ignore */ }
+      try { asyncParent.close(); } catch { /* ignore */ }
       resolve(outcome);
     };
     const onAbort = () => {
@@ -445,6 +419,44 @@ async function executeInWorker(job) {
     };
     if (signal?.aborted) { finalize({ exitCode: 143, aborted: true }); return; }
     signal?.addEventListener('abort', onAbort, { once: true });
+
+    syncParent.on('message', (message) => {
+      if (!message || message.type !== 'execSync') return;
+      const control = new Int32Array(message.control);
+      const reply = (result) => {
+        try { syncParent.postMessage({ type: 'execResult', id: message.id, result }); }
+        finally {
+          Atomics.store(control, 0, 1);
+          Atomics.notify(control, 0);
+        }
+      };
+      runChildRequest(job, message.request, undefined).then(reply, (error) => reply({
+        ok: false,
+        transportError: { code: 'ERR_CHILD_PROCESS', message: String(error?.message ?? error) },
+        stdout: '',
+        stderr: '',
+      }));
+    });
+    asyncParent.on('message', (message) => {
+      if (!message) return;
+      if (message.type === 'execAsync') {
+        const controller = new AbortController();
+        asyncControllers.set(message.id, controller);
+        const reply = (result) => {
+          asyncControllers.delete(message.id);
+          try { asyncParent.postMessage({ type: 'execAsyncResult', id: message.id, result }); } catch { /* parent closed */ }
+        };
+        runChildRequest(job, message.request, controller.signal).then(reply, (error) => reply({
+          ok: false,
+          transportError: { code: 'ERR_CHILD_PROCESS', message: String(error?.message ?? error) },
+          stdout: '',
+          stderr: '',
+        }));
+      } else if (message.type === 'cancel') {
+        asyncControllers.get(message.id)?.abort();
+      }
+    });
+
     try {
       worker = new Worker(source, {
         eval: true,
@@ -455,7 +467,11 @@ async function executeInWorker(job) {
           argv: job.argv,
           env: job.env,
           cwd: job.cwd,
+          writableRoots: job.writableRoots,
+          syncPort: syncChannel.port2,
+          asyncPort: asyncChannel.port2,
         },
+        transferList: [syncChannel.port2, asyncChannel.port2],
       });
     } catch (error) {
       finalize({ startFailed: error });
@@ -746,11 +762,16 @@ async function executeInFallback(job) {
 // Command entry
 // ---------------------------------------------------------------------------
 
-export async function runNodeCli(args, ctx) {
+export async function runNodeCli(args, ctx, options = {}) {
   try {
     const parsed = parseNodeArgs(Array.isArray(args) ? args : []);
     if (parsed.kind === 'error') {
       return { stdout: '', stderr: `node: ${parsed.message}\n`, exitCode: parsed.exitCode ?? 2 };
+    }
+    const parsedDepth = Number.parseInt(String(envValueFrom(ctx, 'HARNESS_IOS_NODE_DEPTH') ?? '0'), 10);
+    const depth = Number.isFinite(parsedDepth) && parsedDepth > 0 ? parsedDepth : 0;
+    if (depth >= MAX_NODE_DEPTH) {
+      return { stdout: '', stderr: `node: nested node execution depth limit (${MAX_NODE_DEPTH}) exceeded\n`, exitCode: 1 };
     }
     const capability = await capabilityFor(ctx);
     logCapabilityOnce(capability);
@@ -791,6 +812,8 @@ export async function runNodeCli(args, ctx) {
     const env = shellEnvObject(ctx);
     const stdoutBuffer = new TailBuffer(OUTPUT_LIMIT_BYTES);
     const stderrBuffer = new TailBuffer(OUTPUT_LIMIT_BYTES);
+    const rawWritable = ctx?.fs?.iosWritableRoots;
+    const writableRoots = rawWritable === null ? null : (Array.isArray(rawWritable) ? rawWritable.slice() : []);
     const job = {
       code,
       filename,
@@ -799,6 +822,9 @@ export async function runNodeCli(args, ctx) {
       env,
       cwd: hostCwd,
       signal: ctx?.signal,
+      writableRoots,
+      childDepth: depth + 1,
+      runShell: typeof options?.runShell === 'function' ? options.runShell : undefined,
       onOutput: (stream, text) => (stream === 'stderr' ? stderrBuffer : stdoutBuffer).push(text),
     };
 

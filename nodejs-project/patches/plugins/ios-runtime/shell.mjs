@@ -244,7 +244,16 @@ export function createShellFs(writable) {
       }),
     });
   }
-  return new MountableFs({ base, mounts });
+  const view = new MountableFs({ base, mounts });
+  // Metadata for the M2b node worker: null = full access (danger-full-access),
+  // array = the only host roots writable under the current sandbox policy.
+  Object.defineProperty(view, 'iosWritableRoots', {
+    value: roots === undefined ? null : roots.map((root) => root.real),
+    enumerable: false,
+    writable: true,
+    configurable: true,
+  });
+  return view;
 }
 
 // ---------------------------------------------------------------------------
@@ -469,7 +478,22 @@ function guarded(handler) {
 const CUSTOM_COMMANDS = [
   defineCommand('uname', guarded((args) => unameHandler(args))),
   defineCommand('id', guarded((args) => idHandler(args))),
-  defineCommand('node', guarded((args, ctx) => runNodeCli(args, ctx))),
+  defineCommand('node', guarded((args, ctx) => runNodeCli(args, ctx, {
+    // child_process commands run in a fresh interpreter over the SAME confined
+    // filesystem view and with the same custom commands as the bash tool.
+    runShell: (script, options) => {
+      const childEnv = normalizeEnv(options.env);
+      const interpreter = createInterpreter(ctx.fs, options.cwd, childEnv);
+      return interpreter.exec(script, {
+        cwd: options.cwd,
+        env: childEnv,
+        replaceEnv: true,
+        rawScript: true,
+        stdin: options.stdin ?? '',
+        signal: options.signal,
+      });
+    },
+  }))),
 ];
 
 /** One interpreter over the given filesystem view. State resets per exec(). */

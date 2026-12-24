@@ -1,7 +1,7 @@
 import SwiftUI
 
-/// 设置 Tab：分组入口中心（hub）。首屏只展示真实分组与当前值摘要，点进二级页调整。
-/// 原聊天页「⋯」会话显示项已整体迁入「对话与显示」，不再保留桌面端暂缓/占位清单。
+/// 设置中心（hub）：按用户意图拆成语义单一的入口，使用 grouped inset 列表而不是大卡片模板。
+/// 每个入口只通往一类设置；聊天页「⋯」已删除，全部全局项在这里可查。
 struct SettingsView: View {
     @ObservedObject var chat: ChatStore
     @EnvironmentObject private var settings: AppSettings
@@ -13,19 +13,16 @@ struct SettingsView: View {
         return "\(short) (\(build))"
     }
 
-    private var appearanceSummary: String {
-        let tab = settings.glassMaterialEnabled ? "液态玻璃 Tab" : "实底 Tab"
-        return "\(settings.appearance.title) · \(tab) · 字号\(settings.chatTextSize.title)"
+    private var currentDefaultPermissionName: String {
+        let value = chat.defaultPermission
+        if let hit = chat.defaultPermissionOptions.first(where: { $0.value == value }) { return hit.name }
+        if let hit = chat.permissionOptions.first(where: { $0.value == value }) { return hit.name }
+        return ChatStore.permissionDisplayName(value: value, fallback: value)
     }
 
-    private var displaySummary: String {
-        "\(settings.activityVisibility.title)步骤 · \(settings.usageDetail.title)用量 · 繁忙\(chat.busyEnterMode.shortTitle)"
-    }
-
-    private var modelSummary: String {
-        if chat.models.isEmpty { return "尚未配置模型" }
-        let current = chat.selectedModel?.name ?? "未选择模型"
-        return "\(chat.models.count) 个模型 · \(current)"
+    private var modelValue: String {
+        if chat.models.isEmpty { return "未配置" }
+        return "\(chat.models.count) 个模型"
     }
 
     var body: some View {
@@ -33,59 +30,97 @@ struct SettingsView: View {
             ZStack {
                 HMBackdrop()
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 16) {
-                        header
-                        VStack(alignment: .leading, spacing: 8) {
-                            HMSectionLabel(title: "设置")
-                            groupCard {
-                                hubLink(title: "外观",
-                                        subtitle: appearanceSummary,
-                                        icon: settings.appearance.icon,
-                                        tint: HMColor.accent) {
-                                    SettingsAppearancePage(chat: chat)
-                                        .environmentObject(settings)
-                                }
-                                HMDivider(leadingInset: 60)
-                                hubLink(title: "对话与显示",
-                                        subtitle: displaySummary,
-                                        icon: "bubble.left.and.bubble.right.fill",
-                                        tint: HMColor.accentDeep) {
-                                    SettingsConversationPage(chat: chat)
-                                        .environmentObject(settings)
-                                }
-                                HMDivider(leadingInset: 60)
-                                hubLink(title: "模型与供应商",
-                                        subtitle: modelSummary,
-                                        icon: "cpu",
-                                        tint: HMColor.accent) {
-                                    SettingsModelProvidersPage(chat: chat)
-                                }
+                    VStack(alignment: .leading, spacing: 22) {
+                        Text("设置")
+                            .font(HMFont.pageTitle)
+                            .foregroundStyle(HMColor.textPrimary)
+                            .padding(.top, 6)
+
+                        HMSettingsGroup(header: "外观与阅读") {
+                            hubLink(title: "外观",
+                                    value: "\(settings.appearance.title) · \(settings.glassMaterialEnabled ? "液态玻璃" : "实底") Tab",
+                                    icon: "circle.lefthalf.filled") {
+                                SettingsAppearancePage(chat: chat)
+                                    .environmentObject(settings)
+                            }
+                            HMDivider(leadingInset: 46)
+                            hubLink(title: "阅读与字号",
+                                    value: settings.chatTextSize.title,
+                                    icon: "textformat.size") {
+                                SettingsReadingPage(chat: chat)
+                                    .environmentObject(settings)
                             }
                         }
-                        VStack(alignment: .leading, spacing: 8) {
-                            HMSectionLabel(title: "维护与关于")
-                            groupCard {
-                                hubLink(title: "诊断与关于",
-                                        subtitle: "回收站与归档 · 运行日志 · 版本 \(versionText)",
-                                        icon: "wrench.and.screwdriver.fill",
-                                        tint: HMColor.textSecondary) {
-                                    SettingsDiagnosticsPage(chat: chat)
-                                }
+
+                        HMSettingsGroup(header: "对话") {
+                            hubLink(title: "会话显示",
+                                    value: "\(settings.activityVisibility.title) · \(settings.usageDetail.title)",
+                                    icon: "list.bullet.rectangle") {
+                                SettingsConversationDisplayPage(chat: chat)
+                                    .environmentObject(settings)
+                            }
+                            HMDivider(leadingInset: 46)
+                            hubLink(title: "发送行为",
+                                    value: chat.busyEnterMode.title,
+                                    icon: "paperplane") {
+                                SettingsSendingPage(chat: chat)
+                                    .environmentObject(settings)
+                            }
+                            HMDivider(leadingInset: 46)
+                            hubLink(title: "默认权限",
+                                    value: currentDefaultPermissionName,
+                                    icon: "checkmark.shield") {
+                                SettingsPermissionPage(chat: chat)
+                                    .environmentObject(settings)
                             }
                         }
-                        Text("设置按用途分组，点进对应页面调整。所有偏好保存在本机或官方设置中；模型与 API Key 仅保存在本机。")
+
+                        HMSettingsGroup(header: "模型与内容") {
+                            hubLink(title: "模型与供应商",
+                                    value: modelValue,
+                                    icon: "cpu") {
+                                SettingsModelProvidersPage(chat: chat)
+                            }
+                            HMDivider(leadingInset: 46)
+                            hubLink(title: "图片与附件",
+                                    value: settings.imageSendQuality.title,
+                                    icon: "photo.on.rectangle.angled") {
+                                SettingsImageAttachmentsPage(chat: chat)
+                                    .environmentObject(settings)
+                            }
+                        }
+
+                        HMSettingsGroup(header: "数据") {
+                            hubLink(title: "存储与会话",
+                                    value: "回收站 · 归档",
+                                    icon: "archivebox") {
+                                SettingsStoragePage(chat: chat)
+                            }
+                        }
+
+                        HMSettingsGroup(header: "系统") {
+                            hubLink(title: "诊断与关于",
+                                    value: versionText,
+                                    icon: "info.circle") {
+                                SettingsDiagnosticsPage(chat: chat)
+                            }
+                        }
+
+                        Text("偏好保存在本机；外观、字号等即时生效，会话与权限相关项以官方 DSH 设置为准。")
                             .font(.system(size: 11.5))
                             .foregroundStyle(HMColor.textTertiary)
                             .lineSpacing(2)
                             .padding(.horizontal, 4)
+                            .padding(.top, 2)
                     }
                     .padding(.horizontal, HMMetrics.pagePadding)
-                    .padding(.top, 8)
+                    .padding(.top, 4)
                     .padding(.bottom, 28)
                     .frame(maxWidth: 720, alignment: .leading)
                     .frame(maxWidth: .infinity)
                 }
             }
+            .hmEnableInteractivePop()
             .toolbar(.hidden, for: .navigationBar)
         }
         .onAppear {
@@ -93,55 +128,35 @@ struct SettingsView: View {
         }
     }
 
-    private var header: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text("设置")
-                .font(HMFont.pageTitle)
-                .foregroundStyle(HMColor.textPrimary)
-            Text("外观、对话与显示、模型与供应商、诊断与关于")
-                .font(.system(size: 13.5, weight: .medium))
-                .foregroundStyle(HMColor.textSecondary)
-        }
-        .padding(.top, 6)
-    }
-
-    private func groupCard<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        return VStack(alignment: .leading, spacing: 0) {
-            content()
-        }
-        .hmCard(radius: 18, fill: HMColor.surface, shadow: false)
-    }
-
     private func hubLink<Destination: View>(title: String,
-                                            subtitle: String,
+                                            value: String,
                                             icon: String,
-                                            tint: Color,
                                             @ViewBuilder destination: @escaping () -> Destination) -> some View {
         return NavigationLink {
             destination()
         } label: {
-            HStack(spacing: 12) {
-                HMIconTile(systemName: icon, tint: tint, size: 36, iconSize: 15)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title)
-                        .font(.system(size: 15.5, weight: .semibold))
-                        .foregroundStyle(HMColor.textPrimary)
-                    Text(subtitle)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(HMColor.textSecondary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                }
-                Spacer(minLength: 6)
+            HStack(spacing: 10) {
+                HMSettingGlyph(systemName: icon)
+                Text(title)
+                    .font(.system(size: 15.5, weight: .regular))
+                    .foregroundStyle(HMColor.textPrimary)
+                    .lineLimit(1)
+                Spacer(minLength: 10)
+                Text(value)
+                    .font(.system(size: 13, weight: .regular))
+                    .foregroundStyle(HMColor.textSecondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .multilineTextAlignment(.trailing)
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 11, weight: .bold))
+                    .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(HMColor.textTertiary)
             }
             .padding(.horizontal, 14)
-            .padding(.vertical, 13)
+            .frame(minHeight: 50)
             .contentShape(Rectangle())
         }
         .buttonStyle(HMScaleButtonStyle(pressedScale: 0.995))
-        .accessibilityLabel("\(title)，\(subtitle)")
+        .accessibilityLabel("\(title)，当前\(value)")
     }
 }

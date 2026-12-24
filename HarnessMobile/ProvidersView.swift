@@ -14,7 +14,7 @@ struct ProvidersView: View {
         if embedded {
             content
         } else {
-            NavigationStack { content }
+            NavigationStack { content.hmEnableInteractivePop() }
         }
     }
 

@@ -34,6 +34,11 @@ struct HMSolidActionItem: Identifiable {
     var resolvedTitleColor: Color { titleColor }
 }
 
+private struct HMSolidActionContentHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+}
+
 /// 实底统一操作菜单（底部 sheet）：纯色画布 + 不透明卡片 + 发丝分隔线，不使用系统 contextMenu / Material / glass。
 /// 所有行固定左侧图标列（24pt 居中）+ 左对齐标题 + ≥50pt 行高；危险项红色；分组由 startsGroup 控制。
 /// 以后新增长按菜单/操作面板可直接复用本组件。
@@ -44,6 +49,46 @@ struct HMSolidActionSheet: View {
     var footerNote: String? = nil
     let onSelect: (String) -> Void
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @ScaledMetric(relativeTo: .body) private var dynamicScale: CGFloat = 1
+    @State private var measuredContentHeight: CGFloat = 0
+
+    /// 内容自然高度（含内边距）；Dynamic Type 放大、运行中 footer 变长时实时变化。
+    private var estimatedContentHeight: CGFloat {
+        let s = max(dynamicScale, 0.85)
+        let headerHeight: CGFloat = 42 * s
+        let rowsHeight = CGFloat(items.count) * 50 * s
+        let dividersHeight = CGFloat(items.filter { $0.startsGroup }.count) * 0.8
+        let cardHeight = rowsHeight + dividersHeight
+        var footerHeight: CGFloat = 0
+        if let footerNote, !footerNote.isEmpty {
+            let charsPerLine = max(12, 24 / s)
+            let lines = max(1, Int(ceil(Double(footerNote.count) / Double(charsPerLine))))
+            footerHeight = CGFloat(lines) * 17 * s + 4
+        }
+        let cancelHeight: CGFloat = 50 * s
+        let blockCount = 3 + (footerHeight > 0 ? 1 : 0) // header + card + cancel + optional footer
+        let gaps = CGFloat(blockCount - 1) * 12
+        return 12 + 16 + headerHeight + cardHeight + footerHeight + cancelHeight + gaps
+    }
+
+    private var maxSheetHeight: CGFloat {
+        let screenHeight = UIScreen.main.bounds.height
+        let reserved: CGFloat
+        if verticalSizeClass == .compact {
+            reserved = 20
+        } else {
+            reserved = screenHeight >= 780 ? 104 : 64
+        }
+        return max(280, screenHeight - reserved)
+    }
+
+    /// 贴合内容的 detent：普通字号/8 项菜单恰好包住 header→卡片→footer→取消；大字号/小屏/长 footer 超过上限时
+    /// 使用上限高度，内部 ScrollView 仍可滚动到底，不会裁切动作。
+    private var idealSheetHeight: CGFloat {
+        let natural = measuredContentHeight > 1 ? measuredContentHeight : estimatedContentHeight
+        return max(240, min(natural, maxSheetHeight))
+    }
 
     var body: some View {
         ZStack {
@@ -80,14 +125,25 @@ struct HMSolidActionSheet: View {
                     .padding(.top, 2)
                 }
                 .padding(.horizontal, HMMetrics.pagePadding)
-                .padding(.top, 10)
-                .padding(.bottom, 20)
+                .padding(.top, 12)
+                .padding(.bottom, 16)
                 .frame(maxWidth: 640)
                 .frame(maxWidth: .infinity)
+                .background(
+                    GeometryReader { geometry in
+                        Color.clear.preference(key: HMSolidActionContentHeightKey.self, value: geometry.size.height)
+                    }
+                )
             }
+            .scrollBounceBehavior(.basedOnSize)
+            .scrollIndicators(.hidden)
+        }
+        .onPreferenceChange(HMSolidActionContentHeightKey.self) { height in
+            guard height > 1, abs(height - measuredContentHeight) > 0.5 else { return }
+            measuredContentHeight = height
         }
         .hmSolidSheet()
-        .presentationDetents([.fraction(0.82), .large])
+        .presentationDetents([.height(idealSheetHeight)])
         .presentationDragIndicator(.visible)
     }
 

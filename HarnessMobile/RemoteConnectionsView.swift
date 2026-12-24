@@ -162,6 +162,7 @@ struct RemoteConnectionsView: View {
                 }
             }
             .safeAreaInset(edge: .top, spacing: 0) { remoteHeader }
+            .hmEnableInteractivePop()
             .toolbar(.hidden, for: .navigationBar)
             .sheet(isPresented: $showAdd) { AddRemoteConnectionView(registry: registry) }
             .tint(HMColor.accent)

@@ -539,24 +539,24 @@ struct HMSegmentedPicker<Option: Hashable & Identifiable>: View {
                                 .font(.system(size: 11, weight: .semibold))
                         }
                         Text(title(option))
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(.system(size: 13, weight: active ? .semibold : .medium))
                             .lineLimit(1)
                             .minimumScaleFactor(0.8)
                     }
-                    .foregroundStyle(active ? HMColor.onInk : HMColor.textSecondary)
+                    .foregroundStyle(active ? HMColor.accent : HMColor.textSecondary)
                     .frame(maxWidth: .infinity)
-                    .frame(height: 36)
-                    .background(active ? AnyShapeStyle(HMColor.ink) : AnyShapeStyle(Color.clear), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .frame(height: 34)
+                    .background(active ? AnyShapeStyle(HMColor.accentSoft) : AnyShapeStyle(Color.clear), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
                 .buttonStyle(HMScaleButtonStyle())
                 .accessibilityLabel(title(option))
                 .accessibilityAddTraits(active ? [.isSelected] : [])
             }
         }
-        .padding(4)
-        .background(HMColor.surfaceMuted.opacity(0.85), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(HMColor.hairline, lineWidth: 0.8))
+        .padding(3)
+        .background(HMColor.fillSoft, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(HMColor.hairline, lineWidth: 0.8))
     }
 }
 
