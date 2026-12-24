@@ -94,24 +94,22 @@ struct SessionManagementView: View {
             .navigationTitle("回收站与归档")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    HStack(spacing: 0) {
-                        Button {
-                            HMHaptics.tap()
-                            Task { await refreshCurrent() }
-                        } label: {
-                            Image(systemName: "arrow.clockwise")
-                        }
-                        .disabled(!(!isCurrentLoading && !hasAnyBusy))
-                        .accessibilityLabel(isCurrentLoading ? "正在刷新列表" : "刷新列表")
-                        Button {
-                            HMHaptics.tap()
-                            dismiss()
-                        } label: {
-                            Image(systemName: "xmark")
-                        }
-                        .accessibilityLabel("关闭回收站与归档")
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                        HMHaptics.tap()
+                        Task { await refreshCurrent() }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
                     }
+                    .disabled(!(!isCurrentLoading && !hasAnyBusy))
+                    .accessibilityLabel(isCurrentLoading ? "正在刷新列表" : "刷新列表")
+                    Button {
+                        HMHaptics.tap()
+                        dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                    }
+                    .accessibilityLabel("关闭回收站与归档")
                 }
             }
         }

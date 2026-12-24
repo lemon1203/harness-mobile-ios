@@ -4,7 +4,6 @@ import Security
 /// 本机 Keychain 存取（API Key 与茶话间密码只保存在设备上，不写入仓库、日志或 UserDefaults）。
 enum KeychainStore {
     static let service = "com.lemon1203.harnessmobile"
-    static let account = "agent2api.apiKey"
     static let teaRoomAccount = "tea-room.password"
 
     enum StoreError: LocalizedError {
@@ -16,14 +15,6 @@ enum KeychainStore {
                 return "Keychain 操作失败（\(status)）"
             }
         }
-    }
-
-    private static var baseQuery: [String: Any] {
-        [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-        ]
     }
 
     private static func query(for account: String) -> [String: Any] {
@@ -52,18 +43,6 @@ enum KeychainStore {
         query[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         let status = SecItemAdd(query as CFDictionary, nil)
         guard status == errSecSuccess else { throw StoreError.unexpectedStatus(status) }
-    }
-
-    static func readAPIKey() -> String? {
-        return read(account: account)
-    }
-
-    static func saveAPIKey(_ value: String) throws {
-        try save(value, account: account)
-    }
-
-    static func deleteAPIKey() {
-        SecItemDelete(query(for: account) as CFDictionary)
     }
 
     static func readTeaRoomPassword() -> String? {

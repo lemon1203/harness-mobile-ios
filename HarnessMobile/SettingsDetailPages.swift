@@ -323,14 +323,9 @@ struct SettingsSendingPage: View {
 
 struct SettingsPermissionPage: View {
     @ObservedObject var chat: ChatStore
-    @EnvironmentObject private var settings: AppSettings
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var permissionNotice: String?
     @State private var permissionError: String?
     @State private var savingDefaultPermission = false
-    @State private var pendingDefaultPermission: PermissionOption?
-    @State private var showDefaultPermissionPicker = false
-    @State private var pendingDefaultPickerChoice: PermissionOption?
 
     private var defaultPermissionTint: Color {
         let value = chat.defaultPermission
@@ -360,9 +355,14 @@ struct SettingsPermissionPage: View {
                     header: "新会话",
                     footer: "只决定之后新建会话的默认权限，不影响已有会话。当前会话的权限仍在输入栏盾牌按钮里即时切换；选为完全访问或自动前会再次确认。"
                 ) {
-                    Button {
-                        HMHaptics.tap()
-                        showDefaultPermissionPicker = true
+                    NavigationLink {
+                        SettingsDefaultPermissionPickerPage(
+                            chat: chat,
+                            options: defaultPermissionOptionsList,
+                            savingDefaultPermission: $savingDefaultPermission,
+                            permissionNotice: $permissionNotice,
+                            permissionError: $permissionError
+                        )
                     } label: {
                         HStack(spacing: 10) {
                             HMPermissionGlyph(value: chat.defaultPermission, size: 26)
@@ -390,7 +390,7 @@ struct SettingsPermissionPage: View {
                     }
                     .buttonStyle(HMScaleButtonStyle(pressedScale: 0.995))
                     .disabled(savingDefaultPermission)
-                    .accessibilityLabel("新会话默认权限：\(currentDefaultPermissionName)，轻点切换")
+                    .accessibilityLabel("新会话默认权限：\(currentDefaultPermissionName)，轻点进入选择")
 
                     if let permissionError {
                         HMDivider(leadingInset: 14)
@@ -416,6 +416,36 @@ struct SettingsPermissionPage: View {
                 }
             }
         }
+    }
+}
+
+/// 设置 → 默认权限 → 新会话默认权限：原生完整二级选择页（inset grouped 单选行），
+/// 不再使用会话页的底部玻璃 sheet。保存状态与上一级页共享，二次确认、保存与失败提示语义不变。
+struct SettingsDefaultPermissionPickerPage: View {
+    @ObservedObject var chat: ChatStore
+    let options: [PermissionOption]
+    @Binding var savingDefaultPermission: Bool
+    @Binding var permissionNotice: String?
+    @Binding var permissionError: String?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var pendingDefaultPermission: PermissionOption?
+
+    var body: some View {
+        SettingsDetailScaffold(title: "新会话默认权限") {
+            VStack(alignment: .leading, spacing: 14) {
+                statusArea
+
+                HMSettingsGroup(
+                    header: "选择默认权限",
+                    footer: "保存到官方 permission 设置；只对之后新建的会话生效，已有会话保持各自权限。当前会话的权限仍在输入栏盾牌按钮里即时切换。选择「完全访问」或「自动」前会再次确认；保存失败不会改变当前默认值。"
+                ) {
+                    ForEach(options.indices, id: \.self) { index in
+                        optionRow(options[index])
+                        if index < options.count - 1 { HMDivider(leadingInset: 55) }
+                    }
+                }
+            }
+        }
         .confirmationDialog("设置新会话默认权限？", isPresented: Binding(get: { pendingDefaultPermission != nil }, set: { if !$0 { pendingDefaultPermission = nil } }), titleVisibility: .visible) {
             if let option = pendingDefaultPermission {
                 Button("确认将「\(option.name)」设为默认") {
@@ -428,27 +458,77 @@ struct SettingsPermissionPage: View {
         } message: {
             Text("更高权限会应用到之后新建的会话，可能允许模型修改工作区之外的文件或执行更多操作，请确认。")
         }
-        .sheet(isPresented: $showDefaultPermissionPicker, onDismiss: { handlePendingDefaultPermission() }) {
-            PermissionPickerSheet(
-                title: "新会话默认权限",
-                subtitle: "保存到官方 permission 设置；只对之后新建的会话生效，已有会话保持各自权限。",
-                options: defaultPermissionOptionsList,
-                selectedValue: chat.defaultPermission,
-                footerNote: "当前会话的权限仍在输入栏的权限菜单里切换。选择「完全访问」等较高权限前会再次确认；保存失败不会改变当前默认值。",
-                onChoose: { option in pendingDefaultPickerChoice = option }
-            )
-            .environmentObject(settings)
+    }
+
+    @ViewBuilder
+    private var statusArea: some View {
+        if savingDefaultPermission {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.mini).tint(HMColor.accent)
+                Text("正在保存默认权限…")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(HMColor.textSecondary)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 4)
+        } else if let permissionError {
+            HMNotice(text: permissionError, tone: .error, icon: "exclamationmark.triangle.fill")
+        } else if let permissionNotice {
+            HMNotice(text: permissionNotice, tone: .success, icon: "checkmark.circle.fill")
         }
     }
 
-    private func handlePendingDefaultPermission() {
-        guard let option = pendingDefaultPickerChoice else { return }
-        pendingDefaultPickerChoice = nil
-        chooseDefaultPermission(option)
+    @ViewBuilder
+    private func optionRow(_ option: PermissionOption) -> some View {
+        let isSelected = option.value == chat.defaultPermission
+        let hint = hmPermissionHint(value: option.value, fallback: option.description)
+        Button {
+            chooseDefaultPermission(option)
+        } label: {
+            HStack(alignment: .top, spacing: 11) {
+                HMPermissionGlyph(value: option.value, size: 30)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(option.name)
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(HMColor.textPrimary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if !hint.isEmpty {
+                        Text(hint)
+                            .font(.system(size: 12, weight: .regular))
+                            .foregroundStyle(HMColor.textSecondary)
+                            .lineSpacing(2)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                Spacer(minLength: 6)
+                Group {
+                    if isSelected {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(HMColor.accent)
+                    } else {
+                        Color.clear
+                    }
+                }
+                .frame(width: 18, height: 18)
+                .padding(.top, 1)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(HMScaleButtonStyle(pressedScale: 0.995))
+        .disabled(savingDefaultPermission)
+        .accessibilityLabel("\(option.name)\(isSelected ? "，当前默认" : "")")
+        .accessibilityHint(hint.isEmpty ? "" : hint)
+        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
     }
 
     private func chooseDefaultPermission(_ option: PermissionOption) {
         guard option.value != chat.defaultPermission, !savingDefaultPermission else { return }
+        HMHaptics.select()
         if option.value == "danger-full-access" || option.value == "auto" {
             pendingDefaultPermission = option
         } else {

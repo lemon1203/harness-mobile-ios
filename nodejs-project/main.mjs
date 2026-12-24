@@ -3,9 +3,9 @@
 // Runs the official DeepSeek Harness `web` profile (not the trimmed SDK
 // profile) inside the app's Node runtime. The server binds loopback only and
 // prints a launch URL carrying a one-time token. This file captures that URL,
-// performs the official browser handshake, configures the agent2api provider
-// through the official `settings/update` API, and publishes the launch URL for
-// the Swift client (which talks to the official HTTP + WebSocket API directly).
+// performs the official browser handshake, removes the retired agent2api route
+// from older app settings, and publishes the launch URL for the Swift client
+// (which talks to the official HTTP + WebSocket API directly).
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
@@ -120,8 +120,6 @@ registerHooks({
 
 // ---- official web server capture / configuration --------------------------
 
-const providerBaseURL = process.env.HARNESS_MOBILE_BASE_URL || 'https://api.896698.xyz:8443/v1';
-const providerModel = process.env.HARNESS_MOBILE_MODEL || 'deepseek-v4.1-flash-1214-max';
 let configured = false;
 let stdoutTail = '';
 let cookieHeader = '';
@@ -146,27 +144,49 @@ async function officialCall(method, args = {}) {
   return body.result.value;
 }
 
-async function configureProvider() {
-  if (!process.env.AGENT2API_API_KEY) {
-    log('AGENT2API_API_KEY is not set; provider configuration skipped');
+/**
+ * Remove only the retired app-seeded route from the user settings layer.
+ * Other custom providers stay untouched, and an absent route causes no write.
+ */
+async function removeLegacyAgent2Api() {
+  const described = await officialCall('settings/describe', {});
+  const namespaces = Array.isArray(described?.namespaces) ? described.namespaces : [];
+  const llm = namespaces.find((entry) => entry?.ns === 'llm-pi-ai');
+  const user = llm?.user;
+  if (user === undefined) return;
+  if (user === null || typeof user !== 'object' || Array.isArray(user)) {
+    log('legacy agent2api cleanup skipped: unexpected llm-pi-ai user settings');
     return;
   }
-  await officialCall('settings/update', {
+  const providers = user.providers;
+  if (providers === undefined) return;
+  if (providers === null || typeof providers !== 'object' || Array.isArray(providers)) {
+    log('legacy agent2api cleanup skipped: unexpected llm-pi-ai providers');
+    return;
+  }
+  if (!Object.hasOwn(providers, 'agent2api')) return;
+  const args = {
     ns: 'llm-pi-ai',
-    patch: {
-      providers: {
-        agent2api: {
-          displayName: 'agent2api',
-          apiKeyEnv: 'AGENT2API_API_KEY',
-          api: 'openai-completions',
-          baseURL: providerBaseURL,
-          models: [{ id: providerModel, name: providerModel, input: ['text'], reasoningEfforts: false }],
-        },
-      },
-    },
-  });
-  const catalog = await officialCall('models/catalog', {});
-  log(`provider configured; routable=${JSON.stringify(catalog?.routableProviders ?? [])}`);
+    ops: [{ op: 'unset', path: ['providers', 'agent2api'] }],
+  };
+  if (typeof llm?.revision === 'number') args.expectedRevision = llm.revision;
+  await officialCall('settings/mutate', args);
+  log('legacy agent2api route removed; other custom providers preserved');
+}
+
+function catalogDefault(catalog) {
+  const groups = Array.isArray(catalog?.groups) ? catalog.groups : [];
+  let provider = typeof catalog?.default?.provider === 'string' ? catalog.default.provider : '';
+  let model = typeof catalog?.default?.model === 'string' ? catalog.default.model : '';
+  if (!provider || !model) {
+    for (const group of groups) {
+      if (!Array.isArray(group?.models) || group.models.length === 0) continue;
+      provider ||= typeof group.id === 'string' ? group.id : '';
+      model ||= typeof group.models[0]?.id === 'string' ? group.models[0].id : '';
+      break;
+    }
+  }
+  return { provider, model, groupCount: groups.length };
 }
 
 function installListenerWatch() {
@@ -198,11 +218,19 @@ async function onLaunchURL(launchURL) {
       : [auth.headers.get('set-cookie') || ''];
     cookieHeader = setCookies.map((value) => value.split(';')[0]).filter(Boolean).join('; ');
     if (!cookieHeader) throw new Error(`launch handshake returned HTTP ${auth.status} without cookie`);
-    await configureProvider();
+    try {
+      await removeLegacyAgent2Api();
+    } catch (error) {
+      // Cleanup is best-effort: a transient settings conflict must not block startup.
+      log('legacy agent2api cleanup failed: ' + String(error?.message || error));
+    }
+    const catalog = await officialCall('models/catalog', {});
+    const active = catalogDefault(catalog);
+    log(`official catalog ready; groups=${active.groupCount}`);
     publish('running', {
       url: origin,
       launchUrl: launchURL,
-      engine: { state: 'ready', profile: 'web', provider: 'agent2api', model: providerModel, error: null },
+      engine: { state: 'ready', profile: 'web', provider: active.provider, model: active.model, error: null },
     });
     log(`official web engine ready at ${origin}`);
   } catch (error) {

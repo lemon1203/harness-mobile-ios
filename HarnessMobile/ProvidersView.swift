@@ -2,13 +2,22 @@ import SwiftUI
 
 // MARK: - 模型供应商列表（设置 → 模型）
 
+private struct ProviderEditorRoute: Identifiable {
+    enum Kind {
+        case officialDeepSeek
+        case custom(ProviderConfigDraft?)
+    }
+
+    let id = UUID()
+    let kind: Kind
+}
+
 struct ProvidersView: View {
     @ObservedObject var chat: ChatStore
     var embedded: Bool = false
     @State private var providers: [ProviderConfigDraft] = []
     @State private var loading = false
-    @State private var editingProvider: ProviderConfigDraft?
-    @State private var showAdd = false
+    @State private var editorRoute: ProviderEditorRoute?
 
     var body: some View {
         if embedded {
@@ -23,46 +32,45 @@ struct ProvidersView: View {
             HMBackdrop()
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
+                    officialDeepSeekCard
+
+                    HStack(spacing: 8) {
+                        HMSectionLabel(title: "已添加 \(providers.count) 个供应商")
+                        Spacer(minLength: 0)
+                        Button {
+                            HMHaptics.tap()
+                            openEditor(nil)
+                        } label: {
+                            HMBarIcon(systemName: "plus", size: 30, iconSize: 12)
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(HMScaleButtonStyle())
+                        .accessibilityLabel("添加模型供应商")
+                    }
+                    .padding(.top, 2)
+
                     if loading && providers.isEmpty {
-                        VStack(spacing: 12) {
+                        HStack(spacing: 10) {
                             ProgressView().tint(HMColor.accent)
-                            Text("正在读取模型供应商…")
+                            Text("正在读取手动添加的供应商…")
                                 .font(.system(size: 13, weight: .medium))
                                 .foregroundStyle(HMColor.textSecondary)
                         }
-                        .frame(maxWidth: .infinity)
-                        .padding(.top, 48)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.vertical, 12)
+                        .padding(.horizontal, 4)
                     } else if providers.isEmpty {
-                        HMStateCard(
-                            icon: "shippingbox",
-                            title: "还没有模型供应商",
-                            message: "添加供应商并获取模型后，即可在聊天页底栏切换。",
-                            tint: HMColor.accent,
-                            actionTitle: "添加模型供应商",
-                            action: { showAdd = true }
-                        )
-                        .padding(.top, 10)
+                        Text("其余供应商可点＋手动添加")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(HMColor.textSecondary)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 4)
                     } else {
-                        HStack(spacing: 8) {
-                            HMSectionLabel(title: "已添加 \(providers.count) 个供应商")
-                            Spacer(minLength: 0)
-                            Button {
-                                HMHaptics.tap()
-                                showAdd = true
-                            } label: {
-                                HMBarIcon(systemName: "plus", size: 30, iconSize: 12)
-                                    .frame(width: 44, height: 44)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(HMScaleButtonStyle())
-                            .accessibilityLabel("添加模型供应商")
-                        }
-                        .padding(.top, 2)
-
                         ForEach(providers) { provider in
                             Button {
                                 HMHaptics.tap()
-                                editingProvider = provider
+                                openEditor(provider)
                             } label: {
                                 HStack(spacing: 12) {
                                     HMIconTile(systemName: "shippingbox.fill", tint: HMColor.accent, size: 38, iconSize: 16)
@@ -90,7 +98,7 @@ struct ProvidersView: View {
                             .buttonStyle(HMScaleButtonStyle())
                         }
 
-                        Text("点开供应商可编辑名称 / 地址 / Key，并管理模型列表；保存后会刷新聊天页的模型目录。")
+                        Text("点开手动添加的供应商可编辑名称 / 地址 / Key，并管理模型列表；保存后会刷新聊天页的模型目录。")
                             .font(.system(size: 11.5))
                             .foregroundStyle(HMColor.textTertiary)
                             .lineSpacing(2)
@@ -108,18 +116,222 @@ struct ProvidersView: View {
         }
         .task { await reload() }
         .onAppear { Task { await reload() } }
-        .sheet(isPresented: $showAdd, onDismiss: { Task { await reload() } }) {
-            NavigationStack { ProviderEditorView(chat: chat, existing: nil) }
+        .sheet(item: $editorRoute, onDismiss: { Task { await reload() } }) { route in
+            Group {
+                switch route.kind {
+                case .officialDeepSeek:
+                    OfficialDeepSeekEditorView(chat: chat)
+                        .id(route.id)
+                case .custom(let existing):
+                    NavigationStack {
+                        ProviderEditorView(chat: chat, existing: existing)
+                            .id(route.id)
+                    }
+                }
+            }
         }
-        .sheet(item: $editingProvider, onDismiss: { Task { await reload() } }) { provider in
-            NavigationStack { ProviderEditorView(chat: chat, existing: provider) }
+    }
+
+    private var officialDeepSeekCard: some View {
+        let configured = chat.hasOfficialDeepSeekKey
+        let modelCount = chat.officialDeepSeekModels.count
+        let subtitle = configured
+            ? "\(OfficialDeepSeekProvider.displayName) · 已保存官方 Key · \(modelCount) 个模型"
+            : "\(OfficialDeepSeekProvider.displayName) · 点击填写 DeepSeek API Key"
+        return Button {
+            HMHaptics.tap()
+            openOfficialDeepSeekEditor()
+        } label: {
+            HStack(spacing: 12) {
+                HMIconTile(systemName: "sparkles", tint: HMColor.accent, size: 38, iconSize: 16)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("DeepSeek 官方")
+                        .font(.system(size: 15.5, weight: .semibold))
+                        .foregroundStyle(HMColor.textPrimary)
+                        .lineLimit(1)
+                    Text(subtitle)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(HMColor.textSecondary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 6)
+                HMBadge(text: configured ? "\(modelCount)" : "未配置",
+                        tint: configured ? HMColor.accent : HMColor.textSecondary)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(HMColor.textTertiary)
+            }
+            .padding(13)
+            .hmCard(radius: 18, fill: HMColor.surface, shadow: false)
+            .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         }
+        .buttonStyle(HMScaleButtonStyle())
+        .accessibilityLabel(configured ? "DeepSeek 官方，已保存官方 Key，\(modelCount) 个模型" : "DeepSeek 官方，点击填写 DeepSeek API Key")
+    }
+
+    private func openEditor(_ existing: ProviderConfigDraft?) {
+        editorRoute = ProviderEditorRoute(kind: .custom(existing))
+    }
+
+    private func openOfficialDeepSeekEditor() {
+        editorRoute = ProviderEditorRoute(kind: .officialDeepSeek)
     }
 
     private func reload() async {
         loading = true
         providers = await chat.loadProviderConfigs()
         loading = false
+    }
+}
+
+// MARK: - DSH 官方内置 DeepSeek（只填官方 API Key）
+
+private struct OfficialDeepSeekEditorView: View {
+    @ObservedObject var chat: ChatStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var apiKey = ""
+    @State private var revealKey = false
+    @State private var saving = false
+    @State private var errorText: String?
+
+    init(chat: ChatStore) {
+        self.chat = chat
+        let saved = KeychainStore.readProviderKey(ref: OfficialDeepSeekProvider.keyRef) ?? ""
+        _apiKey = State(initialValue: saved)
+    }
+
+    private var canSave: Bool {
+        !saving && !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func sectionHeader(_ title: String) -> some View {
+        return Text(title)
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(HMColor.textSecondary)
+            .tracking(0.4)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    HStack(spacing: 12) {
+                        HMIconTile(systemName: "sparkles", tint: HMColor.accent, size: 38, iconSize: 16)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("DeepSeek 官方")
+                                .font(.system(size: 15.5, weight: .semibold))
+                                .foregroundStyle(HMColor.textPrimary)
+                            Text("\(OfficialDeepSeekProvider.displayName) · 官方内置 Messages provider")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(HMColor.textSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .padding(.vertical, 3)
+                } footer: {
+                    Text("DeepSeek 官方是 DSH 内置的提供商，只需填写 DeepSeek API Key；模型由官方目录随 Key 自动列出，无需填写 Base URL 或手动勾选模型。")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(HMColor.textTertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Section {
+                    HStack(spacing: 10) {
+                        Image(systemName: "key.fill")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(HMColor.textTertiary)
+                            .frame(width: 18)
+                        Group {
+                            if revealKey {
+                                TextField("DeepSeek API Key", text: $apiKey)
+                            } else {
+                                SecureField("DeepSeek API Key", text: $apiKey)
+                            }
+                        }
+                        .font(.system(size: 15))
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        .textContentType(.password)
+                        .disabled(saving)
+                        if !apiKey.isEmpty {
+                            Button {
+                                revealKey.toggle()
+                                HMHaptics.tap()
+                            } label: {
+                                Image(systemName: revealKey ? "eye.slash" : "eye")
+                                    .font(.system(size: 14, weight: .medium))
+                                    .foregroundStyle(HMColor.textSecondary)
+                                    .frame(width: 32, height: 32)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(revealKey ? "隐藏 API Key" : "显示 API Key")
+                        }
+                    }
+                } header: {
+                    sectionHeader("官方 API Key")
+                } footer: {
+                    Text("已保存时会自动填入并默认遮挡，可点眼睛临时查看。保存时写入 DSH 官方凭据（\(OfficialDeepSeekProvider.keyRef)），并记住在 Keychain。")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(HMColor.textTertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if let errorText {
+                    Section {
+                        HMNotice(text: errorText, tone: .error)
+                            .listRowInsets(EdgeInsets(top: 6, leading: 6, bottom: 6, trailing: 6))
+                    }
+                }
+            }
+            .hmFormBackground()
+            .navigationTitle("DeepSeek 官方")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button {
+                        HMHaptics.tap()
+                        dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                    }
+                    .accessibilityLabel("取消")
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button {
+                        save()
+                    } label: {
+                        Image(systemName: "checkmark")
+                    }
+                    .disabled(!canSave)
+                    .accessibilityLabel(saving ? "正在保存官方 API Key" : "保存官方 API Key")
+                }
+            }
+        }
+    }
+
+    private func save() {
+        guard !saving else { return }
+        let submittedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !submittedKey.isEmpty else {
+            errorText = "请输入 DeepSeek API Key"
+            HMHaptics.warning()
+            return
+        }
+        saving = true
+        errorText = nil
+        Task {
+            defer { saving = false }
+            do {
+                try await chat.saveOfficialDeepSeekKey(submittedKey)
+                apiKey = submittedKey
+                revealKey = false
+                HMHaptics.success()
+                dismiss()
+            } catch {
+                errorText = error.localizedDescription
+            }
+        }
     }
 }
 
@@ -138,9 +350,35 @@ struct ProviderEditorView: View {
     @State private var editingModel: ModelConfigDraft?
     @State private var saving = false
     @State private var errorText: String?
-    @State private var initialized = false
     @State private var revealKey = false
     @State private var keyNotice: String?
+    @State private var providerID = ""
+    @State private var keyRef = ""
+
+    init(chat: ChatStore, existing: ProviderConfigDraft?) {
+        self.chat = chat
+        self.existing = existing
+        if let existing {
+            let saved = KeychainStore.readProviderKey(ref: existing.keyRef) ?? ""
+            _providerID = State(initialValue: existing.id)
+            _keyRef = State(initialValue: existing.keyRef)
+            _apiKey = State(initialValue: saved)
+            _keyNotice = State<String?>(initialValue: saved.isEmpty
+                ? "未在本机保存 API Key：重新输入一次后以后自动记住；留空保存则保持服务端原 Key 不变。"
+                : "已自动填入本机保存的 API Key（默认遮挡，可点眼睛临时查看）。")
+        } else {
+            let identity = ChatStore.newProviderIdentity()
+            _providerID = State(initialValue: identity.id)
+            _keyRef = State(initialValue: identity.keyRef)
+            _apiKey = State(initialValue: "")
+            _keyNotice = State(initialValue: "保存后本机记住 API Key，下次编辑无需重新输入。")
+        }
+        _displayName = State(initialValue: existing?.displayName ?? "")
+        _baseURL = State(initialValue: existing?.baseURL ?? "")
+        let existingAPI = existing?.api ?? ""
+        _api = State(initialValue: existingAPI.isEmpty ? "openai-completions" : existingAPI)
+        _models = State(initialValue: existing?.models ?? [])
+    }
 
     private var canFetch: Bool {
         !baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -328,25 +566,6 @@ struct ProviderEditorView: View {
                     .accessibilityLabel(saving ? "正在保存供应商" : "保存供应商")
                 }
             }
-            .onAppear {
-                guard !initialized else { return }
-                initialized = true
-                if let existing {
-                    displayName = existing.displayName
-                    baseURL = existing.baseURL
-                    api = existing.api
-                    models = existing.models
-                    if let saved = KeychainStore.readProviderKey(ref: existing.keyRef), !saved.isEmpty {
-                        apiKey = saved
-                        keyNotice = "已自动填入本机保存的 API Key（默认遮挡，可点眼睛临时查看）。"
-                    } else {
-                        keyNotice = "未在本机保存 API Key：重新输入一次后以后自动记住；留空保存则保持服务端原 Key 不变。"
-                    }
-                } else {
-                    apiKey = ""
-                    keyNotice = "保存后本机记住 API Key，下次编辑无需重新输入。"
-                }
-            }
             .sheet(isPresented: $showFetcher) {
                 FetchModelsView(baseURL: baseURL, apiKey: apiKey, existing: models) { selected in
                     let old = Dictionary(uniqueKeysWithValues: models.map { ($0.id, $0) })
@@ -365,10 +584,10 @@ struct ProviderEditorView: View {
 
     private var editorCanSave: Bool {
         !saving
-            && !displayName.trimmingCharacters(in: .whitespaces).isEmpty
-            && !baseURL.trimmingCharacters(in: .whitespaces).isEmpty
+            && !displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && !models.isEmpty
-            && (existing != nil || !apiKey.trimmingCharacters(in: .whitespaces).isEmpty)
+            && (existing != nil || !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
     }
 
     private func summary(of model: ModelConfigDraft) -> String {
@@ -384,35 +603,53 @@ struct ProviderEditorView: View {
     }
 
     private func save() {
+        guard !saving else { return }
         saving = true; errorText = nil
-        let identity = ChatStore.providerIdentity(from: displayName)
-        let id = existing?.id ?? identity.id
-        let keyRef = existing?.keyRef ?? identity.keyRef
+        let draftID = providerID
+        let draftKeyRef = keyRef
+        let isNew = existing == nil
+        let trimmedName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedBaseURL = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedAPI = api.trimmingCharacters(in: .whitespacesAndNewlines)
         let submittedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        let draft = ProviderConfigDraft(id: id,
-                                        displayName: displayName.trimmingCharacters(in: .whitespacesAndNewlines),
-                                        api: api.isEmpty ? "openai-completions" : api,
-                                        baseURL: baseURL.trimmingCharacters(in: .whitespacesAndNewlines),
-                                        keyRef: keyRef,
+        let draft = ProviderConfigDraft(id: draftID,
+                                        displayName: trimmedName,
+                                        api: trimmedAPI.isEmpty ? "openai-completions" : trimmedAPI,
+                                        baseURL: trimmedBaseURL,
+                                        keyRef: draftKeyRef,
                                         models: models)
         Task {
             defer { saving = false }
             do {
-                try await chat.saveProviderConfig(draft, apiKey: submittedKey.isEmpty ? nil : submittedKey)
-                if !submittedKey.isEmpty {
-                    try KeychainStore.saveProviderKey(submittedKey, ref: keyRef)
+                try await chat.saveProviderConfig(draft,
+                                                  apiKey: submittedKey.isEmpty ? nil : submittedKey,
+                                                  isNew: isNew)
+            } catch {
+                errorText = error.localizedDescription
+                return
+            }
+            // 引擎写入成功后才记忆本机 Key：预检、冲突或网络失败不会提前覆盖/留下孤儿 Keychain 项。
+            if !submittedKey.isEmpty {
+                do {
+                    try KeychainStore.saveProviderKey(submittedKey, ref: draftKeyRef)
+                } catch {
+                    let retryHint = isNew
+                        ? "请关闭本页，从列表重新打开该供应商并输入 Key 保存（服务端配置已保留）。"
+                        : "请再次点保存重试本机记忆，或重新打开供应商输入 Key。"
+                    errorText = "供应商配置已保存到引擎，但本机 Keychain 保存失败：\(error.localizedDescription)。\(retryHint)"
+                    return
                 }
-                apiKey = submittedKey
-                revealKey = false
-                HMHaptics.success()
-                dismiss()
-            } catch { errorText = error.localizedDescription }
+            }
+            apiKey = submittedKey
+            revealKey = false
+            HMHaptics.success()
+            dismiss()
         }
     }
 
     private var keyPlaceholder: String {
         if existing == nil { return "API Key" }
-        return KeychainStore.readProviderKey(ref: existing?.keyRef ?? "").map { _ in "API Key（已保存）" }
+        return KeychainStore.readProviderKey(ref: keyRef).map { _ in "API Key（已保存）" }
             ?? "API Key（未在本机保存，留空保持服务端原 Key）"
     }
 }

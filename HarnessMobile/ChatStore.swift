@@ -447,12 +447,23 @@ struct ProviderConfigDraft: Identifiable, Equatable {
     var models: [ModelConfigDraft]
 }
 
+private struct ProviderSettingsSnapshot {
+    let providers: JSONObject
+    let revision: Int?
+}
+
+enum OfficialDeepSeekProvider {
+    static let id = "deepseek-official"
+    static let displayName = "DeepSeek API"
+    static let keyRef = "DEEPSEEK_API_KEY"
+}
+
 @MainActor
 final class ChatStore: ObservableObject {
     @Published private(set) var messages: [ChatMessage] = []
     @Published private(set) var isSending = false
     @Published private(set) var errorText: String?
-    @Published private(set) var hasAPIKey: Bool
+    @Published private(set) var hasOfficialDeepSeekKey: Bool
     @Published private(set) var pendingApproval: ApprovalInfo?
     @Published private(set) var isRespondingApproval = false
     @Published private(set) var isReady = false
@@ -555,16 +566,21 @@ final class ChatStore: ObservableObject {
         var complete = false
     }
 
-    init() { hasAPIKey = KeychainStore.readAPIKey() != nil }
+    init() { hasOfficialDeepSeekKey = ChatStore.storedOfficialDeepSeekKeyExists() }
 
     var currentSessionID: String? { sessionId }
     var workspaceForNewSession: String? { defaultWorkspaceId ?? workspaces.first?.id }
+    var officialDeepSeekModels: [ModelChoice] {
+        models.filter { $0.provider == OfficialDeepSeekProvider.id }
+    }
     var currentPermissionDisplayName: String {
         if let match = permissionOptions.first(where: { $0.value == currentPermission }) { return match.name }
         return ChatStore.permissionDisplayName(value: currentPermission, fallback: currentPermission)
     }
 
-    func refreshAPIKeyState() { hasAPIKey = KeychainStore.readAPIKey() != nil }
+    func refreshOfficialDeepSeekKeyState() {
+        hasOfficialDeepSeekKey = ChatStore.storedOfficialDeepSeekKeyExists()
+    }
 
     // MARK: - 会话草稿（按 sessionId 隔离；未创建 id 时用 pendingDraftKey）
 
@@ -1985,26 +2001,77 @@ final class ChatStore: ObservableObject {
 
     // MARK: - 官方模型提供商管理（settings/update + credentials/set）
 
-    nonisolated static func providerIdentity(from name: String) -> (id: String, keyRef: String) {
-        let lower = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        var cleaned = String(lower.unicodeScalars.filter { scalar in
-            scalar.isASCII && (CharacterSet.alphanumerics.contains(scalar) || scalar == "-" || scalar == "_")
-        }.map { Character($0) })
-        if cleaned.isEmpty { cleaned = "provider-" + UUID().uuidString.prefix(6).lowercased() }
-        let keyRef = cleaned.uppercased().replacingOccurrences(of: "-", with: "_") + "_API_KEY"
-        return (cleaned, keyRef)
+    /// 新增供应商时生成一次性的稳定身份；与显示名称无关，避免重名/大小写/空格/非 ASCII 归一化撞到已有 id 或 Keychain 引用。
+    nonisolated static func newProviderIdentity() -> (id: String, keyRef: String) {
+        let token = UUID().uuidString.lowercased()
+        let compact = token.replacingOccurrences(of: "-", with: "").uppercased()
+        return ("provider-\(token)", "PROVIDER_\(compact)_API_KEY")
     }
 
-    private func storedProviders(_ client: ChatTransport) async throws -> JSONObject {
-        let described = try await client.call("settings/describe") as? JSONObject ?? [:]
-        for ns in described["namespaces"] as? [JSONObject] ?? [] {
-            if ns["ns"] as? String == "llm-pi-ai",
-               let value = ns["value"] as? JSONObject,
-               let providers = value["providers"] as? JSONObject {
-                return providers
-            }
+    /// 旧配置缺少 apiKeyEnv 时的回退引用：按 provider id 的 Unicode 标量编码，稳定且不会因显示名相同而共用 Key。
+    nonisolated static func providerIdentity(from providerID: String) -> (id: String, keyRef: String) {
+        let encoded = providerID.unicodeScalars.map { String(format: "%04X", $0.value) }.joined(separator: "_")
+        let suffix = encoded.isEmpty ? "UNKNOWN" : encoded
+        return (providerID, "PROVIDER_\(suffix)_API_KEY")
+    }
+
+    private static func providerKeyRef(of provider: JSONObject, id: String) -> String {
+        if let raw = provider["apiKeyEnv"] as? String, !raw.isEmpty { return raw }
+        return ChatStore.providerIdentity(from: id).keyRef
+    }
+
+    nonisolated private static func storedOfficialDeepSeekKeyExists() -> Bool {
+        let saved = KeychainStore.readProviderKey(ref: OfficialDeepSeekProvider.keyRef) ?? ""
+        return !saved.isEmpty
+    }
+
+    /// DSH 官方内置 DeepSeek 不属于 llm-pi-ai 配置；只写官方凭据并刷新目录，不触碰任何自定义供应商。
+    func saveOfficialDeepSeekKey(_ value: String) async throws {
+        let key = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else {
+            throw WebEngineError(message: "请输入 DeepSeek API Key")
         }
-        return [:]
+        guard let client else { throw WebEngineError(message: "引擎未连接") }
+        do {
+            _ = try await client.call("credentials/set", args: [
+                "ref": OfficialDeepSeekProvider.keyRef,
+                "value": key,
+            ])
+        } catch {
+            throw WebEngineError(message: "保存 DeepSeek API Key 到引擎失败：\(error.localizedDescription)")
+        }
+
+        do {
+            try KeychainStore.saveProviderKey(key, ref: OfficialDeepSeekProvider.keyRef)
+            hasOfficialDeepSeekKey = true
+        } catch {
+            refreshOfficialDeepSeekKeyState()
+            // 官方凭据已经写入引擎，仍刷新目录；本机记忆失败只通过 hasOfficialDeepSeekKey 和错误提示表达。
+            await refreshAfterProviderChange()
+            throw WebEngineError(message: "引擎已保存但本机未记住 DeepSeek API Key（Keychain 保存失败：\(error.localizedDescription)）。请重新打开输入。")
+        }
+
+        await refreshAfterProviderChange()
+    }
+
+    private func providerSettingsSnapshot(_ client: ChatTransport) async throws -> ProviderSettingsSnapshot {
+        let raw = try await client.call("settings/describe")
+        guard let described = raw as? JSONObject,
+              let namespaces = described["namespaces"] as? [JSONObject],
+              let ns = namespaces.first(where: { $0["ns"] as? String == "llm-pi-ai" }),
+              let value = ns["value"] as? JSONObject else {
+            throw WebEngineError(message: "读取供应商设置失败：未找到模型供应商配置")
+        }
+        let providers: JSONObject
+        if let rawProviders = value["providers"] {
+            guard let dict = rawProviders as? JSONObject else {
+                throw WebEngineError(message: "读取供应商设置失败：供应商列表格式异常")
+            }
+            providers = dict
+        } else {
+            providers = [:]
+        }
+        return ProviderSettingsSnapshot(providers: providers, revision: ns["revision"] as? Int)
     }
 
     private static let effortOrder = ["minimal", "low", "medium", "high", "xhigh", "max"]
@@ -2012,14 +2079,14 @@ final class ChatStore: ObservableObject {
     func loadProviderConfigs() async -> [ProviderConfigDraft] {
         guard let client else { return [] }
         do {
-            let providers = try await storedProviders(client)
+            let providers = try await providerSettingsSnapshot(client).providers
             var rows: [ProviderConfigDraft] = []
             for (id, raw) in providers {
                 guard let p = raw as? JSONObject else { continue }
                 let display = p["displayName"] as? String ?? id
                 let api = p["api"] as? String ?? "openai-completions"
                 let baseURL = p["baseURL"] as? String ?? ""
-                let keyRef = p["apiKeyEnv"] as? String ?? ChatStore.providerIdentity(from: display).keyRef
+                let keyRef = ChatStore.providerKeyRef(of: p, id: id)
                 var models: [ModelConfigDraft] = []
                 for m in p["models"] as? [JSONObject] ?? [] {
                     guard let mid = m["id"] as? String else { continue }
@@ -2050,18 +2117,53 @@ final class ChatStore: ObservableObject {
         }
     }
 
-    func saveProviderConfig(_ draft: ProviderConfigDraft, apiKey: String?) async throws {
+    func saveProviderConfig(_ draft: ProviderConfigDraft, apiKey: String?, isNew: Bool) async throws {
         guard let client else { throw WebEngineError(message: "引擎未连接") }
         let id = draft.id.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !id.isEmpty, !draft.baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        let keyRef = draft.keyRef
+        let displayName = draft.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let baseURL = draft.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty, !keyRef.isEmpty else {
+            throw WebEngineError(message: "供应商标识无效，请关闭编辑页后重试")
+        }
+        guard !displayName.isEmpty, !baseURL.isEmpty else {
             throw WebEngineError(message: "请填写供应商名称与 Base URL")
         }
         guard !draft.models.isEmpty else { throw WebEngineError(message: "请先获取并勾选至少一个模型") }
-        if let apiKey, !apiKey.isEmpty {
-            _ = try await client.call("credentials/set", args: ["ref": draft.keyRef, "value": apiKey])
+        let submittedKey = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if isNew && submittedKey.isEmpty {
+            throw WebEngineError(message: "请输入 API Key（仅首次需要；保存后会记住）")
         }
-        var providers = try await storedProviders(client)
-        let oldProvider = providers[id] as? JSONObject ?? [:]
+
+        // 以最新服务端配置为基线，只合并当前这一项；绝不把编辑页打开时的旧列表整体写回。
+        let before = try await providerSettingsSnapshot(client)
+        let oldProvider: JSONObject
+        if isNew {
+            guard before.providers[id] == nil else {
+                throw WebEngineError(message: "添加失败：供应商标识“\(id)”已存在，未覆盖任何已有配置。请关闭并刷新列表后重试。")
+            }
+            var keyRefInUse = false
+            for (otherID, raw) in before.providers where otherID != id {
+                guard let other = raw as? JSONObject else { continue }
+                if ChatStore.providerKeyRef(of: other, id: otherID) == keyRef {
+                    keyRefInUse = true
+                    break
+                }
+            }
+            guard !keyRefInUse else {
+                throw WebEngineError(message: "添加失败：API Key 标识与已有供应商冲突，未写入任何配置。请关闭后重试。")
+            }
+            oldProvider = [:]
+        } else {
+            guard let stored = before.providers[id] as? JSONObject else {
+                throw WebEngineError(message: "保存失败：要编辑的供应商已不存在，未写入任何更改。请关闭并刷新列表后重试。")
+            }
+            guard ChatStore.providerKeyRef(of: stored, id: id) == keyRef else {
+                throw WebEngineError(message: "保存失败：该供应商的 API Key 标识已被其他操作修改，未覆盖服务端配置。请关闭并刷新列表后重试。")
+            }
+            oldProvider = stored
+        }
+
         var oldModels: [String: JSONObject] = [:]
         for rawModel in oldProvider["models"] as? [JSONObject] ?? [] {
             if let mid = rawModel["id"] as? String { oldModels[mid] = rawModel }
@@ -2088,14 +2190,55 @@ final class ChatStore: ObservableObject {
             }
             modelRows.append(row)
         }
+        guard !modelRows.isEmpty else { throw WebEngineError(message: "请先获取并勾选至少一个模型") }
         var provider = oldProvider
-        provider["displayName"] = draft.displayName.isEmpty ? id : draft.displayName
-        provider["apiKeyEnv"] = draft.keyRef
-        provider["api"] = draft.api.isEmpty ? "openai-completions" : draft.api
-        provider["baseURL"] = draft.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        provider["displayName"] = displayName
+        provider["apiKeyEnv"] = keyRef
+        let api = draft.api.trimmingCharacters(in: .whitespacesAndNewlines)
+        provider["api"] = api.isEmpty ? "openai-completions" : api
+        provider["baseURL"] = baseURL
         provider["models"] = modelRows
-        providers[id] = provider
-        _ = try await client.call("settings/update", args: ["ns": "llm-pi-ai", "patch": ["providers": providers]])
+
+        if !submittedKey.isEmpty {
+            do {
+                _ = try await client.call("credentials/set", args: ["ref": keyRef, "value": submittedKey])
+            } catch {
+                throw WebEngineError(message: "保存 API Key 到引擎失败：\(error.localizedDescription)")
+            }
+        }
+
+        var providersPatch: JSONObject = [:]
+        providersPatch[id] = provider
+        var updateArgs: JSONObject = ["ns": "llm-pi-ai", "patch": ["providers": providersPatch]]
+        if let revision = before.revision { updateArgs["expectedRevision"] = revision }
+        do {
+            _ = try await client.call("settings/update", args: updateArgs)
+        } catch {
+            let detail = error.localizedDescription
+            if detail.contains("changed since it was read") || detail.contains("settings/conflict") {
+                throw WebEngineError(message: "保存失败：模型供应商设置已被其他操作修改，未覆盖服务端配置。请关闭并刷新列表后重试。")
+            }
+            throw WebEngineError(message: "保存模型供应商失败：\(detail)")
+        }
+
+        let after: ProviderSettingsSnapshot
+        do {
+            after = try await providerSettingsSnapshot(client)
+        } catch {
+            throw WebEngineError(message: "保存请求已发送，但回读验证失败：\(error.localizedDescription)。请关闭并刷新列表确认后再操作，避免重复添加。")
+        }
+        guard let saved = after.providers[id] as? JSONObject,
+              ChatStore.providerKeyRef(of: saved, id: id) == keyRef,
+              (saved["displayName"] as? String) == displayName,
+              (saved["baseURL"] as? String) == baseURL else {
+            throw WebEngineError(message: "保存后回读验证失败：服务端未返回与本次提交一致的供应商配置。请刷新列表核对后再重试。")
+        }
+        let missingOthers = before.providers.keys.filter { otherID in
+            otherID != id && after.providers[otherID] == nil
+        }
+        guard missingOthers.isEmpty else {
+            throw WebEngineError(message: "保存后回读验证失败：检测到原有供应商可能丢失，本次保存未确认成功。请刷新列表核对。")
+        }
         await refreshAfterProviderChange()
     }
 

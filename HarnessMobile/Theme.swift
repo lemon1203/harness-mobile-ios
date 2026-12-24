@@ -301,13 +301,20 @@ struct HMGlassChromeButton: View {
     var isEnabled: Bool = true
     var action: () -> Void
 
+    /// 图标固定 20pt 方格 + 12pt 内边距 = 稳定 44pt 圆形点击区，不随 SF Symbol 固有宽度抖动。
+    private var icon: some View {
+        Image(systemName: systemName)
+            .font(.system(size: 20, weight: .medium))
+            .frame(width: 20, height: 20)
+            .padding(12)
+            .contentShape(Circle())
+    }
+
     @ViewBuilder
     var body: some View {
         if #available(iOS 26.0, *) {
             Button(action: action) {
-                Image(systemName: systemName)
-                    .font(.system(size: 17, weight: .medium))
-                    .padding(11)
+                icon
             }
             .buttonStyle(.plain)
             .glassEffect(.regular.interactive(), in: .circle)
@@ -315,8 +322,7 @@ struct HMGlassChromeButton: View {
             .accessibilityLabel(label)
         } else {
             Button(action: action) {
-                Image(systemName: systemName)
-                    .font(.system(size: 17, weight: .medium))
+                icon
             }
             .buttonStyle(.borderless)
             .disabled(!isEnabled)

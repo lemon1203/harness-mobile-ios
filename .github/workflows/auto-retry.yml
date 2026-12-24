@@ -1,0 +1,86 @@
+name: Auto Retry on Queue Failure
+
+on:
+  workflow_run:
+    # Must match the triggering workflow's `name`, not its filename.
+    workflows: ["build-HarnessMobile"]
+    types: [completed]
+
+# Only rerun/list Actions runs; this workflow never checks out repository code.
+permissions:
+  actions: write
+
+jobs:
+  retry:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # Limit retries to main-branch push/manual runs. run_attempt=1 is the
+    # original run, so < 3 permits at most two reruns.
+    if: >-
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.head_branch == github.event.repository.default_branch &&
+      (github.event.workflow_run.event == 'push' ||
+       github.event.workflow_run.event == 'workflow_dispatch') &&
+      (github.event.workflow_run.conclusion == 'failure' ||
+       github.event.workflow_run.conclusion == 'cancelled') &&
+      github.event.workflow_run.run_attempt < 3
+    steps:
+      - name: Detect queue-only failure on latest run
+        id: detect
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          set -euo pipefail
+
+          # concurrency.cancel-in-progress cancels superseded queued runs too.
+          # Never retry a run that a newer main-branch run has already replaced.
+          latest_id=$(gh api \
+            "repos/$GH_REPO/actions/workflows/ios-unsigned.yml/runs?branch=$HEAD_BRANCH&per_page=1" \
+            --jq '.workflow_runs[0].id // empty')
+          if [ -z "$latest_id" ] || [ "$latest_id" != "$RUN_ID" ]; then
+            echo "Skip: run $RUN_ID is not the latest run (latest: ${latest_id:-none})."
+            exit 0
+          fi
+
+          jobs_json=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/jobs?per_page=100")
+          failed_count=$(jq \
+            '[.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled")] | length' \
+            <<< "$jobs_json")
+          started_count=$(jq \
+            '[.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled")
+              | select(((.steps // []) | length) > 0 or ((.runner_id // 0) > 0))] | length' \
+            <<< "$jobs_json")
+
+          if [ "$failed_count" -eq 0 ]; then
+            echo "Skip: no failed or cancelled jobs."
+            exit 0
+          fi
+          if [ "$started_count" -ne 0 ]; then
+            echo "Skip: a failed/cancelled job acquired a runner or executed steps."
+            exit 0
+          fi
+
+          echo "Queue-only failure: all $failed_count failed/cancelled job(s) never acquired a runner."
+          echo "eligible=true" >> "$GITHUB_OUTPUT"
+
+      - name: Rerun queue-timed-out workflow
+        if: steps.detect.outputs.eligible == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+        run: |
+          set -euo pipefail
+
+          # `--failed` targets failed jobs; a queue timeout is cancelled with no
+          # jobs executed, so use an all-jobs rerun for cancelled runs. The
+          # workflow currently has one job, and queue-only runs ran nothing.
+          if [ "$RUN_CONCLUSION" = "failure" ]; then
+            gh run rerun "$RUN_ID" --failed
+          else
+            gh run rerun "$RUN_ID"
+          fi

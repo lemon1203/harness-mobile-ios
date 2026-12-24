@@ -64,11 +64,6 @@ final class NodeHost: ObservableObject {
         }
 
         setenv("HARNESS_MOBILE_DATA", dataRoot.path, 1)
-        if let apiKey = KeychainStore.readAPIKey(), !apiKey.isEmpty {
-            setenv("AGENT2API_API_KEY", apiKey, 1)
-        } else {
-            unsetenv("AGENT2API_API_KEY")
-        }
 
         let argv = ["node", "--expose-internals", entryScript]
         let worker = Thread { [weak self] in

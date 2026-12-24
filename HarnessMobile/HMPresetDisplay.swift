@@ -19,16 +19,18 @@ enum HMPresetDisplay {
         }
     }
 
+    /// 模式说明：优先完整展示官方 `agentPresets/list` 返回的 description（trim 后非空即用，不被内置短句覆盖）；
+    /// 仅当官方说明缺失或为空白时，才回退到内置短句。
     static func detail(for id: String, officialDescription: String? = nil) -> String {
+        let official = officialDescription?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !official.isEmpty { return official }
         switch id {
         case "standard": return "多步任务 · 工具调用 · 文件读写"
         case "chat": return "轻量对话 · 快速问答 · 即问即答"
         case "ptc": return "PTC 预设 · 专项任务协作"
         case "minimal": return "极简预设 · 精简输出"
         case "cordis", "creative": return "创造预设 · 创意写作与配置创作"
-        default:
-            let trimmed = officialDescription?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            return trimmed.isEmpty ? "自定义工作模式" : trimmed
+        default: return "自定义工作模式"
         }
     }
 }
@@ -70,22 +72,29 @@ struct HMPresetModeSheet: View {
                             Task { await store.switchPreset(preset.id) }
                             dismiss()
                         } label: {
-                            HStack(spacing: 10) {
-                                VStack(alignment: .leading, spacing: 2) {
+                            HStack(alignment: .top, spacing: 10) {
+                                VStack(alignment: .leading, spacing: 3) {
                                     Text(HMPresetDisplay.name(for: preset.id, officialName: preset.name))
                                         .font(.system(size: 15, weight: .medium))
                                         .foregroundStyle(HMColor.textPrimary)
+                                        .fixedSize(horizontal: false, vertical: true)
                                     Text(HMPresetDisplay.detail(for: preset.id, officialDescription: preset.description))
                                         .font(.system(size: 12, weight: .regular))
                                         .foregroundStyle(HMColor.textSecondary)
-                                        .lineLimit(2)
+                                        .lineSpacing(2)
+                                        .multilineTextAlignment(.leading)
+                                        .fixedSize(horizontal: false, vertical: true)
                                 }
                                 Spacer(minLength: 6)
                                 if preset.id == store.selectedPreset {
-                                    Image(systemName: "checkmark").font(.system(size: 14, weight: .semibold)).foregroundStyle(HMColor.accent)
+                                    Image(systemName: "checkmark")
+                                        .font(.system(size: 14, weight: .semibold))
+                                        .foregroundStyle(HMColor.accent)
+                                        .padding(.top, 2)
                                 }
                             }
                             .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
                             .frame(minHeight: 56)
                             .contentShape(Rectangle())
                         }

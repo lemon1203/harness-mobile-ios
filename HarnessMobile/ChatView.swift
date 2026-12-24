@@ -197,6 +197,9 @@ private struct ChatScrollPauseDetector: ViewModifier {
 
 struct ChatView: View {
     @ObservedObject var store: ChatStore
+    /// 会话页由标题胶囊统一承接模式/权限浮层；为 nil 时（独立使用 ChatView）保留原底部 sheet 回退。
+    var onOpenModePanel: (() -> Void)? = nil
+    var onOpenPermissionPanel: (() -> Void)? = nil
     @EnvironmentObject private var settings: AppSettings
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
@@ -443,6 +446,9 @@ struct ChatView: View {
             HMCameraPicker { data in
                 handleCameraImage(data)
             }
+            .ignoresSafeArea()
+            .preferredColorScheme(.dark)
+            .background(Color.black.ignoresSafeArea())
         }
         .confirmationDialog("切换权限模式？", isPresented: Binding(get: { pendingPermission != nil }, set: { if !$0 { pendingPermission = nil } }), titleVisibility: .visible) {
             if let option = pendingPermission {
@@ -734,7 +740,11 @@ struct ChatView: View {
                     if !isChatMode {
                         Button {
                             HMHaptics.tap()
-                            showModeSheet = true
+                            if let openModePanel = onOpenModePanel {
+                                openModePanel()
+                            } else {
+                                showModeSheet = true
+                            }
                         } label: {
                             HStack(spacing: 5) {
                                 Text(currentPresetLabel).font(.system(size: 13.5, weight: .medium)).lineLimit(1)
@@ -1225,7 +1235,11 @@ struct ChatView: View {
     private var permissionControl: some View {
         Button {
             HMHaptics.tap()
-            showPermissionPicker = true
+            if let openPermissionPanel = onOpenPermissionPanel {
+                openPermissionPanel()
+            } else {
+                showPermissionPicker = true
+            }
         } label: {
             HStack(spacing: 5) {
                 HMPermissionGlyph(value: store.currentPermission, size: 24)
