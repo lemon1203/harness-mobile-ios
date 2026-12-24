@@ -74,6 +74,8 @@ struct HMEffortSlider: View {
                         state = true
                     }
                     .onChanged { value in
+                        // 拖动刚开始时预热 Taptic Engine，保证跨过第一档就有清晰触感。
+                        if dragFraction == nil { HMHaptics.prepare() }
                         pendingCommitStep = nil
                         let f = normalized(value.location.x, width: width)
                         dragFraction = f

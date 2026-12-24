@@ -25,9 +25,9 @@ export const READ_LIMIT_BYTES = 10 * 1024 * 1024;
 
 const SHELL_NAMES = new Set(['bash', 'sh', 'dash', 'zsh']);
 
-// M1 command surface: text/process-free builtins only. Network commands are
-// never registered (no fetch/network config is passed to Bash), Python/native
-// JS workers are not enabled, and sqlite3 is left out.
+// M1 command surface: text/process-free builtins plus offline `sqlite3`
+// (sql.js WASM in a just-bash worker over our fs view; no network/fetch).
+// Network commands are never registered, Python/native JS workers are not enabled.
 const ALLOWLIST = [
   'pwd', 'echo', 'printf', 'ls', 'cat', 'mkdir', 'mktemp', 'rmdir', 'touch',
   'rm', 'cp', 'mv', 'ln', 'chmod', 'readlink', 'head', 'tail', 'wc', 'stat',
@@ -38,7 +38,7 @@ const ALLOWLIST = [
   'clear', 'bash', 'sh', 'jq', 'base64', 'diff', 'date', 'sleep', 'timeout',
   'time', 'seq', 'expr', 'md5sum', 'sha1sum', 'sha256sum', 'file', 'help',
   'which', 'tac', 'hostname', 'whoami', 'od', 'gzip', 'gunzip', 'zcat', 'tar',
-  'yq', 'xan',
+  'yq', 'xan', 'sqlite3',
 ];
 const KNOWN_COMMANDS = new Set(getCommandNames());
 const ENABLED_COMMANDS = ALLOWLIST.filter((name) => KNOWN_COMMANDS.has(name));

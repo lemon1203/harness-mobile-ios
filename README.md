@@ -6,8 +6,8 @@
 
 ## 当前基线（2026-12-24）
 
-- 历史已推送并真机确认：**build 22**（`e9f6a84`）删除功能与 bash M1；**build 23**（`22ccfdb`）glob/grep rg、`uname`/`id`、M2a `node` 真 Worker；**build 24**（`001b836`）真机确认 M2b 核心（`sync_rpc=available child_process=sync+async`、Worker cwd/相对 fs、execSync/spawnSync/async/timeout、嵌套 depth 2、glob/grep/rg）及非临时越界写/真 symlink 写穿 EROFS。
-- **当前批次 build 25（本提交，CI 待验证、未真机）**：① task-17 运行时修复——shell env `HOME/TMPDIR/TMP/TEMP` canonicalize 对齐挂载点，Node worker `rm/rmdir/unlink/rename` 按父目录校验（允许清理指向外部的 symlink 条目但写穿仍 EROFS），硬链接 `link` 源路径也校验；② task-21 UI 修复——液态玻璃 ON 进入聊天隐藏原生 Tab 且返回恢复，生成中上翻历史立即停止自动跟随不被拉回；③ M2c git 只读 PoC——纯 JS `isomorphic-git@1.45.16`，`git --version/status/log/diff/show/branch/rev-parse` 只读离线子集，写/网络命令明确拒绝；不写 `.git`、不联网，未真机。`check.py` PASS（32 Swift）。
+- 历史已推送并真机确认：**build 22**（`e9f6a84`）删除功能与 bash M1；**build 23**（`22ccfdb`）glob/grep rg、`uname`/`id`、M2a `node` 真 Worker；**build 24**（`001b836`）真机确认 M2b 核心（`sync_rpc=available child_process=sync+async`、Worker cwd/相对 fs、execSync/spawnSync/async/timeout、嵌套 depth 2、glob/grep/rg）及非临时越界写/真 symlink 写穿 EROFS；**build 25**（`992d1c2`）真机确认 `$TMPDIR`/symlink/硬链接清理修复（A1–A5）与只读 git PoC（`git --version/status/log/diff/show/branch/rev-parse`、写/网络命令拒绝、只读不改仓库，B1–B3）。
+- **当前批次 build 26（本提交，CI 待验证、未真机）**：① task-21 第二轮 UI 修复——生成中上翻改用 iOS18+ 滚动阶段/几何观察立即暂停跟随并显示“回到底部”胶囊，移除导致会话页左滑返回失效的条件根级隐藏并在聊天详情补挂幂等返回手势桥接；② task-23 触感修复——`HMHaptics` 静态持有 generator + `prepare()` 预热 + 主线程派发，恢复推理档位滑块/设置分段选择等触感；③ task-22 离线 `sqlite3`——启用 just-bash 内置 sql.js WASM（3.54.1，worker 内执行，无新 npm 依赖，网络仍关闭）；WebAssembly/worker 在 iOS NodeMobile 的真机表现待验证。`check.py` PASS（32 Swift）。
 - 团队分工：`lead`（产品经理 + 技术负责人：需求/接口/审查/集成/发布/答疑）、`frontend-ios`（`HarnessMobile/**`）、`backend-ios`（本机 bash 执行层 `nodejs-project` 新模块）。
 
 ## 目录
@@ -95,7 +95,7 @@ $repo='G:\IOS\Harness Mobile'
 - **会话能力**：空白会话复用（启动/新建/切 preset 不堆积），旧重复 blank 启动清理一次归档隐藏；官方归档 + 第三方删除插件提供回收站/恢复/彻底删除；侧栏长按可移入回收站/彻底删除；底部「回收站与归档」可查看/恢复/取消归档。
 - **长会话**：消息区非懒加载 `VStack` + 最近 30 条尾窗 + 顶部逐批加载更早消息 + Markdown blocks 缓存，解决 LazyVStack 估算行高在流式时的清屏问题（待真机验收）。
 - **统计/任务/目标/文件改动**：来自官方 `session/follow` 投影与工具结果；统计明细三页（会话统计/Token 用量/上下文）；每轮用量/编辑文件卡片只读展示。
-- **本机 bash/Node 执行层**：build 22 真机确认 M1；build 23 真机确认 glob/grep rg、`uname`/`id`、M2a `node` 与真 Worker；build 24 真机确认 M2b 核心（Worker cwd/相对 fs/写边界 + 受限 `child_process` 同步/异步 shim）与越界写拒绝；build 25 补 `$TMPDIR`/symlink 清理/硬链接源校验并加入只读离线 `git` 子集（`isomorphic-git`，未真机；只读 repo-local config，不处理全局 `core.autocrlf`、`.gitattributes`/LFS、rename 检测）。Node 非安全沙箱；curl/Python/ffmpeg/PTY 等未做，网络默认关闭。
+- **本机 bash/Node 执行层**：build 22 真机确认 M1；build 23 真机确认 glob/grep rg、`uname`/`id`、M2a `node` 与真 Worker；build 24 真机确认 M2b 核心（Worker cwd/相对 fs/写边界 + 受限 `child_process` 同步/异步 shim）与越界写拒绝；build 25 真机确认 `$TMPDIR`/symlink 清理/硬链接源校验与只读离线 `git` 子集（`isomorphic-git`；只读 repo-local config，不处理全局 `core.autocrlf`、`.gitattributes`/LFS、rename 检测）；build 26 启用离线 `sqlite3`（sql.js WASM 3.54.1，仅 SQL、无点命令，`-readonly` 为不回写语义，WASM/NodeMobile 待真机）。Node 非安全沙箱；curl/Python/ffmpeg/PTY 等未做，网络默认关闭。
 - **Web 搜索**：官方 `web_search` 在当前 Agent2API 自定义模型路由下缺 DeepSeek 凭据而被隐藏；Agent2API 面板已提供搜索/视觉 MCP，后续可用官方 `@deepseek-ai/dsh-mcp-client` streamable-http 接入，无需自写 provider；用户说先不管。
 - **远程电脑**：Remote Tab 当前仅档案/占位，长期在本机 bash 之后实现。
 
@@ -107,7 +107,7 @@ $repo='G:\IOS\Harness Mobile'
 | Target / Scheme | HarnessMobile |
 | Bundle ID | com.lemon1203.harnessmobile |
 | URL Scheme | harnessmobile |
-| 版本 | MARKETING_VERSION `1.0.0`；CURRENT_PROJECT_VERSION 以 `project.yml` 为准（当前 build 25，本批提交待 CI/真机验收） |
+| 版本 | MARKETING_VERSION `1.0.0`；CURRENT_PROJECT_VERSION 以 `project.yml` 为准（当前 build 26，本批提交待 CI/真机验收） |
 
 ## 约束与开发原则
 

@@ -27,6 +27,85 @@ private final class ChatScrollMetrics {
     var contentHeight: CGFloat = 0
 }
 
+/// iOS 18+ `onScrollGeometryChange` 的等价采样，避免依赖会过期的偏好设置度量。
+private struct ChatScrollSample: Equatable {
+    var visibleTop: CGFloat
+    var canScrollBack: Bool
+}
+
+/// 区分“用户上翻阅读历史”与“程序化自动贴底”：
+/// - iOS 18+：用 `onScrollPhaseChange` 确认用户正在拖拽/惯性滚动，再用 `onScrollGeometryChange`
+///   观察 `visibleRect.origin.y` 减小（向更早内容移动）立即暂停跟随；程序化 `scrollTo` 的
+///   `.animating`/`.idle` 阶段与正向位移都不会触发，远高于不可靠的 `DragGesture` 并存方案。
+/// - iOS 17：回退到纵向占优的 `DragGesture`，并保留短会话橡皮筋/收键盘不过早暂停的阈值。
+private struct ChatScrollPauseDetector: ViewModifier {
+    let isFollowing: Bool
+    let hasScrollableContent: Bool
+    let isKeyboardFocused: Bool
+    let onUserScrollsUp: () -> Void
+
+    @State private var userInteracting = false
+    @State private var userBacklog: CGFloat = 0
+    @State private var canScrollBack = false
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content
+                .onScrollPhaseChange { _, phase in
+                    switch phase {
+                    case .tracking:
+                        userBacklog = 0
+                    case .interacting, .decelerating:
+                        userInteracting = true
+                        // 用户真正开始拖拽/惯性滚动且有可翻看的历史时立即脱离跟随：
+                        // 不等待几何增量，避免流式 token 的高频程序化 scrollTo 抢先拉回底部。
+                        if isFollowing, canScrollBack {
+                            userBacklog = 0
+                            onUserScrollsUp()
+                        }
+                    default:
+                        userInteracting = false
+                        userBacklog = 0
+                    }
+                }
+                .onScrollGeometryChange(for: ChatScrollSample.self) { geometry in
+                    ChatScrollSample(
+                        visibleTop: geometry.visibleRect.origin.y,
+                        canScrollBack: geometry.contentSize.height > geometry.containerSize.height + 8
+                            || geometry.visibleRect.origin.y > 2
+                    )
+                } action: { oldValue, newValue in
+                    canScrollBack = newValue.canScrollBack
+                    guard isFollowing, userInteracting, newValue.canScrollBack else { return }
+                    let delta = newValue.visibleTop - oldValue.visibleTop
+                    // 只累计“向更早内容”的负向位移：流式 token 触发的程序化贴底是正向位移，
+                    // 不累计也不清零（避免高频 token 把用户拖拽的累计量冲掉）。
+                    if delta < -0.5 {
+                        userBacklog += -delta
+                        if userBacklog >= 2 {
+                            userBacklog = 0
+                            onUserScrollsUp()
+                        }
+                    }
+                }
+        } else {
+            content
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 8)
+                        .onChanged { value in
+                            guard isFollowing, hasScrollableContent else { return }
+                            let dy = value.translation.height
+                            let dx = value.translation.width
+                            let threshold: CGFloat = isKeyboardFocused ? 18 : 8
+                            guard dy > threshold, dy > abs(dx) * 1.15 else { return }
+                            onUserScrollsUp()
+                        }
+                )
+        }
+    }
+}
+
 struct ChatView: View {
     @ObservedObject var store: ChatStore
     @EnvironmentObject private var settings: AppSettings
@@ -342,36 +421,24 @@ struct ChatView: View {
             }
             .scrollDismissesKeyboard(.interactively)
             .overlay(alignment: .bottomTrailing) {
-                if !followBottom && !store.messages.isEmpty {
+                // 生成中思考卡片先于消息出现时也应给出“回到底部”胶囊（带脉冲点），
+                // 只要用户已脱离跟随且存在消息或正在生成即可点击恢复跟随。
+                if !followBottom && (!store.messages.isEmpty || store.isSending || store.turnStartedAt != nil) {
                     backToBottomButton(proxy)
                         .padding(.trailing, 14)
                         .padding(.bottom, 10)
                         .transition(.opacity.combined(with: .scale(scale: 0.9, anchor: .bottomTrailing)))
                 }
             }
-            .simultaneousGesture(
-                // 生成中每个 token 都会触发自动贴底；必须尽早识别“用户开始往下拖 = 上翻历史”。
-                // minimumDistance/阈值过大时，自动滚动会在手势达到阈值前反复把内容拉回底部。
-                DragGesture(minimumDistance: 4)
-                    .onChanged { value in
-                        // 手指向下拖 = 在看更早的内容：暂停自动跟随，改为显示“回到底部”。
-                        // 短会话/已到顶部时向下拖只是橡皮筋或交互式收起键盘，不视为上翻历史；
-                        // 键盘弹起时略提高阈值，避免轻扫收键盘就退出跟随；有可滚动历史时才暂停。
-                        guard followBottom, !store.messages.isEmpty else { return }
-                        let dy = value.translation.height
-                        let dx = value.translation.width
-                        let pauseThreshold: CGFloat = composerFocused ? 8 : 3
-                        let hasScrollableHistory = scrollMetrics.contentMinY < -2
-                            || scrollMetrics.contentHeight > viewport.size.height + 8
-                        guard dy > pauseThreshold,
-                              dy > abs(dx) * 1.15,
-                              hasScrollableHistory else { return }
-                        // 立即脱离跟随并让所有已排队的延迟补滚作废；不等待动画，后续流式输出不再抢回滚动位置。
-                        settleToken &+= 1
-                        followBottom = false
-                        // 冻结当前可见窗口的起点：之后追加的新消息不会把正在阅读的更早消息挤出窗口。
-                        if oldestVisibleID == nil { oldestVisibleID = visibleMessages.first?.id }
-                    }
+            .modifier(
+                ChatScrollPauseDetector(
+                    isFollowing: followBottom,
+                    hasScrollableContent: (scrollMetrics.contentMinY < -2
+                        || scrollMetrics.contentHeight > viewport.size.height + 8)
+                        && !store.messages.isEmpty,
+                    isKeyboardFocused: composerFocused,
+                    onUserScrollsUp: pauseFollowForHistoryReading
+                )
             )
             .onAppear {
                 // 进入已有会话时，switchSession 在 push 之前已等待 openFollow，snapshot 往往在 ChatView 出现前
@@ -413,8 +480,11 @@ struct ChatView: View {
             .onChange(of: store.messages.count) { oldCount, newCount in
                 if oldCount == 0 && newCount > 0 {
                     // 空消息区 → 首个快照批量填充：直接跳到底部，不播放从顶部滑到底部的长动画。
-                    oldestVisibleID = nil
-                    performInitialScroll(proxy)
+                    // 若用户已主动上翻脱离跟随，则不可重置跟随或冻结窗口。
+                    if followBottom {
+                        oldestVisibleID = nil
+                        performInitialScroll(proxy)
+                    }
                 } else if newCount == 0 {
                     oldestVisibleID = nil
                     followBottom = true
@@ -1513,6 +1583,15 @@ struct ChatView: View {
             }
         }
         settleBottom(proxy, delays: [0.1, 0.28, 0.55])
+    }
+
+    /// 用户上翻阅读历史：立即脱离跟随、作废所有已排队的延迟补滚，并冻结当前可见窗口起点。
+    /// 幂等：重复触发不会改写已冻结的锚点。
+    private func pauseFollowForHistoryReading() {
+        guard followBottom else { return }
+        settleToken &+= 1
+        followBottom = false
+        if oldestVisibleID == nil { oldestVisibleID = visibleMessages.first?.id }
     }
 
     private func scrollToBottom(_ proxy: ScrollViewProxy, animated: Bool) {

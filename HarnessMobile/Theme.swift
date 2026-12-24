@@ -106,14 +106,75 @@ enum HMFont {
 
 // MARK: - 触感反馈
 
-@MainActor
 enum HMHaptics {
-    static func tap() { UIImpactFeedbackGenerator(style: .light).impactOccurred() }
-    static func press() { UIImpactFeedbackGenerator(style: .medium).impactOccurred(intensity: 0.8) }
-    static func select() { UISelectionFeedbackGenerator().selectionChanged() }
-    static func success() { UINotificationFeedbackGenerator().notificationOccurred(.success) }
-    static func warning() { UINotificationFeedbackGenerator().notificationOccurred(.warning) }
-    static func error() { UINotificationFeedbackGenerator().notificationOccurred(.error) }
+    /// 长期持有 generator 并在手势按下/触发前 `prepare()`：
+    /// 每次新建后立刻触发会让 Taptic Engine 来不及就绪，iOS 27 上常被直接丢弃（滑块拖动、
+    /// `HMSegmentedPicker` 选择等表现为无震动）。`UIFeedbackGenerator` 自动遵循系统“触感”开关；
+    /// Reduce Motion 只减弱界面动效、不抑制触感，这里强制主线程触发。
+    private static let lightImpact = UIImpactFeedbackGenerator(style: .light)
+    private static let mediumImpact = UIImpactFeedbackGenerator(style: .medium)
+    private static let selection = UISelectionFeedbackGenerator()
+    private static let notification = UINotificationFeedbackGenerator()
+
+    private static func perform(_ block: @escaping () -> Void) {
+        if Thread.isMainThread {
+            block()
+        } else {
+            DispatchQueue.main.async(execute: block)
+        }
+    }
+
+    /// 在按下/拖动开始前预热：不产生震动，只让随后的首个 `select()`/`tap()` 不丢。
+    static func prepare() {
+        perform {
+            lightImpact.prepare()
+            mediumImpact.prepare()
+            selection.prepare()
+            notification.prepare()
+        }
+    }
+
+    static func tap() {
+        perform {
+            lightImpact.prepare()
+            lightImpact.impactOccurred()
+        }
+    }
+
+    static func press() {
+        perform {
+            mediumImpact.prepare()
+            mediumImpact.impactOccurred(intensity: 0.8)
+        }
+    }
+
+    static func select() {
+        perform {
+            selection.prepare()
+            selection.selectionChanged()
+        }
+    }
+
+    static func success() {
+        perform {
+            notification.prepare()
+            notification.notificationOccurred(.success)
+        }
+    }
+
+    static func warning() {
+        perform {
+            notification.prepare()
+            notification.notificationOccurred(.warning)
+        }
+    }
+
+    static func error() {
+        perform {
+            notification.prepare()
+            notification.notificationOccurred(.error)
+        }
+    }
 }
 
 // MARK: - 按压缩放
@@ -126,6 +187,10 @@ struct HMScaleButtonStyle: ButtonStyle {
             .scaleEffect(configuration.isPressed ? pressedScale : 1)
             .opacity(configuration.isPressed ? 0.86 : 1)
             .animation(.easeOut(duration: 0.14), value: configuration.isPressed)
+            .onChange(of: configuration.isPressed) { _, pressed in
+                // 手指按下时预热 Taptic Engine；真正的值变化/点击才在 action 里触发震动。
+                if pressed { HMHaptics.prepare() }
+            }
     }
 }
 
