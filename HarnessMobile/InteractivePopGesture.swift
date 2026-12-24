@@ -115,7 +115,9 @@ final class HMInteractivePopCoordinator: NSObject, UIGestureRecognizerDelegate {
             self?.keyboardVisible = false
         })
         // SwiftUI/UIKit 在 push/pop 时会重新配置导航条；每次 didShow 后再次确保隐藏导航条场景下手势仍是启用状态。
-        observers.append(center.addObserver(forName: UINavigationController.didShowViewControllerNotification, object: nil, queue: .main) { [weak self] note in
+        // The Xcode 27 SDK does not expose the Swift static for this UIKit notification;
+        // use the documented Objective-C notification name so this still builds and fires.
+        observers.append(center.addObserver(forName: Notification.Name("UINavigationControllerDidShowViewControllerNotification"), object: nil, queue: .main) { [weak self] note in
             guard let self, let navigation = note.object as? UINavigationController else { return }
             guard self.hookedNavigations[ObjectIdentifier(navigation)]?.value === navigation else { return }
             self.apply(to: navigation)
