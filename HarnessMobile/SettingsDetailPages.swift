@@ -1,11 +1,10 @@
 import SwiftUI
 
-/// 设置二级页统一骨架：固定实底页头（返回 + 居中标题）+ 纯色画布滚动内容；不使用系统玻璃导航条。
+/// 设置二级页统一骨架：原生 inline 导航标题 + 系统返回/左滑返回 + inset grouped 内容。
 struct SettingsDetailScaffold<Content: View>: View {
     let title: String
     let scrolls: Bool
     let content: Content
-    @Environment(\.dismiss) private var dismiss
 
     init(title: String, scrolls: Bool = true, @ViewBuilder content: () -> Content) {
         self.title = title
@@ -14,56 +13,24 @@ struct SettingsDetailScaffold<Content: View>: View {
     }
 
     var body: some View {
-        ZStack {
-            HMBackdrop()
-            VStack(spacing: 0) {
-                headerBar
-                if scrolls {
-                    ScrollView {
-                        content
-                            .padding(.horizontal, HMMetrics.pagePadding)
-                            .padding(.top, 16)
-                            .padding(.bottom, 32)
-                            .frame(maxWidth: 720, alignment: .leading)
-                            .frame(maxWidth: .infinity)
-                    }
-                } else {
+        Group {
+            if scrolls {
+                ScrollView {
                     content
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .padding(.horizontal, HMMetrics.pagePadding)
+                        .padding(.top, 14)
+                        .padding(.bottom, 32)
+                        .frame(maxWidth: 720, alignment: .leading)
+                        .frame(maxWidth: .infinity)
                 }
+            } else {
+                content
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .navigationBarBackButtonHidden(true)
-        .toolbar(.hidden, for: .navigationBar)
-    }
-
-    private var headerBar: some View {
-        ZStack {
-            Text(title)
-                .font(.system(size: 16.5, weight: .semibold))
-                .foregroundStyle(HMColor.textPrimary)
-                .lineLimit(1)
-            HStack {
-                Button {
-                    HMHaptics.tap()
-                    dismiss()
-                } label: {
-                    HMBarIcon(systemName: "chevron.left", size: 36, iconSize: 15)
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(HMScaleButtonStyle())
-                .accessibilityLabel("返回设置")
-                Spacer(minLength: 0)
-            }
-        }
-        .padding(.horizontal, 10)
-        .padding(.top, 2)
-        .padding(.bottom, 4)
-        .background {
-            HMHeaderBarBackdrop(fill: HMColor.canvas, hairlineOnBottom: true)
-                .ignoresSafeArea(edges: .top)
-        }
+        .background(HMColor.canvas.ignoresSafeArea())
+        .navigationTitle(title)
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 

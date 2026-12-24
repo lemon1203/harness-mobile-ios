@@ -78,7 +78,8 @@ struct ComposerAttachmentSheet: View {
             VStack(spacing: 8) {
                 actionRow(icon: "camera", title: "拍照", subtitle: "按当前图片质量处理后加入草稿", action: onTakePhoto)
                 actionRow(icon: "photo.on.rectangle", title: "从相册选择图片", subtitle: "最多选择 20 张，按下方图片质量预处理", action: onPickPhoto)
-                actionRow(icon: "paperclip", title: "添加文件（附件）", subtitle: "复制到工作区 uploads/，可多选", action: onPickFile)
+                // 文件选择器由 UIKit 从附件 sheet 之上呈现，关闭后统一收起本 sheet，避免同链 dismiss 竞态。
+                actionRow(icon: "paperclip", title: "添加文件（附件）", subtitle: "复制到工作区 uploads/，可多选", dismissBeforeAction: false, action: onPickFile)
             }
         }
         .padding(13)
@@ -157,11 +158,13 @@ struct ComposerAttachmentSheet: View {
         .hmCard(radius: 18, fill: HMColor.surface, shadow: false)
     }
 
-    private func actionRow(icon: String, title: String, subtitle: String, action: @escaping () -> Void) -> some View {
+    private func actionRow(icon: String, title: String, subtitle: String,
+                           dismissBeforeAction: Bool = true,
+                           action: @escaping () -> Void) -> some View {
         let enabled = store.isReady && !store.isSending
         return Button {
             HMHaptics.tap()
-            dismiss()
+            if dismissBeforeAction { dismiss() }
             action()
         } label: {
             HStack(spacing: 10) {

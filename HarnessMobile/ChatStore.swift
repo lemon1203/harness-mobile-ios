@@ -495,7 +495,7 @@ final class ChatStore: ObservableObject {
     /// 繁忙发送的 session/prompt 请求在途（等待官方回执；期间保留草稿）。
     @Published private(set) var busySendInFlight = false
 
-    private var client: WebEngineClient?
+    private var client: ChatTransport?
     private var mux: WebEngineStreamMux?
     private var sessionId: String?
     private var eventsTask: Task<Void, Never>?
@@ -653,14 +653,30 @@ final class ChatStore: ObservableObject {
     func configure(launchURL: String) {
         guard !didConfigure else { return }
         didConfigure = true
-        Task { [weak self] in await self?.setUp(launchURL: launchURL) }
+        Task { [weak self] in
+            do {
+                guard let url = URL(string: launchURL) else { throw WebEngineError(message: "启动地址无效") }
+                let client = WebEngineClient(launchURL: url)
+                try await client.authenticate()
+                await self?.setUp(transport: client)
+            } catch {
+                self?.errorText = error.localizedDescription
+            }
+        }
     }
 
-    private func setUp(launchURL: String) async {
+    /// Inject an already-authenticated transport (local engine or remote DSH host).
+    /// `configure(launchURL:)` degrades to constructing `WebEngineClient` and
+    /// calling this same setup path, so local behavior stays identical.
+    func configure(transport: ChatTransport) {
+        guard !didConfigure else { return }
+        didConfigure = true
+        Task { [weak self] in await self?.setUp(transport: transport) }
+    }
+
+    private func setUp(transport: ChatTransport) async {
         do {
-            guard let url = URL(string: launchURL) else { throw WebEngineError(message: "启动地址无效") }
-            let client = WebEngineClient(launchURL: url)
-            try await client.authenticate()
+            let client = transport
             self.client = client
             guard let mux = client.makeMux() else { throw WebEngineError(message: "无法创建官方流式通道") }
             self.mux = mux
@@ -677,14 +693,20 @@ final class ChatStore: ObservableObject {
                 return
             }
 
-            let workdir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-                .appendingPathComponent("harness-mobile/workspace", isDirectory: true).path
-            let workspace = await ensureDefaultWorkspace(client, path: workdir)
+            // Local WebEngineClient supplies the exact App sandbox path (unchanged);
+            // remote transports with nil skip local default workspace creation.
+            let workdir = transport.defaultWorkspacePath
+            let workspace: WorkspaceRow?
+            if let workdir {
+                workspace = await ensureDefaultWorkspace(client, path: workdir)
+            } else {
+                workspace = nil
+            }
             defaultWorkspaceId = workspace?.id
             // 复用仍空白、未归档的旧会话（不传 sessionId 时官方每次都会铸出新的 blank 行）。
             let sid = try await createOrReuseBlankSession(client: client,
                                                           requestedWorkspace: workspace,
-                                                          workdir: workdir,
+                                                          workdir: workdir ?? "",
                                                           agentPreset: selectedPreset)
             sessionId = sid
             try await applyModel(choice, effort: selectedEffort)
@@ -726,7 +748,7 @@ final class ChatStore: ObservableObject {
         }
     }
 
-    private func ensureDefaultWorkspace(_ client: WebEngineClient, path: String) async -> WorkspaceRow? {
+    private func ensureDefaultWorkspace(_ client: ChatTransport, path: String) async -> WorkspaceRow? {
         do {
             let value = try await client.call("workspace/create", args: ["request": ["path": path]]) as? JSONObject
             if let workspace = value?["workspace"] as? JSONObject, let row = parseWorkspace(workspace) {
@@ -1526,7 +1548,7 @@ final class ChatStore: ObservableObject {
         turnFiles.removeAll()
     }
 
-    private func loadPermissionCatalog(_ client: WebEngineClient) async {
+    private func loadPermissionCatalog(_ client: ChatTransport) async {
         do {
             let value = try await client.call("permissionPresets/catalog", args: [:]) as? JSONObject
             let raw = value?["options"] as? [JSONObject] ?? []
@@ -1587,7 +1609,7 @@ final class ChatStore: ObservableObject {
     // MARK: - 繁忙时发送行为（官方 settings 命名空间 ui-conversation.busyEnter）
 
     /// 读取官方 `settings/describe` 中 `ui-conversation.value.busyEnter`；未返回该命名空间/字段时按官方默认 queue。
-    private func readBusyEnterFromSettings(_ client: WebEngineClient) async throws -> BusyEnterMode {
+    private func readBusyEnterFromSettings(_ client: ChatTransport) async throws -> BusyEnterMode {
         let raw = try await client.call("settings/describe") as? JSONObject ?? [:]
         for ns in raw["namespaces"] as? [JSONObject] ?? [] where ns["ns"] as? String == "ui-conversation" {
             if let view = ns["value"] as? JSONObject,
@@ -1735,7 +1757,7 @@ final class ChatStore: ObservableObject {
         }
     }
 
-    private func goalTarget() throws -> (client: WebEngineClient, args: JSONObject) {
+    private func goalTarget() throws -> (client: ChatTransport, args: JSONObject) {
         guard let client else { throw WebEngineError(message: "引擎未连接") }
         guard let sid = sessionId else { throw WebEngineError(message: "当前没有活动会话") }
         guard let goal else { throw WebEngineError(message: "当前会话没有可操作的目标") }
@@ -1896,7 +1918,7 @@ final class ChatStore: ObservableObject {
 
     /// 生成中发送：在官方回执 accepted=true 前保留草稿；不改变当前 isSending / 当前回复流 / 活动状态。
     /// 接受后进入待落位队列，等下一轮 turn/start 或 live user/message 才作为用户消息落位。
-    private func sendWhileBusy(text: String, images: [Data], mode: BusyEnterMode, client: WebEngineClient, sid: String) {
+    private func sendWhileBusy(text: String, images: [Data], mode: BusyEnterMode, client: ChatTransport, sid: String) {
         guard !busySendInFlight else { return }
         busySendInFlight = true
         let draftKey = currentDraftKey
@@ -1973,7 +1995,7 @@ final class ChatStore: ObservableObject {
         return (cleaned, keyRef)
     }
 
-    private func storedProviders(_ client: WebEngineClient) async throws -> JSONObject {
+    private func storedProviders(_ client: ChatTransport) async throws -> JSONObject {
         let described = try await client.call("settings/describe") as? JSONObject ?? [:]
         for ns in described["namespaces"] as? [JSONObject] ?? [] {
             if ns["ns"] as? String == "llm-pi-ai",
@@ -2159,7 +2181,7 @@ final class ChatStore: ObservableObject {
 
     /// 重新读取工作区视图（官方 workspace/create 对同一路径幂等，返回最新 sessionIds）并合并进 workspaces。
     /// 用于在复用空白 / 清理前拿到准确的官方 workspace.sessionIds（session/list 项本身不带 workspaceId）。
-    private func refreshWorkspaceView(_ client: WebEngineClient, path: String) async -> WorkspaceRow? {
+    private func refreshWorkspaceView(_ client: ChatTransport, path: String) async -> WorkspaceRow? {
         guard !path.isEmpty else { return nil }
         guard let raw = try? await client.call("workspace/create", args: ["request": ["path": path]]),
               let value = raw as? JSONObject,
@@ -2180,7 +2202,7 @@ final class ChatStore: ObservableObject {
 
     /// 新鲜读取官方 session/list 并同步到 sessions（创建前拿最新 blank 标记 / 清理前核对）。
     /// 失败返回 nil：不覆盖现有 sessions、不写 errorText，由调用方决定安全回退。
-    private func fetchFreshSessionRows(_ client: WebEngineClient) async -> [SessionRow]? {
+    private func fetchFreshSessionRows(_ client: ChatTransport) async -> [SessionRow]? {
         do {
             let args: JSONObject = ["_request": [:]]
             guard let value = try await client.call("session/list", args: args) as? JSONObject else { return nil }
@@ -2213,7 +2235,7 @@ final class ChatStore: ObservableObject {
     ///    按「工作区成员优先 → 当前空白优先 → updatedAt 新优先」选择一个，把其 id 放入 request.sessionId；
     /// 4. 官方对可复用空白返回同一 id（允许同时更新 agentPreset），不可复用时返回新 id；返回最终 sid。
     /// 若 session/list 刷新失败，则本次不传 sessionId（安全回退为新铸一个），避免基于陈旧 blank 标记误复用。
-    private func createOrReuseBlankSession(client: WebEngineClient,
+    private func createOrReuseBlankSession(client: ChatTransport,
                                            requestedWorkspace: WorkspaceRow?,
                                            workdir: String,
                                            agentPreset: String) async throws -> String {
@@ -2242,7 +2264,8 @@ final class ChatStore: ObservableObject {
                 guard row.blank, !row.running, !archived.contains(row.id), !excludedBlankSessionIDs.contains(row.id) else { return false }
                 if let targetWorkspace { return sessionBelongsToWorkspace(row, workspace: targetWorkspace) }
                 // 没有任何工作区记录（cwd fallback）：只复用 cwd 与本次 workdir 一致的空白。
-                guard let cwd = row.cwd else { return false }
+                // 远程 transport 没有本地默认 workdir 时为空，避免误匹配空路径。
+                guard !workdir.isEmpty, let cwd = row.cwd else { return false }
                 return ChatStore.normalizedSessionPath(cwd) == ChatStore.normalizedSessionPath(workdir)
             }
             reusableID = candidates.sorted { a, b in
@@ -2455,7 +2478,10 @@ final class ChatStore: ObservableObject {
     private static let sessionDeleteArchiveListPath = "/api/dsh-session-delete-api/archive-list"
 
     /// 探测删除插件：GET ping 必须返回 pong；404/异常均给出中文「删除插件暂不可用」，绝不继续调用 apply。
-    private func ensureSessionDeleteAvailable(_ client: WebEngineClient) async throws {
+    private func ensureSessionDeleteAvailable(_ client: ChatTransport) async throws {
+        guard client.supportsSessionDelete else {
+            throw WebEngineError(message: "删除插件暂不可用（此连接不支持 session-delete）", statusCode: 404, code: "plugin-unavailable")
+        }
         do {
             let value = try await client.rawRouteJSON(path: Self.sessionDeletePingPath, method: "GET", timeout: 8)
             guard let pong = value as? String, pong == "pong" else {

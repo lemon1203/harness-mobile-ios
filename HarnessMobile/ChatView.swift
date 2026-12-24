@@ -191,7 +191,6 @@ struct ChatView: View {
     @State private var photoItems: [PhotosPickerItem] = []
     @State private var showPhotoPicker = false
     @State private var showCameraPicker = false
-    @State private var showFileImporter = false
     @State private var showAttachmentMenu = false
     @State private var imageError: String?
     @State private var pendingPermission: PermissionOption?
@@ -385,7 +384,13 @@ struct ChatView: View {
                 },
                 onPickFile: {
                     imageError = nil
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { showFileImporter = true }
+                    // 由 UIKit 从当前最顶层呈现 UIDocumentPickerViewController，
+                    // 附件 sheet 由选择器关闭后统一收起，避免 SwiftUI sheet 呈现竞态。
+                    HMDocumentPickerLauncher.present(
+                        onPick: { urls in importFiles(from: urls) },
+                        onCancel: { /* 用户取消不报错 */ },
+                        onFinish: { showAttachmentMenu = false }
+                    )
                 },
                 onInsertCommand: { command in
                     insertSlashCommand(command)
@@ -402,16 +407,6 @@ struct ChatView: View {
         .fullScreenCover(isPresented: $showCameraPicker) {
             HMCameraPicker { data in
                 handleCameraImage(data)
-            }
-        }
-        .fileImporter(isPresented: $showFileImporter,
-                      allowedContentTypes: [.item],
-                      allowsMultipleSelection: true) { result in
-            switch result {
-            case .success(let urls):
-                importFiles(from: urls)
-            case .failure(let error):
-                imageError = "选取文件失败：\(error.localizedDescription)"
             }
         }
         .confirmationDialog("切换权限模式？", isPresented: Binding(get: { pendingPermission != nil }, set: { if !$0 { pendingPermission = nil } }), titleVisibility: .visible) {
@@ -688,24 +683,22 @@ struct ChatView: View {
     private var emptyState: some View {
         VStack(spacing: 0) {
             VStack(spacing: 0) {
-                HMBrandMark(size: 68, iconSize: 29)
-                    .shadow(color: HMColor.bubbleEnd.opacity(0.18), radius: 18, x: 0, y: 8)
-                Text("HARNESS · 本机 AGENT")
-                    .font(.system(size: 10.5, weight: .bold))
-                    .tracking(1.8)
+                HMBrandMark(size: 56, iconSize: 24)
+                Text("HARNESS MOBILE")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .tracking(1.2)
                     .foregroundStyle(HMColor.textTertiary)
-                    .padding(.top, 18)
-                Text("探索未至之境")
-                    .font(.system(size: 30, weight: .bold))
+                    .padding(.top, 14)
+                Text("从哪里开始？")
+                    .font(.system(size: 28, weight: .bold))
                     .foregroundStyle(HMColor.textPrimary)
-                    .tracking(-0.2)
-                    .padding(.top, 7)
-                Text("选择一种工作方式，或者直接说出你的想法")
-                    .font(.system(size: 13.5, weight: .medium))
+                    .padding(.top, 6)
+                Text("选择工作方式，或直接输入想法")
+                    .font(.system(size: 13.5, weight: .regular))
                     .foregroundStyle(HMColor.textSecondary)
-                    .padding(.top, 8)
+                    .padding(.top, 6)
             }
-            .padding(.top, 30)
+            .padding(.top, 24)
 
             HStack(alignment: .top, spacing: 10) {
                 modeCard(preset: "standard", title: "Agent", subtitle: "多步任务 · 工具调用 · 文件读写", icon: "sparkles")
@@ -897,12 +890,8 @@ struct ChatView: View {
             }
             .padding(13)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(active ? HMColor.accentSurface : HMColor.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .strokeBorder(active ? HMColor.accent.opacity(0.45) : HMColor.hairline, lineWidth: active ? 1.4 : 0.8)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .background(active ? HMColor.accentSurface : HMColor.surface, in: RoundedRectangle(cornerRadius: HMMetrics.radiusL, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: HMMetrics.radiusL, style: .continuous))
         }
         .buttonStyle(HMScaleButtonStyle())
         .disabled(store.isSending)
@@ -935,23 +924,22 @@ struct ChatView: View {
     private func errorBanner(_ text: String) -> some View {
         return HStack(alignment: .top, spacing: 8) {
             Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 11, weight: .semibold))
+                .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(HMColor.warning)
                 .padding(.top, 1)
             Text(text)
-                .font(.system(size: 12.5, weight: .medium))
+                .font(.system(size: 12.5, weight: .regular))
                 .foregroundStyle(HMColor.danger)
-                .lineLimit(4)
+                .lineLimit(3)
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .background(HMColor.danger.opacity(0.08), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(HMColor.danger.opacity(0.18), lineWidth: 0.8))
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(HMColor.danger.opacity(0.07), in: RoundedRectangle(cornerRadius: HMMetrics.radiusS, style: .continuous))
         .padding(.horizontal, 14)
-        .padding(.bottom, 6)
+        .padding(.bottom, 4)
     }
 
     // MARK: - 输入栏（多行输入 + 附件 / 权限 / 模型 / 发送停止工具栏）
@@ -1026,14 +1014,9 @@ struct ChatView: View {
             .animation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.82), value: store.isSending)
         }
         .padding(.horizontal, 12)
-        .padding(.top, 10)
-        .padding(.bottom, 10)
-        .hmSolid(in: RoundedRectangle(cornerRadius: 24, style: .continuous), fill: HMColor.surface, stroke: HMColor.hairline, shadow: false)
-        .overlay(
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .strokeBorder(composerActive ? HMColor.accent.opacity(0.46) : Color.clear, lineWidth: composerActive ? 1.4 : 0)
-        )
-        .shadow(color: composerActive ? HMColor.accent.opacity(0.14) : HMColor.shadow, radius: composerActive ? 22 : 16, x: 0, y: composerActive ? 9 : 7)
+        .padding(.top, 8)
+        .padding(.bottom, 8)
+        .background(HMColor.surface, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
         .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: composerActive)
         .padding(.horizontal, 12)
         .padding(.bottom, 8)
@@ -1251,9 +1234,8 @@ struct ChatView: View {
             .foregroundStyle(isDangerPermission ? HMColor.warning : HMColor.textSecondary)
             .padding(.leading, 5)
             .padding(.trailing, 10)
-            .frame(height: 34)
-            .background(isDangerPermission ? HMColor.warning.opacity(0.12) : HMColor.fillSoft, in: Capsule())
-            .overlay(Capsule().strokeBorder(isDangerPermission ? HMColor.warning.opacity(0.28) : HMColor.hairline, lineWidth: 0.8))
+            .frame(height: 30)
+            .background(isDangerPermission ? HMColor.warning.opacity(0.10) : HMColor.fillSoft, in: Capsule())
             .contentShape(Capsule())
         }
         .buttonStyle(HMScaleButtonStyle())
@@ -1305,9 +1287,8 @@ struct ChatView: View {
                     .foregroundStyle(HMColor.textTertiary)
             }
             .padding(.horizontal, 10)
-            .frame(height: 34)
+            .frame(height: 30)
             .background(HMColor.fillSoft, in: Capsule())
-            .overlay(Capsule().strokeBorder(showModelPanel ? HMColor.accent.opacity(0.5) : HMColor.hairline, lineWidth: 1))
             .contentShape(Capsule())
         }
         .buttonStyle(HMScaleButtonStyle())
@@ -1387,9 +1368,8 @@ struct ChatView: View {
             }
             .foregroundStyle(busyModeOverride == nil ? HMColor.textSecondary : HMColor.accent)
             .padding(.horizontal, 8)
-            .frame(height: 34)
+            .frame(height: 30)
             .background(busyModeOverride == nil ? HMColor.fillSoft : HMColor.accentSoft, in: Capsule())
-            .overlay(Capsule().strokeBorder(busyModeOverride == nil ? HMColor.hairline : HMColor.accent.opacity(0.28), lineWidth: 0.8))
             .padding(.vertical, 5)
             .contentShape(Rectangle())
         }
@@ -1415,7 +1395,7 @@ struct ChatView: View {
                 } else {
                     Image(systemName: "arrow.up")
                         .font(.system(size: 16, weight: .bold))
-                        .foregroundStyle(canSendBusy ? Color.white : HMColor.textTertiary)
+                        .foregroundStyle(canSendBusy ? HMColor.onInk : HMColor.textTertiary)
                 }
             }
             .overlay(
@@ -1568,8 +1548,8 @@ struct ChatView: View {
         return URL(fileURLWithPath: normalized, isDirectory: true).resolvingSymlinksInPath()
     }
 
-    /// 把用户选中的文件复制到当前工作区 `uploads/`，在草稿中保留相对路径与大小；
-    /// 复制成功才加入草稿，失败只报错不乐观添加；每个 security-scoped URL 用完即 stopAccessing。
+    /// 把 UIDocumentPicker 返回的副本异步复制到当前工作区 `uploads/`，在草稿中保留相对路径与大小；
+    /// 复制成功才加入草稿，失败在 composer 显示清晰中文原因，不乐观添加；大文件不阻塞主线程。
     private func importFiles(from urls: [URL]) {
         guard !urls.isEmpty else { return }
         let key = draftKey
@@ -1581,35 +1561,47 @@ struct ChatView: View {
             imageError = "无法创建工作区 uploads 目录：\(error.localizedDescription)"
             return
         }
-        var imported: [PendingFileAttachment] = []
-        var failures: [String] = []
+        // 主线程先完成路径安全净化与冲突序号规划；后台闭包只做纯文件复制，不触碰 self 的实例方法。
+        var plan: [(source: URL, dest: URL, originalName: String)] = []
+        var reserved: Set<String> = []
         for url in urls {
-            let accessed = url.startAccessingSecurityScopedResource()
-            defer {
-                if accessed { url.stopAccessingSecurityScopedResource() }
-            }
             let originalName = url.lastPathComponent.isEmpty ? "file" : url.lastPathComponent
-            let dest = hmUniqueFileURL(for: hmSanitizedFileName(originalName), in: uploadsDir)
-            do {
-                try FileManager.default.copyItem(at: url, to: dest)
-                let size = (try? dest.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-                let name = dest.lastPathComponent
-                imported.append(PendingFileAttachment(
-                    relativePath: "uploads/\(name)",
-                    name: name,
-                    byteCount: Int64(size)
-                ))
-            } catch {
-                failures.append(originalName)
+            let dest = hmUniqueFileURL(for: hmSanitizedFileName(originalName), in: uploadsDir, reserved: reserved)
+            reserved.insert(dest.path)
+            plan.append((url, dest, originalName))
+        }
+        let store = self.store
+        DispatchQueue.global(qos: .userInitiated).async {
+            var imported: [PendingFileAttachment] = []
+            var failures: [(name: String, reason: String)] = []
+            for item in plan {
+                let accessed = item.source.startAccessingSecurityScopedResource()
+                defer {
+                    if accessed { item.source.stopAccessingSecurityScopedResource() }
+                }
+                do {
+                    try FileManager.default.copyItem(at: item.source, to: item.dest)
+                    let size = (try? item.dest.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                    let name = item.dest.lastPathComponent
+                    imported.append(PendingFileAttachment(
+                        relativePath: "uploads/\(name)",
+                        name: name,
+                        byteCount: Int64(size)
+                    ))
+                } catch {
+                    failures.append((item.originalName, error.localizedDescription))
+                }
             }
-        }
-        if !imported.isEmpty {
-            store.appendDraftFiles(imported, for: key)
-            HMHaptics.select()
-        }
-        if !failures.isEmpty {
-            let shown = failures.prefix(3).joined(separator: "、")
-            imageError = "以下文件复制失败：\(shown)\(failures.count > 3 ? "等 \(failures.count) 个" : "")"
+            DispatchQueue.main.async {
+                if !imported.isEmpty {
+                    store.appendDraftFiles(imported, for: key)
+                    HMHaptics.select()
+                }
+                if !failures.isEmpty {
+                    let shown = failures.prefix(2).map { "\($0.name)（\($0.reason)）" }.joined(separator: "、")
+                    imageError = "以下文件复制失败：\(shown)\(failures.count > 2 ? "等 \(failures.count) 个" : "")"
+                }
+            }
         }
     }
 
@@ -1623,15 +1615,15 @@ struct ChatView: View {
         return cleaned
     }
 
-    private func hmUniqueFileURL(for name: String, in directory: URL) -> URL {
+    private func hmUniqueFileURL(for name: String, in directory: URL, reserved: Set<String> = []) -> URL {
         let stem = (name as NSString).deletingPathExtension
         let ext = (name as NSString).pathExtension
         let candidate = directory.appendingPathComponent(name)
-        guard FileManager.default.fileExists(atPath: candidate.path) else { return candidate }
+        guard FileManager.default.fileExists(atPath: candidate.path) || reserved.contains(candidate.path) else { return candidate }
         for index in 1...999 {
             let suffix = ext.isEmpty ? "-\(index)" : "-\(index).\(ext)"
             let next = directory.appendingPathComponent(stem + suffix)
-            if !FileManager.default.fileExists(atPath: next.path) { return next }
+            if !FileManager.default.fileExists(atPath: next.path), !reserved.contains(next.path) { return next }
         }
         return directory.appendingPathComponent("\(UUID().uuidString)\(ext.isEmpty ? "" : "." + ext)")
     }
@@ -1951,15 +1943,17 @@ struct ChatView: View {
                     HMPulsingDot(color: HMColor.accent)
                 }
                 Image(systemName: "arrow.down")
-                    .font(.system(size: 11, weight: .bold))
+                    .font(.system(size: 11, weight: .semibold))
                 Text("回到底部")
-                    .font(.system(size: 12.5, weight: .semibold))
+                    .font(.system(size: 12, weight: .medium))
                     .lineLimit(1)
             }
             .foregroundStyle(HMColor.textPrimary)
-            .padding(.horizontal, 12)
-            .frame(height: 34)
-            .hmSolid(in: Capsule(), fill: HMColor.surface, stroke: HMColor.hairline, shadow: true)
+            .padding(.horizontal, 10)
+            .frame(height: 30)
+            .background(HMColor.surface, in: Capsule())
+            .overlay(Capsule().strokeBorder(HMColor.hairline, lineWidth: 0.6))
+            .shadow(color: HMColor.shadow, radius: 6, x: 0, y: 2)
             .contentShape(Capsule())
         }
         .buttonStyle(HMScaleButtonStyle())
@@ -2301,24 +2295,16 @@ struct SessionStatsBar: View {
                         onOpen(items[index].section)
                     } label: {
                         HStack(spacing: 4) {
-                            Image(systemName: items[index].icon)
-                                .font(.system(size: 9, weight: .semibold))
-                                .foregroundStyle(HMColor.textTertiary)
                             Text(items[index].text)
-                                .font(.system(size: 11, weight: .medium).monospacedDigit())
+                                .font(.system(size: 11, weight: .regular).monospacedDigit())
                                 .foregroundStyle(HMColor.textSecondary)
                                 .lineLimit(1)
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 7.5, weight: .bold))
-                                .foregroundStyle(HMColor.textTertiary.opacity(0.75))
                         }
-                        .padding(.horizontal, 9)
-                        .frame(height: 25)
-                        .background(HMColor.surface.opacity(0.92), in: Capsule())
-                        .overlay(Capsule().strokeBorder(HMColor.hairline, lineWidth: 0.7))
-                        .contentShape(Capsule())
+                        .padding(.horizontal, 4)
+                        .frame(height: 26)
+                        .contentShape(Rectangle())
                     }
-                    .buttonStyle(HMScaleButtonStyle(pressedScale: 0.95))
+                    .buttonStyle(.plain)
                     .accessibilityLabel("\(items[index].text)，轻点查看明细")
                 }
                 Button {
@@ -2326,20 +2312,17 @@ struct SessionStatsBar: View {
                     onOpen(.session)
                 } label: {
                     HStack(spacing: 4) {
-                        Image(systemName: "chart.bar.fill")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(HMColor.accent)
+                        Image(systemName: "chart.bar")
+                            .font(.system(size: 10, weight: .regular))
                         Text("明细")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(HMColor.textSecondary)
+                            .font(.system(size: 11, weight: .medium))
                     }
-                    .padding(.horizontal, 9)
-                    .frame(height: 25)
-                    .background(HMColor.accentSoft, in: Capsule())
-                    .overlay(Capsule().strokeBorder(HMColor.accent.opacity(0.2), lineWidth: 0.7))
-                    .contentShape(Capsule())
+                    .foregroundStyle(HMColor.accent)
+                    .padding(.horizontal, 4)
+                    .frame(height: 26)
+                    .contentShape(Rectangle())
                 }
-                .buttonStyle(HMScaleButtonStyle(pressedScale: 0.95))
+                .buttonStyle(.plain)
                 .accessibilityLabel("查看会话统计、Token 用量与上下文明细")
             }
             .padding(.horizontal, 16)
@@ -2501,16 +2484,12 @@ struct ActivityBlock: View {
                     VStack(alignment: .leading, spacing: 7) {
                         if store.isSending {
                             HStack(spacing: 9) {
-                                ZStack {
-                                    Circle()
-                                        .fill(HMColor.accentSoft)
-                                        .frame(width: 26, height: 26)
-                                    Image(systemName: "sparkles")
-                                        .font(.system(size: 11.5, weight: .semibold))
-                                        .foregroundStyle(HMColor.accent)
-                                }
+                                Image(systemName: "sparkles")
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundStyle(HMColor.accent)
+                                    .frame(width: 18)
                                 Text(headline)
-                                    .font(.system(size: 13.5, weight: .medium))
+                                    .font(.system(size: 13, weight: .medium))
                                     .foregroundStyle(HMColor.textPrimary)
                                     .lineLimit(1)
                                 Spacer(minLength: 6)
@@ -2524,18 +2503,18 @@ struct ActivityBlock: View {
                             HStack(spacing: 7) {
                                 HMPulsingDot()
                                 Text("深度求索中，用时 \(durationText(elapsed(at: context.date)))…")
-                                    .font(.system(size: 12.5, weight: .medium).monospacedDigit())
+                                    .font(.system(size: 11.5, weight: .regular).monospacedDigit())
                                     .foregroundStyle(HMColor.accent)
                             }
-                            .padding(.leading, 35)
+                            .padding(.leading, 27)
                         } else {
                             HStack(spacing: 9) {
                                 Image(systemName: store.lastTurnFailed ? "exclamationmark.circle.fill" : "checkmark.seal.fill")
-                                    .font(.system(size: 14, weight: .semibold))
+                                    .font(.system(size: 13, weight: .regular))
                                     .foregroundStyle(store.lastTurnFailed ? HMColor.warning : HMColor.success)
-                                    .frame(width: 26)
+                                    .frame(width: 18)
                                 Text("\(headline) · \(store.lastTurnFailed ? "未完成" : "已完成")，用时 \(durationText(elapsed(at: context.date)))")
-                                    .font(.system(size: 13, weight: .medium).monospacedDigit())
+                                    .font(.system(size: 12.5, weight: .regular).monospacedDigit())
                                     .foregroundStyle(HMColor.textSecondary)
                                     .lineLimit(1)
                                 Spacer(minLength: 6)
@@ -2548,8 +2527,8 @@ struct ActivityBlock: View {
                             }
                         }
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
+                    .padding(.horizontal, 2)
+                    .padding(.vertical, 3)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -2627,11 +2606,8 @@ struct ActivityBlock: View {
                     .transition(.opacity.combined(with: .move(edge: .top)))
                 }
             }
-            .hmCard(radius: 18, fill: store.isSending ? HMColor.accentSurface : HMColor.surface, shadow: false)
-            .overlay(
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .strokeBorder(store.isSending ? HMColor.accent.opacity(0.24) : HMColor.hairline, lineWidth: 0.9)
-            )
+            // 轻量状态行：去掉大白色卡片与粗描边，仅保留可展开的细分隔与浅色详情区。
+            .padding(.vertical, 2)
         }
         .onChange(of: store.turnStartedAt) { _ in userExpanded = nil }
         .onChange(of: settings.activityExpansion) { _ in userExpanded = nil }
@@ -2676,7 +2652,7 @@ struct MessageBubble: View {
                 if !message.text.isEmpty {
                     Text(message.text)
                         .font(.system(size: 17 * settings.chatFontScale))
-                        .foregroundStyle(Color.white)
+                        .foregroundStyle(HMColor.ink)
                         .lineSpacing(3)
                         .textSelection(.enabled)
                         .padding(.horizontal, 14)
@@ -2686,14 +2662,13 @@ struct MessageBubble: View {
             .padding(message.images.isEmpty ? 0 : 6)
             .background(
                 LinearGradient(colors: [HMColor.bubbleStart, HMColor.bubbleEnd], startPoint: .topLeading, endPoint: .bottomTrailing),
-                in: UnevenRoundedRectangle(topLeadingRadius: 20, bottomLeadingRadius: 20, bottomTrailingRadius: 6, topTrailingRadius: 20, style: .continuous)
+                in: UnevenRoundedRectangle(topLeadingRadius: 22, bottomLeadingRadius: 22, bottomTrailingRadius: 6, topTrailingRadius: 22, style: .continuous)
             )
-            .shadow(color: HMColor.bubbleEnd.opacity(0.22), radius: 10, x: 0, y: 4)
         }
         .frame(maxWidth: .infinity, alignment: .trailing)
     }
 
-    /// 用户消息图片区与文字共用同一个蓝色渐变气泡：
+    /// 用户消息图片区与文字共用同一个浅灰/深灰单色气泡：
     /// 单图完整比例显示；2 张并排；≥3 张默认前 2 张 + "+N" 折叠，展开后 3 列网格 + "收起"按钮。
     @ViewBuilder
     private var userImagesView: some View {
@@ -2740,10 +2715,10 @@ struct MessageBubble: View {
                         Text("收起")
                             .font(.system(size: 12, weight: .semibold))
                     }
-                    .foregroundStyle(Color.white.opacity(0.9))
+                    .foregroundStyle(HMColor.ink)
                     .padding(.horizontal, 10)
                     .frame(height: 28)
-                    .background(Color.white.opacity(0.16), in: Capsule())
+                    .background(HMColor.fillStrong, in: Capsule())
                     .contentShape(Capsule())
                 }
                 .buttonStyle(HMScaleButtonStyle())
@@ -2770,9 +2745,9 @@ struct MessageBubble: View {
                         .resizable()
                         .scaledToFill()
                         .frame(width: size, height: size)
-                        .overlay(Color.black.opacity(0.5))
+                        .overlay(Color.black.opacity(0.58))
                 } else {
-                    Rectangle().fill(Color.white.opacity(0.16))
+                    Rectangle().fill(HMColor.fillStrong)
                 }
                 Text("+\(count)")
                     .font(.system(size: 20, weight: .bold))
@@ -2780,7 +2755,7 @@ struct MessageBubble: View {
             }
             .frame(width: size, height: size)
             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.white.opacity(0.28), lineWidth: 0.8))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(HMColor.hairline, lineWidth: 0.8))
             .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
         .buttonStyle(HMScaleButtonStyle())
@@ -2803,7 +2778,7 @@ struct MessageBubble: View {
                     .scaledToFit()
                     .frame(maxWidth: 220, maxHeight: 320)
                     .clipShape(shape)
-                    .overlay(shape.strokeBorder(Color.white.opacity(0.28), lineWidth: 0.8))
+                    .overlay(shape.strokeBorder(HMColor.hairline, lineWidth: 0.8))
                     .contentShape(shape)
             }
             .buttonStyle(HMScaleButtonStyle())
@@ -2821,7 +2796,7 @@ struct MessageBubble: View {
                 }
             }
             .frame(width: 176, height: 176)
-            .overlay(shape.strokeBorder(Color.white.opacity(0.28), lineWidth: 0.8))
+            .overlay(shape.strokeBorder(HMColor.hairline, lineWidth: 0.8))
             .accessibilityLabel("历史图片暂不可用")
         } else {
             ZStack {
@@ -2834,7 +2809,7 @@ struct MessageBubble: View {
                 }
             }
             .frame(width: 176, height: 176)
-            .overlay(shape.strokeBorder(Color.white.opacity(0.28), lineWidth: 0.8))
+            .overlay(shape.strokeBorder(HMColor.hairline, lineWidth: 0.8))
             .accessibilityLabel("历史图片加载中")
         }
     }
@@ -2852,7 +2827,7 @@ struct MessageBubble: View {
                     .scaledToFill()
                     .frame(width: size, height: size)
                     .clipShape(shape)
-                    .overlay(shape.strokeBorder(Color.white.opacity(0.28), lineWidth: 0.8))
+                    .overlay(shape.strokeBorder(HMColor.hairline, lineWidth: 0.8))
                     .contentShape(shape)
             }
             .buttonStyle(HMScaleButtonStyle())
@@ -2870,7 +2845,7 @@ struct MessageBubble: View {
                 }
             }
             .frame(width: size, height: size)
-            .overlay(shape.strokeBorder(Color.white.opacity(0.28), lineWidth: 0.8))
+            .overlay(shape.strokeBorder(HMColor.hairline, lineWidth: 0.8))
             .accessibilityLabel("历史图片暂不可用")
         } else {
             ZStack {
@@ -2883,7 +2858,7 @@ struct MessageBubble: View {
                 }
             }
             .frame(width: size, height: size)
-            .overlay(shape.strokeBorder(Color.white.opacity(0.28), lineWidth: 0.8))
+            .overlay(shape.strokeBorder(HMColor.hairline, lineWidth: 0.8))
             .accessibilityLabel("历史图片加载中")
         }
     }
@@ -2985,13 +2960,12 @@ struct HMAssistantAvatar: View {
     var body: some View {
         ZStack {
             RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .fill(LinearGradient(colors: [HMColor.bubbleStart, HMColor.bubbleEnd], startPoint: .topLeading, endPoint: .bottomTrailing))
+                .fill(HMColor.brand)
                 .frame(width: 26, height: 26)
             Image(systemName: "sparkles")
                 .font(.system(size: 11, weight: .bold))
-                .foregroundStyle(.white)
+                .foregroundStyle(HMColor.brandOn)
         }
-        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Color.white.opacity(0.2), lineWidth: 0.8))
         .padding(.top, 1)
         .accessibilityHidden(true)
     }

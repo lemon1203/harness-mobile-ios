@@ -244,47 +244,37 @@ struct ChatDetailView: View {
         .sheet(isPresented: $showWorkbench) { WorkbenchView(store: chat) }
     }
 
-    /// 会话头部：左侧返回（视觉/热区 44/48pt）+ 居中身份标题胶囊（实底）+ 右侧工作台（44/48pt）。
-    /// 会话显示设置已整体迁入「设置 → 会话显示」，此处不再保留「⋯」入口。
+    /// 会话头部：原生 inline 标题/状态 + 轻量返回与工作台按钮，去掉厚重居中胶囊与圆底图标。
     private var chatHeader: some View {
         HStack(alignment: .center, spacing: 8) {
             Button {
                 HMHaptics.tap()
                 dismiss()
             } label: {
-                HMBarIcon(systemName: "chevron.left", size: 44, iconSize: 17)
-                    .frame(width: 48, height: 48)
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 19, weight: .medium))
+                    .foregroundStyle(HMColor.accent)
+                    .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
             }
             .buttonStyle(HMScaleButtonStyle())
             .accessibilityLabel("返回侧边栏")
 
-            Spacer(minLength: 4)
-
-            HStack(spacing: 7) {
-                HMChatIdentityMark(symbol: identitySymbol, isActive: chat.isSending, size: 28)
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 0) {
-                    Text(chat.currentTitle)
-                        .font(.system(size: 14.5, weight: .semibold))
-                        .foregroundStyle(HMColor.textPrimary)
-                        .lineLimit(1)
-                    HStack(spacing: 4) {
-                        if chat.isSending {
-                            HMPulsingDot(color: chat.pendingApproval != nil ? HMColor.warning : HMColor.accent)
-                        }
-                        Text(statusText)
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundStyle(chat.isSending ? (chat.pendingApproval != nil ? HMColor.warning : HMColor.accent) : HMColor.textSecondary)
-                            .lineLimit(1)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(chat.currentTitle)
+                    .font(.system(size: 15.5, weight: .semibold))
+                    .foregroundStyle(HMColor.textPrimary)
+                    .lineLimit(1)
+                HStack(spacing: 4) {
+                    if chat.isSending {
+                        HMPulsingDot(color: chat.pendingApproval != nil ? HMColor.warning : HMColor.accent)
                     }
+                    Text(statusText)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(chat.isSending ? (chat.pendingApproval != nil ? HMColor.warning : HMColor.accent) : HMColor.textSecondary)
+                        .lineLimit(1)
                 }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .frame(maxWidth: 300)
-            .background(HMColor.surface, in: Capsule())
-            .overlay(Capsule().strokeBorder(HMColor.hairline, lineWidth: 0.8))
             .layoutPriority(1)
             .accessibilityElement(children: .combine)
 
@@ -295,21 +285,23 @@ struct ChatDetailView: View {
                     HMHaptics.tap()
                     showWorkbench = true
                 } label: {
-                    HMBarIcon(systemName: "rectangle.3.group", size: 44, iconSize: 16)
-                        .frame(width: 48, height: 48)
+                    Image(systemName: "rectangle.3.group")
+                        .font(.system(size: 17, weight: .medium))
+                        .foregroundStyle(HMColor.accent)
+                        .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(HMScaleButtonStyle())
                 .accessibilityLabel("工作台")
             } else {
                 Color.clear
-                    .frame(width: 48, height: 48)
+                    .frame(width: 44, height: 44)
                     .accessibilityHidden(true)
             }
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, 10)
         .padding(.top, 2)
-        .padding(.bottom, 6)
+        .padding(.bottom, 4)
         .frame(maxWidth: 900)
         .frame(maxWidth: .infinity)
         .background {
@@ -387,51 +379,71 @@ struct LocalSidebarPage: View {
     var body: some View {
         ZStack {
             HMBackdrop()
-            VStack(spacing: 0) {
-                // 固定玻璃页头：滚动会话时始终可见引擎状态与新建入口，避免标题随长列表滚走。
-                header
-                    .padding(.horizontal, HMMetrics.pagePadding)
-                    .padding(.top, 4)
-                    .padding(.bottom, 8)
-                    .frame(maxWidth: 720)
-                    .frame(maxWidth: .infinity)
-                    .background {
-                        HMHeaderBarBackdrop(fill: HMColor.canvas, hairlineOnBottom: true)
-                            .ignoresSafeArea(edges: .top)
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 12) {
+                    if let deleteNotice {
+                        deleteNoticeBanner(deleteNotice)
                     }
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 14) {
-                        if let deleteNotice {
-                            deleteNoticeBanner(deleteNotice)
-                        }
-                        newSessionHero
-                        HStack(spacing: 8) {
-                            searchField
-                            addWorkspaceButton
-                        }
-                        workspaceFilterChips
+                    engineStatusRow
+                    searchField
+                    workspaceFilterChips
+                    newSessionRow
 
-                        ForEach(filteredWorkspaces) { workspace in
-                            workspaceSection(workspace)
-                        }
-
-                        if selectedWorkspaceFilter == nil, !orphanSessions.isEmpty || chat.workspaces.isEmpty {
-                            orphanSection
-                        }
-
-                        footer
+                    ForEach(filteredWorkspaces) { workspace in
+                        workspaceSection(workspace)
                     }
-                    .padding(.horizontal, HMMetrics.pagePadding)
-                    .padding(.top, 12)
-                    .padding(.bottom, 28)
-                    .frame(maxWidth: 720)
-                    .frame(maxWidth: .infinity)
+
+                    if selectedWorkspaceFilter == nil, !orphanSessions.isEmpty || chat.workspaces.isEmpty {
+                        orphanSection
+                    }
+
+                    footer
                 }
-                .scrollDismissesKeyboard(.interactively)
-                .refreshable { await chat.loadSessions() }
+                .padding(.horizontal, HMMetrics.pagePadding)
+                .padding(.top, 6)
+                .padding(.bottom, 28)
+                .frame(maxWidth: 720)
+                .frame(maxWidth: .infinity)
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .refreshable { await chat.loadSessions() }
+        }
+        .navigationTitle("会话")
+        .navigationBarTitleDisplayMode(.large)
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                HStack(spacing: 4) {
+                    Button {
+                        HMHaptics.tap()
+                        showAddWorkspace = true
+                    } label: {
+                        Image(systemName: "folder.badge.plus")
+                            .font(.system(size: 16, weight: .medium))
+                            .foregroundStyle(HMColor.accent)
+                            .frame(width: 40, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(HMScaleButtonStyle())
+                    .accessibilityLabel("新建工作区")
+
+                    Button {
+                        HMHaptics.tap()
+                        Task {
+                            await chat.startNewSession()
+                            onOpenChat()
+                        }
+                    } label: {
+                        Image(systemName: "square.and.pencil")
+                            .font(.system(size: 17, weight: .medium))
+                            .foregroundStyle(HMColor.accent)
+                            .frame(width: 40, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(HMScaleButtonStyle())
+                    .accessibilityLabel("新建会话")
+                }
             }
         }
-        .toolbar(.hidden, for: .navigationBar)
         .onAppear { Task { await chat.loadSessions() } }
         .onChange(of: chat.workspaces) { _ in
             if let filter = selectedWorkspaceFilter, !chat.workspaces.contains(where: { $0.id == filter }) {
@@ -475,52 +487,35 @@ struct LocalSidebarPage: View {
 
     // MARK: 顶部
 
-    private var header: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .center, spacing: 10) {
-                HMBrandMark(size: 34, iconSize: 15)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("Harness Mobile")
-                        .font(.system(size: 17.5, weight: .bold))
-                        .foregroundStyle(HMColor.textPrimary)
-                    Text("本机 · iPhone")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(HMColor.textSecondary)
-                }
-                Spacer(minLength: 8)
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(enginePillTint)
-                        .frame(width: 6, height: 6)
-                    Text(chat.isReady ? "引擎在线" : "连接中")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(enginePillTint)
-                }
-                .padding(.horizontal, 9)
-                .padding(.vertical, 5)
-                .background(enginePillTint.opacity(0.11), in: Capsule())
-                .overlay(Capsule().strokeBorder(enginePillTint.opacity(0.2), lineWidth: 0.8))
-                .accessibilityElement(children: .combine)
+    /// 克制的引擎状态行（小圆点 + 次要文字 + 设置入口），不抢眼、不显示技术地址。
+    private var engineStatusRow: some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(enginePillTint)
+                .frame(width: 6, height: 6)
+            Text(chat.isReady ? "本机引擎已就绪" : "正在连接本机引擎")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(HMColor.textSecondary)
+            Spacer(minLength: 4)
+            Button {
+                HMHaptics.tap()
+                onOpenSettings()
+            } label: {
+                Text("设置")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(HMColor.accent)
+                    .frame(minHeight: 32)
+                    .padding(.horizontal, 4)
+                    .contentShape(Rectangle())
             }
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text("会话")
-                    .font(.system(size: 25, weight: .bold))
-                    .foregroundStyle(HMColor.textPrimary)
-                Text("\(visibleSessions.count)")
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(HMColor.textSecondary)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(HMColor.fillSoft, in: Capsule())
-                Spacer(minLength: 0)
-                Text("DSH · 127.0.0.1")
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(HMColor.textTertiary)
-            }
+            .buttonStyle(HMScaleButtonStyle())
+            .accessibilityLabel("打开设置")
         }
+        .padding(.horizontal, 2)
+        .accessibilityElement(children: .contain)
     }
 
-    private var newSessionHero: some View {
+    private var newSessionRow: some View {
         Button {
             HMHaptics.tap()
             Task {
@@ -528,124 +523,69 @@ struct LocalSidebarPage: View {
                 onOpenChat()
             }
         } label: {
-            HStack(spacing: 12) {
-                Image(systemName: "plus")
-                    .font(.system(size: 16, weight: .bold))
-                    .foregroundStyle(Color.white)
-                    .frame(width: 40, height: 40)
-                    .background(Color.white.opacity(0.13), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(Color.white.opacity(0.16), lineWidth: 0.7))
-                VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 10) {
+                Image(systemName: "square.and.pencil")
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(HMColor.accent)
+                    .frame(width: 24)
+                VStack(alignment: .leading, spacing: 1) {
                     Text("新建会话")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(Color.white)
+                        .font(.system(size: 15.5, weight: .medium))
+                        .foregroundStyle(HMColor.accent)
                     Text(heroSubtitle)
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.78))
+                        .font(.system(size: 11.5, weight: .regular))
+                        .foregroundStyle(HMColor.textTertiary)
                         .lineLimit(1)
                 }
                 Spacer(minLength: 6)
-                Image(systemName: "arrow.up.right")
-                    .font(.system(size: 12, weight: .bold))
-                    .foregroundStyle(Color.white.opacity(0.9))
-                    .frame(width: 30, height: 30)
-                    .background(Color.white.opacity(0.12), in: Circle())
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(HMColor.textTertiary.opacity(0.8))
             }
-            .padding(.horizontal, 14)
-            .frame(maxWidth: .infinity, minHeight: 62)
-            .background(
-                LinearGradient(
-                    colors: [HMColor.bubbleStart, HMColor.bubbleEnd],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                ),
-                in: RoundedRectangle(cornerRadius: 24, style: .continuous)
-            )
-            .overlay(
-                LinearGradient(colors: [Color.white.opacity(0.16), Color.clear], startPoint: .top, endPoint: .center)
-                    .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
-            )
-            .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).strokeBorder(Color.white.opacity(0.12), lineWidth: 0.8))
-            .shadow(color: HMColor.bubbleEnd.opacity(0.22), radius: 14, x: 0, y: 7)
-            .contentShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+            .padding(.horizontal, 12)
+            .frame(maxWidth: .infinity, minHeight: 52)
+            .background(HMColor.surface, in: RoundedRectangle(cornerRadius: HMMetrics.radiusM, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: HMMetrics.radiusM, style: .continuous))
         }
         .buttonStyle(HMScaleButtonStyle())
         .accessibilityLabel("新建会话")
     }
 
-    private var addWorkspaceButton: some View {
-        Button {
-            HMHaptics.tap()
-            showAddWorkspace = true
-        } label: {
-            Image(systemName: "folder.badge.plus")
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(HMColor.textPrimary)
-                .frame(width: 44, height: 44)
-                .hmSolid(in: RoundedRectangle(cornerRadius: 14, style: .continuous), fill: HMColor.surface, stroke: HMColor.hairline, shadow: false)
-                .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        }
-        .buttonStyle(HMScaleButtonStyle())
-        .accessibilityLabel("新建工作区")
-    }
-
     private var workspaceFilterChips: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                workspaceChip(title: "全部", icon: "tray.full.fill", count: visibleSessions.count, selected: selectedWorkspaceFilter == nil) {
+                workspaceChip(title: "全部", count: visibleSessions.count, selected: selectedWorkspaceFilter == nil) {
                     HMHaptics.select()
                     withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) { selectedWorkspaceFilter = nil }
                 }
                 ForEach(chat.workspaces) { workspace in
-                    workspaceChip(title: workspace.title, icon: "folder.fill", count: sessions(in: workspace).count, selected: selectedWorkspaceFilter == workspace.id) {
+                    workspaceChip(title: workspace.title, count: sessions(in: workspace).count, selected: selectedWorkspaceFilter == workspace.id) {
                         HMHaptics.select()
                         withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) { selectedWorkspaceFilter = workspace.id }
                     }
                 }
-                Button {
-                    HMHaptics.tap()
-                    showAddWorkspace = true
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "plus")
-                            .font(.system(size: 10, weight: .bold))
-                        Text("工作区")
-                            .font(.system(size: 12, weight: .semibold))
-                    }
-                    .foregroundStyle(HMColor.textSecondary)
-                    .padding(.horizontal, 12)
-                    .frame(height: 34)
-                    .background(HMColor.fillSoft, in: Capsule())
-                    .overlay(Capsule().strokeBorder(HMColor.hairline, lineWidth: 0.8))
-                    .contentShape(Capsule())
-                }
-                .buttonStyle(HMScaleButtonStyle())
-                .accessibilityLabel("新建工作区")
             }
             .padding(.horizontal, 2)
             .padding(.vertical, 2)
         }
     }
 
-    private func workspaceChip(title: String, icon: String, count: Int, selected: Bool, action: @escaping () -> Void) -> some View {
+    private func workspaceChip(title: String, count: Int, selected: Bool, action: @escaping () -> Void) -> some View {
         return Button {
             action()
         } label: {
             HStack(spacing: 5) {
-                Image(systemName: icon)
-                    .font(.system(size: 10.5, weight: .semibold))
                 Text(title)
-                    .font(.system(size: 12.5, weight: .semibold))
+                    .font(.system(size: 13, weight: .medium))
                     .lineLimit(1)
                 Text("\(count)")
-                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                    .font(.system(size: 11.5, weight: .medium))
                     .opacity(0.65)
             }
-            .foregroundStyle(selected ? HMColor.onInk : HMColor.textSecondary)
-            .padding(.horizontal, 12)
-            .frame(height: 34)
-            .background(selected ? AnyShapeStyle(HMColor.ink) : AnyShapeStyle(HMColor.surface), in: Capsule())
-            .overlay(Capsule().strokeBorder(selected ? Color.clear : HMColor.hairline, lineWidth: 0.8))
+            .foregroundStyle(selected ? HMColor.accent : HMColor.textSecondary)
+            .padding(.horizontal, 11)
+            .frame(height: 30)
+            .background(selected ? AnyShapeStyle(HMColor.accentSoft) : AnyShapeStyle(HMColor.fillSoft), in: Capsule())
             .contentShape(Capsule())
         }
         .buttonStyle(HMScaleButtonStyle())
@@ -655,10 +595,10 @@ struct LocalSidebarPage: View {
     private var searchField: some View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
-                .font(.system(size: 13.5, weight: .medium))
+                .font(.system(size: 14, weight: .regular))
                 .foregroundStyle(HMColor.textTertiary)
             TextField("搜索会话", text: $searchText)
-                .font(.system(size: 15))
+                .font(.system(size: 15.5))
                 .foregroundStyle(HMColor.textPrimary)
                 .tint(HMColor.accent)
                 .textInputAutocapitalization(.never)
@@ -685,8 +625,8 @@ struct LocalSidebarPage: View {
             }
         }
         .padding(.horizontal, 12)
-        .frame(height: 44)
-        .hmSolid(in: RoundedRectangle(cornerRadius: 14, style: .continuous), fill: HMColor.surface, stroke: HMColor.hairline, shadow: false)
+        .frame(height: 36)
+        .background(HMColor.fillSoft, in: RoundedRectangle(cornerRadius: HMMetrics.radiusS, style: .continuous))
     }
 
     // MARK: 工作区与会话
@@ -757,32 +697,28 @@ struct LocalSidebarPage: View {
         }
     }
 
-    /// 一个分组内的会话收进同一张圆角容器（行间细线），当前会话用淡蓝底 + 左侧强调条标识。
+    /// 一个分组内的会话收进同一张 inset grouped 容器（行间 hairline），当前会话用系统蓝文字 + 勾号标识。
     private func sessionGroup(_ rows: [SessionRow]) -> some View {
         return VStack(spacing: 0) {
             ForEach(rows.indices, id: \.self) { index in
                 sessionRow(rows[index])
                 if index < rows.count - 1 {
-                    HMDivider(leadingInset: 58)
+                    HMDivider(leadingInset: 16)
                 }
             }
         }
-        .background(HMColor.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(HMColor.hairline, lineWidth: 0.8)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .background(HMColor.surface, in: RoundedRectangle(cornerRadius: HMMetrics.radiusM, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: HMMetrics.radiusM, style: .continuous))
     }
 
     private func emptyHint(_ text: String) -> some View {
         return Text(text)
-            .font(.system(size: 12.5, weight: .medium))
+            .font(.system(size: 13, weight: .regular))
             .foregroundStyle(HMColor.textTertiary)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 12)
-            .background(HMColor.fillSoft.opacity(0.6), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .padding(.horizontal, 16)
+            .padding(.vertical, 11)
+            .background(HMColor.surface, in: RoundedRectangle(cornerRadius: HMMetrics.radiusM, style: .continuous))
     }
 
     @ViewBuilder
@@ -799,18 +735,14 @@ struct LocalSidebarPage: View {
             }
         } label: {
             HStack(spacing: 10) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(isCurrent ? HMColor.accent.opacity(0.15) : HMColor.fillSoft)
-                        .frame(width: 34, height: 34)
-                    Image(systemName: icon)
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(isCurrent ? HMColor.accent : HMColor.textSecondary)
-                }
+                Image(systemName: icon)
+                    .font(.system(size: 15, weight: .regular))
+                    .foregroundStyle(isCurrent ? HMColor.accent : HMColor.textSecondary)
+                    .frame(width: 20)
                 .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(row.title)
-                        .font(.system(size: 14.5, weight: isCurrent ? .semibold : .medium))
+                        .font(.system(size: 15.5, weight: isCurrent ? .semibold : .regular))
                         .foregroundStyle(HMColor.textPrimary)
                         .lineLimit(1)
                     HStack(spacing: 5) {
@@ -819,22 +751,22 @@ struct LocalSidebarPage: View {
                                 .fill(HMColor.accent)
                                 .frame(width: 5, height: 5)
                             Text("运行中")
-                                .font(.system(size: 11, weight: .semibold))
+                                .font(.system(size: 11.5, weight: .medium))
                                 .foregroundStyle(HMColor.accent)
                         } else {
                             Text(isCurrent ? (row.blank ? "当前 · 空白会话" : "当前会话") : (row.blank ? "空白会话" : "会话"))
-                                .font(.system(size: 11, weight: .medium))
+                                .font(.system(size: 11.5, weight: .regular))
                                 .foregroundStyle(HMColor.textTertiary)
                         }
                         if isPinned, !row.running {
                             Text("·")
-                                .font(.system(size: 11))
+                                .font(.system(size: 11.5))
                                 .foregroundStyle(HMColor.textTertiary)
                             Image(systemName: "pin.fill")
-                                .font(.system(size: 8.5, weight: .semibold))
+                                .font(.system(size: 9, weight: .semibold))
                                 .foregroundStyle(HMColor.textTertiary)
                             Text("置顶")
-                                .font(.system(size: 11, weight: .medium))
+                                .font(.system(size: 11.5, weight: .regular))
                                 .foregroundStyle(HMColor.textTertiary)
                         }
                     }
@@ -850,27 +782,18 @@ struct LocalSidebarPage: View {
                         .tint(HMColor.accent)
                 } else if isCurrent {
                     Image(systemName: "checkmark")
-                        .font(.system(size: 9.5, weight: .heavy))
+                        .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(HMColor.accent)
-                        .frame(width: 21, height: 21)
-                        .background(HMColor.accentSoft, in: Circle())
+                        .frame(width: 20)
                 } else {
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 9.5, weight: .bold))
+                        .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(HMColor.textTertiary.opacity(0.75))
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 11)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
             .background(isCurrent ? HMColor.accentSurface : Color.clear)
-            .overlay(alignment: .leading) {
-                if isCurrent {
-                    RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                        .fill(HMColor.accent)
-                        .frame(width: 3, height: 24)
-                        .padding(.leading, 3)
-                }
-            }
             .contentShape(Rectangle())
         }
         .buttonStyle(HMScaleButtonStyle(pressedScale: 0.995))
@@ -1065,67 +988,31 @@ struct LocalSidebarPage: View {
     }
 
     private var footer: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Button {
-                HMHaptics.tap()
-                showSessionManagement = true
-            } label: {
-                HStack(spacing: 11) {
-                    HMIconTile(systemName: "archivebox.fill", tint: HMColor.accent, size: 32, iconSize: 13)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("回收站与归档")
-                            .font(.system(size: 14.5, weight: .semibold))
-                            .foregroundStyle(HMColor.textPrimary)
-                        Text("恢复误删会话 · 取消归档 · 清理回收站")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(HMColor.textTertiary)
-                    }
-                    Spacer(minLength: 6)
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 10.5, weight: .bold))
-                        .foregroundStyle(HMColor.textTertiary)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 11)
-                .hmCard(radius: 16, fill: HMColor.surface, shadow: false)
-                .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        Button {
+            HMHaptics.tap()
+            showSessionManagement = true
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: "archivebox")
+                    .font(.system(size: 15, weight: .regular))
+                    .foregroundStyle(HMColor.textSecondary)
+                    .frame(width: 20)
+                Text("回收站与归档")
+                    .font(.system(size: 15, weight: .regular))
+                    .foregroundStyle(HMColor.textPrimary)
+                Spacer(minLength: 6)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(HMColor.textTertiary.opacity(0.8))
             }
-            .buttonStyle(HMScaleButtonStyle())
-            .accessibilityLabel("回收站与归档")
-            .accessibilityHint("查看回收站并恢复会话，管理已归档会话")
-
-            Button {
-                HMHaptics.tap()
-                onOpenSettings()
-            } label: {
-                HStack(spacing: 11) {
-                    HMIconTile(systemName: "gearshape.fill", tint: HMColor.textSecondary, size: 32, iconSize: 13)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("设置与诊断")
-                            .font(.system(size: 14.5, weight: .semibold))
-                            .foregroundStyle(HMColor.textPrimary)
-                        Text("模型供应商 · 运行日志 · 版本信息")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(HMColor.textTertiary)
-                    }
-                    Spacer(minLength: 6)
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 10.5, weight: .bold))
-                        .foregroundStyle(HMColor.textTertiary)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 11)
-                .hmCard(radius: 16, fill: HMColor.surface, shadow: false)
-                .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-            }
-            .buttonStyle(HMScaleButtonStyle())
-
-            Text("会话与工作区来自官方 DSH；点左上角返回本页即可看到底部 Tab（本机 / 远程），继续浏览其他会话。")
-                .font(.system(size: 11))
-                .foregroundStyle(HMColor.textTertiary)
-                .lineSpacing(2)
-                .padding(.horizontal, 4)
+            .padding(.horizontal, 14)
+            .frame(minHeight: 46)
+            .background(HMColor.surface, in: RoundedRectangle(cornerRadius: HMMetrics.radiusM, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: HMMetrics.radiusM, style: .continuous))
         }
-        .padding(.top, 6)
+        .buttonStyle(HMScaleButtonStyle())
+        .padding(.top, 4)
+        .accessibilityLabel("回收站与归档")
+        .accessibilityHint("查看回收站并恢复会话，管理已归档会话")
     }
 }

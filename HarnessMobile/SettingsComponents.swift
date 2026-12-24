@@ -1,20 +1,20 @@
 import SwiftUI
 
-/// 设置行左侧的小尺寸单色符号（22pt 列宽，不做彩色大底板 / 大圆角方块）。
+/// iOS Settings 风格的小号单色符号（22pt 列宽，系统 tint）。
 struct HMSettingGlyph: View {
     let systemName: String
     var tint: Color = HMColor.textSecondary
 
     var body: some View {
         Image(systemName: systemName)
-            .font(.system(size: 15, weight: .medium))
+            .font(.system(size: 16.5, weight: .regular))
             .foregroundStyle(tint)
             .frame(width: 22, alignment: .center)
             .accessibilityHidden(true)
     }
 }
 
-/// iOS grouped inset 风格设置分组：header/footer 在卡片外，组内是统一 surface 容器、细描边与缩进分隔线。
+/// iOS inset grouped 设置分组：13pt 节头、12pt 节脚、12pt 圆角 container、系统 hairline。
 struct HMSettingsGroup<Content: View>: View {
     var header: String? = nil
     var footer: String? = nil
@@ -27,12 +27,12 @@ struct HMSettingsGroup<Content: View>: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
+        VStack(alignment: .leading, spacing: 8) {
             if let header, !header.isEmpty {
                 Text(header)
-                    .font(.system(size: 12.5, weight: .semibold))
+                    .font(.system(size: 13, weight: .regular))
                     .foregroundStyle(HMColor.textSecondary)
-                    .padding(.horizontal, 14)
+                    .padding(.horizontal, 16)
                     .accessibilityAddTraits(.isHeader)
             }
             VStack(alignment: .leading, spacing: 0) {
@@ -40,18 +40,14 @@ struct HMSettingsGroup<Content: View>: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(HMColor.surface)
-            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .strokeBorder(HMColor.hairline, lineWidth: 0.8)
-            )
+            .clipShape(RoundedRectangle(cornerRadius: HMMetrics.radiusM, style: .continuous))
             if let footer, !footer.isEmpty {
                 Text(footer)
-                    .font(.system(size: 11.5, weight: .regular))
+                    .font(.system(size: 12, weight: .regular))
                     .foregroundStyle(HMColor.textTertiary)
                     .lineSpacing(2)
                     .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 14)
+                    .padding(.horizontal, 16)
             }
         }
     }

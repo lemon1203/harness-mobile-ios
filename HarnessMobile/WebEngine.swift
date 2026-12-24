@@ -22,13 +22,61 @@ private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
     }
 }
 
+/// Minimal transport contract shared by the local in-app DSH engine and future
+/// remote DSH web hosts. `ChatStore` depends on this protocol instead of the
+/// concrete `WebEngineClient`, so local and remote sessions can reuse the same
+/// JSON-RPC / `/api/remote.mux` event layer with zero protocol changes.
+@MainActor
+protocol ChatTransport: AnyObject {
+    /// Host-side default workspace path; `nil` means the transport has no local
+    /// sandbox path to create (e.g. a remote DSH host with its own workspaces).
+    var defaultWorkspacePath: String? { get }
+    var supportsSessionDelete: Bool { get }
+    var supportsLocalFileUpload: Bool { get }
+
+    func call(_ method: String, args: JSONObject, timeout: TimeInterval?) async throws -> Any
+    func rawRouteJSON(path: String, method: String, body: JSONObject?, timeout: TimeInterval?) async throws -> Any
+    func makeMux() -> WebEngineStreamMux?
+}
+
+extension ChatTransport {
+    var defaultWorkspacePath: String? { nil }
+    var supportsSessionDelete: Bool { false }
+    var supportsLocalFileUpload: Bool { false }
+
+    // Swift forbids default argument values in protocol requirements, so
+    // ChatStore's shorter call forms are provided here as distinct overloads
+    // that forward to the full witness. Concrete WebEngineClient keeps its
+    // original defaults for direct callers.
+    func call(_ method: String) async throws -> Any {
+        try await call(method, args: [:], timeout: nil)
+    }
+
+    func call(_ method: String, args: JSONObject) async throws -> Any {
+        try await call(method, args: args, timeout: nil)
+    }
+
+    func rawRouteJSON(path: String, method: String, timeout: TimeInterval?) async throws -> Any {
+        try await rawRouteJSON(path: path, method: method, body: nil, timeout: timeout)
+    }
+}
+
 /// Official DSH Web API client: launch-token cookie handshake and
 /// `POST /api/<method>` with the `client-request` envelope.
 @MainActor
-final class WebEngineClient {
+final class WebEngineClient: ChatTransport {
     let origin: URL
     let launchURL: URL
     private(set) var cookieHeader: String?
+
+    /// Local in-app engine owns the App sandbox workspace and the bundled
+    /// `session-delete` plugin; remote transports declare their own capabilities.
+    var defaultWorkspacePath: String? {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("harness-mobile/workspace", isDirectory: true).path
+    }
+    var supportsSessionDelete: Bool { true }
+    var supportsLocalFileUpload: Bool { true }
 
     private let session: URLSession
     private let redirectDelegate = NoRedirectDelegate()

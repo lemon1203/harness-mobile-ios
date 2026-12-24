@@ -38,6 +38,7 @@ SWIFT_IMPORT_ALLOWLIST = {
     "PhotosUI",
     "Photos",
     "ImageIO",
+    "UniformTypeIdentifiers",
     "NodeMobile",
     "OSLog",
 }

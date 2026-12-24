@@ -3,55 +3,56 @@ import UIKit
 
 // MARK: - 设计令牌（颜色 / 圆角 / 间距 / 字体）
 //
-// 一套统一的视觉语言：石白/石墨中性画布 + 墨色主操作 + 克制的海港蓝（harbor blue）强调色。
-// 去掉了高饱和紫与紫蓝渐变：品牌、用户气泡、Hero、滑条统一为低饱和蓝 → 青绿 → 暖琥珀。
-// 所有颜色都是动态 UIColor，自动跟随系统浅色 / 深色外观。
+// 单色 · 原生 iOS 观感：黑 / 白 / 灰为主，靠留白分组，不画卡片描边、不堆标签横幅；
+// 颜色只用于运行状态小圆点、语义警告与代码改动。自动跟随浅深色、Reduce Transparency 与 Increase Contrast。
 
 enum HMColor {
-    // 画布与表面（浅色：微暖石白；深色：中性石墨，不用蓝紫黑）
-    static let canvas = dynamic(light: 0xF3F3F0, dark: 0x0C0D0F)
-    static let surface = dynamic(light: 0xFFFFFF, dark: 0x17181B)
-    static let surfaceMuted = dynamic(light: 0xE9EAE6, dark: 0x222428)
-    static let codeSurface = dynamic(light: 0xEEEFEA, dark: 0x101214)
+    // 页面背景、分组列表与输入区（中性单色，参考 Fish Pocket 的轻分组节奏，不照搬其色值/素材）
+    static let canvas = dynamic(light: 0xFAFAFB, dark: 0x101114)
+    static let surface = dynamic(light: 0xF3F3F5, dark: 0x1A1B1E)
+    static let surfaceMuted = dynamic(light: 0xEAEAED, dark: 0x222328)
+    static let codeSurface = dynamic(light: 0xF0F0F2, dark: 0x16171A)
     static let fillSoft = dynamic(light: 0x000000, dark: 0xFFFFFF, lightAlpha: 0.045, darkAlpha: 0.065)
-    static let fillStrong = dynamic(light: 0x000000, dark: 0xFFFFFF, lightAlpha: 0.075, darkAlpha: 0.11)
+    static let fillStrong = dynamic(light: 0x000000, dark: 0xFFFFFF, lightAlpha: 0.085, darkAlpha: 0.12)
 
-    // 文本
-    static let textPrimary = dynamic(light: 0x18191C, dark: 0xF4F4F1)
-    static let textSecondary = dynamic(light: 0x555960, dark: 0xAEB2BA)
-    static let textTertiary = dynamic(light: 0x636870, dark: 0x9498A1)
+    // 文本（系统语义色，自动适配深浅色与增强对比度）
+    static let textPrimary = Color(uiColor: .label)
+    static let textSecondary = Color(uiColor: .secondaryLabel)
+    static let textTertiary = Color(uiColor: .tertiaryLabel)
 
-    // 主操作（墨色）
-    static let ink = dynamic(light: 0x1B1D21, dark: 0xF1F2EF)
-    static let onInk = dynamic(light: 0xFFFFFF, dark: 0x111315)
+    // 主操作（墨色）；强调一律收敛到墨色，不设品牌蓝
+    static let ink = Color(uiColor: .label)
+    static let onInk = Color(uiColor: .systemBackground)
 
-    // 强调色：低饱和海港蓝 + 青绿辅助，不再使用荧光紫。
-    static let accent = dynamic(light: 0x2F6690, dark: 0x84B3D6)
-    static let accentDeep = dynamic(light: 0x2C6E6A, dark: 0x79BFB7)
-    static let accentSoft = dynamic(light: 0x2F6690, dark: 0x84B3D6, lightAlpha: 0.10, darkAlpha: 0.16)
-    static let accentSurface = dynamic(light: 0x2F6690, dark: 0x84B3D6, lightAlpha: 0.055, darkAlpha: 0.10)
-    static let accentGlow = dynamic(light: 0x4E7FA3, dark: 0x6FA1C4, lightAlpha: 0.06, darkAlpha: 0.09)
+    static let accent = Color(uiColor: .label)
+    static let accentDeep = Color(uiColor: .secondaryLabel)
+    static let accentSoft = Color(uiColor: .label).opacity(0.08)
+    static let accentSurface = Color(uiColor: .label).opacity(0.04)
+    static let accentGlow = Color.clear
 
-    // 用户消息气泡 / 品牌 / Hero：低饱和石板蓝渐变（白字在深浅色下对比充足，无紫）
-    static let bubbleStart = dynamic(light: 0x35566D, dark: 0x3A586C)
-    static let bubbleEnd = dynamic(light: 0x28465B, dark: 0x2C4557)
+    // 用户消息气泡：浅灰 / 深灰单色，配墨色文字（与 Fish Pocket「浅灰气泡」原则一致）
+    static let bubbleStart = dynamic(light: 0xEAEAED, dark: 0x232428)
+    static let bubbleEnd = dynamic(light: 0xE5E5E9, dark: 0x202126)
 
-    // 语义色
-    static let success = dynamic(light: 0x1B7455, dark: 0x59C99B)
-    static let warning = dynamic(light: 0x8F5D10, dark: 0xE3A75D)
-    static let danger = dynamic(light: 0xB83E43, dark: 0xFF7E7E)
+    // 品牌符号底/反白符号：浅色深石墨、深色浅灰，保证 light/dark 都高对比（不依赖蓝色或白-on-浅灰）
+    static let brand = dynamic(light: 0x23252A, dark: 0xE8E8EB)
+    static let brandOn = dynamic(light: 0xFFFFFF, dark: 0x16171A)
 
-    // 描边、分隔与阴影
-    static let hairline = dynamic(light: 0x000000, dark: 0xFFFFFF, lightAlpha: 0.08, darkAlpha: 0.10)
-    static let stroke = dynamic(light: 0x000000, dark: 0xFFFFFF, lightAlpha: 0.14, darkAlpha: 0.17)
-    static let shadow = dynamic(light: 0x000000, dark: 0x000000, lightAlpha: 0.06, darkAlpha: 0.46)
-    static let panelShadow = dynamic(light: 0x000000, dark: 0x000000, lightAlpha: 0.14, darkAlpha: 0.62)
+    // 语义色：仅用于运行中 / 等待批准 / 错误与改动增删
+    static let success = dynamic(light: 0x0F8A5B, dark: 0x3DD68C)
+    static let warning = dynamic(light: 0xC07A00, dark: 0xF5A524)
+    static let danger = Color(uiColor: .systemRed)
+
+    // 描边、分隔与阴影（轻量，避免模板感）
+    static let hairline = Color(uiColor: .separator).opacity(0.55)
+    static let stroke = Color(uiColor: .opaqueSeparator)
+    static let shadow = Color.black.opacity(0.03)
+    static let panelShadow = Color.black.opacity(0.08)
 
     // 输入容器表面
-    static let composerTint = dynamic(light: 0xFFFFFF, dark: 0x15171A, lightAlpha: 0.58, darkAlpha: 0.60)
-    static let composerStroke = dynamic(light: 0x000000, dark: 0xFFFFFF, lightAlpha: 0.09, darkAlpha: 0.16)
-
-    static let solidStroke = dynamic(light: 0x000000, dark: 0xFFFFFF, lightAlpha: 0.10, darkAlpha: 0.14)
+    static let composerTint = surface
+    static let composerStroke = hairline
+    static let solidStroke = hairline
 
     private static func dynamic(light: UInt32, dark: UInt32, lightAlpha: CGFloat = 1, darkAlpha: CGFloat = 1) -> Color {
         Color(uiColor: UIColor { traits in
@@ -73,11 +74,11 @@ private extension UIColor {
 }
 
 enum HMMetrics {
-    static let radiusXS: CGFloat = 8
-    static let radiusS: CGFloat = 12
-    static let radiusM: CGFloat = 16
-    static let radiusL: CGFloat = 20
-    static let radiusXL: CGFloat = 26
+    static let radiusXS: CGFloat = 6
+    static let radiusS: CGFloat = 10
+    static let radiusM: CGFloat = 12
+    static let radiusL: CGFloat = 14
+    static let radiusXL: CGFloat = 18
     static let pagePadding: CGFloat = 16
     static let readableWidth: CGFloat = 760
 }
@@ -225,7 +226,7 @@ struct HMButtonStyle: ButtonStyle {
         case .primary: return HMColor.onInk
         case .secondary: return HMColor.textPrimary
         case .destructive: return HMColor.danger
-        case .accent: return Color.white
+        case .accent: return HMColor.ink
         }
     }
 
@@ -246,7 +247,7 @@ struct HMButtonStyle: ButtonStyle {
         case .destructive:
             Capsule().fill(HMColor.danger.opacity(0.11))
         case .accent:
-            Capsule().fill(LinearGradient(colors: [HMColor.bubbleStart, HMColor.bubbleEnd], startPoint: .leading, endPoint: .trailing))
+            Capsule().fill(HMColor.surface)
         }
     }
 }
@@ -256,10 +257,7 @@ struct HMButtonStyle: ButtonStyle {
 /// 全屏或页面内背景：中性画布 + 顶部极淡的强调色光晕。
 struct HMBackdrop: View {
     var body: some View {
-        ZStack {
-            HMColor.canvas
-            LinearGradient(colors: [HMColor.accentGlow, HMColor.accentGlow.opacity(0)], startPoint: .top, endPoint: .center)
-        }
+        HMColor.canvas
         .ignoresSafeArea()
     }
 }
@@ -372,7 +370,7 @@ struct HMSheetSurface: View {
     }
 }
 
-/// 圆角方形图标底座（图标自带淡色底与描边）。
+/// 单色小图标（原方形彩色底板已去掉，改为 iOS 原生克制的图标列）。
 struct HMIconTile: View {
     let systemName: String
     var tint: Color = HMColor.accent
@@ -381,14 +379,9 @@ struct HMIconTile: View {
 
     var body: some View {
         Image(systemName: systemName)
-            .font(.system(size: iconSize, weight: .semibold))
+            .font(.system(size: iconSize, weight: .medium))
             .foregroundStyle(tint)
             .frame(width: size, height: size)
-            .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: size * 0.30, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: size * 0.30, style: .continuous)
-                    .strokeBorder(tint.opacity(0.16), lineWidth: 0.8)
-            )
             .accessibilityHidden(true)
     }
 }
@@ -427,16 +420,15 @@ struct HMSectionLabel: View {
     let title: String
 
     var body: some View {
-        Text(title)
-            .font(.system(size: 12, weight: .semibold))
+        return Text(title)
+            .font(.system(size: 13, weight: .regular))
             .foregroundStyle(HMColor.textSecondary)
-            .tracking(0.6)
             .padding(.horizontal, 4)
             .accessibilityAddTraits(.isHeader)
     }
 }
 
-/// 品牌标识：低饱和石板蓝到深港蓝的渐变圆角方块 + 星芒，自绘组合，不依赖任何素材。
+/// 品牌标识：单色墨色圆角方块 + 反白星芒，自绘组合，不依赖任何素材。
 struct HMBrandMark: View {
     var size: CGFloat = 40
     var iconSize: CGFloat = 18
@@ -444,30 +436,12 @@ struct HMBrandMark: View {
     var body: some View {
         ZStack {
             RoundedRectangle(cornerRadius: size * 0.29, style: .continuous)
-                .fill(
-                    LinearGradient(
-                        colors: [HMColor.bubbleStart, HMColor.bubbleEnd],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
-                )
-            RoundedRectangle(cornerRadius: size * 0.29, style: .continuous)
-                .fill(
-                    LinearGradient(
-                        colors: [Color.white.opacity(0.28), Color.white.opacity(0)],
-                        startPoint: .top,
-                        endPoint: .center
-                    )
-                )
+                .fill(HMColor.brand)
             Image(systemName: "sparkles")
                 .font(.system(size: iconSize, weight: .bold))
-                .foregroundStyle(.white)
+                .foregroundStyle(HMColor.brandOn)
         }
         .frame(width: size, height: size)
-        .overlay(
-            RoundedRectangle(cornerRadius: size * 0.29, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.9)
-        )
         .accessibilityHidden(true)
     }
 }
@@ -480,10 +454,9 @@ struct HMBarIcon: View {
 
     var body: some View {
         Image(systemName: systemName)
-            .font(.system(size: iconSize, weight: .semibold))
-            .foregroundStyle(HMColor.textPrimary)
+            .font(.system(size: iconSize, weight: .medium))
+            .foregroundStyle(HMColor.accent)
             .frame(width: size, height: size)
-            .hmSolid(in: Circle(), fill: HMColor.surface, stroke: HMColor.hairline, shadow: false)
             .contentShape(Circle())
     }
 }
@@ -660,22 +633,12 @@ struct HMChatIdentityMark: View {
         ZStack(alignment: .bottomTrailing) {
             ZStack {
                 RoundedRectangle(cornerRadius: size * 0.32, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [HMColor.bubbleStart, HMColor.bubbleEnd],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
+                    .fill(HMColor.brand)
                 Image(systemName: symbol)
                     .font(.system(size: size * 0.42, weight: .bold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(HMColor.brandOn)
             }
             .frame(width: size, height: size)
-            .overlay(
-                RoundedRectangle(cornerRadius: size * 0.32, style: .continuous)
-                    .strokeBorder(Color.white.opacity(0.2), lineWidth: 0.8)
-            )
 
             Circle()
                 .fill(isActive ? HMColor.accent : HMColor.success)

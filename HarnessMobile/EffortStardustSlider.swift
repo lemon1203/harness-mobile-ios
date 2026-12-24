@@ -175,7 +175,7 @@ struct HMEffortSlider: View {
                 let x = thumbWidth / 2 + ratio * travel
                 let passed = ratio <= fraction + 0.001
                 Circle()
-                    .fill(passed ? Color.white.opacity(0.95) : HMColor.textTertiary.opacity(0.55))
+                    .fill(passed ? HMColor.ink : HMColor.textTertiary.opacity(0.55))
                     .frame(width: step == previewStep ? 4 : 3, height: step == previewStep ? 4 : 3)
                     .position(x: x, y: 7)
             }
@@ -188,10 +188,10 @@ struct HMEffortSlider: View {
     @ViewBuilder
     private func thumb(fraction: CGFloat, activeStep: Int) -> some View {
         let warm = fraction >= 0.5
-        let leading: Color = warm ? HMColor.accentDeep : HMColor.bubbleStart
+        let leading: Color = warm ? HMColor.accentDeep : HMColor.brand
         let trailing: Color = warm ? HMColor.warning : HMColor.accentDeep
         let tilt = isDragging ? Double(fraction - 0.5) * 14 : 0
-        let glow: Color = activeStep >= maxStep && maxStep > 0 ? HMColor.warning : HMColor.bubbleEnd
+        let glow: Color = activeStep >= maxStep && maxStep > 0 ? HMColor.warning : HMColor.accentDeep
         RoundedRectangle(cornerRadius: 8, style: .continuous)
             .fill(
                 LinearGradient(
@@ -203,11 +203,11 @@ struct HMEffortSlider: View {
             .frame(width: thumbWidth, height: thumbHeight)
             .overlay(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(LinearGradient(colors: [Color.white.opacity(0.42), Color.clear], startPoint: .top, endPoint: .center))
+                    .fill(LinearGradient(colors: [HMColor.brandOn.opacity(0.22), Color.clear], startPoint: .top, endPoint: .center))
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(Color.white.opacity(0.72), lineWidth: 1)
+                    .strokeBorder(HMColor.brandOn.opacity(0.28), lineWidth: 1)
             )
             .shadow(color: glow.opacity(isDragging ? 0.6 : 0.35), radius: isDragging ? 10 : 6, x: 0, y: 2)
             .scaleEffect(isDragging ? 1.12 : 1)
@@ -272,7 +272,7 @@ struct HMEffortSlider: View {
         height: CGFloat,
         activeStep: Int
     ) {
-        let palette: [Color] = [HMColor.accent, HMColor.accentDeep, HMColor.warning, Color.white.opacity(0.92)]
+        let palette: [Color] = [HMColor.accent, HMColor.accentDeep, HMColor.warning, HMColor.textSecondary]
         let burstProgress: CGFloat = isBursting ? CGFloat(min(max((time - burstStart) / 0.72, 0), 1)) : 1
 
         // 拖动时 thumb 后方的短拖尾（不追踪速度，只做轻量残影）

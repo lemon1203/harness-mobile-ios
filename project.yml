@@ -9,7 +9,7 @@ options:
 settings:
   base:
     MARKETING_VERSION: "1.0.0"
-    CURRENT_PROJECT_VERSION: "27"
+    CURRENT_PROJECT_VERSION: "28"
     SWIFT_VERSION: "5.0"
 
 targets:
@@ -41,6 +41,10 @@ targets:
         CFBundleDisplayName: Harness Mobile
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        CFBundleDevelopmentRegion: zh-Hans
+        CFBundleLocalizations:
+          - zh-Hans
+          - en
         ITSAppUsesNonExemptEncryption: false
         UILaunchScreen:
           UIColorName: ""
