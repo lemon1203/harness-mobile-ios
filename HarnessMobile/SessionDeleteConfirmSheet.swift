@@ -30,10 +30,13 @@ struct SessionDeleteConfirmSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    HMGlassChromeButton(systemName: "xmark", label: "取消，不删除") {
+                    Button {
                         HMHaptics.tap()
                         dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
                     }
+                    .accessibilityLabel("取消，不删除")
                 }
             }
         }

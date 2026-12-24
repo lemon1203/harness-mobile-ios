@@ -47,30 +47,39 @@ struct SettingsTeaRoomPage: View {
             }
 
             Section {
-                Button {
-                    save()
-                } label: {
-                    HStack {
-                        Spacer(minLength: 0)
-                        if saving { ProgressView().controlSize(.small) }
-                        Text(saving ? "保存中…" : "保存")
-                        Spacer(minLength: 0)
+                VStack(spacing: 0) {
+                    Button {
+                        save()
+                    } label: {
+                        HStack {
+                            Spacer(minLength: 0)
+                            if saving { ProgressView().controlSize(.small) }
+                            Text(saving ? "保存中…" : "保存")
+                            Spacer(minLength: 0)
+                        }
+                        .contentShape(Rectangle())
                     }
-                }
-                .disabled(saving)
-                .accessibilityLabel("保存茶话间设置")
+                    .frame(minHeight: 44)
+                    .disabled(saving)
+                    .accessibilityLabel("保存茶话间设置")
 
-                Button(role: .destructive) {
-                    disableAndClear()
-                } label: {
-                    HStack {
-                        Spacer(minLength: 0)
-                        Text("停用并清除")
-                        Spacer(minLength: 0)
+                    HMDivider()
+
+                    Button(role: .destructive) {
+                        disableAndClear()
+                    } label: {
+                        HStack {
+                            Spacer(minLength: 0)
+                            Text("停用并清除")
+                            Spacer(minLength: 0)
+                        }
+                        .contentShape(Rectangle())
                     }
+                    .frame(minHeight: 44)
+                    .disabled(saving)
+                    .accessibilityLabel("停用并清除茶话间配置")
                 }
-                .disabled(saving)
-                .accessibilityLabel("停用并清除茶话间配置")
+                .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
             } footer: {
                 Text("停用只删除茶话间运行配置与网络策略这两个文件；Keychain 中的密码保留，方便再次启用。")
             }

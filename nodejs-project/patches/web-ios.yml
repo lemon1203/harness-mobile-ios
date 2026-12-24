@@ -49,6 +49,50 @@
 # 不重开 host-plane 的 tool-bash/tool-pwsh：web-app 已把模型工具下放到各 preset（standard 内的
 # tool-bash 在 iOS 上按 process.platform 自动启用）；重开 host 行只会多挂一个无 preset realm 的工具。
 # Windows 本地要用 standard 的 bash，用测试专用 overlay 覆盖 preset-standard（不随包发布）。
+# 跨会话记忆 / AGENTS.md：官方 `standard` 已带 `agent-instructions`（读 $DSH_HOME/AGENTS.md、
+# ~/.agents/AGENTS.md 与工作区 AGENTS.md/CLAUDE.md），但官方 `chat` preset 未挂载它。
+# 这里保留 `chat` 原有的全部 6 个插件（补丁会整体替换 config.plugins）并追加官方 `agent-instructions`，
+# 让聊天模式也能读取全局用户偏好/跨会话说明；其余 `chat` 行为（persona、工具白名单）不变。
+- id: preset-chat
+  config:
+    id: chat
+    order: 2
+    plugins:
+      - id: persona
+        name: '@deepseek-ai/dsh-persona'
+        config:
+          prefix: 该助手为DeepSeek，由深度求索公司创造。
+          complete: true
+          includeRuntimeContext: false
+      - id: optional-working-directory-context
+        name: '@deepseek-ai/dsh-working-directory-context'
+        config:
+          required: false
+      - id: latest-reminder
+        name: '@deepseek-ai/dsh-latest-reminder'
+      - id: tool-registry-native
+        name: '@deepseek-ai/dsh-tool-registry-native'
+        config:
+          allow: [web_search, web_fetch]
+      - id: tool-web
+        name: '@deepseek-ai/dsh-tool-web'
+        config:
+          fetch: true
+          searchTimeoutMs: 60000
+      - id: agent-instructions
+        name: '@deepseek-ai/dsh-agent-instructions'
+        config:
+          maxBytes: 65536
+      - id: compaction
+        name: cordis:group
+        group: true
+        isolate:
+          compaction: true
+        config:
+          - id: compaction-basic
+            name: '@deepseek-ai/dsh-compaction-basic'
+          - id: command-compact
+            name: '@deepseek-ai/dsh-command-compact'
 - insert:
     - id: ios-listener-recovery
       name: ./plugins/listener-recovery.mjs

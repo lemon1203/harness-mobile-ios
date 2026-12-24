@@ -130,10 +130,13 @@ struct RemoteConnectionsView: View {
             .hmEnableInteractivePop()
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    HMGlassChromeButton(systemName: "plus", label: "添加远程电脑") {
+                    Button {
                         HMHaptics.tap()
                         showAdd = true
+                    } label: {
+                        Image(systemName: "plus")
                     }
+                    .accessibilityLabel("添加远程电脑")
                 }
             }
             .sheet(isPresented: $showAdd) { AddRemoteConnectionView(registry: registry) }
@@ -205,17 +208,24 @@ private struct AddRemoteConnectionView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    HMGlassChromeButton(systemName: "xmark", label: "取消添加远程电脑") {
+                    Button {
                         HMHaptics.tap()
                         dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
                     }
+                    .accessibilityLabel("取消添加远程电脑")
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    HMGlassChromeButton(systemName: "checkmark", label: "保存远程电脑", isEnabled: canSave) {
+                    Button {
                         registry.add(name: name, host: host, port: Int(portText) ?? 8765)
                         HMHaptics.success()
                         dismiss()
+                    } label: {
+                        Image(systemName: "checkmark")
                     }
+                    .disabled(!(canSave))
+                    .accessibilityLabel("保存远程电脑")
                 }
             }
         }
@@ -302,10 +312,13 @@ private struct RemoteConnectionDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .navigationBarLeading) {
-                HMGlassChromeButton(systemName: "chevron.left", label: "返回远程列表") {
+                Button {
                     HMHaptics.tap()
                     dismiss()
+                } label: {
+                    Image(systemName: "chevron.left")
                 }
+                .accessibilityLabel("返回远程列表")
             }
         }
     }

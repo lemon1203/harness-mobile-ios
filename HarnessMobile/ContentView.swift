@@ -108,14 +108,20 @@ struct ChatDetailView: View {
     @EnvironmentObject private var settings: AppSettings
     @Environment(\.dismiss) private var dismiss
     @State private var showWorkbench = false
+    @State private var showHeaderMenu = false
+    @State private var showModeSheet = false
+    @State private var showModelPanel = false
+    @State private var showPermissionPicker = false
+    @State private var showSessionActions = false
+    @State private var pendingPermissionChoice: PermissionOption?
+    @State private var pendingPermission: PermissionOption?
+    @State private var renameSessionTarget = false
+    @State private var renameSessionText = ""
+    @State private var confirmDeletePermanent = false
 
     private var presetTitle: String {
-        if let match = chat.agentPresets.first(where: { $0.id == chat.selectedPreset }) { return match.name }
-        switch chat.selectedPreset {
-        case "standard": return "Agent"
-        case "chat": return "聊天"
-        default: return chat.selectedPreset
-        }
+        HMPresetDisplay.name(for: chat.selectedPreset,
+                             officialName: chat.agentPresets.first(where: { $0.id == chat.selectedPreset })?.name)
     }
 
     private var identitySymbol: String {
@@ -154,47 +160,158 @@ struct ChatDetailView: View {
         .onAppear { hidesSolidTabBar = true }
         .onDisappear { hidesSolidTabBar = false }
         .sheet(isPresented: $showWorkbench) { WorkbenchView(store: chat) }
+        .sheet(isPresented: $showModeSheet) { HMPresetModeSheet(store: chat) }
+        .sheet(isPresented: $showModelPanel) {
+            ModelPanelView(store: chat) { showModelPanel = false }
+        }
+        .sheet(isPresented: $showPermissionPicker, onDismiss: { handlePendingPermissionChoice() }) {
+            PermissionPickerSheet(
+                title: "Agent 权限",
+                subtitle: "当前会话的权限，切换后立即生效（当前：\(chat.currentPermissionDisplayName)）",
+                options: chat.permissionOptions,
+                selectedValue: chat.currentPermission,
+                footerNote: "权限只影响当前会话；新会话默认权限在「设置 → 默认权限」中配置。选择完全访问或自动前会再次确认。",
+                onChoose: { option in pendingPermissionChoice = option }
+            )
+            .environmentObject(settings)
+        }
+        .confirmationDialog("切换权限模式？", isPresented: Binding(get: { pendingPermission != nil }, set: { if !$0 { pendingPermission = nil } }), titleVisibility: .visible) {
+            if let option = pendingPermission {
+                Button("确认切换到「\(option.name)」") {
+                    let value = option.value
+                    pendingPermission = nil
+                    Task { await chat.setPermission(value) }
+                }
+                Button("取消", role: .cancel) { pendingPermission = nil }
+            }
+        } message: {
+            Text("更高权限可能允许模型修改工作区之外的文件或执行更多操作，请确认。")
+        }
+        .sheet(isPresented: $showSessionActions) { sessionActionSheet }
+        .alert("重命名会话", isPresented: $renameSessionTarget) {
+            TextField("会话标题", text: $renameSessionText)
+            Button("取消", role: .cancel) { renameSessionTarget = false }
+            Button("保存") {
+                if let sid = chat.currentSessionID, !renameSessionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Task { await chat.renameSession(id: sid, title: renameSessionText) }
+                }
+                renameSessionTarget = false
+            }
+        }
+        .sheet(isPresented: $confirmDeletePermanent) {
+            SessionDeleteConfirmSheet(title: chat.currentTitle, isCurrent: true, onConfirm: {
+                if let sid = chat.currentSessionID {
+                    Task { _ = try? await chat.deleteSessionPermanently(id: sid) }
+                }
+            })
+        }
     }
 
-    /// 会话头部：原生 inline 标题/状态 + 轻量返回与工作台按钮，去掉厚重居中胶囊与圆底图标。
+    private func handlePendingPermissionChoice() {
+        guard let option = pendingPermissionChoice else { return }
+        pendingPermissionChoice = nil
+        if option.value == "danger-full-access" || option.value == "auto" {
+            pendingPermission = option
+        } else {
+            Task { await chat.setPermission(option.value) }
+        }
+    }
+
+    private var sessionActionSheet: some View {
+        let row = SessionRow(id: chat.currentSessionID ?? "",
+                             title: chat.currentTitle,
+                             running: chat.isSending,
+                             cwd: nil,
+                             updatedAt: Date().timeIntervalSince1970,
+                             blank: false)
+        let blocked = chat.isSending
+        return HMSolidActionSheet(
+            title: "会话操作",
+            subject: row.title,
+            items: [
+                HMSolidActionItem(id: "rename", title: "重命名", icon: "square.and.pencil"),
+                HMSolidActionItem(id: "fork", title: "分叉会话", icon: "arrow.triangle.branch", isDisabled: blocked),
+                HMSolidActionItem(id: "archive", title: "归档会话", icon: "archivebox", isDisabled: blocked, startsGroup: true),
+                HMSolidActionItem(id: "trash", title: "移入回收站", icon: "trash", tone: .warning, isDisabled: blocked, startsGroup: true),
+                HMSolidActionItem(id: "permanent", title: "彻底删除…", icon: "trash.fill", tone: .destructive, isDisabled: blocked)
+            ],
+            footerNote: blocked ? "该会话正在运行；请先停止后再执行删除/归档操作。" : nil,
+            onSelect: { action in
+                switch action {
+                case "rename":
+                    renameSessionText = chat.currentTitle
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { renameSessionTarget = true }
+                case "fork":
+                    guard let sid = chat.currentSessionID else { return }
+                    Task { if let child = await chat.forkSession(id: sid) { await chat.switchSession(child) } }
+                case "archive":
+                    guard let sid = chat.currentSessionID else { return }
+                    Task { await chat.archiveSession(id: sid) }
+                case "trash":
+                    guard let sid = chat.currentSessionID else { return }
+                    Task { _ = try? await chat.moveSessionToTrash(id: sid) }
+                case "permanent":
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { confirmDeletePermanent = true }
+                default: break
+                }
+            }
+        )
+    }
+
+    /// 三列对称：左圆形返回 / 中真正居中玻璃胶囊 / 右圆形工作台；点胶囊弹单层玻璃操作卡片。
     private var chatHeader: some View {
         HStack(alignment: .center, spacing: 8) {
             HMGlassChromeButton(systemName: "chevron.left", label: "返回侧边栏") {
                 HMHaptics.tap()
                 dismiss()
             }
+            .frame(width: 48)
 
-            VStack(alignment: .leading, spacing: 1) {
-                Text(chat.currentTitle)
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(HMColor.textPrimary)
-                    .lineLimit(1)
-                HStack(spacing: 4) {
-                    if chat.isSending {
-                        HMPulsingDot(color: chat.pendingApproval != nil ? HMColor.warning : HMColor.accent)
+            ZStack(alignment: .top) {
+                Button {
+                    HMHaptics.tap()
+                    withAnimation(.easeOut(duration: 0.16)) { showHeaderMenu.toggle() }
+                } label: {
+                    VStack(spacing: 1) {
+                        HStack(spacing: 4) {
+                            Text(chat.currentTitle)
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(HMColor.textPrimary)
+                                .lineLimit(1)
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(HMColor.textTertiary)
+                        }
+                        Text(statusText)
+                            .font(.system(size: 11, weight: .regular))
+                            .foregroundStyle(HMColor.textSecondary)
+                            .lineLimit(1)
                     }
-                    Text(statusText)
-                        .font(.system(size: 12, weight: .regular))
-                        .foregroundStyle(chat.isSending ? (chat.pendingApproval != nil ? HMColor.warning : HMColor.accent) : HMColor.textSecondary)
-                        .lineLimit(1)
+                    .padding(.horizontal, 12)
+                    .frame(height: 40)
+                    .modifier(HMGlassCapsuleModifier())
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(chat.currentTitle)，\(statusText)，轻点打开会话选项")
+
+                if showHeaderMenu {
+                    headerMenuCard
+                        .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
+                        .zIndex(2)
                 }
             }
-            .padding(.horizontal, 12)
-            .frame(height: 40)
-            .background(HMColor.control.opacity(0.45), in: Capsule())
-            .layoutPriority(1)
-            .accessibilityElement(children: .combine)
-
-            Spacer(minLength: 4)
+            .frame(maxWidth: 300)
+            .frame(maxWidth: .infinity, alignment: .center)
 
             if chat.isReady {
-                HMGlassChromeButton(systemName: "rectangle.3.group", label: "工作台") {
+                HMGlassChromeButton(systemName: "rectangle.3.group", label: "控制台/工作台") {
                     HMHaptics.tap()
                     showWorkbench = true
                 }
             } else {
                 Color.clear
-                    .frame(width: 44, height: 44)
+                    .frame(width: 48, height: 48)
                     .accessibilityHidden(true)
             }
         }
@@ -202,6 +319,56 @@ struct ChatDetailView: View {
         .padding(.vertical, 4)
         .frame(maxWidth: 900)
         .frame(maxWidth: .infinity)
+    }
+
+    private var headerMenuCard: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            menuRow(icon: "slider.horizontal.3", title: "切换模式", value: presetTitle) {
+                showHeaderMenu = false
+                showModeSheet = true
+            }
+            HMDivider(leadingInset: 14)
+            menuRow(icon: "cpu", title: "选择模型", value: chat.selectedModel?.name ?? "选择模型") {
+                showHeaderMenu = false
+                showModelPanel = true
+            }
+            if chat.selectedPreset != "chat" {
+                HMDivider(leadingInset: 14)
+                menuRow(icon: "checkmark.shield", title: "Agent 权限", value: chat.currentPermissionDisplayName) {
+                    showHeaderMenu = false
+                    showPermissionPicker = true
+                }
+            }
+            HMDivider(leadingInset: 14)
+            menuRow(icon: "ellipsis.circle", title: "会话操作…", value: nil) {
+                showHeaderMenu = false
+                showSessionActions = true
+            }
+        }
+        .padding(.vertical, 4)
+        .modifier(HMGlassContainerModifier(cornerRadius: 18))
+        .shadow(color: HMColor.shadow, radius: 10, x: 0, y: 6)
+        .offset(y: 46)
+    }
+
+    private func menuRow(icon: String, title: String, value: String?, action: @escaping () -> Void) -> some View {
+        Button {
+            action()
+        } label: {
+            HStack(spacing: 9) {
+                Image(systemName: icon).font(.system(size: 13, weight: .medium)).foregroundStyle(HMColor.textSecondary).frame(width: 18)
+                Text(title).font(.system(size: 14, weight: .regular)).foregroundStyle(HMColor.textPrimary)
+                Spacer(minLength: 6)
+                if let value {
+                    Text(value).font(.system(size: 12, weight: .regular)).foregroundStyle(HMColor.textSecondary).lineLimit(1)
+                }
+            }
+            .padding(.horizontal, 14)
+            .frame(minHeight: 40)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
     }
 }
 
@@ -225,6 +392,25 @@ struct LocalSidebarPage: View {
     @State private var showSessionManagement = false
     @State private var actionSession: SessionRow?
     @State private var pendingSessionMenuAction: PendingSessionMenuAction?
+    @State private var collapsedWorkspaceIDs: Set<String> = Set(
+        UserDefaults.standard.stringArray(forKey: "harness-mobile.sidebar.collapsed-workspaces.v1") ?? []
+    )
+
+    private var isSearching: Bool {
+        searchIDs != nil || !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func isWorkspaceCollapsed(_ id: String) -> Bool {
+        if isSearching { return false }
+        return collapsedWorkspaceIDs.contains(id)
+    }
+
+    private func toggleWorkspaceCollapsed(_ id: String) {
+        HMHaptics.select()
+        if collapsedWorkspaceIDs.contains(id) { collapsedWorkspaceIDs.remove(id) }
+        else { collapsedWorkspaceIDs.insert(id) }
+        UserDefaults.standard.set(Array(collapsedWorkspaceIDs).sorted(), forKey: "harness-mobile.sidebar.collapsed-workspaces.v1")
+    }
 
     private var visibleSessions: [SessionRow] {
         chat.sessions.filter { row in
@@ -261,13 +447,9 @@ struct LocalSidebarPage: View {
     }
 
     private var heroSubtitle: String {
-        switch chat.selectedPreset {
-        case "standard": return "Agent 模式 · 多步任务"
-        case "chat": return "聊天模式 · 快速问答"
-        default:
-            let name = chat.agentPresets.first(where: { $0.id == chat.selectedPreset })?.name ?? chat.selectedPreset
-            return "\(name) · 当前预设"
-        }
+        let name = HMPresetDisplay.name(for: chat.selectedPreset,
+                                        officialName: chat.agentPresets.first(where: { $0.id == chat.selectedPreset })?.name)
+        return "\(name) · 当前模式"
     }
 
     var body: some View {
@@ -505,40 +687,49 @@ struct LocalSidebarPage: View {
     @ViewBuilder
     private func workspaceSection(_ workspace: WorkspaceRow) -> some View {
         let rows = sessions(in: workspace)
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 7) {
-                Image(systemName: "folder.fill")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(HMColor.textSecondary)
-                Text(workspace.title)
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(HMColor.textSecondary)
-                    .lineLimit(1)
-                Text("\(rows.count)")
-                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(HMColor.textTertiary)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 1.5)
-                    .background(HMColor.fillSoft, in: Capsule())
-                Spacer(minLength: 4)
+        let collapsed = isWorkspaceCollapsed(workspace.id)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 4) {
                 Button {
+                    toggleWorkspaceCollapsed(workspace.id)
+                } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(HMColor.textTertiary)
+                            .rotationEffect(.degrees(collapsed ? -90 : 0))
+                            .frame(width: 14)
+                        Image(systemName: "folder")
+                            .font(.system(size: 12, weight: .regular))
+                            .foregroundStyle(HMColor.textSecondary)
+                        Text(workspace.title)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(HMColor.textSecondary)
+                            .lineLimit(1)
+                        Text("\(rows.count)")
+                            .font(.system(size: 11.5, weight: .regular))
+                            .foregroundStyle(HMColor.textTertiary)
+                        Spacer(minLength: 4)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(workspace.title)，共 \(rows.count) 个会话，\(collapsed ? "已折叠，轻点展开" : "已展开，轻点折叠")")
+
+                HMGlassChromeButton(systemName: "plus", label: "在 \(workspace.title) 新建会话") {
                     HMHaptics.tap()
                     Task {
                         await chat.startNewSession(in: workspace)
                         onOpenChat()
                     }
-                } label: {
-                    HMBarIcon(systemName: "plus", size: 28, iconSize: 11)
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
                 }
-                .buttonStyle(HMScaleButtonStyle())
-                .accessibilityLabel("在 \(workspace.title) 新建会话")
             }
             .padding(.horizontal, 4)
             .padding(.vertical, 2)
 
-            if rows.isEmpty {
+            if collapsed {
+                EmptyView()
+            } else if rows.isEmpty {
                 emptyHint("这个工作区还没有会话")
             } else {
                 sessionGroup(rows)

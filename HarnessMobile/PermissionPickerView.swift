@@ -99,7 +99,7 @@ struct PermissionPickerSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        NavigationStack {
+        ZStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     HStack(spacing: 10) {
@@ -119,9 +119,11 @@ struct PermissionPickerSheet: View {
                             tint: HMColor.textSecondary
                         )
                     } else {
-                        VStack(spacing: 8) {
-                            ForEach(options) { option in
+                        VStack(spacing: 0) {
+                            ForEach(options.indices, id: \.self) { index in
+                                let option = options[index]
                                 optionRow(option)
+                                if index < options.count - 1 { HMDivider(leadingInset: 48) }
                             }
                         }
                     }
@@ -139,18 +141,26 @@ struct PermissionPickerSheet: View {
                 .frame(maxWidth: 640)
                 .frame(maxWidth: .infinity)
             }
-            .navigationTitle(title)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    HMGlassChromeButton(systemName: "xmark", label: "关闭权限选择") {
-                        HMHaptics.tap()
-                        dismiss()
+            .safeAreaInset(edge: .top) {
+                ZStack {
+                    Text(title)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(HMColor.textPrimary)
+                    HStack {
+                        Spacer(minLength: 8)
+                        HMGlassChromeButton(systemName: "xmark", label: "关闭权限选择") {
+                            HMHaptics.tap()
+                            dismiss()
+                        }
                     }
                 }
+                .padding(.horizontal, HMMetrics.pagePadding)
+                .padding(.vertical, 8)
             }
         }
-        .hmSolidSheet()
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .modifier(HMGlassContainerModifier(cornerRadius: 32))
+        .presentationBackground(.clear)
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
     }
@@ -195,17 +205,12 @@ struct PermissionPickerSheet: View {
                 .frame(width: 22, height: 22)
                 .padding(.top, 5)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 11)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 10)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(isSelected ? HMColor.accentSurface : HMColor.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .strokeBorder(isSelected ? HMColor.accent.opacity(0.32) : HMColor.hairline, lineWidth: isSelected ? 1.1 : 0.8)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .contentShape(Rectangle())
         }
-        .buttonStyle(HMScaleButtonStyle())
+        .buttonStyle(.plain)
         .accessibilityLabel("\(option.name)\(isSelected ? "，当前已选" : "")")
         .accessibilityHint(hint.isEmpty ? "" : hint)
     }

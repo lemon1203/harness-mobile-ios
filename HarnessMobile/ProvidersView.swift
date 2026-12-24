@@ -310,15 +310,22 @@ struct ProviderEditorView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    HMGlassChromeButton(systemName: "xmark", label: "取消") {
+                    Button {
                         HMHaptics.tap()
                         dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
                     }
+                    .accessibilityLabel("取消")
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    HMGlassChromeButton(systemName: "checkmark", label: saving ? "正在保存供应商" : "保存供应商", isEnabled: editorCanSave) {
+                    Button {
                         save()
+                    } label: {
+                        Image(systemName: "checkmark")
                     }
+                    .disabled(!(editorCanSave))
+                    .accessibilityLabel(saving ? "正在保存供应商" : "保存供应商")
                 }
             }
             .onAppear {
@@ -470,10 +477,13 @@ struct FetchModelsView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    HMGlassChromeButton(systemName: "xmark", label: "取消选择模型") {
+                    Button {
                         HMHaptics.tap()
                         dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
                     }
+                    .accessibilityLabel("取消选择模型")
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button(allSelected ? "取消全选" : "全选") {
@@ -482,11 +492,15 @@ struct FetchModelsView: View {
                     }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    HMGlassChromeButton(systemName: "checkmark", label: "添加已选模型", isEnabled: !selected.isEmpty) {
+                    Button {
                         HMHaptics.tap()
                         onConfirm(modelIDs.filter { selected.contains($0) })
                         dismiss()
+                    } label: {
+                        Image(systemName: "checkmark")
                     }
+                    .disabled(!(!selected.isEmpty))
+                    .accessibilityLabel("添加已选模型")
                 }
             }
         }
@@ -651,15 +665,21 @@ struct ModelConfigView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    HMGlassChromeButton(systemName: "xmark", label: "取消模型设置") {
+                    Button {
                         HMHaptics.tap()
                         dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
                     }
+                    .accessibilityLabel("取消模型设置")
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    HMGlassChromeButton(systemName: "checkmark", label: "保存模型设置") {
+                    Button {
                         saveEditedModel()
+                    } label: {
+                        Image(systemName: "checkmark")
                     }
+                    .accessibilityLabel("保存模型设置")
                 }
             }
         }

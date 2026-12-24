@@ -39,7 +39,7 @@ private struct HMSolidActionContentHeightKey: PreferenceKey {
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
 }
 
-/// 实底统一操作菜单（底部 sheet）：纯色画布 + 不透明卡片 + 发丝分隔线，不使用系统 contextMenu / Material / glass。
+/// 统一操作菜单（底部 sheet）：单层玻璃背景 + 行直接铺玻璃上 + 细分隔线，不使用系统 contextMenu / 白卡嵌套。
 /// 所有行固定左侧图标列（24pt 居中）+ 左对齐标题 + ≥50pt 行高；危险项红色；分组由 startsGroup 控制。
 /// 以后新增长按菜单/操作面板可直接复用本组件。
 struct HMSolidActionSheet: View {
@@ -103,7 +103,6 @@ struct HMSolidActionSheet: View {
                             actionRow(item)
                         }
                     }
-                    .hmCard(radius: 18, fill: HMColor.surface, shadow: false)
                     if let footerNote, !footerNote.isEmpty {
                         Text(footerNote)
                             .font(.system(size: 11.5, weight: .medium))
@@ -137,10 +136,11 @@ struct HMSolidActionSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    HMGlassChromeButton(systemName: "xmark", label: "关闭操作菜单") {
+                    Button {
                         HMHaptics.tap()
                         dismiss()
-                    }
+                    } label: { Image(systemName: "xmark") }
+                    .accessibilityLabel("关闭操作菜单")
                 }
             }
         }
@@ -148,7 +148,9 @@ struct HMSolidActionSheet: View {
             guard height > 1, abs(height - measuredContentHeight) > 0.5 else { return }
             measuredContentHeight = height
         }
-        .hmSolidSheet()
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .modifier(HMGlassContainerModifier(cornerRadius: 32))
+        .presentationBackground(.clear)
         .presentationDetents([.height(idealSheetHeight)])
         .presentationDragIndicator(.visible)
     }

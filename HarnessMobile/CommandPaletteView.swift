@@ -207,10 +207,13 @@ struct PresetPickerSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    HMGlassChromeButton(systemName: "xmark", label: "关闭 Agent 预设") {
+                    Button {
                         HMHaptics.tap()
                         dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
                     }
+                    .accessibilityLabel("关闭 Agent 预设")
                 }
             }
         }
@@ -221,8 +224,8 @@ struct PresetPickerSheet: View {
     }
 
     private var currentName: String {
-        if let match = store.agentPresets.first(where: { $0.id == store.selectedPreset }) { return match.name }
-        return store.selectedPreset
+        HMPresetDisplay.name(for: store.selectedPreset,
+                             officialName: store.agentPresets.first(where: { $0.id == store.selectedPreset })?.name)
     }
 
     private func presetIcon(_ preset: AgentPresetOption) -> String {
@@ -240,6 +243,8 @@ struct PresetPickerSheet: View {
         let isBroken = preset.broken != nil
         let isBusy = busyPresetID == preset.id
         let disabled = isBroken || isCurrent || busyPresetID != nil || store.isSending
+        let displayName = HMPresetDisplay.name(for: preset.id, officialName: preset.name)
+        let detail = HMPresetDisplay.detail(for: preset.id, officialDescription: preset.description)
         Button {
             select(preset)
         } label: {
@@ -247,7 +252,7 @@ struct PresetPickerSheet: View {
                 HMIconTile(systemName: presetIcon(preset), tint: isBroken ? HMColor.warning : (isCurrent ? HMColor.accent : HMColor.textSecondary), size: 34, iconSize: 14)
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
-                        Text(preset.name)
+                        Text(displayName)
                             .font(.system(size: 14.5, weight: .semibold))
                             .foregroundStyle(HMColor.textPrimary)
                             .lineLimit(1)
@@ -256,14 +261,8 @@ struct PresetPickerSheet: View {
                         if isBroken { HMBadge(text: "不可用", tint: HMColor.warning) }
                         Spacer(minLength: 4)
                     }
-                    if preset.name != preset.id {
-                        Text(preset.id)
-                            .font(.system(size: 11, weight: .medium, design: .monospaced))
-                            .foregroundStyle(HMColor.textTertiary)
-                            .lineLimit(1)
-                    }
-                    if let description = preset.description, !description.isEmpty {
-                        Text(description)
+                    if !detail.isEmpty {
+                        Text(detail)
                             .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(HMColor.textSecondary)
                             .lineSpacing(2)
@@ -301,7 +300,7 @@ struct PresetPickerSheet: View {
         }
         .buttonStyle(HMScaleButtonStyle())
         .disabled(disabled)
-        .accessibilityLabel("\(preset.name)\(preset.isDefault ? "，默认预设" : "")\(isCurrent ? "，当前预设" : "")\(isBroken ? "，不可用" : "")")
+        .accessibilityLabel("\(displayName)\(preset.isDefault ? "，默认预设" : "")\(isCurrent ? "，当前预设" : "")\(isBroken ? "，不可用" : "")")
         .accessibilityHint(isCurrent ? "当前已在使用" : (isBroken ? "该预设无法组合，不能选择" : "轻点后用该预设新建空白会话"))
     }
 
@@ -414,10 +413,13 @@ struct GoalActionSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    HMGlassChromeButton(systemName: "xmark", label: "关闭目标") {
+                    Button {
                         HMHaptics.tap()
                         dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
                     }
+                    .accessibilityLabel("关闭目标")
                 }
             }
         }

@@ -70,15 +70,22 @@ struct AddWorkspaceView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    HMGlassChromeButton(systemName: "xmark", label: "取消新建工作区") {
+                    Button {
                         HMHaptics.tap()
                         dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
                     }
+                    .accessibilityLabel("取消新建工作区")
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    HMGlassChromeButton(systemName: "checkmark", label: busy ? "正在创建" : "创建工作区", isEnabled: canCreate) {
+                    Button {
                         create()
+                    } label: {
+                        Image(systemName: "checkmark")
                     }
+                    .disabled(!(canCreate))
+                    .accessibilityLabel(busy ? "正在创建" : "创建工作区")
                 }
             }
         }

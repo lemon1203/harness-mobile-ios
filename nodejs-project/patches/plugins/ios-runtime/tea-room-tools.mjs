@@ -8,6 +8,7 @@
 // Password and JWT are kept only in memory and never printed or persisted.
 import fs from 'node:fs';
 import path from 'node:path';
+import { latin1FromBytes } from 'just-bash';
 import { NetworkDeniedError, authorizeUrl, loadNetworkPolicy } from './network-policy.mjs';
 
 const HELP = [
@@ -18,6 +19,8 @@ const HELP = [
   '  tea-room write <relative-path> [--text <content>]   (stdin if --text omitted)',
   '  tea-room append <relative-path> [--text <content>]  (single writer only)',
   '  tea-room mkdir <relative-path>',
+  'append adds a newline before appending when the existing file lacks a final LF.',
+  'stdin uses just-bash latin1-packed UTF-8 ByteString; --text takes a normal Unicode string.',
   '',
   'Config: $HARNESS_MOBILE_DATA/tea-room.json (or HARNESS_MOBILE_TEA_ROOM_CONFIG)',
   '  { "version":1, "enabled":true, "url":"http://192.168.123.2:8080", "username":"agent", "password":"..." }',
@@ -199,6 +202,25 @@ function formatSize(size) {
   return Number.isFinite(n) ? `${n} B` : '? B';
 }
 
+/**
+ * just-bash pipes carry UTF-8 bytes packed into a latin1 ByteString. Decode it
+ * back to the original bytes before uploading, otherwise multibyte UTF-8 gets
+ * re-encoded a second time (silent mojibake). At runtime a ByteString is a
+ * primitive latin1-packed string (the TS brand is compile-time only), so a
+ * string stdin must be read as latin1 bytes. Direct tests therefore pass a
+ * ByteString (e.g. encodeUtf8ToBytes); ASCII plain strings are byte-identical.
+ */
+function stdinBytes(ctx) {
+  const raw = ctx?.stdin;
+  if (raw === undefined || raw === null) return Buffer.alloc(0);
+  if (typeof raw === 'string') return Buffer.from(raw, 'latin1');
+  try {
+    return Buffer.from(latin1FromBytes(raw), 'latin1');
+  } catch {
+    return Buffer.from(String(raw), 'utf8');
+  }
+}
+
 function splitCommandArgs(argv) {
   let command = argv[0];
   let i = 1;
@@ -269,8 +291,7 @@ export async function runTeaRoomCli(args, ctx = {}, options = {}) {
     if (command === 'write') {
       if (positional.length !== 1) fail('write 需要一个相对路径参数');
       const encoded = normalizeTeaPath(positional[0]);
-      const text = textArg !== null ? textArg : String(ctx?.stdin ?? '');
-      const buffer = Buffer.from(text, 'utf8');
+      const buffer = textArg !== null ? Buffer.from(textArg, 'utf8') : stdinBytes(ctx);
       if (buffer.includes(0)) fail('写入内容含 NUL 字节，拒绝', 22);
       await client.rawPost(`${baseResource}/${encoded}?override=true`, buffer);
       if (options.session) options.session.token = client.token;
@@ -279,14 +300,16 @@ export async function runTeaRoomCli(args, ctx = {}, options = {}) {
     if (command === 'append') {
       if (positional.length !== 1) fail('append 需要一个相对路径参数');
       const encoded = normalizeTeaPath(positional[0]);
-      const text = textArg !== null ? textArg : String(ctx?.stdin ?? '');
-      const add = Buffer.from(text, 'utf8');
+      const add = textArg !== null ? Buffer.from(textArg, 'utf8') : stdinBytes(ctx);
       if (add.includes(0)) fail('追加内容含 NUL 字节，拒绝', 22);
       let old = Buffer.alloc(0);
       try { old = await client.rawGet(`${config.baseUrl}/api/raw/${encoded}`); }
       catch (error) { if (!(error instanceof TeaRoomError && /HTTP 404/.test(error.message))) throw error; }
       if (old.includes(0)) fail('目标文件含 NUL 字节（疑似二进制），拒绝追加', 22);
-      await client.rawPost(`${baseResource}/${encoded}?override=true`, Buffer.concat([old, add]));
+      // Keep appended text on a new line when the existing file has no final LF.
+      const separator = old.length > 0 && add.length > 0 && old[old.length - 1] !== 0x0a
+        ? Buffer.from('\n', 'utf8') : Buffer.alloc(0);
+      await client.rawPost(`${baseResource}/${encoded}?override=true`, Buffer.concat([old, separator, add]));
       if (options.session) options.session.token = client.token;
       return { stdout: `已追加 ${positional[0]}（+${add.length} B）\n`, stderr: '', exitCode: 0 };
     }

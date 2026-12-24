@@ -96,14 +96,21 @@ struct SessionManagementView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     HStack(spacing: 0) {
-                        HMGlassChromeButton(systemName: "arrow.clockwise", label: isCurrentLoading ? "正在刷新列表" : "刷新列表", isEnabled: !isCurrentLoading && !hasAnyBusy) {
+                        Button {
                             HMHaptics.tap()
                             Task { await refreshCurrent() }
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
                         }
-                        HMGlassChromeButton(systemName: "xmark", label: "关闭回收站与归档") {
+                        .disabled(!(!isCurrentLoading && !hasAnyBusy))
+                        .accessibilityLabel(isCurrentLoading ? "正在刷新列表" : "刷新列表")
+                        Button {
                             HMHaptics.tap()
                             dismiss()
+                        } label: {
+                            Image(systemName: "xmark")
                         }
+                        .accessibilityLabel("关闭回收站与归档")
                     }
                 }
             }
@@ -720,10 +727,13 @@ private struct TrashPurgeConfirmSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    HMGlassChromeButton(systemName: "xmark", label: "取消，不删除") {
+                    Button {
                         HMHaptics.tap()
                         dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
                     }
+                    .accessibilityLabel("取消，不删除")
                 }
             }
         }

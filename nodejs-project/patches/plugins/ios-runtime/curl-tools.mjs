@@ -14,6 +14,7 @@ import { NetworkDeniedError, authorizeUrl, loadNetworkPolicy } from './network-p
 const HELP = [
   'curl (offline by default; only GET/HEAD when an explicit network policy grants the host)',
   '  curl [-I|--head] [--max-time SECONDS] [--max-redirs N] <https://URL>',
+  'HEAD (-I) depends on server support; -s/-S/-sS are accepted as no-op compatibility flags.',
   'Refused: POST/PUT/DELETE/patch, -H/--header, -d/--data, -o/--output, -u/--user,',
   '  -k/--insecure, -L/--location (unless policy.maxRedirects > 0), URLs with userinfo.',
   'Policy file: $HARNESS_MOBILE_DATA/network-policy.json or $HARNESS_MOBILE_NETWORK_POLICY.',
@@ -61,6 +62,10 @@ export async function runCurlCli(args, ctx = {}, options = {}) {
     for (let i = 0; i < argv.length; i += 1) {
       const arg = argv[i];
       if (arg === '--help' || arg === '-h') return { stdout: HELP, stderr: '', exitCode: 0 };
+      // Common no-op output-control switches: the command always returns only
+      // the body on stdout and errors on stderr, so -s/-S are accepted for
+      // script compatibility without changing policy or output semantics.
+      if (arg === '-s' || arg === '--silent' || arg === '-S' || arg === '--show-error' || /^-[sS]+$/.test(arg)) continue;
       if (arg === '-I' || arg === '--head') { headOnly = true; method = 'HEAD'; continue; }
       if (arg === '--max-time' || arg === '-m') {
         i += 1;

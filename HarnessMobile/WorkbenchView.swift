@@ -38,10 +38,13 @@ struct WorkbenchView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    HMGlassChromeButton(systemName: "xmark", label: "关闭工作台") {
+                    Button {
                         HMHaptics.tap()
                         dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
                     }
+                    .accessibilityLabel("关闭工作台")
                 }
             }
             .task { await reload() }
@@ -339,17 +342,23 @@ struct FilePreviewView: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     HStack(spacing: 0) {
                         if let preview, !preview.text.isEmpty {
-                            HMGlassChromeButton(systemName: copied ? "checkmark" : "doc.on.doc", label: copied ? "已复制文件内容" : "复制文件内容") {
+                            Button {
                                 UIPasteboard.general.string = preview.text
                                 HMHaptics.success()
                                 copied = true
                                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
+                            } label: {
+                                Image(systemName: copied ? "checkmark" : "doc.on.doc")
                             }
+                            .accessibilityLabel(copied ? "已复制文件内容" : "复制文件内容")
                         }
-                        HMGlassChromeButton(systemName: "xmark", label: "关闭文件预览") {
+                        Button {
                             HMHaptics.tap()
                             dismiss()
+                        } label: {
+                            Image(systemName: "xmark")
                         }
+                        .accessibilityLabel("关闭文件预览")
                     }
                 }
             }

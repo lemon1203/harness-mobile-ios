@@ -293,8 +293,8 @@ extension View {
 // 自用 iOS 27.3：底部 Tab、聊天头、sheet 顶部工具按钮、附件 + / 发送 / 图片预览操作统一使用
 // 系统原生 Glass 按钮，尺寸/热区/间距由系统决定；仅系统 Reduce Transparency / Increase Contrast 自动降级。
 
-/// 统一玻璃图标按钮：`.buttonStyle(.glass)` 直接应用在真正的 Button 上（不是 label 上），
-/// 由系统决定尺寸、热区、间距与按压；不写死 frame / 自绘玻璃。iOS 26+ 原生 Glass，旧系统 `.borderless`。
+/// 统一圆形玻璃图标按钮：iOS 26+ 用单层 `.glassEffect(.regular.interactive(), in: .circle)`，
+/// 由系统决定尺寸、热区与按压；只用于自定义 chrome（不能放进原生 `.toolbar`，避免双层玻璃）。
 struct HMGlassChromeButton: View {
     let systemName: String
     let label: String
@@ -307,8 +307,10 @@ struct HMGlassChromeButton: View {
             Button(action: action) {
                 Image(systemName: systemName)
                     .font(.system(size: 17, weight: .medium))
+                    .padding(11)
             }
-            .buttonStyle(.glass)
+            .buttonStyle(.plain)
+            .glassEffect(.regular.interactive(), in: .circle)
             .disabled(!isEnabled)
             .accessibilityLabel(label)
         } else {
@@ -319,6 +321,18 @@ struct HMGlassChromeButton: View {
             .buttonStyle(.borderless)
             .disabled(!isEnabled)
             .accessibilityLabel(label)
+        }
+    }
+}
+
+/// 自定义 chrome 单层玻璃胶囊（模式/标题/浮层容器）。
+struct HMGlassCapsuleModifier: ViewModifier {
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content.glassEffect(.regular, in: Capsule())
+        } else {
+            content.background(.ultraThinMaterial, in: Capsule())
         }
     }
 }

@@ -164,10 +164,13 @@ struct StatsDetailSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    HMGlassChromeButton(systemName: "xmark", label: "关闭统计明细") {
+                    Button {
                         HMHaptics.tap()
                         dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
                     }
+                    .accessibilityLabel("关闭统计明细")
                 }
             }
         }

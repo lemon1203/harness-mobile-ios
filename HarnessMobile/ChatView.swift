@@ -212,6 +212,9 @@ struct ChatView: View {
     @State private var commandNoticeToken = 0
     @State private var isRunningCommand = false
     @State private var showPresetPicker = false
+    @State private var showModeSheet = false
+    @State private var showWorkspaceCard = false
+    @State private var showAddWorkspace = false
     @State private var showGoalSheet = false
     @State private var showStatsDetail = false
     @State private var statsDetailSection: StatsDetailSection = .session
@@ -394,11 +397,26 @@ struct ChatView: View {
                 },
                 onInsertCommand: { command in
                     insertSlashCommand(command)
-                },
-                onOpenModel: { showModelPanel = true },
-                onOpenPermission: store.selectedPreset == "chat" ? nil : { showPermissionPicker = true }
+                }
             )
             .environmentObject(settings)
+        }
+        .sheet(isPresented: $showModeSheet) {
+            HMPresetModeSheet(store: store)
+        }
+        .sheet(isPresented: $showAddWorkspace) { AddWorkspaceView(chat: store) }
+        .overlay(alignment: .top) {
+            if showWorkspaceCard {
+                ZStack(alignment: .top) {
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .ignoresSafeArea()
+                        .onTapGesture { showWorkspaceCard = false }
+                    workspaceCard
+                        .padding(.top, 12)
+                        .transition(.opacity)
+                }
+            }
         }
         .photosPicker(isPresented: $showPhotoPicker,
                       selection: Binding(get: { photoItems }, set: { items in
@@ -682,7 +700,9 @@ struct ChatView: View {
         }
     }
 
-    /// Fish Main 风格：极简居中字标 + 一句引导 + 轻量工作区/预设/模式胶囊 + 横滑建议任务胶囊。
+    private var isChatMode: Bool { store.selectedPreset == "chat" }
+
+    /// 空态：大标题/引导/工作区胶囊 + Agent|聊天 分段；聊天隐藏模式胶囊并显示说明，Agent 显示真实模式胶囊。
     private var emptyState: some View {
         VStack(spacing: 0) {
             Spacer(minLength: 0)
@@ -696,44 +716,66 @@ struct ChatView: View {
                     .foregroundStyle(HMColor.textSecondary)
 
                 HStack(spacing: 8) {
+                    if !isChatMode {
+                        Button {
+                            HMHaptics.tap()
+                            showModeSheet = true
+                        } label: {
+                            HStack(spacing: 5) {
+                                Text(currentPresetLabel).font(.system(size: 13.5, weight: .medium)).lineLimit(1)
+                                Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+                            }
+                            .foregroundStyle(HMColor.textPrimary)
+                            .padding(.horizontal, 14)
+                            .frame(height: 36)
+                            .modifier(HMGlassCapsuleModifier())
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(store.isSending)
+                        .accessibilityLabel("切换模式，当前 \(currentPresetLabel)")
+                    }
+
                     Button {
                         HMHaptics.tap()
-                        showPresetPicker = true
-                        Task { await store.refreshAgentPresets() }
+                        withAnimation(.easeOut(duration: 0.16)) { showWorkspaceCard.toggle() }
                     } label: {
                         HStack(spacing: 5) {
-                            Image(systemName: "square.stack").font(.system(size: 12, weight: .medium))
-                            Text(currentPresetLabel).font(.system(size: 13.5, weight: .medium)).lineLimit(1)
+                            Image(systemName: "folder").font(.system(size: 12, weight: .medium))
+                            Text(workspaceTitle).font(.system(size: 13.5, weight: .medium)).lineLimit(1)
                             Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
                         }
                         .foregroundStyle(HMColor.textPrimary)
                         .padding(.horizontal, 14)
                         .frame(height: 36)
-                        .background(HMColor.field, in: Capsule())
+                        .modifier(HMGlassCapsuleModifier())
                         .contentShape(Capsule())
                     }
-                    .buttonStyle(HMScaleButtonStyle())
-                    .disabled(store.isSending)
-                    .accessibilityLabel("切换 Agent 预设，当前 \(currentPresetLabel)")
-
-                    HStack(spacing: 5) {
-                        Image(systemName: "folder").font(.system(size: 12, weight: .medium))
-                        Text(workspaceTitle).font(.system(size: 13.5, weight: .medium)).lineLimit(1)
-                    }
-                    .foregroundStyle(HMColor.textSecondary)
-                    .padding(.horizontal, 14)
-                    .frame(height: 36)
-                    .background(HMColor.field, in: Capsule())
-                    .accessibilityElement(children: .combine)
-                    .accessibilityLabel("当前工作区：\(workspaceTitle)")
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("当前工作区：\(workspaceTitle)，轻点切换工作区")
                 }
                 .padding(.top, 6)
 
-                HStack(spacing: 8) {
-                    modeCard(preset: "standard", title: "Agent", icon: "sparkles")
-                    modeCard(preset: "chat", title: "聊天", icon: "bubble.left")
+                HMSegmentedPicker(
+                    options: ["standard", "chat"],
+                    selection: Binding(get: { isChatMode ? "chat" : "standard" },
+                                       set: { target in
+                                           let preset = target == "chat" ? "chat" : "standard"
+                                           Task { await store.switchPreset(preset) }
+                                       }),
+                    title: { $0 == "chat" ? "聊天" : "Agent" }
+                )
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .accessibilityLabel("工作方式：Agent 或聊天")
+
+                if isChatMode {
+                    Text("轻量对话模式：即问即答，适合快速问答与日常交流。")
+                        .font(.system(size: 13, weight: .regular))
+                        .foregroundStyle(HMColor.textSecondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.top, 4)
                 }
-                .padding(.top, 4)
             }
             .frame(maxWidth: 560)
 
@@ -783,39 +825,79 @@ struct ChatView: View {
     }
 
     private var currentPresetLabel: String {
-        if let match = store.agentPresets.first(where: { $0.id == store.selectedPreset }) { return match.name }
-        switch store.selectedPreset {
-        case "standard": return "Agent 模式"
-        case "chat": return "聊天模式"
-        default: return store.selectedPreset
-        }
+        HMPresetDisplay.name(for: store.selectedPreset,
+                             officialName: store.agentPresets.first(where: { $0.id == store.selectedPreset })?.name)
     }
 
-    @ViewBuilder
-    private func modeCard(preset: String, title: String, icon: String) -> some View {
-        let active = store.selectedPreset == preset
-        Button {
-            guard store.selectedPreset != preset else { return }
-            HMHaptics.select()
-            Task { await store.switchPreset(preset) }
-        } label: {
-            HStack(spacing: 6) {
-                Image(systemName: icon)
-                    .font(.system(size: 12, weight: .medium))
-                Text(title)
-                    .font(.system(size: 14, weight: .medium))
+    /// 单层玻璃工作区选择卡片：首行添加工作区，分隔线 + 真实 store.workspaces，当前 ✓。
+    private var workspaceCard: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                HMHaptics.tap()
+                showWorkspaceCard = false
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { showAddWorkspace = true }
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "folder.badge.plus").font(.system(size: 14, weight: .medium)).frame(width: 20)
+                    Text("添加工作区").font(.system(size: 14, weight: .medium))
+                    Spacer(minLength: 0)
+                }
+                .foregroundStyle(HMColor.textPrimary)
+                .padding(.horizontal, 16)
+                .frame(height: 44)
+                .contentShape(Rectangle())
             }
-            .foregroundStyle(active ? HMColor.onInk : HMColor.textPrimary)
-            .padding(.horizontal, 16)
-            .frame(height: 36)
-            .background(active ? AnyShapeStyle(HMColor.ink) : AnyShapeStyle(HMColor.control.opacity(0.45)), in: Capsule())
-            .overlay(Capsule().strokeBorder(active ? Color.clear : HMColor.control, lineWidth: 1))
-            .contentShape(Capsule())
+            .buttonStyle(.plain)
+            .accessibilityLabel("添加工作区")
+
+            HMDivider(leadingInset: 16)
+            Text("工作区")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(HMColor.textSecondary)
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .padding(.bottom, 4)
+
+            if store.workspaces.isEmpty {
+                Text("暂无工作区，点上方添加")
+                    .font(.system(size: 13))
+                    .foregroundStyle(HMColor.textTertiary)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+            } else {
+                ForEach(store.workspaces) { ws in
+                    let active = store.workspaceForNewSession == ws.id
+                    Button {
+                        guard !store.isSending else { return }
+                        HMHaptics.select()
+                        showWorkspaceCard = false
+                        Task { await store.startNewSession(in: ws) }
+                    } label: {
+                        HStack(spacing: 10) {
+                            Text(ws.title)
+                                .font(.system(size: 14, weight: .regular))
+                                .foregroundStyle(HMColor.textPrimary)
+                                .lineLimit(1)
+                            Spacer(minLength: 6)
+                            if active {
+                                Image(systemName: "checkmark").font(.system(size: 13, weight: .semibold)).foregroundStyle(HMColor.accent)
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .frame(height: 42)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(store.isSending)
+                    .accessibilityLabel("切换到工作区 \(ws.title)")
+                }
+            }
         }
-        .buttonStyle(HMScaleButtonStyle())
-        .disabled(store.isSending)
-        .opacity(store.isSending ? 0.55 : 1)
-        .accessibilityLabel("\(title)模式\(active ? "，当前" : "")")
+        .padding(.vertical, 8)
+        .padding(.bottom, 4)
+        .frame(maxWidth: 280)
+        .modifier(HMGlassContainerModifier(cornerRadius: 20))
+        .shadow(color: HMColor.shadow, radius: 12, x: 0, y: 8)
     }
 
     private var welcomeSuggestions: [(icon: String, title: String, prompt: String)] {

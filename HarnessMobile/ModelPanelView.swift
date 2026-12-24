@@ -35,10 +35,13 @@ struct ModelPanelView: View {
                     .foregroundStyle(HMColor.textSecondary)
                     .tracking(0.6)
                 Spacer(minLength: 6)
-                HMGlassChromeButton(systemName: "xmark", label: "关闭模型面板") {
+                Button {
                     HMHaptics.tap()
                     onClose()
+                } label: {
+                    Image(systemName: "xmark")
                 }
+                .accessibilityLabel("关闭模型面板")
             }
 
             Button {
@@ -179,10 +182,13 @@ struct ModelPanelView: View {
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(HMColor.textPrimary)
                 Spacer(minLength: 6)
-                HMGlassChromeButton(systemName: "xmark", label: "关闭模型面板") {
+                Button {
                     HMHaptics.tap()
                     onClose()
+                } label: {
+                    Image(systemName: "xmark")
                 }
+                .accessibilityLabel("关闭模型面板")
             }
 
             if store.models.isEmpty {

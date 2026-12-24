@@ -9,8 +9,6 @@ struct ComposerAttachmentSheet: View {
     let onTakePhoto: () -> Void
     let onPickFile: () -> Void
     let onInsertCommand: (SlashCommandOption) -> Void
-    let onOpenModel: (() -> Void)?
-    let onOpenPermission: (() -> Void)?
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -18,7 +16,6 @@ struct ComposerAttachmentSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     mediaCard
-                    modesCard
                     qualityCard
                     if !store.slashCommands.isEmpty {
                         commandsCard
@@ -39,30 +36,19 @@ struct ComposerAttachmentSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    HMGlassChromeButton(systemName: "xmark", label: "关闭添加内容") {
+                    Button {
                         HMHaptics.tap()
                         dismiss()
-                    }
+                    } label: { Image(systemName: "xmark") }
+                    .accessibilityLabel("关闭添加内容")
                 }
             }
         }
-        .hmSolidSheet()
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .modifier(HMGlassContainerModifier(cornerRadius: 32))
+        .presentationBackground(.clear)
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
-    }
-
-    private var modesCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HMSettingRowHeader(icon: "slider.horizontal.3", title: "对话模式", subtitle: "模型与访问模式", tint: HMColor.accent)
-            if let onOpenModel {
-                actionRow(icon: "cpu", title: "选择模型", subtitle: store.selectedModel?.name ?? "选择模型", action: onOpenModel)
-            }
-            if let onOpenPermission {
-                actionRow(icon: "checkmark.shield", title: "Agent 权限", subtitle: store.currentPermissionDisplayName, action: onOpenPermission)
-            }
-        }
-        .padding(13)
-        .hmCard(radius: 18, fill: HMColor.surface, shadow: false)
     }
 
     /// 媒体/附件入口统一分组：拍照 → 从相册选择图片 → 添加文件（附件），三行同样式。
@@ -76,8 +62,8 @@ struct ComposerAttachmentSheet: View {
                 actionRow(icon: "paperclip", title: "添加文件（附件）", subtitle: "复制到工作区 uploads/，可多选", dismissBeforeAction: false, action: onPickFile)
             }
         }
-        .padding(13)
-        .hmCard(radius: 18, fill: HMColor.surface, shadow: false)
+        .padding(.horizontal, 4)
+        .padding(.vertical, 8)
     }
 
     private var qualityCard: some View {
@@ -94,8 +80,8 @@ struct ComposerAttachmentSheet: View {
                 .foregroundStyle(HMColor.textTertiary)
                 .lineSpacing(2)
         }
-        .padding(13)
-        .hmCard(radius: 18, fill: HMColor.surface, shadow: false)
+        .padding(.horizontal, 4)
+        .padding(.vertical, 8)
     }
 
     private var commandsCard: some View {
@@ -148,8 +134,8 @@ struct ComposerAttachmentSheet: View {
             .background(HMColor.fillSoft.opacity(0.55), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(HMColor.hairline, lineWidth: 0.8))
         }
-        .padding(13)
-        .hmCard(radius: 18, fill: HMColor.surface, shadow: false)
+        .padding(.horizontal, 4)
+        .padding(.vertical, 8)
     }
 
     private func actionRow(icon: String, title: String, subtitle: String,
@@ -183,8 +169,6 @@ struct ComposerAttachmentSheet: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
             .frame(minHeight: 48)
-            .background(HMColor.fillSoft.opacity(0.55), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(HMColor.hairline, lineWidth: 0.8))
             .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
         .buttonStyle(HMScaleButtonStyle())

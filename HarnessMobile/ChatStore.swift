@@ -2386,6 +2386,10 @@ final class ChatStore: ObservableObject {
                                                           requestedWorkspace: workspace,
                                                           workdir: workdir,
                                                           agentPreset: selectedPreset)
+            if let workspace {
+                // 显式选择工作区后同步 defaultWorkspaceId，让空态胶囊标题与 ✓ 立即更新。
+                defaultWorkspaceId = workspace.id
+            }
             sessionId = sid; messages = []; toolCalls = [:]; liveAssistantId = nil; pendingApproval = nil; currentTitle = "新会话"
             pendingBusySends.removeAll()
             activityItems = []; activityIndexByCallId = [:]; reasoningIndex = nil; turnStartedAt = nil; turnEndedAt = nil; lastTurnFailed = false
