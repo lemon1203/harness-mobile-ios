@@ -33,6 +33,21 @@ private struct ChatScrollSample: Equatable {
     var canScrollBack: Bool
 }
 
+/// 空态「Agent / 聊天」分段的强类型选项；rawValue 与官方 preset id 对齐。
+private enum ChatEmptyStateMode: String, CaseIterable, Identifiable {
+    case standard
+    case chat
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .standard: return "Agent"
+        case .chat: return "聊天"
+        }
+    }
+}
+
 /// 后台/前台切换时，SwiftUI ScrollView 的 contentOffset 可能停留在旧内容高度之外
 /// （视口因 error banner、活动卡片或尾窗变化而缩小），导致聊天区整片空白、必须手动拖动才恢复。
 /// 这个透明桥接只在前台恢复后的几帧内把越界 offset clamp 回有效范围，不干预正常滚动/手势，
@@ -757,13 +772,12 @@ struct ChatView: View {
                 .padding(.top, 6)
 
                 HMSegmentedPicker(
-                    options: ["standard", "chat"],
-                    selection: Binding(get: { isChatMode ? "chat" : "standard" },
-                                       set: { target in
-                                           let preset = target == "chat" ? "chat" : "standard"
-                                           Task { await store.switchPreset(preset) }
+                    options: ChatEmptyStateMode.allCases,
+                    selection: Binding(get: { isChatMode ? ChatEmptyStateMode.chat : ChatEmptyStateMode.standard },
+                                       set: { mode in
+                                           Task { await store.switchPreset(mode.rawValue) }
                                        }),
-                    title: { $0 == "chat" ? "聊天" : "Agent" }
+                    title: { $0.title }
                 )
                 .padding(.horizontal, 16)
                 .padding(.top, 8)
