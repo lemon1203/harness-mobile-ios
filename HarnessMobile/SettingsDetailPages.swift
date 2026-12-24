@@ -45,7 +45,7 @@ struct SettingsModelProvidersPage: View {
     }
 }
 
-// MARK: - 外观（仅主题 + 液态玻璃 Tab）
+// MARK: - 外观（仅主题）
 
 struct SettingsAppearancePage: View {
     @ObservedObject var chat: ChatStore
@@ -56,7 +56,6 @@ struct SettingsAppearancePage: View {
         SettingsDetailScaffold(title: "外观") {
             VStack(alignment: .leading, spacing: 22) {
                 themeGroup
-                glassGroup
             }
         }
     }
