@@ -53,3 +53,25 @@ enum ImageAttachmentPreparer {
         }
     }
 }
+
+/// 附件缩略图缓存：用 ImageIO 直接降采样到展示尺寸，避免输入栏/消息网格同时解码 20 张全尺寸 JPEG。
+private let hmThumbnailCache = NSCache<NSNumber, UIImage>()
+
+enum HMAttachmentThumbnail {
+    static func image(for data: Data, maxPixelSize: Int = 220) -> UIImage? {
+        let key = NSNumber(value: data.hashValue)
+        if let cached = hmThumbnailCache.object(forKey: key) { return cached }
+        return autoreleasepool {
+            guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+                  let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                      kCGImageSourceCreateThumbnailFromImageAlways: true,
+                      kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+                      kCGImageSourceCreateThumbnailWithTransform: true,
+                      kCGImageSourceShouldCacheImmediately: true,
+                  ] as CFDictionary) else { return nil }
+            let image = UIImage(cgImage: cg)
+            hmThumbnailCache.setObject(image, forKey: key)
+            return image
+        }
+    }
+}

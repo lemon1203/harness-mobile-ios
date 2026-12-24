@@ -1,11 +1,13 @@
 import SwiftUI
 
 /// 输入栏「＋」的实底菜单（替代系统 Menu，避免 iOS 26 误用玻璃弹出层）。
-/// 保留：从相册选图、图片质量、斜杠命令填入；文件/拍照仍是明确标注的暂未接入项。
+/// 顺序：统一媒体/附件入口（拍照 → 相册 → 文件）→ 图片质量 → 斜杠命令 → 底部说明。
 struct ComposerAttachmentSheet: View {
     @ObservedObject var store: ChatStore
     @EnvironmentObject private var settings: AppSettings
     let onPickPhoto: () -> Void
+    let onTakePhoto: () -> Void
+    let onPickFile: () -> Void
     let onInsertCommand: (SlashCommandOption) -> Void
     @Environment(\.dismiss) private var dismiss
 
@@ -15,13 +17,12 @@ struct ComposerAttachmentSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     header
-                    photoCard
+                    mediaCard
                     qualityCard
                     if !store.slashCommands.isEmpty {
                         commandsCard
                     }
-                    moreCard
-                    Text("相册图片会按所选质量压缩后加入输入栏草稿，可逐张点开预览或点 X 移除；生成中暂不可添加图片。")
+                    Text("拍照/相册图片按所选质量压缩后加入草稿；文件会复制到当前工作区 uploads/ 并在发送时附带相对路径；生成中暂不可添加附件。")
                         .font(.system(size: 11.5))
                         .foregroundStyle(HMColor.textTertiary)
                         .lineSpacing(2)
@@ -46,7 +47,7 @@ struct ComposerAttachmentSheet: View {
                 Text("添加内容")
                     .font(.system(size: 19, weight: .bold))
                     .foregroundStyle(HMColor.textPrimary)
-                Text("图片、图片质量与斜杠命令")
+                Text("拍照、相册、文件与斜杠命令")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(HMColor.textSecondary)
             }
@@ -70,42 +71,25 @@ struct ComposerAttachmentSheet: View {
         .padding(.top, 4)
     }
 
-    private var photoCard: some View {
-        Button {
-            HMHaptics.tap()
-            dismiss()
-            onPickPhoto()
-        } label: {
-            HStack(spacing: 11) {
-                HMIconTile(systemName: "photo.on.rectangle", tint: HMColor.accent, size: 34, iconSize: 14)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("从相册选择图片")
-                        .font(.system(size: 14.5, weight: .semibold))
-                        .foregroundStyle(HMColor.textPrimary)
-                    Text("最多选择 4 张，按下方图片质量预处理")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(HMColor.textSecondary)
-                }
-                Spacer(minLength: 6)
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundStyle(HMColor.textTertiary)
+    /// 媒体/附件入口统一分组：拍照 → 从相册选择图片 → 添加文件（附件），三行同样式。
+    private var mediaCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HMSettingRowHeader(icon: "paperclip", title: "添加附件", subtitle: "拍照、相册与本地文件", tint: HMColor.accent)
+            VStack(spacing: 8) {
+                actionRow(icon: "camera", title: "拍照", subtitle: "按当前图片质量处理后加入草稿", action: onTakePhoto)
+                actionRow(icon: "photo.on.rectangle", title: "从相册选择图片", subtitle: "最多选择 20 张，按下方图片质量预处理", action: onPickPhoto)
+                actionRow(icon: "paperclip", title: "添加文件（附件）", subtitle: "复制到工作区 uploads/，可多选", action: onPickFile)
             }
-            .padding(13)
-            .hmCard(radius: 18, fill: HMColor.surface, shadow: false)
-            .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         }
-        .buttonStyle(HMScaleButtonStyle())
-        .disabled(!store.isReady || store.isSending)
-        .opacity(store.isReady && !store.isSending ? 1 : 0.5)
-        .accessibilityLabel("从相册选择图片")
+        .padding(13)
+        .hmCard(radius: 18, fill: HMColor.surface, shadow: false)
     }
 
     private var qualityCard: some View {
         VStack(alignment: .leading, spacing: 11) {
             HMSettingRowHeader(icon: "photo.on.rectangle.angled",
                                title: "图片质量",
-                               subtitle: settings.imageSendQuality.detail,
+                               subtitle: "拍照和相册图片会按此质量预处理 · \(settings.imageSendQuality.detail)",
                                tint: HMColor.accent)
             HMSegmentedPicker(options: ImageSendQuality.allCases,
                               selection: $settings.imageSendQuality,
@@ -173,35 +157,42 @@ struct ComposerAttachmentSheet: View {
         .hmCard(radius: 18, fill: HMColor.surface, shadow: false)
     }
 
-    private var moreCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HMSettingRowHeader(icon: "paperclip", title: "更多附件", subtitle: "以下入口尚未接入，暂不可用", tint: HMColor.textSecondary)
-            VStack(spacing: 8) {
-                disabledRow(icon: "paperclip", title: "添加文件", badge: "暂未接入")
-                disabledRow(icon: "camera", title: "拍照", badge: "暂未接入")
+    private func actionRow(icon: String, title: String, subtitle: String, action: @escaping () -> Void) -> some View {
+        let enabled = store.isReady && !store.isSending
+        return Button {
+            HMHaptics.tap()
+            dismiss()
+            action()
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: icon)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(HMColor.accent)
+                    .frame(width: 22)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(HMColor.textPrimary)
+                    Text(subtitle)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(HMColor.textSecondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10.5, weight: .bold))
+                    .foregroundStyle(HMColor.textTertiary)
             }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .frame(minHeight: 48)
+            .background(HMColor.fillSoft.opacity(0.55), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(HMColor.hairline, lineWidth: 0.8))
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
-        .padding(13)
-        .hmCard(radius: 18, fill: HMColor.surface, shadow: false)
-    }
-
-    private func disabledRow(icon: String, title: String, badge: String) -> some View {
-        return HStack(spacing: 9) {
-            Image(systemName: icon)
-                .font(.system(size: 12.5, weight: .semibold))
-                .foregroundStyle(HMColor.textTertiary)
-                .frame(width: 22)
-            Text(title)
-                .font(.system(size: 13.5, weight: .medium))
-                .foregroundStyle(HMColor.textSecondary)
-            Spacer(minLength: 4)
-            HMBadge(text: badge, tint: HMColor.textTertiary)
-        }
-        .padding(.horizontal, 10)
-        .frame(height: 40)
-        .background(HMColor.fillSoft.opacity(0.45), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(HMColor.hairline, lineWidth: 0.8))
-        .opacity(0.72)
-        .accessibilityLabel("\(title)，\(badge)")
+        .buttonStyle(HMScaleButtonStyle())
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.5)
+        .accessibilityLabel(title)
     }
 }

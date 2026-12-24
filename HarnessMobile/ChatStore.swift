@@ -280,12 +280,23 @@ struct SessionUnarchiveOutcome: Equatable {
     let restoredCount: Int?
 }
 
-/// 每个会话独立的输入草稿（文字 + 待发送图片）。保存在 ChatStore，ChatView 销毁重建后仍可恢复。
+/// 每个会话独立的输入草稿（文字 + 待发送图片 + 已复制进工作区 uploads/ 的待发送文件）。
+/// 保存在 ChatStore，ChatView 销毁重建后仍可恢复。
 struct ChatDraft: Equatable {
     var text: String = ""
     var images: [PendingImageAttachment] = []
+    var files: [PendingFileAttachment] = []
 
-    var isEmpty: Bool { text.isEmpty && images.isEmpty }
+    var isEmpty: Bool { text.isEmpty && images.isEmpty && files.isEmpty }
+}
+
+/// 已复制到当前工作区 `uploads/` 的待发送文件：发送时在正文后附带相对路径说明，
+/// 让 Agent 通过 read / 文件工具读取（不假称已接入官方通用文件附件协议）。
+struct PendingFileAttachment: Identifiable, Equatable {
+    let id = UUID()
+    let relativePath: String
+    let name: String
+    let byteCount: Int64
 }
 
 /// 官方 `ui-conversation.busyEnter` 的两种真实取值，以及 `session/prompt` 的 `mode`。
@@ -563,6 +574,8 @@ final class ChatStore: ObservableObject {
 
     func draftImages(for key: String) -> [PendingImageAttachment] { drafts[key]?.images ?? [] }
 
+    func draftFiles(for key: String) -> [PendingFileAttachment] { drafts[key]?.files ?? [] }
+
     func setDraftText(_ text: String, for key: String? = nil) {
         let target = key ?? currentDraftKey
         var draft = drafts[target] ?? ChatDraft()
@@ -582,6 +595,21 @@ final class ChatStore: ObservableObject {
         let target = key ?? currentDraftKey
         guard var draft = drafts[target] else { return }
         draft.images.removeAll { $0.id == id }
+        if draft.isEmpty { drafts.removeValue(forKey: target) } else { drafts[target] = draft }
+    }
+
+    func appendDraftFiles(_ files: [PendingFileAttachment], for key: String? = nil) {
+        guard !files.isEmpty else { return }
+        let target = key ?? currentDraftKey
+        var draft = drafts[target] ?? ChatDraft()
+        draft.files.append(contentsOf: files)
+        drafts[target] = draft
+    }
+
+    func removeDraftFile(id: UUID, for key: String? = nil) {
+        let target = key ?? currentDraftKey
+        guard var draft = drafts[target] else { return }
+        draft.files.removeAll { $0.id == id }
         if draft.isEmpty { drafts.removeValue(forKey: target) } else { drafts[target] = draft }
     }
 
@@ -615,6 +643,9 @@ final class ChatStore: ObservableObject {
         }
         for image in snapshot.images where !current.images.contains(where: { $0.id == image.id }) {
             current.images.append(image)
+        }
+        for file in snapshot.files where !current.files.contains(where: { $0.id == file.id }) {
+            current.files.append(file)
         }
         if !current.isEmpty { drafts[key] = current }
     }
@@ -1916,6 +1947,8 @@ final class ChatStore: ObservableObject {
         }
         let sentImageIDs = Set(snapshot.images.map(\.id))
         current.images.removeAll { sentImageIDs.contains($0.id) }
+        let sentFileIDs = Set(snapshot.files.map(\.id))
+        current.files.removeAll { sentFileIDs.contains($0.id) }
         if current.isEmpty { drafts.removeValue(forKey: key) } else { drafts[key] = current }
     }
 

@@ -185,7 +185,11 @@ async function probeWorkerThreads() {
             + 'const caps = { sab: typeof SharedArrayBuffer === "function", atomicsWait: false, receive: typeof receiveMessageOnPort === "function" }; '
             + 'try { const ia = new Int32Array(new SharedArrayBuffer(4)); const r = Atomics.wait(ia, 0, 1, 1); caps.atomicsWait = r === "timed-out" || r === "not-equal" || r === "ok"; } catch (e) { caps.atomicsWait = false; } '
             + 'parentPort.postMessage({ type: "ready", caps });';
-          worker = new Worker(probeScript, { eval: true });
+          // Do not let Node's worker cleanup close raw fds inherited from the
+          // host: trackUnmanagedFds defaults to true (Node >=14.9), and on
+          // Apple platforms closing a guarded fd in Environment::RunCleanup()
+          // (uv_fs_close) kills the whole process with EXC_GUARD/GUARD_TYPE_FD.
+          worker = new Worker(probeScript, { eval: true, trackUnmanagedFds: false });
         } catch (error) {
           finish({ available: false, reason: errorBrief(error), syncRpc: false });
           return;
@@ -460,6 +464,10 @@ async function executeInWorker(job) {
     try {
       worker = new Worker(source, {
         eval: true,
+        // See probeWorkerThreads(): trackUnmanagedFds:false prevents Node from
+        // closing host-owned/guarded fds during worker teardown. Our fs wrapper
+        // enforces the writable-root fence independently of fd tracking.
+        trackUnmanagedFds: false,
         workerData: {
           code: job.code,
           filename: job.filename,

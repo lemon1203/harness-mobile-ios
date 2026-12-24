@@ -16,6 +16,7 @@ import {
 } from 'just-bash';
 import { runNodeCli } from './node-cli.mjs';
 import { runGitCli } from './git-tools.mjs';
+import { runSqliteCli } from './sqlite-tools.mjs';
 
 /** Marks an argv confined by ios-sandbox.mjs; must agree with CONFINE there. */
 export const CONFINE = '/bin/dsh-ios-confine';
@@ -25,9 +26,18 @@ export const READ_LIMIT_BYTES = 10 * 1024 * 1024;
 
 const SHELL_NAMES = new Set(['bash', 'sh', 'dash', 'zsh']);
 
-// M1 command surface: text/process-free builtins plus offline `sqlite3`
-// (sql.js WASM in a just-bash worker over our fs view; no network/fetch).
-// Network commands are never registered, Python/native JS workers are not enabled.
+// M1 command surface: text/process-free builtins plus offline `sqlite3` backed
+// by Node 24's native `node:sqlite` (see sqlite-tools.mjs). Network commands
+// are never registered (no fetch/network config is passed to Bash), and
+// Python/native JS workers are not enabled.
+// Why just-bash's built-in sqlite3 is NOT used (build26 real-device finding):
+// its sql.js WASM worker has a hardcoded WorkerDefenseInDepth({}) where
+// `function_constructor` is non-excludable, so on iOS NodeMobile every SQL
+// query fails with `globalThis.Function constructor is blocked in worker
+// context` and file-backed DB creation crashed the App. Our custom `sqlite3`
+// uses digidem full NodeMobile's native node:sqlite (SQLite 3.54.1, real-device
+// confirmed) with its own canonical writable-root/SQL policy; it never starts
+// the sql.js worker or weakens any defense-in-depth layer.
 const ALLOWLIST = [
   'pwd', 'echo', 'printf', 'ls', 'cat', 'mkdir', 'mktemp', 'rmdir', 'touch',
   'rm', 'cp', 'mv', 'ln', 'chmod', 'readlink', 'head', 'tail', 'wc', 'stat',
@@ -484,6 +494,9 @@ const CUSTOM_COMMANDS = [
   // provider-level executable lookup (official workspace-changes etc.) stays
   // unchanged until the write-side contract is evaluated.
   defineCommand('git', guarded((args, ctx) => runGitCli(args, ctx))),
+  // Offline sqlite3 on the engine thread via native node:sqlite (DatabaseSync).
+  // Path/SQL confinement reads ctx.fs.iosWritableRoots (policy writable roots).
+  defineCommand('sqlite3', guarded((args, ctx) => runSqliteCli(args, ctx))),
   defineCommand('node', guarded((args, ctx) => runNodeCli(args, ctx, {
     // child_process commands run in a fresh interpreter over the SAME confined
     // filesystem view and with the same custom commands as the bash tool.

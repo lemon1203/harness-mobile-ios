@@ -33,6 +33,65 @@ private struct ChatScrollSample: Equatable {
     var canScrollBack: Bool
 }
 
+/// 后台/前台切换时，SwiftUI ScrollView 的 contentOffset 可能停留在旧内容高度之外
+/// （视口因 error banner、活动卡片或尾窗变化而缩小），导致聊天区整片空白、必须手动拖动才恢复。
+/// 这个透明桥接只在前台恢复后的几帧内把越界 offset clamp 回有效范围，不干预正常滚动/手势，
+/// 也不改变 followBottom（用户正在读历史时保持其阅读位置）。
+/// 注意：必须挂在 `ScrollView` 内容内部（其 superview 链才经过底层 UIScrollView），
+/// 挂在 ScrollView 本体 `.background` 会变成 UIScrollView 的兄弟宿主视图而找不到目标。
+private final class HMChatScrollBoundsView: UIView {
+    private var observers: [NSObjectProtocol] = []
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        backgroundColor = .clear
+        let center = NotificationCenter.default
+        for name in [UIApplication.willEnterForegroundNotification, UIApplication.didBecomeActiveNotification] {
+            observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.scheduleClamp()
+            })
+        }
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    deinit { observers.forEach { NotificationCenter.default.removeObserver($0) } }
+
+    private func scheduleClamp() {
+        for delay in [0.02, 0.14, 0.35, 0.7, 1.2] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                self?.clampIfNeeded()
+            }
+        }
+    }
+
+    private func clampIfNeeded() {
+        // 从 ScrollView 内容视图向上找最近的一个 UIScrollView：即聊天主滚动视图
+        // （代码块的横向 ScrollView 是内容的子视图，不会出现在 superview 链里）。
+        var current: UIView? = superview
+        var target: UIScrollView?
+        while let view = current {
+            if let scrollView = view as? UIScrollView { target = scrollView; break }
+            current = view.superview
+        }
+        guard let scroll = target else { return }
+        let inset = scroll.adjustedContentInset
+        let minY = -inset.top
+        let maxY = max(minY, scroll.contentSize.height - scroll.bounds.height + inset.bottom)
+        let offsetY = scroll.contentOffset.y
+        let clamped = min(max(offsetY, minY), maxY)
+        if abs(clamped - offsetY) > 1 {
+            scroll.contentOffset.y = clamped
+        }
+    }
+}
+
+private struct HMChatScrollBoundsBridge: UIViewRepresentable {
+    func makeUIView(context: Context) -> HMChatScrollBoundsView { HMChatScrollBoundsView() }
+    func updateUIView(_ uiView: HMChatScrollBoundsView, context: Context) {}
+}
+
 /// 区分“用户上翻阅读历史”与“程序化自动贴底”：
 /// - iOS 18+：用 `onScrollPhaseChange` 确认用户正在拖拽/惯性滚动，再用 `onScrollGeometryChange`
 ///   观察 `visibleRect.origin.y` 减小（向更早内容移动）立即暂停跟随；程序化 `scrollTo` 的
@@ -43,6 +102,7 @@ private struct ChatScrollPauseDetector: ViewModifier {
     let hasScrollableContent: Bool
     let isKeyboardFocused: Bool
     let onUserScrollsUp: () -> Void
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var userInteracting = false
     @State private var userBacklog: CGFloat = 0
@@ -52,6 +112,14 @@ private struct ChatScrollPauseDetector: ViewModifier {
     func body(content: Content) -> some View {
         if #available(iOS 18.0, *) {
             content
+                .onChange(of: scenePhase) { _, phase in
+                    // 手势可能被后台切换打断而收不到 .idle；回到前台时清零瞬时状态，
+                    // 避免旧 userInteracting 在布局变化时误触发暂停跟随。
+                    if phase == .active {
+                        userInteracting = false
+                        userBacklog = 0
+                    }
+                }
                 .onScrollPhaseChange { _, phase in
                     switch phase {
                     case .tracking:
@@ -91,6 +159,12 @@ private struct ChatScrollPauseDetector: ViewModifier {
                 }
         } else {
             content
+                .onChange(of: scenePhase) { _, phase in
+                    if phase == .active {
+                        userInteracting = false
+                        userBacklog = 0
+                    }
+                }
                 .simultaneousGesture(
                     DragGesture(minimumDistance: 8)
                         .onChanged { value in
@@ -110,10 +184,14 @@ struct ChatView: View {
     @ObservedObject var store: ChatStore
     @EnvironmentObject private var settings: AppSettings
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var imagePreview = ChatImagePreviewCoordinator()
+    @StateObject private var screenshotCoordinator = RecentScreenshotCoordinator()
     @State private var showModelPanel = false
     @State private var photoItems: [PhotosPickerItem] = []
     @State private var showPhotoPicker = false
+    @State private var showCameraPicker = false
+    @State private var showFileImporter = false
     @State private var showAttachmentMenu = false
     @State private var imageError: String?
     @State private var pendingPermission: PermissionOption?
@@ -142,10 +220,14 @@ struct ChatView: View {
     @State private var pendingPermissionChoice: PermissionOption?
     @FocusState private var composerFocused: Bool
 
+    /// 与官方 dsh-attachment-local 的 maxImagesPerMessage=20 对齐；前端不再写死 4 张。
+    private let maxDraftImages = 20
+
     // 草稿提升到 ChatStore（按会话 id 隔离；视图销毁/切 Tab/切侧栏后仍保留）。
     private var draftKey: String { store.currentDraftKey }
     private var draft: String { store.draftText(for: draftKey) }
     private var pendingImages: [PendingImageAttachment] { store.draftImages(for: draftKey) }
+    private var pendingFiles: [PendingFileAttachment] { store.draftFiles(for: draftKey) }
     private var draftBinding: Binding<String> {
         Binding(
             get: { store.draftText(for: draftKey) },
@@ -154,7 +236,7 @@ struct ChatView: View {
     }
 
     private var hasDraftContent: Bool {
-        !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingImages.isEmpty
+        !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingImages.isEmpty || !pendingFiles.isEmpty
     }
 
     private var canSend: Bool {
@@ -195,7 +277,7 @@ struct ChatView: View {
     }
 
     private var composerActive: Bool {
-        composerFocused || !draft.isEmpty || !pendingImages.isEmpty
+        composerFocused || !draft.isEmpty || !pendingImages.isEmpty || !pendingFiles.isEmpty
     }
 
     var body: some View {
@@ -288,11 +370,27 @@ struct ChatView: View {
             .environmentObject(settings)
         }
         .sheet(isPresented: $showAttachmentMenu) {
-            ComposerAttachmentSheet(store: store, onPickPhoto: {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { showPhotoPicker = true }
-            }, onInsertCommand: { command in
-                insertSlashCommand(command)
-            })
+            ComposerAttachmentSheet(
+                store: store,
+                onPickPhoto: {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { showPhotoPicker = true }
+                },
+                onTakePhoto: {
+                    guard UIImagePickerController.isSourceTypeAvailable(.camera) else {
+                        imageError = "此设备没有可用相机，无法拍照"
+                        return
+                    }
+                    imageError = nil
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { showCameraPicker = true }
+                },
+                onPickFile: {
+                    imageError = nil
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { showFileImporter = true }
+                },
+                onInsertCommand: { command in
+                    insertSlashCommand(command)
+                }
+            )
             .environmentObject(settings)
         }
         .photosPicker(isPresented: $showPhotoPicker,
@@ -300,7 +398,22 @@ struct ChatView: View {
                           photoItems = items
                           Task { await loadPhotos(items) }
                       }),
-                      maxSelectionCount: 4, matching: .images)
+                      maxSelectionCount: maxDraftImages, matching: .images)
+        .fullScreenCover(isPresented: $showCameraPicker) {
+            HMCameraPicker { data in
+                handleCameraImage(data)
+            }
+        }
+        .fileImporter(isPresented: $showFileImporter,
+                      allowedContentTypes: [.item],
+                      allowsMultipleSelection: true) { result in
+            switch result {
+            case .success(let urls):
+                importFiles(from: urls)
+            case .failure(let error):
+                imageError = "选取文件失败：\(error.localizedDescription)"
+            }
+        }
         .confirmationDialog("切换权限模式？", isPresented: Binding(get: { pendingPermission != nil }, set: { if !$0 { pendingPermission = nil } }), titleVisibility: .visible) {
             if let option = pendingPermission {
                 Button("确认切换到「\(option.name)」") {
@@ -316,8 +429,17 @@ struct ChatView: View {
         .fullScreenCover(item: $imagePreview.item) { item in
             ChatImagePreviewView(item: item)
         }
+        .fullScreenCover(item: $imagePreview.galleryRequest) { request in
+            ChatImageGalleryView(store: store, initialIndex: request.initialIndex)
+        }
         .onChange(of: store.pendingBusySends.count) { _, _ in
             busyModeOverride = nil
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.userDidTakeScreenshotNotification)) { _ in
+            // 本 App 内截屏后等系统写入相册再查；其它 App 的截屏在回到前台时由 scenePhase 触发。
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
+                screenshotCoordinator.refresh()
+            }
         }
         .environmentObject(imagePreview)
     }
@@ -370,11 +492,12 @@ struct ChatView: View {
                                         showsActions: true,
                                         copied: copiedMessageID == message.id,
                                         onCopy: { copyMessageText(message) },
-                                        onFork: { forkCurrentConversation() }
+                                        onFork: { forkCurrentConversation() },
+                                        onOpenImage: openSessionImage
                                     )
                                 } else {
-                                    // 旧消息不携带每次重建的闭包，值保持稳定，避免流式期间整列重绘。
-                                    MessageBubble(message: message, isStreaming: isStreamingMessage)
+                                    // 普通消息只传稳定的画廊入口闭包，不携带逐帧变化的复制/分叉闭包。
+                                    MessageBubble(message: message, isStreaming: isStreamingMessage, onOpenImage: openSessionImage)
                                 }
                             }
                             .id(message.id)
@@ -411,6 +534,8 @@ struct ChatView: View {
                     minHeight: max(viewport.size.height, 1),
                     alignment: (store.messages.isEmpty && !store.isSending) ? .top : .bottom
                 )
+                // 挂在 ScrollView 内容内部，保证桥接 UIView 是底层 UIScrollView 的后代。
+                .background(HMChatScrollBoundsBridge())
             }
             .coordinateSpace(name: "hmChatScroll")
             .onPreferenceChange(ChatContentTopPreferenceKey.self) { minY in
@@ -445,6 +570,7 @@ struct ChatView: View {
                 // 就把 messages 填好了，messages.count 的 onChange 不会再触发，页面初始位置因此停在最顶部。
                 // 这里出现即无动画定位到底部，并在 push 动画 / 懒加载布局稳定前补几次。
                 performInitialScroll(proxy)
+                screenshotCoordinator.refresh()
                 // 回到同一会话且草稿非空时，尽量恢复输入焦点与光标（切 Tab / 侧栏再回来不丢编辑状态）。
                 let key = draftKey
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.32) {
@@ -460,7 +586,7 @@ struct ChatView: View {
             }
             .onDisappear {
                 settleToken &+= 1
-                if composerFocused || !draft.isEmpty || !pendingImages.isEmpty {
+                if composerFocused || !draft.isEmpty || !pendingImages.isEmpty || !pendingFiles.isEmpty {
                     store.noteDraftFocus(for: draftKey)
                 }
             }
@@ -551,6 +677,9 @@ struct ChatView: View {
                 // 统计条出现在 composer 下方会改变消息区高度；短会话由 minHeight 锚定，长会话补滚保持贴底。
                 guard followBottom else { return }
                 settleBottom(proxy, delays: [0.02, 0.1, 0.25, 0.45])
+            }
+            .onChange(of: scenePhase) { _, phase in
+                handleChatScenePhase(phase, proxy)
             }
         }
         }
@@ -829,8 +958,14 @@ struct ChatView: View {
 
     private var composer: some View {
         VStack(alignment: .leading, spacing: 6) {
+            if let candidate = screenshotCoordinator.candidate {
+                recentScreenshotChip(candidate)
+            }
             if !pendingImages.isEmpty {
                 attachmentTray
+            }
+            if !pendingFiles.isEmpty {
+                fileTray
             }
 
             if let imageError {
@@ -906,7 +1041,8 @@ struct ChatView: View {
     }
 
     private var attachmentTray: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+        ZStack(alignment: .topLeading) {
+            ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 12) {
                 ForEach(pendingImages) { item in
                     ZStack(alignment: .topTrailing) {
@@ -915,7 +1051,7 @@ struct ChatView: View {
                             imagePreview.present(data: item.data, name: item.name)
                         } label: {
                             Group {
-                                if let image = UIImage(data: item.data) {
+                                if let image = HMAttachmentThumbnail.image(for: item.data) {
                                     Image(uiImage: image)
                                         .resizable()
                                         .scaledToFill()
@@ -960,8 +1096,128 @@ struct ChatView: View {
                 }
             }
             .padding(.horizontal, 4)
+            }
+            if pendingImages.count > 1 {
+                Text("\(pendingImages.count) 张")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(HMColor.textPrimary)
+                    .padding(.horizontal, 7)
+                    .frame(height: 18)
+                    .background(HMColor.surface, in: Capsule())
+                    .overlay(Capsule().strokeBorder(HMColor.hairline, lineWidth: 0.7))
+                    .padding(.leading, 4)
+                    .allowsHitTesting(false)
+            }
         }
         .frame(height: 80)
+    }
+
+    /// 聊天输入区左上角的新截屏提示：点击导入草稿，X 忽略；未点击不读取原图、不上传。
+    private func recentScreenshotChip(_ candidate: RecentScreenshotCandidate) -> some View {
+        return HStack(spacing: 8) {
+            Button {
+                HMHaptics.tap()
+                addRecentScreenshot()
+            } label: {
+                HStack(spacing: 8) {
+                    Group {
+                        if let thumbnail = candidate.thumbnail {
+                            Image(uiImage: thumbnail)
+                                .resizable()
+                                .scaledToFill()
+                        } else {
+                            Rectangle()
+                                .fill(HMColor.surfaceMuted)
+                                .overlay(
+                                    Image(systemName: "photo")
+                                        .font(.system(size: 14))
+                                        .foregroundStyle(HMColor.textTertiary)
+                                )
+                        }
+                    }
+                    .frame(width: 38, height: 38)
+                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("新截屏")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(HMColor.textPrimary)
+                        Text("点按添加到草稿")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(HMColor.textSecondary)
+                    }
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 5)
+                .background(HMColor.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(HMColor.accent.opacity(0.35), lineWidth: 1)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+            .buttonStyle(HMScaleButtonStyle())
+            .accessibilityLabel("添加最新截屏到草稿")
+
+            Button {
+                HMHaptics.tap()
+                screenshotCoordinator.ignore()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9, weight: .heavy))
+                    .foregroundStyle(HMColor.textSecondary)
+                    .frame(width: 24, height: 24)
+                    .background(HMColor.fillSoft, in: Circle())
+                    .contentShape(Circle())
+            }
+            .buttonStyle(HMScaleButtonStyle())
+            .accessibilityLabel("忽略最新截屏")
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var fileTray: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(pendingFiles) { file in
+                    HStack(spacing: 6) {
+                        Image(systemName: "doc.fill")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(HMColor.accent)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(file.name)
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(HMColor.textPrimary)
+                                .lineLimit(1)
+                            Text(hmFileSizeText(file.byteCount))
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(HMColor.textTertiary)
+                        }
+                        .frame(maxWidth: 160, alignment: .leading)
+                        Button {
+                            HMHaptics.tap()
+                            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
+                                store.removeDraftFile(id: file.id, for: draftKey)
+                            }
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 8.5, weight: .heavy))
+                                .foregroundStyle(HMColor.textSecondary)
+                                .frame(width: 20, height: 20)
+                                .background(HMColor.fillSoft, in: Circle())
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(HMScaleButtonStyle())
+                        .accessibilityLabel("移除文件 \(file.name)")
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+                    .background(HMColor.fillSoft.opacity(0.65), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(HMColor.hairline, lineWidth: 0.8))
+                }
+            }
+            .padding(.horizontal, 2)
+        }
+        .frame(height: 44)
     }
 
     private var attachButton: some View {
@@ -976,7 +1232,7 @@ struct ChatView: View {
         }
         .buttonStyle(HMScaleButtonStyle())
         .disabled(!store.isReady || store.isSending)
-        .accessibilityLabel("添加图片、图片质量或斜杠命令")
+        .accessibilityLabel("添加图片、拍照、文件或斜杠命令")
     }
 
     private var permissionControl: some View {
@@ -1234,14 +1490,23 @@ struct ChatView: View {
         guard !items.isEmpty else { return }
         let key = draftKey
         imageError = nil
+        let capacity = max(0, maxDraftImages - store.draftImages(for: key).count)
+        guard capacity > 0 else {
+            imageError = "每条消息最多附带 \(maxDraftImages) 张图片，请先移除部分图片"
+            photoItems = []
+            return
+        }
         var loaded: [PendingImageAttachment] = []
-        for item in items {
+        for item in items.prefix(capacity) {
             guard let data = try? await item.loadTransferable(type: Data.self),
                   let jpeg = ImageAttachmentPreparer.jpeg(from: data, quality: settings.imageSendQuality) else { continue }
             loaded.append(PendingImageAttachment(data: jpeg, mediaType: "image/jpeg", name: "photo-\(store.draftImages(for: key).count + loaded.count + 1).jpg"))
         }
+        if items.count > capacity {
+            imageError = "每条消息最多附带 \(maxDraftImages) 张图片，已按选择顺序添加前 \(capacity) 张"
+        }
         if loaded.isEmpty {
-            imageError = "无法读取所选图片"
+            if imageError == nil { imageError = "无法读取所选图片" }
         } else {
             HMHaptics.select()
         }
@@ -1249,13 +1514,157 @@ struct ChatView: View {
         photoItems = []
     }
 
+    private func handleCameraImage(_ data: Data) {
+        let key = draftKey
+        guard store.draftImages(for: key).count < maxDraftImages else {
+            imageError = "每条消息最多附带 \(maxDraftImages) 张图片，请先移除部分图片"
+            return
+        }
+        guard let jpeg = ImageAttachmentPreparer.jpeg(from: data, quality: settings.imageSendQuality) else {
+            imageError = "无法处理拍摄的照片"
+            return
+        }
+        let name = "camera-\(store.draftImages(for: key).count + 1).jpg"
+        store.appendDraftImages(
+            [PendingImageAttachment(data: jpeg, mediaType: "image/jpeg", name: name)],
+            for: key
+        )
+        imageError = nil
+        HMHaptics.select()
+    }
+
+    private func addRecentScreenshot() {
+        let key = draftKey
+        guard store.draftImages(for: key).count < maxDraftImages else {
+            imageError = "每条消息最多附带 \(maxDraftImages) 张图片，请先移除部分图片"
+            screenshotCoordinator.ignore()
+            return
+        }
+        screenshotCoordinator.importCandidate { data in
+            guard let data else { return }
+            guard let jpeg = ImageAttachmentPreparer.jpeg(from: data, quality: settings.imageSendQuality) else {
+                imageError = "无法读取最新截屏"
+                return
+            }
+            let name = "screenshot-\(store.draftImages(for: key).count + 1).jpg"
+            store.appendDraftImages(
+                [PendingImageAttachment(data: jpeg, mediaType: "image/jpeg", name: name)],
+                for: key
+            )
+            imageError = nil
+            HMHaptics.select()
+        }
+    }
+
+    /// 当前会话用 read/文件工具时的工作区根目录：优先会话 cwd，回退默认工作区。
+    private func currentWorkspaceRoot() -> URL {
+        let fm = FileManager.default
+        let fallback = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("harness-mobile/workspace", isDirectory: true)
+        guard let sid = store.currentSessionID,
+              let cwd = store.sessions.first(where: { $0.id == sid })?.cwd else { return fallback }
+        let normalized = ChatStore.normalizedSessionPath(cwd)
+        guard !normalized.isEmpty else { return fallback }
+        return URL(fileURLWithPath: normalized, isDirectory: true).resolvingSymlinksInPath()
+    }
+
+    /// 把用户选中的文件复制到当前工作区 `uploads/`，在草稿中保留相对路径与大小；
+    /// 复制成功才加入草稿，失败只报错不乐观添加；每个 security-scoped URL 用完即 stopAccessing。
+    private func importFiles(from urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        let key = draftKey
+        imageError = nil
+        let uploadsDir = currentWorkspaceRoot().appendingPathComponent("uploads", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: uploadsDir, withIntermediateDirectories: true)
+        } catch {
+            imageError = "无法创建工作区 uploads 目录：\(error.localizedDescription)"
+            return
+        }
+        var imported: [PendingFileAttachment] = []
+        var failures: [String] = []
+        for url in urls {
+            let accessed = url.startAccessingSecurityScopedResource()
+            defer {
+                if accessed { url.stopAccessingSecurityScopedResource() }
+            }
+            let originalName = url.lastPathComponent.isEmpty ? "file" : url.lastPathComponent
+            let dest = hmUniqueFileURL(for: hmSanitizedFileName(originalName), in: uploadsDir)
+            do {
+                try FileManager.default.copyItem(at: url, to: dest)
+                let size = (try? dest.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                let name = dest.lastPathComponent
+                imported.append(PendingFileAttachment(
+                    relativePath: "uploads/\(name)",
+                    name: name,
+                    byteCount: Int64(size)
+                ))
+            } catch {
+                failures.append(originalName)
+            }
+        }
+        if !imported.isEmpty {
+            store.appendDraftFiles(imported, for: key)
+            HMHaptics.select()
+        }
+        if !failures.isEmpty {
+            let shown = failures.prefix(3).joined(separator: "、")
+            imageError = "以下文件复制失败：\(shown)\(failures.count > 3 ? "等 \(failures.count) 个" : "")"
+        }
+    }
+
+    private func hmSanitizedFileName(_ raw: String) -> String {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "._-")
+        var cleaned = raw.components(separatedBy: allowed.inverted).joined(separator: "_")
+        cleaned = cleaned.trimmingCharacters(in: CharacterSet(charactersIn: "._"))
+        if cleaned.isEmpty { cleaned = "file" }
+        if cleaned.count > 80 { cleaned = String(cleaned.prefix(80)) }
+        return cleaned
+    }
+
+    private func hmUniqueFileURL(for name: String, in directory: URL) -> URL {
+        let stem = (name as NSString).deletingPathExtension
+        let ext = (name as NSString).pathExtension
+        let candidate = directory.appendingPathComponent(name)
+        guard FileManager.default.fileExists(atPath: candidate.path) else { return candidate }
+        for index in 1...999 {
+            let suffix = ext.isEmpty ? "-\(index)" : "-\(index).\(ext)"
+            let next = directory.appendingPathComponent(stem + suffix)
+            if !FileManager.default.fileExists(atPath: next.path) { return next }
+        }
+        return directory.appendingPathComponent("\(UUID().uuidString)\(ext.isEmpty ? "" : "." + ext)")
+    }
+
+    private func hmFileSizeText(_ bytes: Int64) -> String {
+        if bytes < 1024 { return "\(bytes) B" }
+        if bytes < 1024 * 1024 { return String(format: "%.1f KB", Double(bytes) / 1024.0) }
+        return String(format: "%.1f MB", Double(bytes) / (1024.0 * 1024.0))
+    }
+
+    /// 在用户正文后附带已复制到工作区的文件相对路径，便于 Agent 用 read / 文件工具读取；仅文件无文本也可发送。
+    private func composedPromptText(base: String, files: [PendingFileAttachment]) -> String {
+        guard !files.isEmpty else { return base }
+        let header = "已上传文件（相对工作区路径，可用 read / 文件工具读取）："
+        let lines = files.map { "- \($0.relativePath)（\($0.name)，\(hmFileSizeText($0.byteCount))）" }
+        let note = header + "\n" + lines.joined(separator: "\n")
+        let trimmed = base.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? note : trimmed + "\n\n" + note
+    }
+
     private func sendDraft() {
         guard canSend else { return }
-        let text = draft
+        let files = pendingFiles
+        let rawDraft = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         let images = pendingImages.map(\.data)
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let command = matchedSlashCommand(in: trimmed) {
+        let text = composedPromptText(base: draft, files: files)
+        if let command = matchedSlashCommand(in: rawDraft) {
             guard !isRunningCommand else { return }
+            if !files.isEmpty {
+                HMHaptics.warning()
+                showCommandNotice("斜杠命令暂不支持附带文件，请先移除文件再执行。", isError: true, autoDismiss: false)
+                return
+            }
             if !images.isEmpty, !command.allowsAttachments {
                 HMHaptics.warning()
                 showCommandNotice("「/\(command.name)」不支持附带图片，请先移除图片再执行。", isError: true, autoDismiss: false)
@@ -1267,7 +1676,7 @@ struct ChatView: View {
             closeModelPanel()
             isRunningCommand = true
             Task {
-                let result = await store.executeSlashCommand(trimmed, images: images)
+                let result = await store.executeSlashCommand(rawDraft, images: images)
                 isRunningCommand = false
                 presentCommandResult(result, commandName: command.name)
             }
@@ -1285,11 +1694,12 @@ struct ChatView: View {
 
     private func sendBusyDraft() {
         guard canSendBusy else { return }
-        let text = draft
+        let files = pendingFiles
         let images = pendingImages.map(\.data)
+        let text = composedPromptText(base: draft, files: files)
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty && images.isEmpty { return }
-        if matchedSlashCommand(in: trimmed) != nil {
+        if trimmed.isEmpty && images.isEmpty && files.isEmpty { return }
+        if matchedSlashCommand(in: draft.trimmingCharacters(in: .whitespacesAndNewlines)) != nil {
             HMHaptics.warning()
             showCommandNotice("生成中暂不能执行斜杠命令，请先停止或等当前回复完成后再发送。", isError: true, autoDismiss: false)
             return
@@ -1503,6 +1913,14 @@ struct ChatView: View {
         }
     }
 
+    /// 从被点击的已发送图片打开会话级画廊：按 store.messages 时间顺序与消息内顺序计算初始索引，
+    /// 覆盖全部消息（含尾窗外历史加载的图片），不依赖 visibleMessages 尾窗。
+    private func openSessionImage(_ attachment: ChatImageAttachment) {
+        let all = store.messages.flatMap { $0.images }
+        guard let index = all.firstIndex(where: { $0.id == attachment.id }) else { return }
+        imagePreview.presentGallery(initialIndex: index)
+    }
+
     /// 分叉当前会话（官方 session/fork），成功后切到分支会话；仅非生成中可用。
     private func forkCurrentConversation() {
         guard !store.isSending, let sid = store.currentSessionID else { return }
@@ -1592,6 +2010,26 @@ struct ChatView: View {
         settleToken &+= 1
         followBottom = false
         if oldestVisibleID == nil { oldestVisibleID = visibleMessages.first?.id }
+    }
+
+    /// App 退到后台/回桌面再切回前台时，视口高度、error banner、安全区可能在几帧内变化。
+    /// 跟随中则重新贴底；已主动上翻阅读历史则不恢复跟随、不抢位置，
+    /// 仅由 `HMChatScrollBoundsBridge` 对越界 offset 做 clamp 保证内容可见。
+    private func handleChatScenePhase(_ phase: ScenePhase, _ proxy: ScrollViewProxy) {
+        switch phase {
+        case .background:
+            settleToken &+= 1
+        case .active:
+            settleToken &+= 1
+            screenshotCoordinator.refresh()
+            guard followBottom else { return }
+            if let target = scrollTarget() {
+                proxy.scrollTo(target, anchor: .bottom)
+            }
+            settleBottom(proxy, delays: [0.05, 0.18, 0.4, 0.8, 1.3])
+        default:
+            break
+        }
     }
 
     private func scrollToBottom(_ proxy: ScrollViewProxy, animated: Bool) {
@@ -2204,13 +2642,19 @@ struct ActivityBlock: View {
 
 struct MessageBubble: View {
     @EnvironmentObject private var settings: AppSettings
-    @EnvironmentObject private var imagePreview: ChatImagePreviewCoordinator
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let message: ChatMessage
     var isStreaming: Bool = false
     var showsActions: Bool = false
     var copied: Bool = false
     var onCopy: (() -> Void)? = nil
     var onFork: (() -> Void)? = nil
+    var onOpenImage: ((ChatImageAttachment) -> Void)? = nil
+    /// 多图默认折叠（前 2 张 + "+N"），每条消息独立，点击 +N 展开 / 点"收起"复原。
+    @State private var imagesExpanded = false
+
+    private let gridThumbSize: CGFloat = 80
+    private let gridSpacing: CGFloat = 6
 
     private var isUser: Bool { message.role == .user }
 
@@ -2225,7 +2669,7 @@ struct MessageBubble: View {
     private var userMessage: some View {
         HStack(alignment: .bottom, spacing: 0) {
             Spacer(minLength: 48)
-            VStack(alignment: .trailing, spacing: 6) {
+            VStack(alignment: .leading, spacing: 0) {
                 if !message.images.isEmpty {
                     userImagesView
                 }
@@ -2236,61 +2680,179 @@ struct MessageBubble: View {
                         .lineSpacing(3)
                         .textSelection(.enabled)
                         .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
-                        .background(
-                            LinearGradient(colors: [HMColor.bubbleStart, HMColor.bubbleEnd], startPoint: .topLeading, endPoint: .bottomTrailing),
-                            in: UnevenRoundedRectangle(topLeadingRadius: 20, bottomLeadingRadius: 20, bottomTrailingRadius: 6, topTrailingRadius: 20, style: .continuous)
-                        )
-                        .shadow(color: HMColor.bubbleEnd.opacity(0.22), radius: 10, x: 0, y: 4)
+                        .padding(.vertical, message.images.isEmpty ? 10 : 8)
                 }
             }
+            .padding(message.images.isEmpty ? 0 : 6)
+            .background(
+                LinearGradient(colors: [HMColor.bubbleStart, HMColor.bubbleEnd], startPoint: .topLeading, endPoint: .bottomTrailing),
+                in: UnevenRoundedRectangle(topLeadingRadius: 20, bottomLeadingRadius: 20, bottomTrailingRadius: 6, topTrailingRadius: 20, style: .continuous)
+            )
+            .shadow(color: HMColor.bubbleEnd.opacity(0.22), radius: 10, x: 0, y: 4)
         }
         .frame(maxWidth: .infinity, alignment: .trailing)
     }
 
-    /// 已发送图片固定贴在用户消息右侧（不再用会撑满宽度的横向 ScrollView 导致视觉漂到左侧）。
+    /// 用户消息图片区与文字共用同一个蓝色渐变气泡：
+    /// 单图完整比例显示；2 张并排；≥3 张默认前 2 张 + "+N" 折叠，展开后 3 列网格 + "收起"按钮。
     @ViewBuilder
     private var userImagesView: some View {
         let images = message.images
         if images.count == 1 {
-            userImageCell(images[0], size: 176)
+            singleUserImageCell(images[0])
+                .padding(.horizontal, 6)
+                .padding(.top, 6)
         } else if images.count == 2 {
             HStack(spacing: 6) {
                 ForEach(images) { attachment in userImageCell(attachment, size: 124) }
             }
-        } else if images.count == 3 {
-            HStack(spacing: 6) {
-                ForEach(images) { attachment in userImageCell(attachment, size: 96) }
+            .padding(.horizontal, 6)
+            .padding(.top, 6)
+        } else if !imagesExpanded {
+            HStack(spacing: gridSpacing) {
+                userImageCell(images[0], size: gridThumbSize)
+                userImageCell(images[1], size: gridThumbSize)
+                moreImagesTile(count: images.count - 2, size: gridThumbSize)
             }
+            .padding(.horizontal, 6)
+            .padding(.top, 6)
         } else {
-            let rows = stride(from: 0, to: images.count, by: 2).map { start in
-                Array(images[start..<min(start + 2, images.count)])
-            }
-            VStack(alignment: .trailing, spacing: 6) {
+            VStack(alignment: .leading, spacing: gridSpacing) {
+                let rows = stride(from: 0, to: images.count, by: 3).map { start in
+                    Array(images[start..<min(start + 3, images.count)])
+                }
                 ForEach(rows.indices, id: \.self) { rowIndex in
-                    HStack(spacing: 6) {
-                        ForEach(rows[rowIndex]) { attachment in userImageCell(attachment, size: 112) }
+                    HStack(spacing: gridSpacing) {
+                        ForEach(rows[rowIndex]) { attachment in
+                            userImageCell(attachment, size: gridThumbSize)
+                        }
                     }
                 }
+                Button {
+                    HMHaptics.tap()
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
+                        imagesExpanded = false
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "chevron.up")
+                            .font(.system(size: 10, weight: .bold))
+                        Text("收起")
+                            .font(.system(size: 12, weight: .semibold))
+                    }
+                    .foregroundStyle(Color.white.opacity(0.9))
+                    .padding(.horizontal, 10)
+                    .frame(height: 28)
+                    .background(Color.white.opacity(0.16), in: Capsule())
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(HMScaleButtonStyle())
+                .accessibilityLabel("收起图片")
             }
-            .frame(maxWidth: .infinity, alignment: .trailing)
+            .padding(.horizontal, 6)
+            .padding(.top, 6)
+            .padding(.bottom, 2)
+        }
+    }
+
+    /// 折叠态的 "+N" 格：以第 3 张降采样缩略图压暗为底，点击展开全部，热区 80×80。
+    private func moreImagesTile(count: Int, size: CGFloat) -> some View {
+        return Button {
+            HMHaptics.tap()
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
+                imagesExpanded = true
+            }
+        } label: {
+            ZStack {
+                if let data = message.images[2].data,
+                   let thumb = HMAttachmentThumbnail.image(for: data) {
+                    Image(uiImage: thumb)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: size, height: size)
+                        .overlay(Color.black.opacity(0.5))
+                } else {
+                    Rectangle().fill(Color.white.opacity(0.16))
+                }
+                Text("+\(count)")
+                    .font(.system(size: 20, weight: .bold))
+                    .foregroundStyle(Color.white)
+            }
+            .frame(width: size, height: size)
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.white.opacity(0.28), lineWidth: 0.8))
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(HMScaleButtonStyle())
+        .accessibilityLabel("还有 \(count) 张图片，点按展开全部")
+    }
+
+    /// 单张聊天图片（尤其长截图）保持完整宽高比不裁切：按最大 220×320 等比缩放展示，
+    /// 点击仍进入整屏 aspect-fit 预览；多图网格保持原方格布局。
+    @ViewBuilder
+    private func singleUserImageCell(_ attachment: ChatImageAttachment) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        if let data = attachment.data,
+           let image = HMAttachmentThumbnail.image(for: data, maxPixelSize: 640) {
+            Button {
+                HMHaptics.tap()
+                onOpenImage?(attachment)
+            } label: {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: 220, maxHeight: 320)
+                    .clipShape(shape)
+                    .overlay(shape.strokeBorder(Color.white.opacity(0.28), lineWidth: 0.8))
+                    .contentShape(shape)
+            }
+            .buttonStyle(HMScaleButtonStyle())
+            .accessibilityLabel("查看已发送图片")
+        } else if attachment.failed {
+            ZStack {
+                shape.fill(HMColor.surfaceMuted)
+                VStack(spacing: 4) {
+                    Image(systemName: "photo.badge.exclamationmark")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(HMColor.textTertiary)
+                    Text("图片不可用")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(HMColor.textSecondary)
+                }
+            }
+            .frame(width: 176, height: 176)
+            .overlay(shape.strokeBorder(Color.white.opacity(0.28), lineWidth: 0.8))
+            .accessibilityLabel("历史图片暂不可用")
+        } else {
+            ZStack {
+                shape.fill(HMColor.surfaceMuted)
+                VStack(spacing: 5) {
+                    ProgressView().controlSize(.mini).tint(HMColor.textSecondary)
+                    Text("图片加载中…")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(HMColor.textTertiary)
+                }
+            }
+            .frame(width: 176, height: 176)
+            .overlay(shape.strokeBorder(Color.white.opacity(0.28), lineWidth: 0.8))
+            .accessibilityLabel("历史图片加载中")
         }
     }
 
     @ViewBuilder
     private func userImageCell(_ attachment: ChatImageAttachment, size: CGFloat) -> some View {
         let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
-        if let data = attachment.data, let image = UIImage(data: data) {
+        if let data = attachment.data, let image = HMAttachmentThumbnail.image(for: data) {
             Button {
                 HMHaptics.tap()
-                imagePreview.present(data: data, name: attachment.name)
+                onOpenImage?(attachment)
             } label: {
                 Image(uiImage: image)
                     .resizable()
                     .scaledToFill()
                     .frame(width: size, height: size)
                     .clipShape(shape)
-                    .overlay(shape.strokeBorder(HMColor.hairline, lineWidth: 0.8))
+                    .overlay(shape.strokeBorder(Color.white.opacity(0.28), lineWidth: 0.8))
                     .contentShape(shape)
             }
             .buttonStyle(HMScaleButtonStyle())
@@ -2308,7 +2870,7 @@ struct MessageBubble: View {
                 }
             }
             .frame(width: size, height: size)
-            .overlay(shape.strokeBorder(HMColor.hairline, lineWidth: 0.8))
+            .overlay(shape.strokeBorder(Color.white.opacity(0.28), lineWidth: 0.8))
             .accessibilityLabel("历史图片暂不可用")
         } else {
             ZStack {
@@ -2321,7 +2883,7 @@ struct MessageBubble: View {
                 }
             }
             .frame(width: size, height: size)
-            .overlay(shape.strokeBorder(HMColor.hairline, lineWidth: 0.8))
+            .overlay(shape.strokeBorder(Color.white.opacity(0.28), lineWidth: 0.8))
             .accessibilityLabel("历史图片加载中")
         }
     }

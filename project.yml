@@ -9,7 +9,7 @@ options:
 settings:
   base:
     MARKETING_VERSION: "1.0.0"
-    CURRENT_PROJECT_VERSION: "26"
+    CURRENT_PROJECT_VERSION: "27"
     SWIFT_VERSION: "5.0"
 
 targets:
@@ -63,3 +63,5 @@ targets:
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
         NSPhotoLibraryAddUsageDescription: "需要相册「仅添加」权限，把聊天图片保存到系统相册（不读取相册）。"
+        NSPhotoLibraryUsageDescription: "用于读取最新截屏缩略图供你点击添加到聊天，仅在本机处理，不会自动上传。"
+        NSCameraUsageDescription: "用于拍摄照片并作为消息图片附件发送。"

@@ -189,10 +189,44 @@ struct HMMarkdownText: View {
 
     private var fontSize: CGFloat { 17 * settings.chatFontScale }
 
+    /// 连续的非代码块合并成一个可选择的 Text；代码块保留独立视图（横向滚动 + 复制按钮）。
+    private enum RenderSegment {
+        case text([HMMarkdownBlock])
+        case code(language: String, content: String)
+    }
+
+    private var segments: [RenderSegment] {
+        var result: [RenderSegment] = []
+        var pending: [HMMarkdownBlock] = []
+        for block in blocks {
+            if case .code(let language, let content) = block {
+                if !pending.isEmpty {
+                    result.append(.text(pending))
+                    pending.removeAll()
+                }
+                result.append(.code(language: language, content: content))
+            } else {
+                pending.append(block)
+            }
+        }
+        if !pending.isEmpty { result.append(.text(pending)) }
+        return result
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            ForEach(blocks.indices, id: \.self) { index in
-                blockView(blocks[index])
+            ForEach(0..<segments.count, id: \.self) { index in
+                switch segments[index] {
+                case .text(let textBlocks):
+                    // 单个 Text 承载整段连续文本：SwiftUI 的 `.textSelection(.enabled)` 只能在同一个
+                    // Text 内跨行拖动选择；原先每块/每行独立 Text 会把选区截断在单行或单块。
+                    Text(combinedAttributed(textBlocks))
+                        .lineSpacing(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                case .code(let language, let content):
+                    HMCodeBlockView(language: language, content: content)
+                }
             }
             if isStreaming {
                 HMTypingCaret()
@@ -206,60 +240,42 @@ struct HMMarkdownText: View {
         }
     }
 
-    @ViewBuilder
-    private func blockView(_ block: HMMarkdownBlock) -> some View {
-        switch block {
-        case .paragraph(let content):
-            Text(HMMarkdownInline.attributed(content, fontSize: fontSize))
-                .foregroundStyle(HMColor.textPrimary)
-                .lineSpacing(5)
-                .fixedSize(horizontal: false, vertical: true)
-        case .heading(let level, let content):
-            Text(HMMarkdownInline.attributed(content, fontSize: headingSize(level)))
-                .foregroundStyle(HMColor.textPrimary)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.top, 2)
-        case .bullet(let content):
-            HStack(alignment: .top, spacing: 9) {
-                Circle()
-                    .fill(HMColor.textTertiary)
-                    .frame(width: 5, height: 5)
-                    .padding(.top, 8)
-                Text(HMMarkdownInline.attributed(content, fontSize: fontSize))
-                    .foregroundStyle(HMColor.textPrimary)
-                    .lineSpacing(4)
-                    .fixedSize(horizontal: false, vertical: true)
+    /// 把连续的非代码块拼成单个 AttributedString，保留标题字号、行内粗体/代码、列表与引用样式。
+    private func combinedAttributed(_ textBlocks: [HMMarkdownBlock]) -> AttributedString {
+        var result = AttributedString()
+        for (index, block) in textBlocks.enumerated() {
+            if index > 0 {
+                var separator = AttributedString("\n\n")
+                separator.font = Font.system(size: fontSize)
+                result.append(separator)
             }
-            .padding(.leading, 2)
-        case .ordered(let marker, let content):
-            HStack(alignment: .top, spacing: 8) {
-                Text(marker)
-                    .font(.system(size: 15 * settings.chatFontScale, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(HMColor.textSecondary)
-                    .frame(minWidth: 20, alignment: .trailing)
-                Text(HMMarkdownInline.attributed(content, fontSize: fontSize))
-                    .foregroundStyle(HMColor.textPrimary)
-                    .lineSpacing(4)
-                    .fixedSize(horizontal: false, vertical: true)
+            var slice: AttributedString
+            switch block {
+            case .paragraph(let content):
+                slice = HMMarkdownInline.attributed(content, fontSize: fontSize)
+                slice.foregroundColor = HMColor.textPrimary
+            case .heading(let level, let content):
+                slice = HMMarkdownInline.attributed(content, fontSize: headingSize(level))
+                slice.foregroundColor = HMColor.textPrimary
+            case .bullet(let content):
+                slice = HMMarkdownInline.attributed("•  \(content)", fontSize: fontSize)
+                slice.foregroundColor = HMColor.textPrimary
+            case .ordered(let marker, let content):
+                slice = HMMarkdownInline.attributed("\(marker)  \(content)", fontSize: fontSize)
+                slice.foregroundColor = HMColor.textPrimary
+            case .quote(let content):
+                slice = HMMarkdownInline.attributed("│ \(content)", fontSize: fontSize)
+                slice.foregroundColor = HMColor.textSecondary
+            case .rule:
+                slice = AttributedString("────────────────")
+                slice.font = Font.system(size: fontSize)
+                slice.foregroundColor = HMColor.textTertiary
+            case .code:
+                continue
             }
-        case .quote(let content):
-            Text(HMMarkdownInline.attributed(content, fontSize: fontSize))
-                .foregroundStyle(HMColor.textSecondary)
-                .lineSpacing(4)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.leading, 13)
-                .padding(.vertical, 2)
-                .overlay(alignment: .leading) {
-                    RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                        .fill(HMColor.accent.opacity(0.55))
-                        .frame(width: 3)
-                }
-        case .code(let language, let content):
-            HMCodeBlockView(language: language, content: content)
-        case .rule:
-            HMDivider()
-                .padding(.vertical, 2)
+            result.append(slice)
         }
+        return result
     }
 
     private func headingSize(_ level: Int) -> CGFloat {
