@@ -24,10 +24,33 @@ struct SettingsView: View {
         return "\(chat.models.count) 个模型"
     }
 
+    /// Fish 设置页顶部引擎状态卡：浅灰大圆角、绿色状态点、无假按钮。
+    private var engineStatusCard: some View {
+        HStack(spacing: 12) {
+            Circle()
+                .fill(chat.isReady ? HMColor.success : HMColor.warning)
+                .frame(width: 8, height: 8)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(chat.isReady ? "引擎运行中" : "正在连接引擎")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(HMColor.textPrimary)
+                Text(chat.isReady ? "本机 DSH 服务可用" : "等待本机引擎就绪")
+                    .font(.system(size: 13, weight: .regular))
+                    .foregroundStyle(HMColor.textSecondary)
+            }
+            Spacer(minLength: 4)
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 16)
+        .background(HMColor.surface, in: RoundedRectangle(cornerRadius: HMMetrics.radiusL, style: .continuous))
+        .accessibilityElement(children: .combine)
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
+                    engineStatusCard
                     HMSettingsGroup(header: "外观与阅读") {
                         hubLink(title: "外观",
                                 value: "\(settings.appearance.title) · \(settings.glassMaterialEnabled ? "液态玻璃" : "实底") Tab",
@@ -116,24 +139,24 @@ struct SettingsView: View {
             destination()
         } label: {
             HStack(spacing: 10) {
-                HMSettingGlyph(systemName: icon, tint: HMColor.accent)
+                HMSettingGlyph(systemName: icon, tint: HMColor.textSecondary)
                 Text(title)
                     .font(.system(size: 16, weight: .regular))
                     .foregroundStyle(HMColor.textPrimary)
                     .lineLimit(1)
                 Spacer(minLength: 10)
                 Text(value)
-                    .font(.system(size: 13.5, weight: .regular))
+                    .font(.system(size: 15, weight: .regular))
                     .foregroundStyle(HMColor.textSecondary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
                     .multilineTextAlignment(.trailing)
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(HMColor.textTertiary.opacity(0.8))
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(HMColor.textTertiary)
             }
             .padding(.horizontal, 14)
-            .frame(minHeight: 46)
+            .frame(minHeight: 50)
             .contentShape(Rectangle())
         }
         .accessibilityLabel("\(title)，当前\(value)")

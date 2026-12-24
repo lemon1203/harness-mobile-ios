@@ -187,7 +187,7 @@ struct HMMarkdownText: View {
         _blocks = State(initialValue: HMMarkdownParser.parse(text))
     }
 
-    private var fontSize: CGFloat { 17 * settings.chatFontScale }
+    private var fontSize: CGFloat { 16 * settings.chatFontScale }
 
     /// 连续的非代码块合并成一个可选择的 Text；代码块保留独立视图（横向滚动 + 复制按钮）。
     private enum RenderSegment {

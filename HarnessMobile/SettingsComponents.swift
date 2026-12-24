@@ -1,20 +1,20 @@
 import SwiftUI
 
-/// iOS Settings 风格的小号单色符号（22pt 列宽，系统 tint）。
+/// Fish 风格小号单色符号（22pt 列宽，灰阶）。
 struct HMSettingGlyph: View {
     let systemName: String
     var tint: Color = HMColor.textSecondary
 
     var body: some View {
         Image(systemName: systemName)
-            .font(.system(size: 16.5, weight: .regular))
+            .font(.system(size: 16, weight: .regular))
             .foregroundStyle(tint)
             .frame(width: 22, alignment: .center)
             .accessibilityHidden(true)
     }
 }
 
-/// iOS inset grouped 设置分组：13pt 节头、12pt 节脚、12pt 圆角 container、系统 hairline。
+/// Fish 分组列表：13pt 节头 / 12pt 节脚 + 22pt 圆角 `#F5F5F6` 容器，无描边。
 struct HMSettingsGroup<Content: View>: View {
     var header: String? = nil
     var footer: String? = nil
@@ -27,12 +27,12 @@ struct HMSettingsGroup<Content: View>: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 6) {
             if let header, !header.isEmpty {
                 Text(header)
-                    .font(.system(size: 13, weight: .regular))
+                    .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(HMColor.textSecondary)
-                    .padding(.horizontal, 16)
+                    .padding(.horizontal, 18)
                     .accessibilityAddTraits(.isHeader)
             }
             VStack(alignment: .leading, spacing: 0) {
@@ -40,14 +40,14 @@ struct HMSettingsGroup<Content: View>: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(HMColor.surface)
-            .clipShape(RoundedRectangle(cornerRadius: HMMetrics.radiusM, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: HMMetrics.radiusL, style: .continuous))
             if let footer, !footer.isEmpty {
                 Text(footer)
                     .font(.system(size: 12, weight: .regular))
                     .foregroundStyle(HMColor.textTertiary)
                     .lineSpacing(2)
                     .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 16)
+                    .padding(.horizontal, 18)
             }
         }
     }

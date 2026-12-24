@@ -1,14 +1,17 @@
-// Read-only in-process `git` subset for the iOS runtime (M2c PoC).
+// Offline in-process `git` subset for the iOS runtime (M2c / task-42).
 //
 // iOS has no native git, no fork/exec, and the Node worker is restricted, so
 // `git` runs on the engine thread as a just-bash custom command, like rg.
 // The object database / index / refs parsing is done by isomorphic-git
 // (pure JS, pinned in nodejs-project/package.json); this module only adds a
-// small, strictly read-only CLI on top of it.
+// small, offline CLI on top of it.
 //
 // Guarantees of this module:
-//  - never writes inside or outside the repository (statusMatrix is called
-//    with refresh:false; no add/commit/writeRef/writeObject API is used);
+//  - read commands never write (statusMatrix is called with refresh:false);
+//  - write commands (init/add/commit/branch/checkout/switch/config) only touch
+//    the repository root and `.git` inside the policy writable roots
+//    (workspace/tmp), with canonical parent + final-target checks so symlinked
+//    paths cannot escape; config writes are limited to local user.name/user.email;
 //  - never opens a network connection (clone/fetch/pull/push are refused,
 //    only local offline APIs are called);
 //  - every subcommand/flag outside the documented subset fails loudly with a
@@ -27,7 +30,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 export const GIT_POC_VERSION = '1.45.16';
-export const GIT_SUPPORTED_COMMANDS = Object.freeze(['status', 'log', 'diff', 'show', 'branch', 'rev-parse']);
+export const GIT_SUPPORTED_COMMANDS = Object.freeze([
+  'status', 'log', 'diff', 'show', 'branch', 'rev-parse',
+  'init', 'add', 'commit', 'checkout', 'switch', 'config',
+]);
 
 const SHORT_OID = 7;
 const DIFF_CONTEXT = 3;
@@ -54,19 +60,25 @@ function fatal(message) { throw new GitFail(`fatal: ${message}\n`, 128); }
 function usage(message) { throw new GitFail(`${message}\n`, 129); }
 
 const HELP = [
-  'usage: git (read-only iOS PoC; supported: status, log, diff, show, branch, rev-parse)',
+  'usage: git (offline iOS subset; local writes confined to workspace/tmp writable roots)',
   '',
   '  git --version | --help',
+  '  git init [-b <branch>] [<dir>]',
+  '  git add [-A|--all|-u|--update] <pathspec>...',
+  '  git commit [-a|--all] -m <message>',
+  '  git config [--local] user.name|user.email [<value>]',
+  '  git branch [--list] [--show-current] | git branch <name> | git branch -d|-D <name>',
+  '  git checkout -b <name> [<HEAD>] | git checkout <existing-branch>',
+  '  git switch -c <name> [<HEAD>] | git switch <existing-branch>',
   '  git status [--short|-s] [--porcelain[=v1]] [--branch|-b] [--untracked-files=no]',
   '  git log [--oneline] [--decorate[=short|full|auto|no]|--no-decorate] [-n N|--max-count=N|-N] [<ref>] [-- <path>]',
   '  git diff [--cached|--staged] [--stat|--numstat|--name-only|--name-status] [<commit> [<commit>]] [-- <path>...]',
   '  git show [--stat|--numstat|--name-only|--name-status] [-s|--no-patch] [<ref>]',
-  '  git branch [--list] [--show-current]',
   '  git rev-parse [--is-inside-work-tree|--show-toplevel|--absolute-git-dir|--abbrev-ref|--short[=N]|--verify [--quiet]] [<ref>...]',
   '',
   'Global: -C <dir> (repeatable), --no-pager, --no-optional-locks.',
-  'Read-only: add/commit/checkout/merge/reset/tag creation/remotes are refused.',
-  'Offline: clone/fetch/pull/push/ls-remote are not implemented (network is never used).',
+  'Refused: merge/rebase/reset/restore/rm/mv/tag/stash/clean/apply/worktree/submodule/gc/prune/reflog/am/format-patch.',
+  'Offline: clone/fetch/pull/push/ls-remote/remote are not implemented (network is never used).',
   'Revisions: HEAD, branch/tag names, full or abbreviated object ids, with ~N / ^N suffixes.',
   '',
 ].join('\n');
@@ -74,6 +86,88 @@ const HELP = [
 function tr(text) { return String(text ?? ''); }
 function pad2(value) { return String(value).padStart(2, '0'); }
 function toPosix(value) { return String(value).split(path.sep).join('/'); }
+
+// ---------------------------------------------------------------------------
+// Write boundary: canonical parent + final target inside policy writable roots
+// ---------------------------------------------------------------------------
+
+function comparableGitPath(value) {
+  const resolved = path.resolve(value);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+function isGitInside(parent, child) {
+  const p = comparableGitPath(parent);
+  const c = comparableGitPath(child);
+  if (c === p) return true;
+  const prefix = p.endsWith(path.sep) ? p : `${p}${path.sep}`;
+  return c.startsWith(prefix);
+}
+function nearestExistingCanonical(target) {
+  let current = path.resolve(target);
+  const suffix = [];
+  for (;;) {
+    try {
+      const real = typeof fs.realpathSync.native === 'function'
+        ? fs.realpathSync.native(current)
+        : fs.realpathSync(current);
+      return suffix.length === 0 ? real : path.join(real, ...suffix.reverse());
+    } catch {
+      const parent = path.dirname(current);
+      if (parent === current) return path.resolve(target);
+      suffix.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+function resolveWritableRoots(options, ctx) {
+  const raw = options.writableRoots !== undefined ? options.writableRoots : ctx?.fs?.iosWritableRoots;
+  if (raw === null) return null; // danger-full-access explicitly granted
+  return Array.isArray(raw) ? raw.map((root) => path.resolve(String(root))) : [];
+}
+function assertWritableEntry(target, roots, label) {
+  if (roots === null) return;
+  const canonical = nearestExistingCanonical(target);
+  if (roots.some((root) => isGitInside(root, canonical))) return;
+  fatal(`${label} outside writable roots: ${target}`);
+}
+function assertWritableFinal(target, roots, label) {
+  assertWritableEntry(target, roots, label);
+  if (roots === null) return;
+  let canonical;
+  try {
+    canonical = typeof fs.realpathSync.native === 'function'
+      ? fs.realpathSync.native(target)
+      : fs.realpathSync(target);
+  } catch { return; } // new file: parent already canonicalized
+  if (roots.some((root) => isGitInside(root, canonical))) return;
+  fatal(`${label} resolves outside writable roots: ${target}`);
+}
+function assertRepoWritable(repo, roots) {
+  assertWritableFinal(repo.dir, roots, 'repository');
+  assertWritableFinal(repo.gitdir, roots, 'git directory');
+}
+function validateRefName(name) {
+  const text = String(name);
+  if (!text || text.startsWith('-') || text.startsWith('/') || text.endsWith('/')
+    || text.includes('..') || text.includes('//') || /[\s~^:?*[\\]/.test(text)
+    || text === 'HEAD' || text === '@' || text.startsWith('refs/')) {
+    fatal(`invalid branch name '${text}'`);
+  }
+}
+async function gitIdentity(git, repo) {
+  let name;
+  let email;
+  try { name = await git.getConfig({ ...api(repo), path: 'user.name' }); } catch { name = undefined; }
+  try { email = await git.getConfig({ ...api(repo), path: 'user.email' }); } catch { email = undefined; }
+  if (typeof name !== 'string' || !name.trim() || typeof email !== 'string' || !email.trim()) {
+    throw new GitFail(
+      'fatal: 缺少提交身份：请在仓库本地 .git/config 设置 user.name 与 user.email\n'
+      + '  git config user.name "Your Name"\n'
+      + '  git config user.email "you@example.com"\n'
+      + '（离线子集不读取宿主全局/系统 git config，也不使用宿主凭据）\n', 128);
+  }
+  return { name: name.trim(), email: email.trim() };
+}
 
 /** Map a host path (possibly `/C:/...` on Windows tests) to a native host path. */
 function hostFromVirtual(value, baseHost) {
@@ -1162,6 +1256,215 @@ async function gitRevParse(git, repo, args) {
 // Entry point
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Offline local writes (task-42): init / add / commit / branch / checkout /
+// switch / config. All paths are canonicalized inside policy writable roots.
+// ---------------------------------------------------------------------------
+
+async function gitInit(git, cwd, args, roots) {
+  let defaultBranch = 'main';
+  let dirArg = null;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === '-b' || arg === '--initial-branch') {
+      i += 1;
+      if (i >= args.length) usage(`option '${arg}' requires a branch name`);
+      defaultBranch = String(args[i]);
+      continue;
+    }
+    if (arg.startsWith('--initial-branch=')) { defaultBranch = arg.slice('--initial-branch='.length); continue; }
+    if (arg.startsWith('-')) usage(`error: unsupported option '${arg}' for git init`);
+    if (dirArg !== null) usage('error: git init accepts at most one directory');
+    dirArg = arg;
+  }
+  validateRefName(defaultBranch);
+  const target = hostFromVirtual(dirArg ?? '.', cwd);
+  assertWritableFinal(target, roots, 'init target');
+  if (fs.existsSync(target)) {
+    if (!fs.statSync(target).isDirectory()) fatal(`cannot initialize '${target}': Not a directory`);
+  } else {
+    fs.mkdirSync(target, { recursive: true });
+  }
+  const canonicalTarget = nearestExistingCanonical(target);
+  const gitdir = path.join(canonicalTarget, '.git');
+  assertWritableFinal(gitdir, roots, 'git directory');
+  if (fs.existsSync(gitdir) && fs.lstatSync(gitdir).isSymbolicLink()) fatal('init refuses a symlinked .git entry');
+  await git.init({ fs, dir: canonicalTarget, gitdir, defaultBranch });
+  return `Initialized empty Git repository in ${toPosix(gitdir)}/\n`;
+}
+
+async function stageTrackedChanges(git, repo, roots, trackedOnly, specRels) {
+  const rows = await git.statusMatrix({ ...api(repo), refresh: false });
+  for (const [filepath, head, workdir, stage] of rows) {
+    if (trackedOnly && head === 0 && stage === 0) continue;
+    if (!underPathspec(filepath, specRels)) continue;
+    assertWritableFinal(repoAbs(repo, filepath), roots, 'staged path');
+    if (workdir === 0 && (head === 1 || stage !== 0)) {
+      await git.remove({ ...api(repo), filepath });
+    } else if (workdir === 2 && (!trackedOnly || head === 1)) {
+      await git.add({ ...api(repo), filepath });
+    }
+  }
+}
+
+async function gitAdd(git, repo, args, roots) {
+  let mode = 'specs';
+  let afterDash = false;
+  const specs = [];
+  for (const arg of args) {
+    if (afterDash) { specs.push(arg); continue; }
+    if (arg === '--') { afterDash = true; continue; }
+    if (arg === '-A' || arg === '--all') { mode = 'all'; continue; }
+    if (arg === '-u' || arg === '--update') { mode = 'tracked'; continue; }
+    if (arg === '-f' || arg === '--force') continue; // ignored: no force bypass needed
+    if (arg.startsWith('-')) usage(`error: unsupported option '${arg}' for git add`);
+    specs.push(arg);
+  }
+  if (mode !== 'specs' && specs.length > 0) usage('error: git add does not combine -A/-u with pathspecs in this PoC');
+  if (mode === 'specs' && specs.length === 0) usage('Nothing specified, nothing added.');
+  const specRels = mode === 'specs' ? specs.map((spec) => pathspecToRepo(repo, spec)) : [];
+  for (const spec of specRels) {
+    if (spec.split('/').includes('.git')) fatal(`'${spec}' is inside .git`);
+    const abs = spec === '' ? repo.dir : repoAbs(repo, spec);
+    assertWritableFinal(abs, roots, 'add path');
+    if (!fs.existsSync(abs)) fatal(`pathspec '${spec}' did not match any files`);
+  }
+  await stageTrackedChanges(git, repo, roots, mode === 'tracked', specRels);
+  return '';
+}
+
+async function gitCommit(git, repo, args, roots) {
+  let all = false;
+  const messages = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === '-m' || arg === '--message') {
+      i += 1;
+      if (i >= args.length) usage(`option '${arg}' requires a value`);
+      messages.push(String(args[i]));
+      continue;
+    }
+    if (arg === '-a' || arg === '--all') { all = true; continue; }
+    if (arg === '-am') {
+      all = true;
+      i += 1;
+      if (i >= args.length) usage("option '-am' requires a commit message");
+      messages.push(String(args[i]));
+      continue;
+    }
+    if (/^-m.+/.test(arg)) { messages.push(arg.slice(2)); continue; }
+    if (arg === '--amend' || arg === '--no-verify' || arg === '-S' || arg === '--allow-empty') {
+      usage(`error: option '${arg}' is not supported in this offline PoC`);
+    }
+    if (arg.startsWith('-')) usage(`error: unsupported option '${arg}' for git commit`);
+    usage(`error: unexpected argument '${arg}' for git commit`);
+  }
+  const message = messages.join('\n\n').trim();
+  if (!message) usage('Aborting commit due to empty commit message.');
+  const identity = await gitIdentity(git, repo);
+  if (all) await stageTrackedChanges(git, repo, roots, true, []);
+  const oid = await git.commit({
+    fs, dir: repo.dir, gitdir: repo.gitdir, message, author: identity, committer: identity,
+  });
+  const head = await readHead(git, repo);
+  return `[${head.branch ?? 'HEAD'} ${oid.slice(0, SHORT_OID)}] ${message.split('\n')[0]}\n`;
+}
+
+async function gitConfig(git, repo, args, roots) {
+  let i = 0;
+  if (args[i] === '--local') i += 1;
+  if (args[i] === '--global' || args[i] === '--system') usage(`error: '${args[i]}' is refused: only repository-local config is supported`);
+  const key = args[i];
+  if (key !== 'user.name' && key !== 'user.email') {
+    usage('error: git config supports only repository-local user.name and user.email in this offline PoC');
+  }
+  i += 1;
+  if (i > args.length) usage('error: git config requires a key');
+  if (i === args.length) {
+    let value;
+    try { value = await git.getConfig({ ...api(repo), path: key }); } catch { value = undefined; }
+    if (typeof value !== 'string' || value.length === 0) throw new GitFail('', 1);
+    return `${value}\n`;
+  }
+  if (i + 1 < args.length) usage('error: too many arguments for git config');
+  const raw = String(args[i]);
+  const value = raw.replace(/[\x00-\x1f\x7f]/g, '').trim();
+  if (!value || value.length > 200) fatal('invalid config value (must be 1..200 printable characters)');
+  await git.setConfig({ ...api(repo), path: key, value });
+  return '';
+}
+
+async function gitWriteBranch(git, repo, args, roots) {
+  const head = await readHead(git, repo);
+  let name = null;
+  let deleteFlag = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === '-d' || arg === '-D') { deleteFlag = true; continue; }
+    if (arg === '-m' || arg === '-M' || arg === '-c' || arg === '-C' || arg === '-f' || arg === '--force'
+      || arg === '-a' || arg === '--all' || arg === '-v' || arg === '-vv' || arg === '--list' || arg === '-l'
+      || arg === '--show-current' || arg.startsWith('--set-upstream-to')) {
+      usage(`error: unsupported option '${arg}' for git branch`);
+    }
+    if (arg.startsWith('-')) usage(`error: unknown option '${arg}' for git branch`);
+    if (name !== null) usage('error: too many branch names');
+    name = arg;
+  }
+  if (name === null) usage('error: git branch requires a name or -d <name>');
+  validateRefName(name);
+  if (deleteFlag) {
+    if (head.branch === name) fatal(`cannot delete branch '${name}' checked out at '${toPosix(repo.dir)}'`);
+    await git.deleteBranch({ ...api(repo), ref: name });
+    return `Deleted branch ${name}.\n`;
+  }
+  if (head.oid === null) fatal(`not a valid object name: 'HEAD'`);
+  const existing = await git.listBranches({ ...api(repo) });
+  if (existing.includes(name)) fatal(`a branch named '${name}' already exists`);
+  await git.branch({ ...api(repo), ref: name, object: head.oid });
+  return '';
+}
+
+async function gitCheckout(git, repo, command, args, roots) {
+  const createFlag = command === 'switch' ? '-c' : '-b';
+  const head = await readHead(git, repo);
+  let createName = null;
+  let target = null;
+  let startPoint = null;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === createFlag || arg === '--create') {
+      i += 1;
+      if (i >= args.length) usage(`option '${arg}' requires a branch name`);
+      createName = String(args[i]);
+      continue;
+    }
+    if (arg.startsWith('-')) usage(`error: unsupported option '${arg}' for git ${command}`);
+    if (target === null) target = arg;
+    else if (createName !== null && startPoint === null) startPoint = arg;
+    else usage(`error: too many arguments for git ${command}`);
+  }
+  if (createName !== null) {
+    validateRefName(createName);
+    if (head.oid === null) fatal(`not a valid object name: 'HEAD'`);
+    if (startPoint !== null && startPoint !== 'HEAD' && startPoint !== head.oid && startPoint !== head.oid.slice(0, SHORT_OID)) {
+      usage(`error: ${command} ${createFlag} only supports creating from current HEAD in this offline PoC`);
+    }
+    const existing = await git.listBranches({ ...api(repo) });
+    if (existing.includes(createName)) fatal(`a branch named '${createName}' already exists`);
+    await git.branch({ ...api(repo), ref: createName, object: head.oid, checkout: true });
+    return `Switched to a new branch '${createName}'\n`;
+  }
+  if (target === null) usage(`error: git ${command} requires ${createFlag} <name> or <existing-branch>`);
+  const existing = await git.listBranches({ ...api(repo) });
+  if (!existing.includes(target)) fatal(`pathspec '${target}' did not match any branch known to git`);
+  const rows = await git.statusMatrix({ ...api(repo), refresh: false });
+  if (rows.some(([, headState, workdir, stage]) => headState !== workdir || headState !== stage)) {
+    fatal('本地有未提交改动，拒绝切换分支（避免覆盖工作区）');
+  }
+  await git.checkout({ fs, dir: repo.dir, gitdir: repo.gitdir, ref: target, force: false });
+  return `Switched to branch '${target}'\n`;
+}
+
 function parseGlobal(argv, startCwd) {
   let cwd = startCwd;
   let i = 0;
@@ -1198,7 +1501,7 @@ function parseGlobal(argv, startCwd) {
   return { cwd, rest: argv.slice(i) };
 }
 
-export async function runGitCli(args, ctx) {
+export async function runGitCli(args, ctx, options = {}) {
   const argv = Array.isArray(args) ? args.map(String) : [];
   const startCwd = hostFromVirtual(ctx?.cwd ?? '/', process.cwd());
   try {
@@ -1207,13 +1510,15 @@ export async function runGitCli(args, ctx) {
     const command = rest[0];
     const commandArgs = rest.slice(1);
     if (command === '--version' || command === '-v' || command === 'version') {
-      return { stdout: `git version ${GIT_POC_VERSION}-ios-poc (isomorphic-git, read-only subset)\n`, stderr: '', exitCode: 0 };
+      return { stdout: `git version ${GIT_POC_VERSION}-ios-poc (isomorphic-git, offline local-write subset)\n`, stderr: '', exitCode: 0 };
     }
     if (command === '--help' || command === '-h' || command === 'help') return { stdout: HELP, stderr: '', exitCode: 0 };
     if (!GIT_SUPPORTED_COMMANDS.includes(command)) {
-      const writeish = new Set(['add', 'commit', 'checkout', 'switch', 'restore', 'reset', 'rm', 'mv', 'merge', 'rebase', 'cherry-pick', 'revert', 'tag', 'stash', 'clean', 'apply', 'init', 'clone', 'fetch', 'pull', 'push', 'remote', 'config', 'worktree', 'submodule', 'gc', 'prune', 'reflog', 'am', 'format-patch']);
-      if (writeish.has(command)) fatal(`'${command}' is not available: this git PoC is read-only and offline (supported: ${GIT_SUPPORTED_COMMANDS.join(', ')})`);
-      return { stdout: '', stderr: `git: '${command}' is not supported by the read-only iOS git PoC (supported: ${GIT_SUPPORTED_COMMANDS.join(', ')})\n`, exitCode: 1 };
+      const network = new Set(['clone', 'fetch', 'pull', 'push', 'ls-remote', 'remote']);
+      if (network.has(command)) fatal(`'${command}' is not available: this git PoC is offline and never uses the network`);
+      const unsupportedWrite = new Set(['restore', 'reset', 'rm', 'mv', 'merge', 'rebase', 'cherry-pick', 'revert', 'tag', 'stash', 'clean', 'apply', 'worktree', 'submodule', 'gc', 'prune', 'reflog', 'am', 'format-patch']);
+      if (unsupportedWrite.has(command)) fatal(`'${command}' is not available in this offline git PoC (supported: ${GIT_SUPPORTED_COMMANDS.join(', ')})`);
+      return { stdout: '', stderr: `git: '${command}' is not supported by the offline iOS git PoC (supported: ${GIT_SUPPORTED_COMMANDS.join(', ')})\n`, exitCode: 1 };
     }
     let git;
     try {
@@ -1221,15 +1526,31 @@ export async function runGitCli(args, ctx) {
     } catch (error) {
       return { stdout: '', stderr: `git: isomorphic-git backend is not installed in this build (${error?.message ?? error})\n`, exitCode: 1 };
     }
+    const roots = resolveWritableRoots(options, ctx);
     if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) fatal(`cannot change to '${cwd}': No such file or directory`);
+    if (command === 'init') {
+      assertWritableFinal(cwd, roots, 'working directory');
+      return { stdout: await gitInit(git, cwd, commandArgs, roots), stderr: '', exitCode: 0 };
+    }
     const repo = await openRepo(git, cwd);
     let stdout;
     if (command === 'status') stdout = await gitStatus(git, repo, commandArgs);
     else if (command === 'log') stdout = await gitLog(git, repo, commandArgs);
     else if (command === 'diff') stdout = await gitDiff(git, repo, commandArgs);
     else if (command === 'show') stdout = await gitShow(git, repo, commandArgs);
-    else if (command === 'branch') stdout = await gitBranch(git, repo, commandArgs);
-    else stdout = await gitRevParse(git, repo, commandArgs);
+    else if (command === 'rev-parse') stdout = await gitRevParse(git, repo, commandArgs);
+    else {
+      // All remaining commands write inside the repository/.git.
+      assertRepoWritable(repo, roots);
+      if (command === 'add') stdout = await gitAdd(git, repo, commandArgs, roots);
+      else if (command === 'commit') stdout = await gitCommit(git, repo, commandArgs, roots);
+      else if (command === 'config') stdout = await gitConfig(git, repo, commandArgs, roots);
+      else if (command === 'branch') {
+        const isList = commandArgs.length === 0
+          || commandArgs.some((a) => a === '--list' || a === '-l' || a === '--show-current');
+        stdout = isList ? await gitBranch(git, repo, commandArgs) : await gitWriteBranch(git, repo, commandArgs, roots);
+      } else stdout = await gitCheckout(git, repo, command, commandArgs, roots);
+    }
     return { stdout, stderr: '', exitCode: 0 };
   } catch (error) {
     if (error instanceof GitFail) return { stdout: '', stderr: error.message, exitCode: error.exitCode };

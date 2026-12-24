@@ -3,54 +3,54 @@ import UIKit
 
 // MARK: - 设计令牌（颜色 / 圆角 / 间距 / 字体）
 //
-// 单色 · 原生 iOS 观感：黑 / 白 / 灰为主，靠留白分组，不画卡片描边、不堆标签横幅；
-// 颜色只用于运行状态小圆点、语义警告与代码改动。自动跟随浅深色、Reduce Transparency 与 Increase Contrast。
+// 单色 · 原生 iOS + Fish Pocket 气质：纯白画布、低对比浅灰 field/grouped/bubble、靠留白分组；
+// 不画卡片描边、不堆标签横幅；颜色只用于运行状态小圆点、语义警告与代码改动。
+// 浅/深色两套由我们自己的 HMColor 动态令牌实现，不依赖外部 Assets。
 
 enum HMColor {
-    // 页面背景、分组列表与输入区（中性单色，参考 Fish Pocket 的轻分组节奏，不照搬其色值/素材）
-    static let canvas = dynamic(light: 0xFAFAFB, dark: 0x101114)
-    static let surface = dynamic(light: 0xF3F3F5, dark: 0x1A1B1E)
-    static let surfaceMuted = dynamic(light: 0xEAEAED, dark: 0x222328)
-    static let codeSurface = dynamic(light: 0xF0F0F2, dark: 0x16171A)
-    static let fillSoft = dynamic(light: 0x000000, dark: 0xFFFFFF, lightAlpha: 0.045, darkAlpha: 0.065)
-    static let fillStrong = dynamic(light: 0x000000, dark: 0xFFFFFF, lightAlpha: 0.085, darkAlpha: 0.12)
+    // 纯白画布 / 分组列表（22pt 大圆角、无描边）
+    static let canvas = dynamic(light: 0xFFFFFF, dark: 0x0C0C0D)
+    static let surface = dynamic(light: 0xF5F5F6, dark: 0x141416)
+    static let surfaceMuted = dynamic(light: 0xECECEE, dark: 0x222225)
+    static let codeSurface = dynamic(light: 0xF3F3F4, dark: 0x1A1A1C)
+    static let field = dynamic(light: 0xF3F3F4, dark: 0x1A1A1C)
+    static let control = dynamic(light: 0xE5E5E8, dark: 0x2A2A2E)
+    static let fillSoft = dynamic(light: 0x000000, dark: 0xFFFFFF, lightAlpha: 0.035, darkAlpha: 0.05)
+    static let fillStrong = dynamic(light: 0x000000, dark: 0xFFFFFF, lightAlpha: 0.075, darkAlpha: 0.10)
 
-    // 文本（系统语义色，自动适配深浅色与增强对比度）
-    static let textPrimary = Color(uiColor: .label)
-    static let textSecondary = Color(uiColor: .secondaryLabel)
-    static let textTertiary = Color(uiColor: .tertiaryLabel)
+    // 文字阶：主 16pt、次 13–14pt、弱图标
+    static let textPrimary = dynamic(light: 0x0C0C0D, dark: 0xF2F2F3)
+    static let textSecondary = dynamic(light: 0x6B6B72, dark: 0x9A9AA0)
+    static let textTertiary = dynamic(light: 0xA3A3AA, dark: 0x6E6E74)
 
-    // 主操作（墨色）；强调一律收敛到墨色，不设品牌蓝
-    static let ink = Color(uiColor: .label)
-    static let onInk = Color(uiColor: .systemBackground)
+    // 主操作（墨色）；强调一律收敛到墨色
+    static let ink = textPrimary
+    static let onInk = dynamic(light: 0xFFFFFF, dark: 0x0C0C0D)
 
-    static let accent = Color(uiColor: .label)
-    static let accentDeep = Color(uiColor: .secondaryLabel)
-    static let accentSoft = Color(uiColor: .label).opacity(0.08)
-    static let accentSurface = Color(uiColor: .label).opacity(0.04)
+    static let accent = ink
+    static let accentDeep = textSecondary
+    static let accentSoft = control
+    static let accentSurface = surfaceMuted
     static let accentGlow = Color.clear
 
-    // 用户消息气泡：浅灰 / 深灰单色，配墨色文字（与 Fish Pocket「浅灰气泡」原则一致）
-    static let bubbleStart = dynamic(light: 0xEAEAED, dark: 0x232428)
-    static let bubbleEnd = dynamic(light: 0xE5E5E9, dark: 0x202126)
+    // 用户气泡 / 搜索框 / 选中行（纯浅灰，无渐变）
+    static let bubbleStart = surfaceMuted
+    static let bubbleEnd = surfaceMuted
+    static let brand = ink
+    static let brandOn = onInk
 
-    // 品牌符号底/反白符号：浅色深石墨、深色浅灰，保证 light/dark 都高对比（不依赖蓝色或白-on-浅灰）
-    static let brand = dynamic(light: 0x23252A, dark: 0xE8E8EB)
-    static let brandOn = dynamic(light: 0xFFFFFF, dark: 0x16171A)
-
-    // 语义色：仅用于运行中 / 等待批准 / 错误与改动增删
-    static let success = dynamic(light: 0x0F8A5B, dark: 0x3DD68C)
-    static let warning = dynamic(light: 0xC07A00, dark: 0xF5A524)
+    // 语义色：运行状态与警告/错误
+    static let success = dynamic(light: 0x12A06A, dark: 0x3DD68C)
+    static let warning = dynamic(light: 0xD98A00, dark: 0xF5A524)
     static let danger = Color(uiColor: .systemRed)
 
-    // 描边、分隔与阴影（轻量，避免模板感）
-    static let hairline = Color(uiColor: .separator).opacity(0.55)
-    static let stroke = Color(uiColor: .opaqueSeparator)
-    static let shadow = Color.black.opacity(0.03)
-    static let panelShadow = Color.black.opacity(0.08)
+    // 描边（#E3E3E6 / #2E2E32），阴影几乎不用
+    static let hairline = dynamic(light: 0xE3E3E6, dark: 0x2E2E32)
+    static let stroke = hairline
+    static let shadow = Color.black.opacity(0.02)
+    static let panelShadow = Color.black.opacity(0.06)
 
-    // 输入容器表面
-    static let composerTint = surface
+    static let composerTint = field
     static let composerStroke = hairline
     static let solidStroke = hairline
 
@@ -76,9 +76,10 @@ private extension UIColor {
 enum HMMetrics {
     static let radiusXS: CGFloat = 6
     static let radiusS: CGFloat = 10
-    static let radiusM: CGFloat = 12
-    static let radiusL: CGFloat = 14
-    static let radiusXL: CGFloat = 18
+    static let radiusM: CGFloat = 22
+    static let radiusL: CGFloat = 22
+    static let radiusXL: CGFloat = 28
+    static let radiusComposer: CGFloat = 28
     static let pagePadding: CGFloat = 16
     static let readableWidth: CGFloat = 760
 }
@@ -270,11 +271,6 @@ struct HMCardModifier: ViewModifier {
     func body(content: Content) -> some View {
         return content
             .background(fill, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: radius, style: .continuous)
-                    .strokeBorder(HMColor.hairline, lineWidth: 0.8)
-            )
-            .shadow(color: shadow ? HMColor.shadow : Color.clear, radius: 14, x: 0, y: 6)
     }
 }
 

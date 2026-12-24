@@ -680,171 +680,100 @@ struct ChatView: View {
         }
     }
 
+    /// Fish Main 风格：极简居中字标 + 一句引导 + 轻量工作区/预设/模式胶囊 + 横滑建议任务胶囊。
     private var emptyState: some View {
         VStack(spacing: 0) {
-            VStack(spacing: 0) {
-                HMBrandMark(size: 56, iconSize: 24)
-                Text("HARNESS MOBILE")
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .tracking(1.2)
-                    .foregroundStyle(HMColor.textTertiary)
-                    .padding(.top, 14)
-                Text("从哪里开始？")
-                    .font(.system(size: 28, weight: .bold))
+            Spacer(minLength: 0)
+            VStack(alignment: .center, spacing: 14) {
+                Text("Harness")
+                    .font(.system(size: 44, weight: .bold))
+                    .tracking(-2)
                     .foregroundStyle(HMColor.textPrimary)
-                    .padding(.top, 6)
-                Text("选择工作方式，或直接输入想法")
-                    .font(.system(size: 13.5, weight: .regular))
+                Text("今天想做点什么？")
+                    .font(.system(size: 17, weight: .regular))
                     .foregroundStyle(HMColor.textSecondary)
-                    .padding(.top, 6)
-            }
-            .padding(.top, 24)
-
-            HStack(alignment: .top, spacing: 10) {
-                modeCard(preset: "standard", title: "Agent", subtitle: "多步任务 · 工具调用 · 文件读写", icon: "sparkles")
-                modeCard(preset: "chat", title: "聊天", subtitle: "轻量对话 · 快速问答 · 即问即答", icon: "bubble.left.fill")
-            }
-            .padding(.top, 24)
-
-            HStack(spacing: 10) {
-                Button {
-                    HMHaptics.tap()
-                    showPresetPicker = true
-                    Task { await store.refreshAgentPresets() }
-                } label: {
-                    HStack(spacing: 8) {
-                        HMIconTile(systemName: "square.stack", tint: HMColor.textSecondary, size: 30, iconSize: 12)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text("Agent 预设")
-                                .font(.system(size: 10.5, weight: .semibold))
-                                .foregroundStyle(HMColor.textTertiary)
-                            HStack(spacing: 4) {
-                                Text(currentPresetLabel)
-                                    .font(.system(size: 13, weight: .semibold))
-                                    .foregroundStyle(HMColor.textPrimary)
-                                    .lineLimit(1)
-                                if !store.agentPresets.isEmpty {
-                                    Text("\(store.agentPresets.count)")
-                                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                                        .foregroundStyle(HMColor.accent)
-                                        .padding(.horizontal, 5)
-                                        .padding(.vertical, 1)
-                                        .background(HMColor.accentSoft, in: Capsule())
-                                }
-                            }
-                        }
-                        Spacer(minLength: 2)
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 9, weight: .bold))
-                            .foregroundStyle(HMColor.textTertiary)
-                    }
-                    .padding(.horizontal, 10)
-                    .frame(maxWidth: .infinity, minHeight: 48)
-                    .background(HMColor.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(HMColor.hairline, lineWidth: 0.8))
-                    .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                }
-                .buttonStyle(HMScaleButtonStyle())
-                .disabled(store.isSending)
-                .opacity(store.isSending ? 0.55 : 1)
-                .accessibilityLabel("切换 Agent 预设，当前 \(currentPresetLabel)")
 
                 HStack(spacing: 8) {
-                    HMIconTile(systemName: "folder.fill", tint: HMColor.textSecondary, size: 30, iconSize: 12)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("当前工作区")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(HMColor.textTertiary)
-                        Text(workspaceTitle)
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(HMColor.textPrimary)
-                            .lineLimit(1)
+                    Button {
+                        HMHaptics.tap()
+                        showPresetPicker = true
+                        Task { await store.refreshAgentPresets() }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "square.stack").font(.system(size: 12, weight: .medium))
+                            Text(currentPresetLabel).font(.system(size: 13.5, weight: .medium)).lineLimit(1)
+                            Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+                        }
+                        .foregroundStyle(HMColor.textPrimary)
+                        .padding(.horizontal, 14)
+                        .frame(height: 36)
+                        .background(HMColor.field, in: Capsule())
+                        .contentShape(Capsule())
                     }
-                    Spacer(minLength: 2)
+                    .buttonStyle(HMScaleButtonStyle())
+                    .disabled(store.isSending)
+                    .accessibilityLabel("切换 Agent 预设，当前 \(currentPresetLabel)")
+
+                    HStack(spacing: 5) {
+                        Image(systemName: "folder").font(.system(size: 12, weight: .medium))
+                        Text(workspaceTitle).font(.system(size: 13.5, weight: .medium)).lineLimit(1)
+                    }
+                    .foregroundStyle(HMColor.textSecondary)
+                    .padding(.horizontal, 14)
+                    .frame(height: 36)
+                    .background(HMColor.field, in: Capsule())
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("当前工作区：\(workspaceTitle)")
                 }
-                .padding(.horizontal, 10)
-                .frame(maxWidth: .infinity, minHeight: 48)
-                .background(HMColor.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(HMColor.hairline, lineWidth: 0.8))
-                .accessibilityElement(children: .combine)
-                .accessibilityLabel("当前工作区：\(workspaceTitle)")
+                .padding(.top, 6)
+
+                HStack(spacing: 8) {
+                    modeCard(preset: "standard", title: "Agent", icon: "sparkles")
+                    modeCard(preset: "chat", title: "聊天", icon: "bubble.left")
+                }
+                .padding(.top, 4)
             }
-            .padding(.top, 10)
+            .frame(maxWidth: 560)
 
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 6) {
-                    Image(systemName: "sparkles")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(HMColor.textTertiary)
-                    Text("试试这样开始")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(HMColor.textSecondary)
-                        .tracking(0.3)
-                    Spacer(minLength: 0)
-                }
-                .padding(.horizontal, 4)
-
-                VStack(spacing: 0) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
                     ForEach(welcomeSuggestions.indices, id: \.self) { index in
                         let suggestion = welcomeSuggestions[index]
                         Button {
                             applyWelcomeSuggestion(suggestion.prompt)
                         } label: {
-                            HStack(spacing: 10) {
-                                HMIconTile(systemName: suggestion.icon, tint: HMColor.textSecondary, size: 28, iconSize: 11.5)
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text(suggestion.title)
-                                        .font(.system(size: 13.5, weight: .semibold))
-                                        .foregroundStyle(HMColor.textPrimary)
-                                    Text(suggestion.prompt)
-                                        .font(.system(size: 11.5, weight: .medium))
-                                        .foregroundStyle(HMColor.textTertiary)
-                                        .lineLimit(1)
-                                }
-                                Spacer(minLength: 6)
-                                Image(systemName: "arrow.up.left")
-                                    .font(.system(size: 10.5, weight: .bold))
-                                    .foregroundStyle(HMColor.textTertiary)
-                            }
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 9)
-                            .contentShape(Rectangle())
+                            Text(suggestion.title)
+                                .font(.system(size: 14, weight: .regular))
+                                .foregroundStyle(HMColor.textPrimary)
+                                .padding(.horizontal, 16)
+                                .frame(height: 40)
+                                .background(HMColor.control.opacity(0.45), in: Capsule())
+                                .overlay(Capsule().strokeBorder(HMColor.control, lineWidth: 1))
+                                .contentShape(Capsule())
                         }
-                        .buttonStyle(HMScaleButtonStyle(pressedScale: 0.99))
+                        .buttonStyle(HMScaleButtonStyle())
                         .disabled(store.isSending)
-                        .accessibilityLabel("\(suggestion.title)：\(suggestion.prompt)")
-                        if index < welcomeSuggestions.count - 1 {
-                            HMDivider(leadingInset: 49)
-                        }
+                        .accessibilityLabel("建议任务：\(suggestion.title)")
                     }
                 }
-                .hmCard(radius: 18, fill: HMColor.surface, shadow: false)
+                .padding(.horizontal, 16)
             }
-            .padding(.top, 22)
+            .padding(.top, 28)
+            .frame(maxWidth: .infinity)
 
             if store.selectedModel == nil {
-                HStack(alignment: .top, spacing: 8) {
-                    Image(systemName: "cube")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(HMColor.warning)
-                        .padding(.top, 1)
-                    Text("还没有可用模型，点击下方「选择模型」添加提供商。")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(HMColor.textSecondary)
-                        .multilineTextAlignment(.leading)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 0)
-                }
-                .padding(.horizontal, 13)
-                .padding(.vertical, 10)
-                .background(HMColor.warning.opacity(0.09), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(HMColor.warning.opacity(0.18), lineWidth: 0.8))
-                .padding(.top, 16)
+                Text("还没有可用模型，点击下方「选择模型」添加提供商。")
+                    .font(.system(size: 12.5, weight: .regular))
+                    .foregroundStyle(HMColor.textSecondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.top, 12)
+                    .padding(.horizontal, 24)
             }
+            Spacer(minLength: 0)
         }
         .frame(maxWidth: 560)
         .frame(maxWidth: .infinity)
-        .padding(.bottom, 14)
+        .padding(.bottom, 12)
     }
 
     private var workspaceTitle: String {
@@ -861,43 +790,30 @@ struct ChatView: View {
     }
 
     @ViewBuilder
-    private func modeCard(preset: String, title: String, subtitle: String, icon: String) -> some View {
+    private func modeCard(preset: String, title: String, icon: String) -> some View {
         let active = store.selectedPreset == preset
         Button {
             guard store.selectedPreset != preset else { return }
             HMHaptics.select()
             Task { await store.switchPreset(preset) }
         } label: {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(alignment: .top) {
-                    HMIconTile(systemName: icon, tint: active ? HMColor.accent : HMColor.textSecondary, size: 32, iconSize: 14)
-                    Spacer(minLength: 4)
-                    if active {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(HMColor.accent)
-                    }
-                }
+            HStack(spacing: 6) {
+                Image(systemName: icon)
+                    .font(.system(size: 12, weight: .medium))
                 Text(title)
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(HMColor.textPrimary)
-                Text(subtitle)
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(HMColor.textSecondary)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.leading)
-                    .fixedSize(horizontal: false, vertical: true)
+                    .font(.system(size: 14, weight: .medium))
             }
-            .padding(13)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(active ? HMColor.accentSurface : HMColor.surface, in: RoundedRectangle(cornerRadius: HMMetrics.radiusL, style: .continuous))
-            .contentShape(RoundedRectangle(cornerRadius: HMMetrics.radiusL, style: .continuous))
+            .foregroundStyle(active ? HMColor.onInk : HMColor.textPrimary)
+            .padding(.horizontal, 16)
+            .frame(height: 36)
+            .background(active ? AnyShapeStyle(HMColor.ink) : AnyShapeStyle(HMColor.control.opacity(0.45)), in: Capsule())
+            .overlay(Capsule().strokeBorder(active ? Color.clear : HMColor.control, lineWidth: 1))
+            .contentShape(Capsule())
         }
         .buttonStyle(HMScaleButtonStyle())
         .disabled(store.isSending)
         .opacity(store.isSending ? 0.55 : 1)
-        .accessibilityLabel("\(title)，\(subtitle)\(active ? "，当前模式" : "")")
-        .animation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.86), value: store.selectedPreset)
+        .accessibilityLabel("\(title)模式\(active ? "，当前" : "")")
     }
 
     private var welcomeSuggestions: [(icon: String, title: String, prompt: String)] {
@@ -971,7 +887,7 @@ struct ChatView: View {
             ZStack(alignment: .topLeading) {
                 if draft.isEmpty {
                     Text("发消息或创建任务，/ 调用指令，@ 文件或对话")
-                        .font(.system(size: 17 * settings.chatFontScale))
+                        .font(.system(size: 16 * settings.chatFontScale))
                         .foregroundStyle(HMColor.textTertiary)
                         .padding(.horizontal, 4)
                         .padding(.top, 2)
@@ -981,7 +897,7 @@ struct ChatView: View {
                 TextField("", text: draftBinding, axis: .vertical)
                     .lineLimit(2...6)
                     .textFieldStyle(.plain)
-                    .font(.system(size: 17 * settings.chatFontScale))
+                    .font(.system(size: 16 * settings.chatFontScale))
                     .foregroundStyle(HMColor.textPrimary)
                     .tint(HMColor.accent)
                     .padding(.horizontal, 4)
@@ -990,33 +906,36 @@ struct ChatView: View {
                     .focused($composerFocused)
                     .accessibilityLabel("消息输入")
             }
-            .frame(minHeight: 44, alignment: .topLeading)
+            .frame(minHeight: 38, alignment: .topLeading)
+
+            // 模型 / 权限 / 忙碌发送方式：克制的附带文字行，不挤占 Fish 式单行输入区。
+            if store.selectedPreset != "chat", !store.permissionOptions.isEmpty,
+               !(store.isSending && hasDraftContent) {
+                permissionControl
+            }
+            if store.isSending && hasDraftContent && !isRunningCommand {
+                busyModeChip
+            } else {
+                modelPill
+            }
 
             HStack(spacing: 6) {
                 attachButton
-
-                if store.selectedPreset != "chat", !store.permissionOptions.isEmpty,
-                   !(store.isSending && hasDraftContent) {
-                    permissionControl
-                }
-
                 Spacer(minLength: 2)
 
                 if store.isSending && hasDraftContent && !isRunningCommand {
-                    busyModeChip
                     busySendButton
                     stopButton
                 } else {
-                    modelPill
                     sendOrStopButton
                 }
             }
             .animation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.82), value: store.isSending)
         }
-        .padding(.horizontal, 12)
-        .padding(.top, 8)
+        .padding(.horizontal, 14)
+        .padding(.top, 10)
         .padding(.bottom, 8)
-        .background(HMColor.surface, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+        .background(HMColor.field, in: RoundedRectangle(cornerRadius: HMMetrics.radiusComposer, style: .continuous))
         .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: composerActive)
         .padding(.horizontal, 12)
         .padding(.bottom, 8)
@@ -1208,10 +1127,15 @@ struct ChatView: View {
             HMHaptics.tap()
             showAttachmentMenu = true
         } label: {
-            HMBarIcon(systemName: "plus", size: 36, iconSize: 16)
+            Image(systemName: "plus")
+                .font(.system(size: 16, weight: .medium))
+                .foregroundStyle(HMColor.textPrimary)
+                .frame(width: 38, height: 38)
+                .background(HMColor.canvas, in: Circle())
+                .overlay(Circle().strokeBorder(HMColor.stroke, lineWidth: 1))
                 .opacity(store.isReady && !store.isSending ? 1 : 0.45)
+                .contentShape(Circle())
                 .frame(width: 44, height: 44)
-                .contentShape(Rectangle())
         }
         .buttonStyle(HMScaleButtonStyle())
         .disabled(!store.isReady || store.isSending)
@@ -1226,17 +1150,14 @@ struct ChatView: View {
             HStack(spacing: 5) {
                 HMPermissionGlyph(value: store.currentPermission, size: 24)
                 Text(store.currentPermissionDisplayName)
-                    .font(.system(size: 12.5, weight: .medium))
+                    .font(.system(size: 12.5, weight: .regular))
                     .lineLimit(1)
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 8.5, weight: .bold))
+                    .font(.system(size: 8.5, weight: .semibold))
             }
             .foregroundStyle(isDangerPermission ? HMColor.warning : HMColor.textSecondary)
-            .padding(.leading, 5)
-            .padding(.trailing, 10)
-            .frame(height: 30)
-            .background(isDangerPermission ? HMColor.warning.opacity(0.10) : HMColor.fillSoft, in: Capsule())
-            .contentShape(Capsule())
+            .frame(minHeight: 24)
+            .contentShape(Rectangle())
         }
         .buttonStyle(HMScaleButtonStyle())
         .disabled(store.isSending || !store.isReady)
@@ -1265,7 +1186,7 @@ struct ChatView: View {
                     .fill(store.selectedModel == nil ? HMColor.textTertiary : HMColor.accent)
                     .frame(width: 6, height: 6)
                 Text(store.selectedModel?.name ?? "选择模型")
-                    .font(.system(size: 13, weight: .medium))
+                    .font(.system(size: 12.5, weight: .medium))
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .foregroundStyle(HMColor.textPrimary)
@@ -1286,10 +1207,8 @@ struct ChatView: View {
                     .font(.system(size: 8.5, weight: .bold))
                     .foregroundStyle(HMColor.textTertiary)
             }
-            .padding(.horizontal, 10)
-            .frame(height: 30)
-            .background(HMColor.fillSoft, in: Capsule())
-            .contentShape(Capsule())
+            .frame(minHeight: 24)
+            .contentShape(Rectangle())
         }
         .buttonStyle(HMScaleButtonStyle())
         .disabled(store.isSending)
@@ -1367,10 +1286,7 @@ struct ChatView: View {
                     .opacity(0.65)
             }
             .foregroundStyle(busyModeOverride == nil ? HMColor.textSecondary : HMColor.accent)
-            .padding(.horizontal, 8)
-            .frame(height: 30)
-            .background(busyModeOverride == nil ? HMColor.fillSoft : HMColor.accentSoft, in: Capsule())
-            .padding(.vertical, 5)
+            .frame(minHeight: 24)
             .contentShape(Rectangle())
         }
         .buttonStyle(HMScaleButtonStyle())
@@ -2484,18 +2400,14 @@ struct ActivityBlock: View {
                     VStack(alignment: .leading, spacing: 7) {
                         if store.isSending {
                             HStack(spacing: 9) {
-                                Image(systemName: "sparkles")
-                                    .font(.system(size: 13, weight: .medium))
-                                    .foregroundStyle(HMColor.accent)
-                                    .frame(width: 18)
                                 Text(headline)
-                                    .font(.system(size: 13, weight: .medium))
-                                    .foregroundStyle(HMColor.textPrimary)
+                                    .font(.system(size: 14, weight: .regular))
+                                    .foregroundStyle(HMColor.textSecondary)
                                     .lineLimit(1)
                                 Spacer(minLength: 6)
                                 if canExpand {
                                     Image(systemName: "chevron.down")
-                                        .font(.system(size: 9.5, weight: .bold))
+                                        .font(.system(size: 10, weight: .medium))
                                         .foregroundStyle(HMColor.textTertiary)
                                         .rotationEffect(.degrees(effectiveExpanded ? 180 : 0))
                                 }
@@ -2503,18 +2415,14 @@ struct ActivityBlock: View {
                             HStack(spacing: 7) {
                                 HMPulsingDot()
                                 Text("深度求索中，用时 \(durationText(elapsed(at: context.date)))…")
-                                    .font(.system(size: 11.5, weight: .regular).monospacedDigit())
-                                    .foregroundStyle(HMColor.accent)
+                                    .font(.system(size: 13, weight: .regular).monospacedDigit())
+                                    .foregroundStyle(HMColor.textSecondary)
                             }
-                            .padding(.leading, 27)
+                            .padding(.leading, 0)
                         } else {
                             HStack(spacing: 9) {
-                                Image(systemName: store.lastTurnFailed ? "exclamationmark.circle.fill" : "checkmark.seal.fill")
-                                    .font(.system(size: 13, weight: .regular))
-                                    .foregroundStyle(store.lastTurnFailed ? HMColor.warning : HMColor.success)
-                                    .frame(width: 18)
                                 Text("\(headline) · \(store.lastTurnFailed ? "未完成" : "已完成")，用时 \(durationText(elapsed(at: context.date)))")
-                                    .font(.system(size: 12.5, weight: .regular).monospacedDigit())
+                                    .font(.system(size: 14, weight: .regular).monospacedDigit())
                                     .foregroundStyle(HMColor.textSecondary)
                                     .lineLimit(1)
                                 Spacer(minLength: 6)
@@ -2528,7 +2436,7 @@ struct ActivityBlock: View {
                         }
                     }
                     .padding(.horizontal, 2)
-                    .padding(.vertical, 3)
+                    .padding(.vertical, 2)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -2651,19 +2559,17 @@ struct MessageBubble: View {
                 }
                 if !message.text.isEmpty {
                     Text(message.text)
-                        .font(.system(size: 17 * settings.chatFontScale))
+                        .font(.system(size: 16 * settings.chatFontScale))
                         .foregroundStyle(HMColor.ink)
-                        .lineSpacing(3)
+                        .lineSpacing(4)
                         .textSelection(.enabled)
                         .padding(.horizontal, 14)
-                        .padding(.vertical, message.images.isEmpty ? 10 : 8)
+                        .padding(.vertical, message.images.isEmpty ? 12 : 8)
                 }
             }
             .padding(message.images.isEmpty ? 0 : 6)
-            .background(
-                LinearGradient(colors: [HMColor.bubbleStart, HMColor.bubbleEnd], startPoint: .topLeading, endPoint: .bottomTrailing),
-                in: UnevenRoundedRectangle(topLeadingRadius: 22, bottomLeadingRadius: 22, bottomTrailingRadius: 6, topTrailingRadius: 22, style: .continuous)
-            )
+            .background(HMColor.surfaceMuted,
+                        in: UnevenRoundedRectangle(topLeadingRadius: 22, bottomLeadingRadius: 22, bottomTrailingRadius: 6, topTrailingRadius: 22, style: .continuous))
         }
         .frame(maxWidth: .infinity, alignment: .trailing)
     }
@@ -2988,18 +2894,15 @@ struct ChangedFilesCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
-                HMIconTile(systemName: "doc.text.fill", tint: HMColor.accent, size: 32, iconSize: 13)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("已编辑 \(files.count) 个文件")
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(HMColor.textPrimary)
-                    if hasCounts {
-                        HStack(spacing: 5) {
-                            Text("+\(addedTotal)").foregroundStyle(HMColor.success)
-                            Text("-\(removedTotal)").foregroundStyle(HMColor.danger)
-                        }
-                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                Text("改动了 \(files.count) 个文件")
+                    .font(.system(size: 14, weight: .regular))
+                    .foregroundStyle(HMColor.textPrimary)
+                if hasCounts {
+                    HStack(spacing: 5) {
+                        Text("+\(addedTotal)").foregroundStyle(HMColor.success)
+                        Text("−\(removedTotal)").foregroundStyle(HMColor.danger)
                     }
+                    .font(.system(size: 13, weight: .regular, design: .monospaced))
                 }
                 Spacer(minLength: 8)
                 if files.count > collapsedLimit {
@@ -3024,8 +2927,8 @@ struct ChangedFilesCard: View {
                     .accessibilityLabel(expanded ? "收起文件列表" : "展开全部 \(files.count) 个文件")
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 11)
+            .padding(.horizontal, 16)
+            .frame(height: 44)
 
             HMDivider()
 
@@ -3064,7 +2967,7 @@ struct ChangedFilesCard: View {
             .padding(.vertical, 3)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .hmCard(radius: 16, fill: HMColor.surface, shadow: false)
+        .hmCard(radius: 22, fill: HMColor.surface, shadow: false)
         .accessibilityElement(children: .contain)
     }
 }
