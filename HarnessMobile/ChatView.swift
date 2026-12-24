@@ -16,8 +16,15 @@ private struct ChatContentTopPreferenceKey: PreferenceKey {
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
 }
 
+/// 内容自身高度（未加 minHeight 撑满前的真实高度），用于判断是否真的有可上翻的历史内容。
+private struct ChatContentHeightPreferenceKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+}
+
 private final class ChatScrollMetrics {
     var contentMinY: CGFloat = 0
+    var contentHeight: CGFloat = 0
 }
 
 struct ChatView: View {
@@ -307,10 +314,15 @@ struct ChatView: View {
                 .frame(maxWidth: .infinity)
                 .background(
                     GeometryReader { geometry in
-                        Color.clear.preference(
-                            key: ChatContentTopPreferenceKey.self,
-                            value: geometry.frame(in: .named("hmChatScroll")).minY
-                        )
+                        Color.clear
+                            .preference(
+                                key: ChatContentTopPreferenceKey.self,
+                                value: geometry.frame(in: .named("hmChatScroll")).minY
+                            )
+                            .preference(
+                                key: ChatContentHeightPreferenceKey.self,
+                                value: geometry.size.height
+                            )
                     }
                 )
                 // 短会话（含仅一条长回复）底部锚定：内容不足一屏时贴在 composer 上方而不是视口顶部；
@@ -325,6 +337,9 @@ struct ChatView: View {
             .onPreferenceChange(ChatContentTopPreferenceKey.self) { minY in
                 scrollMetrics.contentMinY = minY
             }
+            .onPreferenceChange(ChatContentHeightPreferenceKey.self) { height in
+                scrollMetrics.contentHeight = height
+            }
             .scrollDismissesKeyboard(.interactively)
             .overlay(alignment: .bottomTrailing) {
                 if !followBottom && !store.messages.isEmpty {
@@ -335,21 +350,27 @@ struct ChatView: View {
                 }
             }
             .simultaneousGesture(
-                DragGesture(minimumDistance: 12)
+                // 生成中每个 token 都会触发自动贴底；必须尽早识别“用户开始往下拖 = 上翻历史”。
+                // minimumDistance/阈值过大时，自动滚动会在手势达到阈值前反复把内容拉回底部。
+                DragGesture(minimumDistance: 4)
                     .onChanged { value in
                         // 手指向下拖 = 在看更早的内容：暂停自动跟随，改为显示“回到底部”。
                         // 短会话/已到顶部时向下拖只是橡皮筋或交互式收起键盘，不视为上翻历史；
-                        // 键盘弹起时提高阈值，避免轻扫收键盘就退出跟随。
+                        // 键盘弹起时略提高阈值，避免轻扫收键盘就退出跟随；有可滚动历史时才暂停。
                         guard followBottom, !store.messages.isEmpty else { return }
-                        let pauseThreshold: CGFloat = composerFocused ? 44 : 18
-                        guard value.translation.height > pauseThreshold,
-                              value.translation.height > abs(value.translation.width) * 1.15,
-                              scrollMetrics.contentMinY < -8 else { return }
-                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
-                            // 冻结当前可见窗口的起点：之后追加的新消息不会把正在阅读的更早消息挤出窗口。
-                            if oldestVisibleID == nil { oldestVisibleID = visibleMessages.first?.id }
-                            followBottom = false
-                        }
+                        let dy = value.translation.height
+                        let dx = value.translation.width
+                        let pauseThreshold: CGFloat = composerFocused ? 8 : 3
+                        let hasScrollableHistory = scrollMetrics.contentMinY < -2
+                            || scrollMetrics.contentHeight > viewport.size.height + 8
+                        guard dy > pauseThreshold,
+                              dy > abs(dx) * 1.15,
+                              hasScrollableHistory else { return }
+                        // 立即脱离跟随并让所有已排队的延迟补滚作废；不等待动画，后续流式输出不再抢回滚动位置。
+                        settleToken &+= 1
+                        followBottom = false
+                        // 冻结当前可见窗口的起点：之后追加的新消息不会把正在阅读的更早消息挤出窗口。
+                        if oldestVisibleID == nil { oldestVisibleID = visibleMessages.first?.id }
                     }
             )
             .onAppear {

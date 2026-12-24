@@ -99,6 +99,21 @@ export function workerHarnessMain() {
     error.code = 'EROFS';
     throw error;
   }
+  // Removing or renaming a directory entry affects only its parent directory.
+  // Canonicalizing the entry itself would follow a symlink that points outside
+  // the writable roots and wrongly forbid deleting/moving that link (the link
+  // target itself is untouched). Paths *through* a symlinked directory still
+  // canonicalize the parent and are denied when it escapes.
+  function assertWritableEntryPath(target, operation) {
+    if (typeof target !== 'string') return;
+    if (allowedRoots === null) return; // danger-full-access
+    const resolved = path.resolve(target);
+    const canonical = path.join(nearestExistingCanonical(path.dirname(resolved)), path.basename(resolved));
+    if (allowedRoots.some((root) => isInside(root, canonical))) return;
+    const error = new Error(`EROFS: read-only file system, ${operation} '${resolved}'`);
+    error.code = 'EROFS';
+    throw error;
+  }
   function resolveUserPath(value) {
     if (typeof value === 'number') return value;
     if (Buffer.isBuffer(value)) value = value.toString();
@@ -149,8 +164,17 @@ export function workerHarnessMain() {
       };
     }
   }
-  for (const name of ['writeFileSync', 'appendFileSync', 'mkdirSync', 'rmSync', 'rmdirSync', 'unlinkSync', 'truncateSync', 'chmodSync', 'lchmodSync', 'chownSync', 'lchownSync', 'utimesSync', 'lutimesSync', 'mkdtempSync']) {
+  for (const name of ['writeFileSync', 'appendFileSync', 'mkdirSync', 'truncateSync', 'chmodSync', 'lchmodSync', 'chownSync', 'lchownSync', 'utimesSync', 'lutimesSync', 'mkdtempSync']) {
     wrapFsSyncWrite(fsShim, name);
+  }
+  for (const name of ['rmSync', 'rmdirSync', 'unlinkSync']) {
+    const raw = rawFs[name];
+    if (typeof raw !== 'function') continue;
+    fsShim[name] = function wrappedFsEntryWrite(first, ...rest) {
+      const resolved = resolveUserPath(first);
+      assertWritableEntryPath(resolved, name);
+      return raw.call(rawFs, resolved, ...rest);
+    };
   }
   if (typeof rawFs.accessSync === 'function') {
     fsShim.accessSync = function wrappedAccessSync(first, mode, ...rest) {
@@ -191,8 +215,8 @@ export function workerHarnessMain() {
   fsShim.renameSync = function wrappedRenameSync(source, destination, ...rest) {
     const from = resolveUserPath(source);
     const to = resolveUserPath(destination);
-    assertWritablePath(from, 'rename');
-    assertWritablePath(to, 'rename');
+    assertWritableEntryPath(from, 'rename');
+    assertWritableEntryPath(to, 'rename');
     return rawFs.renameSync(from, to, ...rest);
   };
   fsShim.symlinkSync = function wrappedSymlinkSync(targetPath, linkPath, ...rest) {
@@ -203,6 +227,11 @@ export function workerHarnessMain() {
   fsShim.linkSync = function wrappedLinkSync(existingPath, newPath, ...rest) {
     const existing = resolveUserPath(existingPath);
     const created = resolveUserPath(newPath);
+    // A hard link is a second name for the *same inode*: linking a file that
+    // lives outside the writable roots would let a later write through the
+    // in-workspace name modify it (unlike symlinks, there is no path to
+    // re-check). Both names must therefore be inside the writable roots.
+    assertWritablePath(existing, 'link');
     assertWritablePath(created, 'link');
     return rawFs.linkSync(existing, created, ...rest);
   };
@@ -224,7 +253,16 @@ export function workerHarnessMain() {
     };
   }
   for (const name of ['readFile', 'readdir', 'stat', 'lstat', 'opendir', 'readlink']) wrapFsCallbackRead(name);
-  for (const name of ['writeFile', 'appendFile', 'mkdir', 'rm', 'rmdir', 'unlink', 'truncate', 'chmod', 'lchmod', 'chown', 'lchown', 'utimes', 'lutimes', 'mkdtemp']) wrapFsCallbackWrite(name);
+  for (const name of ['writeFile', 'appendFile', 'mkdir', 'truncate', 'chmod', 'lchmod', 'chown', 'lchown', 'utimes', 'lutimes', 'mkdtemp']) wrapFsCallbackWrite(name);
+  for (const name of ['rm', 'rmdir', 'unlink']) {
+    const raw = rawFs[name];
+    if (typeof raw !== 'function') continue;
+    fsShim[name] = function wrappedCallbackEntryWrite(first, ...rest) {
+      const resolved = resolveUserPath(first);
+      assertWritableEntryPath(resolved, name);
+      return raw.call(rawFs, resolved, ...rest);
+    };
+  }
   if (typeof rawFs.realpath === 'function') {
     fsShim.realpath = function wrappedRealpath(first, ...rest) {
       return rawFs.realpath(resolveUserPath(first), ...rest);
@@ -263,8 +301,8 @@ export function workerHarnessMain() {
   fsShim.rename = function wrappedRename(source, destination, ...rest) {
     const from = resolveUserPath(source);
     const to = resolveUserPath(destination);
-    assertWritablePath(from, 'rename');
-    assertWritablePath(to, 'rename');
+    assertWritableEntryPath(from, 'rename');
+    assertWritableEntryPath(to, 'rename');
     return rawFs.rename(from, to, ...rest);
   };
   fsShim.symlink = function wrappedSymlink(targetPath, linkPath, ...rest) {
@@ -275,6 +313,7 @@ export function workerHarnessMain() {
   fsShim.link = function wrappedLink(existingPath, newPath, ...rest) {
     const existing = resolveUserPath(existingPath);
     const created = resolveUserPath(newPath);
+    assertWritablePath(existing, 'link');
     assertWritablePath(created, 'link');
     return rawFs.link(existing, created, ...rest);
   };
@@ -296,7 +335,16 @@ export function workerHarnessMain() {
     };
   }
   for (const name of ['readFile', 'readdir', 'stat', 'lstat', 'opendir', 'readlink', 'realpath']) wrapPromiseRead(name);
-  for (const name of ['writeFile', 'appendFile', 'mkdir', 'rm', 'rmdir', 'unlink', 'truncate', 'chmod', 'lchmod', 'chown', 'lchown', 'utimes', 'lutimes', 'mkdtemp']) wrapPromiseWrite(name);
+  for (const name of ['writeFile', 'appendFile', 'mkdir', 'truncate', 'chmod', 'lchmod', 'chown', 'lchown', 'utimes', 'lutimes', 'mkdtemp']) wrapPromiseWrite(name);
+  for (const name of ['rm', 'rmdir', 'unlink']) {
+    const raw = rawPromises[name];
+    if (typeof raw !== 'function') continue;
+    promisesShim[name] = function wrappedPromiseEntryWrite(first, ...rest) {
+      const resolved = resolveUserPath(first);
+      assertWritableEntryPath(resolved, name);
+      return raw.call(rawPromises, resolved, ...rest);
+    };
+  }
   if (typeof rawPromises.open === 'function') {
     promisesShim.open = function wrappedPromiseOpen(first, flags, ...rest) {
       const resolved = resolveUserPath(first);
@@ -325,8 +373,8 @@ export function workerHarnessMain() {
     promisesShim.rename = function wrappedPromiseRename(source, destination) {
       const from = resolveUserPath(source);
       const to = resolveUserPath(destination);
-      assertWritablePath(from, 'rename');
-      assertWritablePath(to, 'rename');
+      assertWritableEntryPath(from, 'rename');
+      assertWritableEntryPath(to, 'rename');
       return rawPromises.rename(from, to);
     };
   }
@@ -341,6 +389,7 @@ export function workerHarnessMain() {
     promisesShim.link = function wrappedPromiseLink(existingPath, newPath) {
       const existing = resolveUserPath(existingPath);
       const created = resolveUserPath(newPath);
+      assertWritablePath(existing, 'link');
       assertWritablePath(created, 'link');
       return rawPromises.link(existing, created);
     };

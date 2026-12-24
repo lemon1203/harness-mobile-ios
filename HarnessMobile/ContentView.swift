@@ -99,12 +99,20 @@ struct MainTabView: View {
     }
 }
 
-/// OFF/辅助功能回退时隐藏原生 Tab bar（ChatDetailView 仍保留原生隐藏以覆盖 ON 态进入聊天的场景）。
+/// 仅在需要隐藏原生 Tab bar 时施加 `.toolbar(.hidden, for: .tabBar)`；不需要隐藏时原样返回，不注入任何可见性。
+/// 注意：液态玻璃 ON 态的 tab 根上不能写 `.toolbar(.automatic, for: .tabBar)`——根上的显式 `.automatic`
+/// 会压过 pushed `ChatDetailView` 的 `.toolbar(.hidden, for: .tabBar)`，iOS 27 原生 Liquid Glass Tab
+/// 因此在聊天详情页仍然显示并占用聊天区域（build24 真机反馈）。不注入时系统按默认规则显示原生 Tab。
 private struct HMTabBarNativeVisibility: ViewModifier {
     let hidden: Bool
 
+    @ViewBuilder
     func body(content: Content) -> some View {
-        return content.toolbar(hidden ? .hidden : .automatic, for: .tabBar)
+        if hidden {
+            content.toolbar(.hidden, for: .tabBar)
+        } else {
+            content
+        }
     }
 }
 
@@ -175,6 +183,10 @@ struct LocalRootView: View {
                     ChatDetailView(chat: chat, hidesSolidTabBar: $hidesSolidTabBar)
                 }
         }
+        // 液态玻璃 ON 时 tab 根不再注入 `.automatic`；改为在聊天详情入栈期间、于 tab 根这一层显式隐藏原生 Tab bar
+        // （与 OFF 模式真机已验证生效的根级 `.toolbar(.hidden, for: .tabBar)` 同一位置），出栈后撤回，
+        // 原生 Liquid Glass Tab 恢复。OFF 模式下 tab 根本来就隐藏原生 Tab，这里与详情页自身的隐藏保持一致。
+        .modifier(HMTabBarNativeVisibility(hidden: !path.isEmpty))
     }
 }
 
@@ -222,6 +234,8 @@ struct ChatDetailView: View {
         }
         .navigationBarBackButtonHidden(true)
         .toolbar(.hidden, for: .navigationBar)
+        // 详情页自身的隐藏声明（保留）：ON 态由它 + LocalRootView 在入栈期间的根级隐藏共同覆盖；
+        // OFF 态由 MainTabView 的根级隐藏覆盖原生条，并由 hidesSolidTabBar 隐藏实底自定义 Tab。
         .toolbar(.hidden, for: .tabBar)
         .onAppear { hidesSolidTabBar = true }
         .onDisappear { hidesSolidTabBar = false }

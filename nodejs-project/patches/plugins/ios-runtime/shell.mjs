@@ -15,6 +15,7 @@ import {
   getCommandNames,
 } from 'just-bash';
 import { runNodeCli } from './node-cli.mjs';
+import { runGitCli } from './git-tools.mjs';
 
 /** Marks an argv confined by ios-sandbox.mjs; must agree with CONFINE there. */
 export const CONFINE = '/bin/dsh-ios-confine';
@@ -478,6 +479,11 @@ function guarded(handler) {
 const CUSTOM_COMMANDS = [
   defineCommand('uname', guarded((args) => unameHandler(args))),
   defineCommand('id', guarded((args) => idHandler(args))),
+  // M2c PoC: read-only git subset on the engine thread (isomorphic-git, lazy
+  // import, never writes/never uses the network). Not added to COMMAND_NAMES:
+  // provider-level executable lookup (official workspace-changes etc.) stays
+  // unchanged until the write-side contract is evaluated.
+  defineCommand('git', guarded((args, ctx) => runGitCli(args, ctx))),
   defineCommand('node', guarded((args, ctx) => runNodeCli(args, ctx, {
     // child_process commands run in a fresh interpreter over the SAME confined
     // filesystem view and with the same custom commands as the bash tool.
@@ -549,7 +555,14 @@ export function argvToScript(argv) {
   return argv.map(quoteWord).join(' ');
 }
 
-/** Keep only string env values; put the interpreter's stub dirs first on PATH. */
+/**
+ * Keep only string env values; put the interpreter's stub dirs first on PATH.
+ * Canonicalize the path-valued variables shell tools use (HOME/TMPDIR/...):
+ * on iOS `TMPDIR` is `/var/...` while writable mounts use the realpath
+ * `/private/var/...`, and just-bash matches mount points lexically. Without
+ * this, `rm "$TMPDIR/file"` hits the read-only overlay even though the same
+ * path is writable through Node's host fs (and through canonical paths).
+ */
 export function normalizeEnv(env) {
   const result = {};
   for (const [key, value] of Object.entries(env ?? {})) {
@@ -557,6 +570,11 @@ export function normalizeEnv(env) {
   }
   delete result.PWD;
   delete result.OLDPWD;
+  for (const key of ['HOME', 'TMPDIR', 'TMP', 'TEMP']) {
+    const value = result[key];
+    if (typeof value !== 'string' || !path.isAbsolute(value)) continue;
+    try { result[key] = fs.realpathSync.native(value); } catch { /* keep original if not resolvable */ }
+  }
   const existing = (result.PATH ?? '').split(':').filter((entry) => entry && entry !== '/bin' && entry !== '/usr/bin');
   result.PATH = ['/bin', '/usr/bin', ...existing].join(':');
   return result;
