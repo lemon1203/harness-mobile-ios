@@ -311,7 +311,7 @@ struct ChatImagePreviewView: View {
     }
 
     private var actionBar: some View {
-        return HStack(spacing: 8) {
+        return HStack(spacing: 4) {
             previewActionButton(title: "关闭", icon: "xmark", busy: false) {
                 HMHaptics.tap()
                 dismiss()
@@ -323,42 +323,12 @@ struct ChatImagePreviewView: View {
                 saveToPhotos()
             }
         }
-        .padding(.horizontal, 5)
-        .padding(.vertical, 4)
-        .background(HMColor.surface.opacity(0.94), in: Capsule())
-        .overlay(Capsule().strokeBorder(HMColor.hairline, lineWidth: 0.9))
-        .shadow(color: HMColor.shadow, radius: 12, x: 0, y: 5)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("图片操作")
     }
 
     private func previewActionButton(title: String, icon: String, busy: Bool, action: @escaping () -> Void) -> some View {
-        return Button(action: action) {
-            HStack(spacing: 6) {
-                if busy {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .tint(HMColor.accent)
-                        .frame(width: 15, height: 16)
-                } else {
-                    Image(systemName: icon)
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .frame(width: 15, height: 16)
-                }
-                Text(title)
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .lineLimit(1)
-            }
-            .foregroundStyle(HMColor.textPrimary)
-            .padding(.horizontal, 10)
-            .frame(minWidth: 62, minHeight: 44)
-            .background(HMColor.fillSoft, in: Capsule())
-            .overlay(Capsule().strokeBorder(HMColor.hairline, lineWidth: 0.8))
-            .contentShape(Capsule())
-        }
-        .buttonStyle(HMScaleButtonStyle(pressedScale: 0.94))
-        .disabled(busy)
-        .accessibilityLabel(title)
+        return HMGlassChromeButton(systemName: busy ? "ellipsis" : icon, label: title, isEnabled: !busy, action: action)
     }
 
     private func feedbackBanner(_ text: String) -> some View {
@@ -579,54 +549,16 @@ struct ChatImageGalleryView: View {
     }
 
     private var actionBar: some View {
-        return HStack(spacing: 8) {
-            previewActionButton(title: "关闭", icon: "xmark", busy: false) {
+        return HStack(spacing: 4) {
+            HMGlassChromeButton(systemName: "xmark", label: "关闭", action: {
                 HMHaptics.tap()
                 dismiss()
-            }
-            previewActionButton(title: "分享", icon: "square.and.arrow.up", busy: false) {
-                shareImage()
-            }
-            previewActionButton(title: "保存", icon: "square.and.arrow.down", busy: isSaving) {
-                saveToPhotos()
-            }
+            })
+            HMGlassChromeButton(systemName: "square.and.arrow.up", label: "分享", action: shareImage)
+            HMGlassChromeButton(systemName: isSaving ? "ellipsis" : "square.and.arrow.down", label: "保存", isEnabled: !isSaving, action: saveToPhotos)
         }
-        .padding(.horizontal, 5)
-        .padding(.vertical, 4)
-        .background(HMColor.surface.opacity(0.94), in: Capsule())
-        .overlay(Capsule().strokeBorder(HMColor.hairline, lineWidth: 0.9))
-        .shadow(color: HMColor.shadow, radius: 12, x: 0, y: 5)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("图片操作")
-    }
-
-    private func previewActionButton(title: String, icon: String, busy: Bool, action: @escaping () -> Void) -> some View {
-        return Button(action: action) {
-            HStack(spacing: 6) {
-                if busy {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .tint(HMColor.accent)
-                        .frame(width: 15, height: 16)
-                } else {
-                    Image(systemName: icon)
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .frame(width: 15, height: 16)
-                }
-                Text(title)
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .lineLimit(1)
-            }
-            .foregroundStyle(HMColor.textPrimary)
-            .padding(.horizontal, 10)
-            .frame(minWidth: 62, minHeight: 44)
-            .background(HMColor.fillSoft, in: Capsule())
-            .overlay(Capsule().strokeBorder(HMColor.hairline, lineWidth: 0.8))
-            .contentShape(Capsule())
-        }
-        .buttonStyle(HMScaleButtonStyle(pressedScale: 0.94))
-        .disabled(busy)
-        .accessibilityLabel(title)
     }
 
     private func feedbackBanner(_ text: String) -> some View {

@@ -128,11 +128,9 @@ struct StatsDetailSheet: View {
     private var stats: SessionStatsSummary { store.sessionStats }
 
     var body: some View {
-        ZStack {
-            HMSheetSurface()
+        NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    header
                     HMSegmentedPicker(
                         options: StatsDetailSection.allCases,
                         selection: $section,
@@ -162,42 +160,20 @@ struct StatsDetailSheet: View {
                 .frame(maxWidth: 640)
                 .frame(maxWidth: .infinity)
             }
+            .navigationTitle("统计明细")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    HMGlassChromeButton(systemName: "xmark", label: "关闭统计明细") {
+                        HMHaptics.tap()
+                        dismiss()
+                    }
+                }
+            }
         }
         .hmSolidSheet()
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
-    }
-
-    private var header: some View {
-        HStack(alignment: .center, spacing: 11) {
-            HMIconTile(systemName: section.icon, tint: HMColor.accent, size: 38, iconSize: 16)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("统计明细")
-                    .font(.system(size: 19, weight: .bold))
-                    .foregroundStyle(HMColor.textPrimary)
-                Text("会话统计、Token 用量与上下文占用 · 实时")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(HMColor.textSecondary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
-            }
-            Spacer(minLength: 6)
-            Button {
-                HMHaptics.tap()
-                dismiss()
-            } label: {
-                Text("完成")
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(HMColor.textPrimary)
-                    .padding(.horizontal, 12)
-                    .frame(height: 30)
-                    .background(HMColor.fillSoft, in: Capsule())
-                    .overlay(Capsule().strokeBorder(HMColor.hairline, lineWidth: 0.8))
-                    .contentShape(Capsule())
-            }
-            .buttonStyle(HMScaleButtonStyle())
-        }
-        .padding(.top, 4)
     }
 
     // MARK: 会话统计

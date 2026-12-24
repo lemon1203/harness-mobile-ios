@@ -394,8 +394,294 @@ struct ChatView: View {
                 },
                 onInsertCommand: { command in
                     insertSlashCommand(command)
-                }
+                },
+                onOpenModel: { showModelPanel = true },
+                onOpenPermission: store.selectedPreset == "chat" ? nil : { showPermissionPicker = true }
             )
+            .environmentObject(settings)
+        .photosPicker(isPresented: $showPhotoPicker,
+                      selection: Binding(get: { photoItems }, set: { items in
+                          photoItems = items
+                          Task { await loadPhotos(items) }
+                      }),
+                      maxSelectionCount: maxDraftImages, matching: .images)
+        .fullScreenCover(isPresented: $showCameraPicker) {
+            HMCameraPicker { data in
+                handleCameraImage(data)
+            }
+        }
+        .confirmationDialog("切换权限模式？", isPresented: Binding(get: { pendingPermission != nil }, set: { if !$0 { pendingPermission = nil } }), titleVisibility: .visible) {
+            if let option = pendingPermission {
+                Button("确认切换到「\(option.name)」") {
+                    let value = option.value
+                    pendingPermission = nil
+                    Task { await store.setPermission(value) }
+                }
+                Button("取消", role: .cancel) { pendingPermission = nil }
+            }
+        } message: {
+            Text("更高权限可能允许模型修改工作区之外的文件或执行更多操作，请确认。")
+        }
+        .fullScreenCover(item: $imagePreview.item) { item in
+            ChatImagePreviewView(item: item)
+        }
+        .fullScreenCover(item: $imagePreview.galleryRequest) { request in
+            ChatImageGalleryView(store: store, initialIndex: request.initialIndex)
+        }
+        .onChange(of: store.pendingBusySends.count) { _, _ in
+            busyModeOverride = nil
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.userDidTakeScreenshotNotification)) { _ in
+            // 本 App 内截屏后等系统写入相册再查；其它 App 的截屏在回到前台时由 scenePhase 触发。
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
+                screenshotCoordinator.refresh()
+            }
+        }
+        .environmentObject(imagePreview)
+    }
+
+    private var floatingPanelBottomPadding: CGFloat {
+        // 统计条已回到 composer 正下方；模型面板底部留白需覆盖 composer + 统计条（以及目标/待办条）。
+        var padding: CGFloat = store.sessionStats.hasVisibleStats ? 164 : 140
+        if store.goal != nil { padding += 52 }
+        if !store.todos.isEmpty { padding += 50 }
+        return padding
+    }
+
+    // MARK: - 消息区域
+
+    private var messagesArea: some View {
+        GeometryReader { viewport in
+            ScrollViewReader { proxy in
+                ScrollView {
+                // 注意：这里必须是 VStack（非懒加载），不能用 LazyVStack。
+                // LazyVStack 对屏幕外行只做估算高度，长会话中流式新增/不断增高的 assistant 行会让
+                // scrollTo(id, anchor: .bottom) 落在尚未布局的估算区域，表现为整屏只剩背景；
+                // 手动拖动触发重新布局后内容才回来。VStack 用真实行高定位，配合下方尾窗分段渲染控制行数。
+                VStack(alignment: .leading, spacing: 18) {
+                    if store.messages.isEmpty && !store.isSending {
+                        emptyState
+                    }
+
+                    if hiddenEarlierCount > 0 {
+                        earlierMessagesButton(proxy)
+                            .frame(maxWidth: .infinity)
+                    }
+
+                    ForEach(visibleMessages) { message in
+                        if message.role != .tool {
+                            let isLastAssistant = message.role == .assistant && message.id == lastAssistantID
+                            let isStreamingMessage = store.isSending && isLastAssistant
+                            let showActions = isLastAssistant && !store.isSending && !message.text.isEmpty
+                            if message.role == .assistant,
+                               message.id == lastAssistantID,
+                               store.turnStartedAt != nil,
+                               settings.showsActivityBlock {
+                                ActivityBlock(store: store)
+                                    .id("activity-\(message.id.uuidString)")
+                            }
+                            Group {
+                                if showActions {
+                                    MessageBubble(
+                                        message: message,
+                                        isStreaming: false,
+                                        showsActions: true,
+                                        copied: copiedMessageID == message.id,
+                                        onCopy: { copyMessageText(message) },
+                                        onFork: { forkCurrentConversation() },
+                                        onOpenImage: openSessionImage
+                                    )
+                                } else {
+                                    // 普通消息只传稳定的画廊入口闭包，不携带逐帧变化的复制/分叉闭包。
+                                    MessageBubble(message: message, isStreaming: isStreamingMessage, onOpenImage: openSessionImage)
+                                }
+                            }
+                            .id(message.id)
+                        }
+                    }
+
+                    if store.turnStartedAt != nil, store.messages.last?.role != .assistant, settings.showsActivityBlock {
+                        ActivityBlock(store: store)
+                            .id("activity-live")
+                    }
+                }
+                .padding(.horizontal, HMMetrics.pagePadding)
+                .padding(.top, 12)
+                .padding(.bottom, 20)
+                .frame(maxWidth: HMMetrics.readableWidth, alignment: .leading)
+                .frame(maxWidth: .infinity)
+                .background(
+                    GeometryReader { geometry in
+                        Color.clear
+                            .preference(
+                                key: ChatContentTopPreferenceKey.self,
+                                value: geometry.frame(in: .named("hmChatScroll")).minY
+                            )
+                            .preference(
+                                key: ChatContentHeightPreferenceKey.self,
+                                value: geometry.size.height
+                            )
+                    }
+                )
+                // 短会话（含仅一条长回复）底部锚定：内容不足一屏时贴在 composer 上方而不是视口顶部；
+                // 键盘弹出/收起、统计条出现使 messagesArea 高度变化时，内容随之贴底，不留大块空白。
+                // 空会话欢迎页保持顶部对齐；长会话内容高度超过视口时此 minHeight 不产生额外空白。
+                .frame(
+                    minHeight: max(viewport.size.height, 1),
+                    alignment: (store.messages.isEmpty && !store.isSending) ? .top : .bottom
+                )
+                // 挂在 ScrollView 内容内部，保证桥接 UIView 是底层 UIScrollView 的后代。
+                .background(HMChatScrollBoundsBridge())
+            }
+            .coordinateSpace(name: "hmChatScroll")
+            .onPreferenceChange(ChatContentTopPreferenceKey.self) { minY in
+                scrollMetrics.contentMinY = minY
+            }
+            .onPreferenceChange(ChatContentHeightPreferenceKey.self) { height in
+                scrollMetrics.contentHeight = height
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .overlay(alignment: .bottomTrailing) {
+                // 生成中思考卡片先于消息出现时也应给出“回到底部”胶囊（带脉冲点），
+                // 只要用户已脱离跟随且存在消息或正在生成即可点击恢复跟随。
+                if !followBottom && (!store.messages.isEmpty || store.isSending || store.turnStartedAt != nil) {
+                    backToBottomButton(proxy)
+                        .padding(.trailing, 14)
+                        .padding(.bottom, 10)
+                        .transition(.opacity.combined(with: .scale(scale: 0.9, anchor: .bottomTrailing)))
+                }
+            }
+            .modifier(
+                ChatScrollPauseDetector(
+                    isFollowing: followBottom,
+                    hasScrollableContent: (scrollMetrics.contentMinY < -2
+                        || scrollMetrics.contentHeight > viewport.size.height + 8)
+                        && !store.messages.isEmpty,
+                    isKeyboardFocused: composerFocused,
+                    onUserScrollsUp: pauseFollowForHistoryReading
+                )
+            )
+            .onAppear {
+                // 进入已有会话时，switchSession 在 push 之前已等待 openFollow，snapshot 往往在 ChatView 出现前
+                // 就把 messages 填好了，messages.count 的 onChange 不会再触发，页面初始位置因此停在最顶部。
+                // 这里出现即无动画定位到底部，并在 push 动画 / 懒加载布局稳定前补几次。
+                performInitialScroll(proxy)
+                screenshotCoordinator.refresh()
+                // 回到同一会话且草稿非空时，尽量恢复输入焦点与光标（切 Tab / 侧栏再回来不丢编辑状态）。
+                let key = draftKey
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.32) {
+                    guard store.consumeDraftFocus(for: key) else { return }
+                    if !store.draftText(for: key).isEmpty || !store.draftImages(for: key).isEmpty {
+                        composerFocused = true
+                    }
+                }
+                Task {
+                    await store.refreshAgentPresets()
+                    await store.refreshSlashCommands()
+                }
+            }
+            .onDisappear {
+                settleToken &+= 1
+                if composerFocused || !draft.isEmpty || !pendingImages.isEmpty || !pendingFiles.isEmpty {
+                    store.noteDraftFocus(for: draftKey)
+                }
+            }
+            .onChange(of: store.currentSessionID) { _, _ in
+                performInitialScroll(proxy)
+                Task { await store.refreshSlashCommands() }
+            }
+            .onChange(of: store.selectedPreset) { _ in
+                Task { await store.refreshSlashCommands() }
+            }
+            .onChange(of: draft) { newValue in
+                if newValue.isEmpty { busyModeOverride = nil }
+                if newValue == "/", store.slashCommands.isEmpty {
+                    Task { await store.refreshSlashCommands() }
+                }
+            }
+            .onChange(of: store.messages.count) { oldCount, newCount in
+                if oldCount == 0 && newCount > 0 {
+                    // 空消息区 → 首个快照批量填充：直接跳到底部，不播放从顶部滑到底部的长动画。
+                    // 若用户已主动上翻脱离跟随，则不可重置跟随或冻结窗口。
+                    if followBottom {
+                        oldestVisibleID = nil
+                        performInitialScroll(proxy)
+                    }
+                } else if newCount == 0 {
+                    oldestVisibleID = nil
+                    followBottom = true
+                } else if followBottom {
+                    scrollToBottom(proxy, animated: true)
+                }
+            }
+            .onChange(of: store.isSending) { _, sending in
+                if sending {
+                    followBottom = true
+                    oldestVisibleID = nil
+                }
+                scrollToBottom(proxy, animated: true)
+            }
+            .onChange(of: store.messages.last?.text) { _ in
+                if store.isSending { scrollToBottom(proxy, animated: false) }
+            }
+            .onChange(of: store.messages.last?.changedFiles) { _ in
+                scrollToBottom(proxy, animated: true)
+            }
+            .onChange(of: store.turnStartedAt) { _ in
+                scrollToBottom(proxy, animated: false)
+            }
+            .onChange(of: store.activityItems.count) { _ in
+                scrollToBottom(proxy, animated: false)
+            }
+            .onChange(of: store.todos) { _ in
+                scrollToBottom(proxy, animated: false)
+            }
+            .onChange(of: store.goal) { _ in
+                scrollToBottom(proxy, animated: false)
+            }
+            .onChange(of: composerFocused) { _, focused in
+                // 焦点变化早于/伴随键盘动画：布局稳定前多阶段补滚；仅 followBottom 时生效。
+                guard followBottom else { return }
+                if focused {
+                    settleBottom(proxy, delays: [0.05, 0.16, 0.32, 0.55, 0.85])
+                } else {
+                    settleBottom(proxy, delays: [0.0, 0.05, 0.12, 0.22, 0.35, 0.55, 0.8, 1.05, 1.35])
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
+                guard followBottom else { return }
+                settleBottom(proxy, delays: [0.03, 0.12, 0.26, 0.45, 0.7])
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) { _ in
+                guard followBottom else { return }
+                settleBottom(proxy, delays: [0.0, 0.08, 0.2, 0.4])
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { _ in
+                guard followBottom else { return }
+                settleBottom(proxy, delays: [0.04, 0.16, 0.35, 0.6])
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+                guard followBottom else { return }
+                // 键盘收起：SwiftUI 的键盘动画与安全区回弹需要若干帧；多阶段补滚直到新视口稳定。
+                settleBottom(proxy, delays: [0.0, 0.05, 0.12, 0.22, 0.35, 0.55, 0.8, 1.05, 1.35])
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidHideNotification)) { _ in
+                guard followBottom else { return }
+                settleBottom(proxy, delays: [0.0, 0.06, 0.16, 0.3, 0.5, 0.75])
+            }
+            .onChange(of: store.sessionStats.hasVisibleStats) { _, _ in
+                // 统计条出现在 composer 下方会改变消息区高度；短会话由 minHeight 锚定，长会话补滚保持贴底。
+                guard followBottom else { return }
+                settleBottom(proxy, delays: [0.02, 0.1, 0.25, 0.45])
+            }
+            .onChange(of: scenePhase) { _, phase in
+                handleChatScenePhase(phase, proxy)
+            }
+        }
+        }
+    }
+
+    private var emptyState: some View {
             .environmentObject(settings)
         }
         .photosPicker(isPresented: $showPhotoPicker,
@@ -908,26 +1194,21 @@ struct ChatView: View {
             }
             .frame(minHeight: 38, alignment: .topLeading)
 
-            // 模型 / 权限 / 忙碌发送方式：克制的附带文字行，不挤占 Fish 式单行输入区。
-            if store.selectedPreset != "chat", !store.permissionOptions.isEmpty,
-               !(store.isSending && hasDraftContent) {
-                permissionControl
-            }
-            if store.isSending && hasDraftContent && !isRunningCommand {
-                busyModeChip
-            } else {
-                modelPill
-            }
+            // 模型 / 权限 / 忙碌方式已收进「+」托盘；此处最多一条轻量状态行（见 body 的 pendingBusyStrip / errorBanner）。
 
             HStack(spacing: 6) {
                 attachButton
                 Spacer(minLength: 2)
 
                 if store.isSending && hasDraftContent && !isRunningCommand {
-                    busySendButton
+                    HMGlassChromeButton(systemName: "arrow.up", label: "以\(effectiveBusyMode.title)方式发送当前草稿") {
+                        sendBusyDraft()
+                    }
                     stopButton
                 } else {
-                    sendOrStopButton
+                    HMGlassChromeButton(systemName: "arrow.up", label: "发送消息", isEnabled: canSend) {
+                        sendDraft()
+                    }
                 }
             }
             .animation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.82), value: store.isSending)
@@ -935,12 +1216,13 @@ struct ChatView: View {
         .padding(.horizontal, 14)
         .padding(.top, 10)
         .padding(.bottom, 8)
-        .background(HMColor.field, in: RoundedRectangle(cornerRadius: HMMetrics.radiusComposer, style: .continuous))
+        .modifier(HMGlassContainerModifier())
         .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: composerActive)
         .padding(.horizontal, 12)
         .padding(.bottom, 8)
         .padding(.top, 4)
     }
+}
 
     private var attachmentTray: some View {
         ZStack(alignment: .topLeading) {
@@ -1123,23 +1405,10 @@ struct ChatView: View {
     }
 
     private var attachButton: some View {
-        Button {
+        HMGlassChromeButton(systemName: "plus", label: "添加图片、拍照、文件或斜杠命令", isEnabled: store.isReady && !store.isSending) {
             HMHaptics.tap()
             showAttachmentMenu = true
-        } label: {
-            Image(systemName: "plus")
-                .font(.system(size: 16, weight: .medium))
-                .foregroundStyle(HMColor.textPrimary)
-                .frame(width: 38, height: 38)
-                .background(HMColor.canvas, in: Circle())
-                .overlay(Circle().strokeBorder(HMColor.stroke, lineWidth: 1))
-                .opacity(store.isReady && !store.isSending ? 1 : 0.45)
-                .contentShape(Circle())
-                .frame(width: 44, height: 44)
         }
-        .buttonStyle(HMScaleButtonStyle())
-        .disabled(!store.isReady || store.isSending)
-        .accessibilityLabel("添加图片、拍照、文件或斜杠命令")
     }
 
     private var permissionControl: some View {
@@ -1250,23 +1519,9 @@ struct ChatView: View {
     }
 
     private var stopButton: some View {
-        Button {
+        HMGlassChromeButton(systemName: "stop.fill", label: "停止生成") {
             HMHaptics.press()
             store.cancelCurrentTurn()
-        } label: {
-            ZStack {
-                Circle()
-                    .fill(HMColor.ink)
-                    .frame(width: 38, height: 38)
-                RoundedRectangle(cornerRadius: 3, style: .continuous)
-                    .fill(HMColor.onInk)
-                    .frame(width: 11, height: 11)
-            }
-            .contentShape(Circle())
-            .frame(width: 44, height: 44)
-        }
-        .buttonStyle(HMScaleButtonStyle())
-        .accessibilityLabel("停止生成")
     }
 
     private var busyModeChip: some View {
@@ -2980,13 +3235,7 @@ struct ApprovalSheet: View {
     let onDecision: (Bool) -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Capsule()
-                .fill(HMColor.stroke)
-                .frame(width: 36, height: 5)
-                .frame(maxWidth: .infinity)
-                .padding(.top, 10)
-
+        NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     HStack(alignment: .top, spacing: 14) {
@@ -3076,8 +3325,9 @@ struct ApprovalSheet: View {
                 .padding(.top, 14)
                 .padding(.bottom, 18)
             }
+            .navigationTitle("需要你的批准")
+            .navigationBarTitleDisplayMode(.inline)
         }
-        .background(HMSheetSurface())
         .hmSolidSheet()
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.hidden)

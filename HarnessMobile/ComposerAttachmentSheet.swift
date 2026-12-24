@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 输入栏「＋」的实底菜单（替代系统 Menu，避免 iOS 26 误用玻璃弹出层）。
+/// 输入栏「＋」的附件/模式托盘：原生 NavigationStack toolbar + 系统玻璃按钮。
 /// 顺序：统一媒体/附件入口（拍照 → 相册 → 文件）→ 图片质量 → 斜杠命令 → 底部说明。
 struct ComposerAttachmentSheet: View {
     @ObservedObject var store: ChatStore
@@ -9,15 +9,16 @@ struct ComposerAttachmentSheet: View {
     let onTakePhoto: () -> Void
     let onPickFile: () -> Void
     let onInsertCommand: (SlashCommandOption) -> Void
+    let onOpenModel: (() -> Void)?
+    let onOpenPermission: (() -> Void)?
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        ZStack {
-            HMSheetSurface()
+        NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    header
                     mediaCard
+                    modesCard
                     qualityCard
                     if !store.slashCommands.isEmpty {
                         commandsCard
@@ -34,41 +35,34 @@ struct ComposerAttachmentSheet: View {
                 .frame(maxWidth: 640)
                 .frame(maxWidth: .infinity)
             }
+            .navigationTitle("添加内容")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    HMGlassChromeButton(systemName: "xmark", label: "关闭添加内容") {
+                        HMHaptics.tap()
+                        dismiss()
+                    }
+                }
+            }
         }
         .hmSolidSheet()
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
     }
 
-    private var header: some View {
-        HStack(alignment: .center, spacing: 11) {
-            HMIconTile(systemName: "plus", tint: HMColor.accent, size: 38, iconSize: 16)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("添加内容")
-                    .font(.system(size: 19, weight: .bold))
-                    .foregroundStyle(HMColor.textPrimary)
-                Text("拍照、相册、文件与斜杠命令")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(HMColor.textSecondary)
+    private var modesCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HMSettingRowHeader(icon: "slider.horizontal.3", title: "对话模式", subtitle: "模型与访问模式", tint: HMColor.accent)
+            if let onOpenModel {
+                actionRow(icon: "cpu", title: "选择模型", subtitle: store.selectedModel?.name ?? "选择模型", action: onOpenModel)
             }
-            Spacer(minLength: 6)
-            Button {
-                HMHaptics.tap()
-                dismiss()
-            } label: {
-                Text("完成")
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(HMColor.textPrimary)
-                    .padding(.horizontal, 12)
-                    .frame(height: 32)
-                    .background(HMColor.fillSoft, in: Capsule())
-                    .overlay(Capsule().strokeBorder(HMColor.hairline, lineWidth: 0.8))
-                    .contentShape(Capsule())
+            if let onOpenPermission {
+                actionRow(icon: "checkmark.shield", title: "Agent 权限", subtitle: store.currentPermissionDisplayName, action: onOpenPermission)
             }
-            .buttonStyle(HMScaleButtonStyle())
-            .accessibilityLabel("关闭添加内容")
         }
-        .padding(.top, 4)
+        .padding(13)
+        .hmCard(radius: 18, fill: HMColor.surface, shadow: false)
     }
 
     /// 媒体/附件入口统一分组：拍照 → 从相册选择图片 → 添加文件（附件），三行同样式。

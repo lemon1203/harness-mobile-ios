@@ -59,13 +59,8 @@ struct SessionManagementView: View {
     }
 
     var body: some View {
-        ZStack {
-            HMSheetSurface()
+        NavigationStack {
             VStack(spacing: 0) {
-                header
-                    .padding(.horizontal, HMMetrics.pagePadding)
-                    .padding(.top, 8)
-                    .padding(.bottom, 8)
                 HMSegmentedPicker(
                     options: SessionManagementTab.allCases,
                     selection: $tab,
@@ -96,6 +91,22 @@ struct SessionManagementView: View {
                 }
                 .refreshable { await refreshCurrent() }
             }
+            .navigationTitle("回收站与归档")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    HStack(spacing: 0) {
+                        HMGlassChromeButton(systemName: "arrow.clockwise", label: isCurrentLoading ? "正在刷新列表" : "刷新列表", isEnabled: !isCurrentLoading && !hasAnyBusy) {
+                            HMHaptics.tap()
+                            Task { await refreshCurrent() }
+                        }
+                        HMGlassChromeButton(systemName: "xmark", label: "关闭回收站与归档") {
+                            HMHaptics.tap()
+                            dismiss()
+                        }
+                    }
+                }
+            }
         }
         .hmSolidSheet()
         .presentationDetents([.large])
@@ -114,63 +125,6 @@ struct SessionManagementView: View {
     }
 
     // MARK: 头部
-
-    private var header: some View {
-        HStack(alignment: .center, spacing: 11) {
-            HMIconTile(systemName: "archivebox.fill", tint: HMColor.accent, size: 38, iconSize: 16)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("回收站与归档")
-                    .font(.system(size: 19, weight: .bold))
-                    .foregroundStyle(HMColor.textPrimary)
-                Text("恢复误删会话 · 管理已归档会话")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(HMColor.textSecondary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
-            }
-            Spacer(minLength: 4)
-            Button {
-                HMHaptics.tap()
-                Task { await refreshCurrent() }
-            } label: {
-                Group {
-                    if isCurrentLoading {
-                        ProgressView()
-                            .controlSize(.small)
-                            .tint(HMColor.textSecondary)
-                    } else {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(HMColor.textPrimary)
-                    }
-                }
-                .frame(width: 36, height: 36)
-                .hmSolid(in: Circle(), fill: HMColor.surface, stroke: HMColor.hairline, shadow: false)
-                .frame(width: 44, height: 44)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(HMScaleButtonStyle())
-            .disabled(isCurrentLoading || hasAnyBusy)
-            .accessibilityLabel(isCurrentLoading ? "正在刷新列表" : "刷新列表")
-
-            Button {
-                HMHaptics.tap()
-                dismiss()
-            } label: {
-                Text("完成")
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(HMColor.textPrimary)
-                    .padding(.horizontal, 12)
-                    .frame(height: 32)
-                    .background(HMColor.fillSoft, in: Capsule())
-                    .overlay(Capsule().strokeBorder(HMColor.hairline, lineWidth: 0.8))
-                    .contentShape(Capsule())
-            }
-            .buttonStyle(HMScaleButtonStyle())
-            .accessibilityLabel("关闭回收站与归档")
-        }
-        .padding(.top, 4)
-    }
 
     @ViewBuilder
     private func noticeBanner(_ notice: SessionManagementNotice) -> some View {
@@ -745,11 +699,12 @@ private struct TrashPurgeConfirmSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        ZStack {
-            HMSheetSurface()
+        NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    header
+                    Text("此操作不可撤销，请确认要永久删除")
+                        .font(.system(size: 12.5, weight: .regular))
+                        .foregroundStyle(HMColor.textSecondary)
                     titleCard
                     consequencesCard
                     infoCard
@@ -761,40 +716,20 @@ private struct TrashPurgeConfirmSheet: View {
                 .frame(maxWidth: 640)
                 .frame(maxWidth: .infinity)
             }
+            .navigationTitle("彻底删除回收站条目？")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    HMGlassChromeButton(systemName: "xmark", label: "取消，不删除") {
+                        HMHaptics.tap()
+                        dismiss()
+                    }
+                }
+            }
         }
         .hmSolidSheet()
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
-    }
-
-    private var header: some View {
-        HStack(alignment: .center, spacing: 11) {
-            HMIconTile(systemName: "trash.fill", tint: HMColor.warning, size: 42, iconSize: 18)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("彻底删除回收站条目？")
-                    .font(.system(size: 20, weight: .bold))
-                    .foregroundStyle(HMColor.textPrimary)
-                Text("此操作不可撤销，请确认要永久删除")
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(HMColor.textSecondary)
-            }
-            Spacer(minLength: 6)
-            Button {
-                HMHaptics.tap()
-                dismiss()
-            } label: {
-                Text("取消")
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(HMColor.textPrimary)
-                    .padding(.horizontal, 12)
-                    .frame(height: 32)
-                    .background(HMColor.fillSoft, in: Capsule())
-                    .overlay(Capsule().strokeBorder(HMColor.hairline, lineWidth: 0.8))
-                    .contentShape(Capsule())
-            }
-            .buttonStyle(HMScaleButtonStyle())
-        }
-        .padding(.top, 4)
     }
 
     private var titleCard: some View {
@@ -881,14 +816,7 @@ private struct TrashPurgeConfirmSheet: View {
             .accessibilityLabel("永久删除该回收站条目，无法恢复")
             .accessibilityHint("同时删除该会话的子会话组与独占附件")
 
-            Button {
-                HMHaptics.tap()
-                dismiss()
-            } label: {
-                Text("取消")
-            }
-            .buttonStyle(HMButtonStyle(kind: .secondary, height: 48))
-            .accessibilityLabel("取消，不删除")
+            // 取消统一由原生 toolbar × 提供。
         }
         .padding(.top, 2)
     }

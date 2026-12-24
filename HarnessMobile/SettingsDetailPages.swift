@@ -108,30 +108,6 @@ struct SettingsAppearancePage: View {
         }
     }
 
-    private var glassGroup: some View {
-        HMSettingsGroup(header: "底部 Tab", footer: "开启时底部 Tab 使用系统原生 Liquid Glass（iOS 26+）；关闭后固定为不透明实底，重启后保持。其余界面始终是实底卡片。系统开启「降低透明度」或「增强对比度」时会自动回退实底。") {
-            HStack(spacing: 10) {
-                HMSettingGlyph(systemName: "rectangle.on.rectangle",
-                               tint: settings.glassMaterialEnabled ? HMColor.accent : HMColor.textSecondary)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("液态玻璃 Tab")
-                        .font(.system(size: 15, weight: .regular))
-                        .foregroundStyle(HMColor.textPrimary)
-                    Text(settings.glassMaterialEnabled ? "系统原生玻璃导航栏" : "固定不透明实底导航栏")
-                        .font(.system(size: 11.5, weight: .regular))
-                        .foregroundStyle(settings.glassMaterialEnabled ? HMColor.accent : HMColor.textSecondary)
-                }
-                Spacer(minLength: 8)
-                Toggle("", isOn: $settings.glassMaterialEnabled)
-                    .labelsHidden()
-                    .tint(HMColor.accent)
-                    .accessibilityLabel("液态玻璃 Tab")
-                    .accessibilityValue(settings.glassMaterialEnabled ? "已开启" : "已关闭")
-            }
-            .padding(.horizontal, 14)
-            .frame(minHeight: 58)
-        }
-    }
 }
 
 // MARK: - 阅读与字号

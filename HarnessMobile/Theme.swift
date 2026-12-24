@@ -288,23 +288,53 @@ extension View {
     }
 }
 
-// MARK: - 实底界面系统（仅底部 Tab 保留可选的系统原生 Liquid Glass）
+// MARK: - 全站原生 Liquid Glass chrome
 //
-// 设计原则：
-// - 除 Tab 栏外，所有 chrome / 浮层 / 面板 / 弹层统一使用干净不透明实底 + 发丝描边；
-//   不再使用 Material 或自绘高光假玻璃；
-// - hmGlassEnabled 仅用于底部 Tab 两态（ON = 系统原生 Tab；OFF = 固定实底 Tab）；
-// - 内容卡片、消息与代码块始终实底，保证长会话滚动性能与可读性。
+// 自用 iOS 27.3：底部 Tab、聊天头、sheet 顶部工具按钮、附件 + / 发送 / 图片预览操作统一使用
+// 系统原生 Glass 按钮，尺寸/热区/间距由系统决定；仅系统 Reduce Transparency / Increase Contrast 自动降级。
 
-private struct HMGlassEnabledKey: EnvironmentKey {
-    static let defaultValue = true
+/// 统一玻璃图标按钮：`.buttonStyle(.glass)` 直接应用在真正的 Button 上（不是 label 上），
+/// 由系统决定尺寸、热区、间距与按压；不写死 frame / 自绘玻璃。iOS 26+ 原生 Glass，旧系统 `.borderless`。
+struct HMGlassChromeButton: View {
+    let systemName: String
+    let label: String
+    var isEnabled: Bool = true
+    var action: () -> Void
+
+    @ViewBuilder
+    var body: some View {
+        if #available(iOS 26.0, *) {
+            Button(action: action) {
+                Image(systemName: systemName)
+                    .font(.system(size: 17, weight: .medium))
+            }
+            .buttonStyle(.glass)
+            .disabled(!isEnabled)
+            .accessibilityLabel(label)
+        } else {
+            Button(action: action) {
+                Image(systemName: systemName)
+                    .font(.system(size: 17, weight: .medium))
+            }
+            .buttonStyle(.borderless)
+            .disabled(!isEnabled)
+            .accessibilityLabel(label)
+        }
+    }
 }
 
-extension EnvironmentValues {
-    /// 是否启用「液态玻璃 Tab」。只控制底部 Tab；由 HarnessMobileApp 根注入。
-    var hmGlassEnabled: Bool {
-        get { self[HMGlassEnabledKey.self] }
-        set { self[HMGlassEnabledKey.self] = newValue }
+/// 玻璃容器材质（composer / 浮层）：iOS 26+ 用 `.glassEffect(.regular)`，旧系统用系统超薄材质。
+struct HMGlassContainerModifier: ViewModifier {
+    var cornerRadius: CGFloat = 28
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content.glassEffect(.regular, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        } else {
+            content
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        }
     }
 }
 
@@ -334,9 +364,9 @@ extension View {
         return modifier(HMSolidSurface(shape: shape, fill: fill, stroke: stroke, shadow: shadow))
     }
 
-    /// sheet 页面统一纯色底，不依赖系统半透明呈现。
+    /// sheet 页面统一原生玻璃材质底（系统自动降级）。
     func hmSolidSheet() -> some View {
-        return self.presentationBackground(HMColor.canvas)
+        return self.presentationBackground(HMColor.canvas.opacity(0.72))
     }
 }
 

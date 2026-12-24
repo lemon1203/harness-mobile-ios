@@ -17,6 +17,8 @@ import {
 import { runNodeCli } from './node-cli.mjs';
 import { runGitCli } from './git-tools.mjs';
 import { runSqliteCli } from './sqlite-tools.mjs';
+import { runCurlCli } from './curl-tools.mjs';
+import { runTeaRoomCli } from './tea-room-tools.mjs';
 
 /** Marks an argv confined by ios-sandbox.mjs; must agree with CONFINE there. */
 export const CONFINE = '/bin/dsh-ios-confine';
@@ -27,9 +29,11 @@ export const READ_LIMIT_BYTES = 10 * 1024 * 1024;
 const SHELL_NAMES = new Set(['bash', 'sh', 'dash', 'zsh']);
 
 // M1 command surface: text/process-free builtins plus offline `sqlite3` backed
-// by Node 24's native `node:sqlite` (see sqlite-tools.mjs). Network commands
-// are never registered (no fetch/network config is passed to Bash), and
-// Python/native JS workers are not enabled.
+// by Node 24's native `node:sqlite` (see sqlite-tools.mjs). just-bash's own
+// network commands are never registered (no fetch/network config is passed to
+// Bash), and Python/native JS workers are not enabled.
+// Our custom `curl` is denied by default and only performs GET/HEAD when an
+// explicit network policy under HARNESS_MOBILE_DATA grants the host.
 // Why just-bash's built-in sqlite3 is NOT used (build26 real-device finding):
 // its sql.js WASM worker has a hardcoded WorkerDefenseInDepth({}) where
 // `function_constructor` is non-excludable, so on iOS NodeMobile every SQL
@@ -497,6 +501,10 @@ const CUSTOM_COMMANDS = [
   // Offline sqlite3 on the engine thread via native node:sqlite (DatabaseSync).
   // Path/SQL confinement reads ctx.fs.iosWritableRoots (policy writable roots).
   defineCommand('sqlite3', guarded((args, ctx) => runSqliteCli(args, ctx))),
+  // Explicitly authorized minimal HTTPS GET/HEAD; never enabled by default.
+  defineCommand('curl', guarded((args, ctx) => runCurlCli(args, ctx))),
+  // Explicitly configured + policy-authorized tea-room FileBrowser bridge.
+  defineCommand('tea-room', guarded((args, ctx) => runTeaRoomCli(args, ctx))),
   defineCommand('node', guarded((args, ctx) => runNodeCli(args, ctx, {
     // child_process commands run in a fresh interpreter over the SAME confined
     // filesystem view and with the same custom commands as the bash tool.

@@ -91,11 +91,9 @@ struct HMSolidActionSheet: View {
     }
 
     var body: some View {
-        ZStack {
-            HMSheetSurface()
+        NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    header
                     VStack(spacing: 0) {
                         ForEach(items.indices, id: \.self) { index in
                             let item = items[index]
@@ -114,15 +112,13 @@ struct HMSolidActionSheet: View {
                             .fixedSize(horizontal: false, vertical: true)
                             .padding(.horizontal, 4)
                     }
-                    Button {
-                        HMHaptics.tap()
-                        dismiss()
-                    } label: {
-                        Text("取消")
+                    if let subject, !subject.isEmpty {
+                        Text(subject)
+                            .font(.system(size: 12, weight: .regular))
+                            .foregroundStyle(HMColor.textSecondary)
+                            .lineLimit(1)
+                            .padding(.horizontal, 4)
                     }
-                    .buttonStyle(HMButtonStyle(kind: .secondary, height: 48))
-                    .accessibilityLabel("关闭操作菜单")
-                    .padding(.top, 2)
                 }
                 .padding(.horizontal, HMMetrics.pagePadding)
                 .padding(.top, 12)
@@ -137,6 +133,16 @@ struct HMSolidActionSheet: View {
             }
             .scrollBounceBehavior(.basedOnSize)
             .scrollIndicators(.hidden)
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    HMGlassChromeButton(systemName: "xmark", label: "关闭操作菜单") {
+                        HMHaptics.tap()
+                        dismiss()
+                    }
+                }
+            }
         }
         .onPreferenceChange(HMSolidActionContentHeightKey.self) { height in
             guard height > 1, abs(height - measuredContentHeight) > 0.5 else { return }
@@ -145,27 +151,6 @@ struct HMSolidActionSheet: View {
         .hmSolidSheet()
         .presentationDetents([.height(idealSheetHeight)])
         .presentationDragIndicator(.visible)
-    }
-
-    private var header: some View {
-        HStack(alignment: .center, spacing: 11) {
-            HMIconTile(systemName: "ellipsis.circle.fill", tint: HMColor.accent, size: 38, iconSize: 17)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.system(size: 18, weight: .bold))
-                    .foregroundStyle(HMColor.textPrimary)
-                if let subject, !subject.isEmpty {
-                    Text(subject)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(HMColor.textSecondary)
-                        .lineLimit(1)
-                }
-            }
-            Spacer(minLength: 6)
-        }
-        .padding(.horizontal, 4)
-        .padding(.top, 2)
-        .accessibilityElement(children: .combine)
     }
 
     private func actionRow(_ item: HMSolidActionItem) -> some View {

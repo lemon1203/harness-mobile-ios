@@ -9,11 +9,12 @@ struct SessionDeleteConfirmSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        ZStack {
-            HMSheetSurface()
+        NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    header
+                    Text("此操作不可撤销，请确认要永久删除")
+                        .font(.system(size: 12.5, weight: .regular))
+                        .foregroundStyle(HMColor.textSecondary)
                     sessionCard
                     consequencesCard
                     trashHintCard
@@ -25,40 +26,20 @@ struct SessionDeleteConfirmSheet: View {
                 .frame(maxWidth: 640)
                 .frame(maxWidth: .infinity)
             }
+            .navigationTitle("彻底删除会话？")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    HMGlassChromeButton(systemName: "xmark", label: "取消，不删除") {
+                        HMHaptics.tap()
+                        dismiss()
+                    }
+                }
+            }
         }
         .hmSolidSheet()
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
-    }
-
-    private var header: some View {
-        HStack(alignment: .center, spacing: 11) {
-            HMIconTile(systemName: "trash.fill", tint: HMColor.warning, size: 42, iconSize: 18)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("彻底删除会话？")
-                    .font(.system(size: 20, weight: .bold))
-                    .foregroundStyle(HMColor.textPrimary)
-                Text("此操作不可撤销，请确认要永久删除")
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(HMColor.textSecondary)
-            }
-            Spacer(minLength: 6)
-            Button {
-                HMHaptics.tap()
-                dismiss()
-            } label: {
-                Text("取消")
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(HMColor.textPrimary)
-                    .padding(.horizontal, 12)
-                    .frame(height: 30)
-                    .background(HMColor.fillSoft, in: Capsule())
-                    .overlay(Capsule().strokeBorder(HMColor.hairline, lineWidth: 0.8))
-                    .contentShape(Capsule())
-            }
-            .buttonStyle(HMScaleButtonStyle())
-        }
-        .padding(.top, 4)
     }
 
     private var sessionCard: some View {
@@ -147,14 +128,7 @@ struct SessionDeleteConfirmSheet: View {
             .accessibilityLabel("永久删除会话，无法恢复")
             .accessibilityHint("将先移入回收站，再永久清除回收站条目；同时删除子会话组与独占附件")
 
-            Button {
-                HMHaptics.tap()
-                dismiss()
-            } label: {
-                Text("取消")
-            }
-            .buttonStyle(HMButtonStyle(kind: .secondary, height: 48))
-            .accessibilityLabel("取消，不删除")
+            // 取消统一由原生 toolbar × 提供，避免重复文字胶囊。
         }
         .padding(.top, 2)
     }

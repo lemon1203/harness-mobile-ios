@@ -64,109 +64,21 @@ struct MainTabView: View {
     @ObservedObject var node: NodeHost
     @ObservedObject var chat: ChatStore
     @Binding var tab: Int
-    @Environment(\.hmGlassEnabled) private var glassEnabled
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.colorSchemeContrast) private var contrast
-    @State private var hidesSolidTabBar = false
-
-    /// 液态玻璃只留给 Tab：ON（且系统未开启降低透明度/增强对比度）时完全交给系统原生 TabView；
-    /// OFF 或辅助功能回退时隐藏原生 Tab bar，并绘制固定不透明实底 Tab（不再试图用 toolbarBackground 压住系统玻璃）。
-    private var usesNativeGlassTabBar: Bool {
-        glassEnabled && !reduceTransparency && contrast != .increased
-    }
+    @State private var hidesSolidTabBar = false  // 兼容 LocalRootView 绑定；始终原生 Tab
 
     var body: some View {
         TabView(selection: $tab) {
             LocalRootView(node: node, chat: chat, selectedTab: $tab, hidesSolidTabBar: $hidesSolidTabBar)
                 .tabItem { Label("本机", systemImage: "iphone") }
                 .tag(0)
-                .modifier(HMTabBarNativeVisibility(hidden: !usesNativeGlassTabBar))
             RemoteConnectionsView()
                 .tabItem { Label("远程", systemImage: "desktopcomputer") }
                 .tag(1)
-                .modifier(HMTabBarNativeVisibility(hidden: !usesNativeGlassTabBar))
             SettingsView(chat: chat)
                 .tabItem { Label("设置", systemImage: "gearshape") }
                 .tag(2)
-                .modifier(HMTabBarNativeVisibility(hidden: !usesNativeGlassTabBar))
         }
         .tint(HMColor.accent)
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            if !usesNativeGlassTabBar && !hidesSolidTabBar {
-                HMSolidTabBar(selection: $tab)
-            }
-        }
-    }
-}
-
-/// 仅在需要隐藏原生 Tab bar 时施加 `.toolbar(.hidden, for: .tabBar)`；不需要隐藏时原样返回，不注入任何可见性。
-/// 注意 1：液态玻璃 ON 态的 tab 根上不能写 `.toolbar(.automatic, for: .tabBar)`——根上的显式 `.automatic`
-/// 会压过 pushed `ChatDetailView` 的 `.toolbar(.hidden, for: .tabBar)`，iOS 27 原生 Liquid Glass Tab
-/// 因此在聊天详情页仍然显示并占用聊天区域（build24 真机反馈）。不注入时系统按默认规则显示原生 Tab。
-/// 注意 2：本 modifier 只能用于 MainTabView 上随“液态玻璃开关”静态变化的 tab 根；
-/// 切勿在 NavigationStack 上按 `path.isEmpty` 动态切换（条件分支改变 NavigationStack 的视图类型/identity，
-/// 会导致底层 UINavigationController 重建、build25 真机左缘右滑返回失效）。
-private struct HMTabBarNativeVisibility: ViewModifier {
-    let hidden: Bool
-
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if hidden {
-            content.toolbar(.hidden, for: .tabBar)
-        } else {
-            content
-        }
-    }
-}
-
-/// 固定不透明实底 Tab 栏（仅由非液态玻璃模式使用）：三栏图标+文字、选中淡强调底、顶部发丝线、底部安全区延展、56pt 热区。
-private struct HMSolidTabBar: View {
-    @Binding var selection: Int
-    private let items: [(title: String, icon: String, selectedIcon: String)] = [
-        (title: "本机", icon: "iphone", selectedIcon: "iphone"),
-        (title: "远程", icon: "desktopcomputer", selectedIcon: "desktopcomputer"),
-        (title: "设置", icon: "gearshape", selectedIcon: "gearshape.fill")
-    ]
-
-    var body: some View {
-        VStack(spacing: 0) {
-            Rectangle()
-                .fill(HMColor.hairline)
-                .frame(height: 0.5)
-            HStack(spacing: 0) {
-                ForEach(items.indices, id: \.self) { index in
-                    let item = items[index]
-                    let active = selection == index
-                    Button {
-                        guard selection != index else { return }
-                        HMHaptics.select()
-                        selection = index
-                    } label: {
-                        VStack(spacing: 3) {
-                            Image(systemName: active ? item.selectedIcon : item.icon)
-                                .font(.system(size: 18, weight: active ? .semibold : .medium))
-                                .foregroundStyle(active ? HMColor.accent : HMColor.textSecondary)
-                                .frame(width: 54, height: 30)
-                                .background(active ? HMColor.accentSoft : Color.clear, in: Capsule())
-                            Text(item.title)
-                                .font(.system(size: 10.5, weight: active ? .semibold : .medium))
-                                .foregroundStyle(active ? HMColor.accent : HMColor.textSecondary)
-                        }
-                        .frame(maxWidth: .infinity, minHeight: 56)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(HMScaleButtonStyle(pressedScale: 0.96))
-                    .accessibilityLabel(item.title)
-                    .accessibilityAddTraits(active ? [.isSelected] : [])
-                }
-            }
-            .padding(.horizontal, 10)
-            .padding(.top, 2)
-            .padding(.bottom, 2)
-        }
-        .background(HMColor.surface.ignoresSafeArea(edges: .bottom))
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("底部导航")
     }
 }
 
@@ -247,18 +159,10 @@ struct ChatDetailView: View {
     /// 会话头部：原生 inline 标题/状态 + 轻量返回与工作台按钮，去掉厚重居中胶囊与圆底图标。
     private var chatHeader: some View {
         HStack(alignment: .center, spacing: 8) {
-            Button {
+            HMGlassChromeButton(systemName: "chevron.left", label: "返回侧边栏") {
                 HMHaptics.tap()
                 dismiss()
-            } label: {
-                Image(systemName: "chevron.left")
-                    .font(.system(size: 19, weight: .medium))
-                    .foregroundStyle(HMColor.accent)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
             }
-            .buttonStyle(HMScaleButtonStyle())
-            .accessibilityLabel("返回侧边栏")
 
             VStack(alignment: .leading, spacing: 1) {
                 Text(chat.currentTitle)
@@ -284,33 +188,20 @@ struct ChatDetailView: View {
             Spacer(minLength: 4)
 
             if chat.isReady {
-                Button {
+                HMGlassChromeButton(systemName: "rectangle.3.group", label: "工作台") {
                     HMHaptics.tap()
                     showWorkbench = true
-                } label: {
-                    Image(systemName: "rectangle.3.group")
-                        .font(.system(size: 17, weight: .medium))
-                        .foregroundStyle(HMColor.accent)
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
                 }
-                .buttonStyle(HMScaleButtonStyle())
-                .accessibilityLabel("工作台")
             } else {
                 Color.clear
                     .frame(width: 44, height: 44)
                     .accessibilityHidden(true)
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.top, 2)
-        .padding(.bottom, 4)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 4)
         .frame(maxWidth: 900)
         .frame(maxWidth: .infinity)
-        .background {
-            HMHeaderBarBackdrop(fill: HMColor.canvas, hairlineOnBottom: true)
-                .ignoresSafeArea(edges: .top)
-        }
     }
 }
 

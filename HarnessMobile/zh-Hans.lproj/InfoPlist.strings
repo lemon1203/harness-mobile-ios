@@ -2,3 +2,4 @@
 "NSCameraUsageDescription" = "用于拍摄照片并作为消息图片附件发送。";
 "NSPhotoLibraryUsageDescription" = "用于读取最新截屏缩略图供你点击添加到聊天，仅在本机处理，不会自动上传。";
 "NSPhotoLibraryAddUsageDescription" = "需要相册「仅添加」权限，把聊天图片保存到系统相册（不读取相册）。";
+"NSLocalNetworkUsageDescription" = "用于连接你配置的局域网茶话间文件服务（只访问你填写的地址）。";

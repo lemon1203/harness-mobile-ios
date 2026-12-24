@@ -22,7 +22,7 @@ struct ModelPanelView: View {
         }
         .padding(14)
         .frame(width: 340, alignment: .leading)
-        .hmSolid(in: RoundedRectangle(cornerRadius: 24, style: .continuous), fill: HMColor.surface, stroke: HMColor.hairline, shadow: true)
+        .modifier(HMGlassContainerModifier(cornerRadius: 24))
         .onAppear { syncPreview(current) }
         .onChange(of: store.selectedModel?.id) { _ in syncPreview(current) }
     }
@@ -35,19 +35,10 @@ struct ModelPanelView: View {
                     .foregroundStyle(HMColor.textSecondary)
                     .tracking(0.6)
                 Spacer(minLength: 6)
-                Button {
+                HMGlassChromeButton(systemName: "xmark", label: "关闭模型面板") {
                     HMHaptics.tap()
                     onClose()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 9.5, weight: .bold))
-                        .foregroundStyle(HMColor.textSecondary)
-                        .frame(width: 26, height: 26)
-                        .background(HMColor.fillSoft, in: Circle())
-                        .contentShape(Circle())
                 }
-                .buttonStyle(HMScaleButtonStyle())
-                .accessibilityLabel("关闭模型面板")
             }
 
             Button {
@@ -188,20 +179,10 @@ struct ModelPanelView: View {
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(HMColor.textPrimary)
                 Spacer(minLength: 6)
-                Button {
+                HMGlassChromeButton(systemName: "xmark", label: "关闭模型面板") {
                     HMHaptics.tap()
                     onClose()
-                } label: {
-                    Text("完成")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(HMColor.textPrimary)
-                        .padding(.horizontal, 12)
-                        .frame(height: 30)
-                        .background(HMColor.fillSoft, in: Capsule())
-                        .overlay(Capsule().strokeBorder(HMColor.hairline, lineWidth: 0.8))
-                        .contentShape(Capsule())
                 }
-                .buttonStyle(HMScaleButtonStyle())
             }
 
             if store.models.isEmpty {

@@ -127,7 +127,7 @@ struct SlashCommandPanel: View {
             }
         }
         .frame(maxWidth: 640, alignment: .leading)
-        .hmSolid(in: RoundedRectangle(cornerRadius: 20, style: .continuous), fill: HMColor.surface, stroke: HMColor.hairline, shadow: true)
+        .modifier(HMGlassContainerModifier(cornerRadius: 20))
     }
 }
 
@@ -140,11 +140,17 @@ struct PresetPickerSheet: View {
     @State private var loading = false
 
     var body: some View {
-        ZStack {
-            HMSheetSurface()
+        NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    header
+                    HStack(spacing: 8) {
+                        Image(systemName: "square.stack").font(.system(size: 14, weight: .medium)).foregroundStyle(HMColor.accent)
+                        Text("选择后用该预设新建空白会话 · 当前：\(currentName)")
+                            .font(.system(size: 12, weight: .regular))
+                            .foregroundStyle(HMColor.textSecondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                    }
 
                     if let error = store.agentPresetError {
                         VStack(alignment: .leading, spacing: 9) {
@@ -197,43 +203,21 @@ struct PresetPickerSheet: View {
                 .frame(maxWidth: 640)
                 .frame(maxWidth: .infinity)
             }
+            .navigationTitle("Agent 预设")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    HMGlassChromeButton(systemName: "xmark", label: "关闭 Agent 预设") {
+                        HMHaptics.tap()
+                        dismiss()
+                    }
+                }
+            }
         }
         .hmSolidSheet()
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
         .task { await reload() }
-    }
-
-    private var header: some View {
-        HStack(alignment: .center, spacing: 11) {
-            HMIconTile(systemName: "square.stack", tint: HMColor.accent, size: 38, iconSize: 16)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Agent 预设")
-                    .font(.system(size: 19, weight: .bold))
-                    .foregroundStyle(HMColor.textPrimary)
-                Text("选择后将用该预设新建空白会话 · 当前：\(currentName)")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(HMColor.textSecondary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
-            }
-            Spacer(minLength: 6)
-            Button {
-                HMHaptics.tap()
-                dismiss()
-            } label: {
-                Text("完成")
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(HMColor.textPrimary)
-                    .padding(.horizontal, 12)
-                    .frame(height: 30)
-                    .background(HMColor.fillSoft, in: Capsule())
-                    .overlay(Capsule().strokeBorder(HMColor.hairline, lineWidth: 0.8))
-                    .contentShape(Capsule())
-            }
-            .buttonStyle(HMScaleButtonStyle())
-        }
-        .padding(.top, 4)
     }
 
     private var currentName: String {
@@ -371,11 +355,19 @@ struct GoalActionSheet: View {
     }
 
     var body: some View {
-        ZStack {
-            HMSheetSurface()
+        NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    header
+                    HStack(spacing: 6) {
+                        Image(systemName: "scope").font(.system(size: 13, weight: .medium)).foregroundStyle(phaseTint)
+                        if store.goal != nil {
+                            Text(phaseText).font(.system(size: 12, weight: .medium)).foregroundStyle(phaseTint)
+                        }
+                        Text("暂停、恢复、编辑或清除当前会话目标")
+                            .font(.system(size: 12, weight: .regular))
+                            .foregroundStyle(HMColor.textSecondary)
+                            .lineLimit(1)
+                    }
 
                     if let errorText {
                         HMNotice(text: errorText, tone: .error, icon: "exclamationmark.triangle.fill")
@@ -418,6 +410,16 @@ struct GoalActionSheet: View {
                 .frame(maxWidth: 640)
                 .frame(maxWidth: .infinity)
             }
+            .navigationTitle("目标")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    HMGlassChromeButton(systemName: "xmark", label: "关闭目标") {
+                        HMHaptics.tap()
+                        dismiss()
+                    }
+                }
+            }
         }
         .hmSolidSheet()
         .presentationDetents([.medium, .large])
@@ -432,47 +434,6 @@ struct GoalActionSheet: View {
         } message: {
             Text("清除后模型不会继续朝这个目标推进；会话历史会保留。")
         }
-    }
-
-    private var header: some View {
-        HStack(alignment: .center, spacing: 11) {
-            HMIconTile(systemName: "scope", tint: phaseTint, size: 38, iconSize: 16)
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 7) {
-                    Text("目标")
-                        .font(.system(size: 19, weight: .bold))
-                        .foregroundStyle(HMColor.textPrimary)
-                    if store.goal != nil {
-                        Text(phaseText)
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(phaseTint)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(phaseTint.opacity(0.12), in: Capsule())
-                    }
-                }
-                Text("暂停、恢复、编辑或清除当前会话目标")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(HMColor.textSecondary)
-                    .lineLimit(1)
-            }
-            Spacer(minLength: 6)
-            Button {
-                HMHaptics.tap()
-                dismiss()
-            } label: {
-                Text("完成")
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(HMColor.textPrimary)
-                    .padding(.horizontal, 12)
-                    .frame(height: 30)
-                    .background(HMColor.fillSoft, in: Capsule())
-                    .overlay(Capsule().strokeBorder(HMColor.hairline, lineWidth: 0.8))
-                    .contentShape(Capsule())
-            }
-            .buttonStyle(HMScaleButtonStyle())
-        }
-        .padding(.top, 4)
     }
 
     private func objectiveCard(_ goal: SessionGoal) -> some View {

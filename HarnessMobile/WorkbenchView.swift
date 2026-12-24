@@ -27,46 +27,23 @@ struct WorkbenchView: View {
 
     var body: some View {
         NavigationStack {
-            ZStack {
-                HMSheetSurface()
-                VStack(spacing: 0) {
-                    HStack(spacing: 8) {
-                        Text("工作台")
-                            .font(.system(size: 16.5, weight: .semibold))
-                            .foregroundStyle(HMColor.textPrimary)
-                        Spacer(minLength: 6)
-                        Button {
-                            HMHaptics.tap()
-                            dismiss()
-                        } label: {
-                            Text("完成")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(HMColor.textPrimary)
-                                .padding(.horizontal, 12)
-                                .frame(width: 64, height: 34)
-                                .background(HMColor.surface, in: Capsule())
-                                .overlay(Capsule().strokeBorder(HMColor.hairline, lineWidth: 0.8))
-                                .padding(.vertical, 5)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(HMScaleButtonStyle())
-                        .accessibilityLabel("关闭工作台")
+            VStack(spacing: 0) {
+                segmentedControl
+                Group {
+                    if tab == 0 { filesTab } else if tab == 1 { contextTab } else { changesTab }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .navigationTitle("工作台")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    HMGlassChromeButton(systemName: "xmark", label: "关闭工作台") {
+                        HMHaptics.tap()
+                        dismiss()
                     }
-                    .padding(.horizontal, HMMetrics.pagePadding)
-                    .padding(.top, 2)
-                    .padding(.bottom, 4)
-                    .background {
-                        HMHeaderBarBackdrop(fill: HMColor.canvas, hairlineOnBottom: true)
-                            .ignoresSafeArea(edges: .top)
-                    }
-                    segmentedControl
-                    Group {
-                        if tab == 0 { filesTab } else if tab == 1 { contextTab } else { changesTab }
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
-            .toolbar(.hidden, for: .navigationBar)
             .task { await reload() }
             .sheet(item: $selectedFile) { entry in
                 FilePreviewView(store: store, entry: entry)
@@ -300,125 +277,82 @@ struct FilePreviewView: View {
     @State private var errorText: String?
     @State private var copied = false
 
-    private var previewHeader: some View {
-        HStack(spacing: 8) {
-            Button {
-                HMHaptics.tap()
-                dismiss()
-            } label: {
-                Text("关闭")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(HMColor.textPrimary)
-                    .frame(width: 60, height: 34)
-                    .background(HMColor.surface, in: Capsule())
-                    .overlay(Capsule().strokeBorder(HMColor.hairline, lineWidth: 0.8))
-                    .padding(.vertical, 5)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(HMScaleButtonStyle())
-            .accessibilityLabel("关闭文件预览")
-
-            Spacer(minLength: 4)
-            Text(entry.name)
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(HMColor.textPrimary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-            Spacer(minLength: 4)
-
-            if let preview, !preview.text.isEmpty {
-                Button {
-                    UIPasteboard.general.string = preview.text
-                    HMHaptics.success()
-                    copied = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
-                } label: {
-                    Text(copied ? "已复制" : "复制")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(copied ? HMColor.success : HMColor.textPrimary)
-                        .frame(width: 60, height: 34)
-                        .background(HMColor.surface, in: Capsule())
-                        .overlay(Capsule().strokeBorder(HMColor.hairline, lineWidth: 0.8))
-                        .padding(.vertical, 5)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(HMScaleButtonStyle())
-                .accessibilityLabel(copied ? "已复制文件内容" : "复制文件内容")
-            } else {
-                Color.clear.frame(width: 60, height: 44)
-            }
-        }
-        .padding(.horizontal, 10)
-        .padding(.top, 2)
-        .padding(.bottom, 4)
-        .background {
-            HMHeaderBarBackdrop(fill: HMColor.canvas, hairlineOnBottom: true)
-                .ignoresSafeArea(edges: .top)
-        }
-    }
-
     var body: some View {
         NavigationStack {
-            ZStack {
-                HMSheetSurface()
-                Group {
-                    if loading {
-                        VStack(spacing: 12) {
-                            ProgressView().tint(HMColor.accent)
-                            Text("读取文件…")
-                                .font(.system(size: 13, weight: .medium))
+            Group {
+                if loading {
+                    VStack(spacing: 12) {
+                        ProgressView().tint(HMColor.accent)
+                        Text("读取文件…")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(HMColor.textSecondary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if let errorText {
+                    ScrollView {
+                        HMStateCard(icon: "doc.badge.exclamationmark", title: "无法预览", message: errorText, tint: HMColor.danger)
+                            .padding(16)
+                    }
+                } else if let preview {
+                    VStack(spacing: 0) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "doc.text")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(HMColor.textTertiary)
+                            Text(preview.lines == 1 ? "1 行" : "\(preview.lines) 行")
+                                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
                                 .foregroundStyle(HMColor.textSecondary)
-                        }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    } else if let errorText {
-                        ScrollView {
-                            HMStateCard(icon: "doc.badge.exclamationmark", title: "无法预览", message: errorText, tint: HMColor.danger)
-                                .padding(16)
-                        }
-                    } else if let preview {
-                        VStack(spacing: 0) {
-                            HStack(spacing: 6) {
-                                Image(systemName: "doc.text")
-                                    .font(.system(size: 10.5, weight: .semibold))
+                            if !preview.eof {
+                                Text("· 仅显示前 \(preview.lines) 行")
+                                    .font(.system(size: 11.5, weight: .medium))
                                     .foregroundStyle(HMColor.textTertiary)
-                                Text(preview.lines == 1 ? "1 行" : "\(preview.lines) 行")
-                                    .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                                    .foregroundStyle(HMColor.textSecondary)
-                                if !preview.eof {
-                                    Text("· 仅显示前 \(preview.lines) 行")
-                                        .font(.system(size: 11.5, weight: .medium))
-                                        .foregroundStyle(HMColor.textTertiary)
-                                }
-                                Spacer(minLength: 6)
-                                Text(entry.path)
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .foregroundStyle(HMColor.textTertiary)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
                             }
-                            .padding(.horizontal, 16)
-                            .padding(.top, 8)
-                            .padding(.bottom, 8)
+                            Spacer(minLength: 6)
+                            Text(entry.path)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(HMColor.textTertiary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.top, 8)
+                        .padding(.bottom, 8)
 
-                            ScrollView([.vertical, .horizontal]) {
-                                Text(preview.text.isEmpty ? "（空文件）" : preview.text)
-                                    .font(.system(.footnote, design: .monospaced))
-                                    .foregroundStyle(preview.text.isEmpty ? HMColor.textTertiary : HMColor.textPrimary)
-                                    .lineSpacing(3)
-                                    .textSelection(.enabled)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(14)
+                        ScrollView([.vertical, .horizontal]) {
+                            Text(preview.text.isEmpty ? "（空文件）" : preview.text)
+                                .font(.system(.footnote, design: .monospaced))
+                                .foregroundStyle(preview.text.isEmpty ? HMColor.textTertiary : HMColor.textPrimary)
+                                .lineSpacing(3)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(14)
+                        }
+                        .background(HMColor.codeSurface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .padding(.horizontal, 12)
+                        .padding(.bottom, 12)
+                    }
+                }
+            }
+            .navigationTitle(entry.name)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    HStack(spacing: 0) {
+                        if let preview, !preview.text.isEmpty {
+                            HMGlassChromeButton(systemName: copied ? "checkmark" : "doc.on.doc", label: copied ? "已复制文件内容" : "复制文件内容") {
+                                UIPasteboard.general.string = preview.text
+                                HMHaptics.success()
+                                copied = true
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
                             }
-                            .background(HMColor.codeSurface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(HMColor.hairline, lineWidth: 0.8))
-                            .padding(.horizontal, 12)
-                            .padding(.bottom, 12)
+                        }
+                        HMGlassChromeButton(systemName: "xmark", label: "关闭文件预览") {
+                            HMHaptics.tap()
+                            dismiss()
                         }
                     }
                 }
             }
-            .safeAreaInset(edge: .top, spacing: 0) { previewHeader }
-            .toolbar(.hidden, for: .navigationBar)
             .task {
                 loading = true; errorText = nil
                 do {

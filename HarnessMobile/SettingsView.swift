@@ -1,9 +1,10 @@
 import SwiftUI
 
-/// 设置中心：iOS 原生 Large Title + inset grouped 列表，9 个语义单一入口保持全部可达。
+/// 设置中心：iOS 原生 Large Title + inset grouped 列表，全部语义单一入口保持可达。
 struct SettingsView: View {
     @ObservedObject var chat: ChatStore
     @EnvironmentObject private var settings: AppSettings
+    @State private var teaRoomEnabled = UserDefaults.standard.bool(forKey: "harness-mobile.tea-room.enabled.v1")
 
     private var versionText: String {
         let info = Bundle.main.infoDictionary
@@ -53,7 +54,7 @@ struct SettingsView: View {
                     engineStatusCard
                     HMSettingsGroup(header: "外观与阅读") {
                         hubLink(title: "外观",
-                                value: "\(settings.appearance.title) · \(settings.glassMaterialEnabled ? "液态玻璃" : "实底") Tab",
+                                value: settings.appearance.title,
                                 icon: "circle.lefthalf.filled") {
                             SettingsAppearancePage(chat: chat).environmentObject(settings)
                         }
@@ -107,6 +108,14 @@ struct SettingsView: View {
                         }
                     }
 
+                    HMSettingsGroup(header: "连接") {
+                        hubLink(title: "茶话间",
+                                value: teaRoomEnabled ? "已启用" : "未启用",
+                                icon: "cup.and.saucer") {
+                            SettingsTeaRoomPage()
+                        }
+                    }
+
                     HMSettingsGroup(header: "系统", footer: "偏好保存在本机；会话与权限相关项以官方 DSH 设置为准。") {
                         hubLink(title: "诊断与关于",
                                 value: versionText,
@@ -128,6 +137,7 @@ struct SettingsView: View {
         }
         .onAppear {
             Task { await chat.refreshBusyEnterSetting() }
+            teaRoomEnabled = UserDefaults.standard.bool(forKey: "harness-mobile.tea-room.enabled.v1")
         }
     }
 
