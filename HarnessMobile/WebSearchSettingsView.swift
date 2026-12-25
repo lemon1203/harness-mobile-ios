@@ -116,11 +116,11 @@ struct WebSearchSettingsView: View {
     private func providerOptionsContent(_ options: [ProviderOption], selection: Binding<String?>) -> some View {
         return VStack(spacing: 8) {
             ForEach(options) { option in
-                let selected = selectionBinding.wrappedValue == option.id
+                let selected = selection.wrappedValue == option.id
                 let disabled = option.id == "web-search-free" && !settings.pluginAvailable
                 Button {
                     HMHaptics.select()
-                    selectionBinding.wrappedValue = option.id
+                    selection.wrappedValue = option.id
                     providerError = nil
                     providerSuccess = false
                     if option.id == "web-search-free" && !hasCustomConfig {

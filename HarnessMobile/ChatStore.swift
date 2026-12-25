@@ -2555,6 +2555,16 @@ final class ChatStore: ObservableObject {
             }
             return nil
         }
+
+        static func == (lhs: WebSearchSettings, rhs: WebSearchSettings) -> Bool {
+            return lhs.pluginAvailable == rhs.pluginAvailable
+                && lhs.searchProvider == rhs.searchProvider
+                && lhs.fetchProvider == rhs.fetchProvider
+                && lhs.searxngURLs == rhs.searxngURLs
+                && lhs.hasTinyFishKey == rhs.hasTinyFishKey
+                && lhs.providerOrder == rhs.providerOrder
+                && lhs.enableFetch == rhs.enableFetch
+        }
     }
 
     struct WebSearchKeyTestResult: Identifiable, Equatable {
