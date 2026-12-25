@@ -68,7 +68,7 @@ struct MainTabView: View {
 
     var body: some View {
         TabView(selection: $tab) {
-            LocalRootView(node: node, chat: chat, selectedTab: $tab, hidesSolidTabBar: $hidesSolidTabBar)
+            LocalRootView(node: node, chat: chat, hidesSolidTabBar: $hidesSolidTabBar)
                 .tabItem { Label("本机", systemImage: "iphone") }
                 .tag(0)
             RemoteConnectionsView()
@@ -82,17 +82,16 @@ struct MainTabView: View {
     }
 }
 
-/// 本机 Tab 的根就是整页侧边栏（工作区/会话/新建/搜索/设置入口）；选中会话后 push 到聊天详情。
+/// 本机 Tab 的根就是整页侧边栏（工作区/会话/新建/搜索/回收站入口）；设置由底部原生 Tab 提供，选中会话后 push 到聊天详情。
 struct LocalRootView: View {
     @ObservedObject var node: NodeHost
     @ObservedObject var chat: ChatStore
-    @Binding var selectedTab: Int
     @Binding var hidesSolidTabBar: Bool
     @State private var path: [ChatRoute] = []
 
     var body: some View {
         NavigationStack(path: $path) {
-            LocalSidebarPage(chat: chat, onOpenChat: { path.append(.conversation) }, onOpenSettings: { selectedTab = 2 })
+            LocalSidebarPage(chat: chat, onOpenChat: { path.append(.conversation) })
                 .hmEnableInteractivePop()
                 .navigationDestination(for: ChatRoute.self) { _ in
                     ChatDetailView(chat: chat, hidesSolidTabBar: $hidesSolidTabBar)
@@ -110,13 +109,9 @@ struct ChatDetailView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var showWorkbench = false
     @State private var headerPanel: HMChatHeaderPanel?
-    @State private var showSessionActions = false
     @State private var pendingPermissionChoice: PermissionOption?
     @State private var permissionActionToken = 0
     @State private var pendingPermission: PermissionOption?
-    @State private var renameSessionTarget = false
-    @State private var renameSessionText = ""
-    @State private var confirmDeletePermanent = false
 
     private var presetTitle: String {
         HMPresetDisplay.name(for: chat.selectedPreset,
@@ -195,24 +190,6 @@ struct ChatDetailView: View {
         } message: {
             Text("更高权限可能允许模型修改工作区之外的文件或执行更多操作，请确认。")
         }
-        .sheet(isPresented: $showSessionActions) { sessionActionSheet }
-        .alert("重命名会话", isPresented: $renameSessionTarget) {
-            TextField("会话标题", text: $renameSessionText)
-            Button("取消", role: .cancel) { renameSessionTarget = false }
-            Button("保存") {
-                if let sid = chat.currentSessionID, !renameSessionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Task { await chat.renameSession(id: sid, title: renameSessionText) }
-                }
-                renameSessionTarget = false
-            }
-        }
-        .sheet(isPresented: $confirmDeletePermanent) {
-            SessionDeleteConfirmSheet(title: chat.currentTitle, isCurrent: true, onConfirm: {
-                if let sid = chat.currentSessionID {
-                    Task { _ = try? await chat.deleteSessionPermanently(id: sid) }
-                }
-            })
-        }
     }
 
     // MARK: 标题胶囊锚定浮层（不参与页面 VStack 高度）
@@ -288,47 +265,6 @@ struct ChatDetailView: View {
         }
     }
 
-    private var sessionActionSheet: some View {
-        let row = SessionRow(id: chat.currentSessionID ?? "",
-                             title: chat.currentTitle,
-                             running: chat.isSending,
-                             cwd: nil,
-                             updatedAt: Date().timeIntervalSince1970,
-                             blank: false)
-        let blocked = chat.isSending
-        return HMSolidActionSheet(
-            title: "会话操作",
-            subject: row.title,
-            items: [
-                HMSolidActionItem(id: "rename", title: "重命名", icon: "square.and.pencil"),
-                HMSolidActionItem(id: "fork", title: "分叉会话", icon: "arrow.triangle.branch", isDisabled: blocked),
-                HMSolidActionItem(id: "archive", title: "归档会话", icon: "archivebox", isDisabled: blocked, startsGroup: true),
-                HMSolidActionItem(id: "trash", title: "移入回收站", icon: "trash", tone: .warning, isDisabled: blocked, startsGroup: true),
-                HMSolidActionItem(id: "permanent", title: "彻底删除…", icon: "trash.fill", tone: .destructive, isDisabled: blocked)
-            ],
-            footerNote: blocked ? "该会话正在运行；请先停止后再执行删除/归档操作。" : nil,
-            onSelect: { action in
-                switch action {
-                case "rename":
-                    renameSessionText = chat.currentTitle
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { renameSessionTarget = true }
-                case "fork":
-                    guard let sid = chat.currentSessionID else { return }
-                    Task { if let child = await chat.forkSession(id: sid) { await chat.switchSession(child) } }
-                case "archive":
-                    guard let sid = chat.currentSessionID else { return }
-                    Task { await chat.archiveSession(id: sid) }
-                case "trash":
-                    guard let sid = chat.currentSessionID else { return }
-                    Task { _ = try? await chat.moveSessionToTrash(id: sid) }
-                case "permanent":
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { confirmDeletePermanent = true }
-                default: break
-                }
-            }
-        )
-    }
-
     /// 三列对称：左圆形返回 / 中真正居中玻璃胶囊 / 右圆形工作台；点胶囊弹单层玻璃操作卡片。
     private var chatHeader: some View {
         HStack(alignment: .center, spacing: 8) {
@@ -358,7 +294,7 @@ struct ChatDetailView: View {
                         .lineLimit(1)
                 }
                 .padding(.horizontal, 12)
-                .frame(height: 40)
+                .frame(height: 44)
                 .modifier(HMGlassCapsuleModifier())
                 .contentShape(Capsule())
             }
@@ -386,10 +322,6 @@ struct ChatDetailView: View {
 
     private var headerMenuCard: some View {
         VStack(alignment: .leading, spacing: 0) {
-            menuRow(icon: "slider.horizontal.3", title: "切换模式", value: presetTitle) {
-                openHeaderPanel(.mode)
-            }
-            HMDivider(leadingInset: 14)
             menuRow(icon: "cpu", title: "选择模型", value: chat.selectedModel?.name ?? "选择模型") {
                 openHeaderPanel(.model)
             }
@@ -398,11 +330,6 @@ struct ChatDetailView: View {
                 menuRow(icon: "checkmark.shield", title: "Agent 权限", value: chat.currentPermissionDisplayName) {
                     openHeaderPanel(.permission)
                 }
-            }
-            HMDivider(leadingInset: 14)
-            menuRow(icon: "ellipsis.circle", title: "会话操作…", value: nil) {
-                closeHeaderPanel()
-                showSessionActions = true
             }
         }
         .padding(.vertical, 4)
@@ -437,7 +364,6 @@ struct ChatDetailView: View {
 struct LocalSidebarPage: View {
     @ObservedObject var chat: ChatStore
     let onOpenChat: () -> Void
-    let onOpenSettings: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var searchText = ""
     @State private var searchIDs: Set<String>?
@@ -1066,34 +992,6 @@ struct LocalSidebarPage: View {
             }
             .buttonStyle(HMScaleButtonStyle())
             .accessibilityLabel("回收站与归档")
-
-            Button {
-                HMHaptics.tap()
-                onOpenSettings()
-            } label: {
-                HStack(spacing: 12) {
-                    Image(systemName: "gearshape")
-                        .font(.system(size: 15, weight: .regular))
-                        .foregroundStyle(HMColor.textPrimary)
-                        .frame(width: 32, height: 32)
-                        .background(HMColor.control, in: Circle())
-                    Text("设置")
-                        .font(.system(size: 15, weight: .regular))
-                        .foregroundStyle(HMColor.textPrimary)
-                    Spacer(minLength: 4)
-                    HStack(spacing: 5) {
-                        Circle().fill(enginePillTint).frame(width: 6, height: 6)
-                        Text(chat.isReady ? "引擎运行中" : "连接中")
-                            .font(.system(size: 12, weight: .regular))
-                            .foregroundStyle(HMColor.textSecondary)
-                    }
-                }
-                .padding(.horizontal, 8)
-                .frame(minHeight: 52)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(HMScaleButtonStyle())
-            .accessibilityLabel("设置，\(chat.isReady ? "引擎运行中" : "连接中")")
         }
         .padding(.top, 8)
     }

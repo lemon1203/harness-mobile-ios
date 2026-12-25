@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 输入栏「＋」的附件/模式托盘：原生 NavigationStack toolbar + 系统玻璃按钮。
+/// 输入栏「＋」的附件/模式托盘：单一原生 sheet 表面 + 原生 NavigationStack toolbar，不再叠自绘玻璃容器。
 /// 顺序：统一媒体/附件入口（拍照 → 相册 → 文件）→ 图片质量 → 斜杠命令 → 底部说明。
 struct ComposerAttachmentSheet: View {
     @ObservedObject var store: ChatStore
@@ -45,8 +45,6 @@ struct ComposerAttachmentSheet: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .modifier(HMGlassContainerModifier(cornerRadius: 32))
-        .presentationBackground(.clear)
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
     }

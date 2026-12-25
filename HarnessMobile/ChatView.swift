@@ -224,6 +224,8 @@ struct ChatView: View {
     /// nil = 跟随底部时只渲染最近 historyWindowSize 条；用户上翻/加载更早后固定在这个锚点上，
     /// 新消息继续追加也不会把正在阅读的更早消息挤出窗口。
     @State private var oldestVisibleID: UUID?
+    /// 内容顶端接近视口顶部时为 true：自动展开本地渲染窗口，必要时继续向 store 请求更早的持久化历史。
+    @State private var isNearHistoryTop = true
     @State private var copiedMessageID: UUID?
     @State private var copyResetToken = 0
     @State private var commandNotice: HMChatCommandNotice?
@@ -238,10 +240,14 @@ struct ChatView: View {
     @State private var statsDetailSection: StatsDetailSection = .session
     @State private var showPermissionPicker = false
     @State private var pendingPermissionChoice: PermissionOption?
+    /// 软键盘可见期间统计条从底部 VStack 移除，不随键盘顶起；输入栏仍由系统键盘安全区正常上推。
+    @State private var isKeyboardVisible = false
     @FocusState private var composerFocused: Bool
 
     /// 与官方 dsh-attachment-local 的 maxImagesPerMessage=20 对齐；前端不再写死 4 张。
     private let maxDraftImages = 20
+    /// 每次进入 snapshot 后后台顺序预取的页数上限（URL 安全阀）；用户到达顶部仍可按需继续，错误不自动重试。
+    private let maxAutomaticHistoryPages = 80
 
     // 草稿提升到 ChatStore（按会话 id 隔离；视图销毁/切 Tab/切侧栏后仍保留）。
     private var draftKey: String { store.currentDraftKey }
@@ -260,11 +266,11 @@ struct ChatView: View {
     }
 
     private var canSend: Bool {
-        hasDraftContent && !store.isSending && !isRunningCommand && store.isReady && store.selectedModel != nil
+        hasDraftContent && store.currentSessionID != nil && !store.isSending && !isRunningCommand && store.isReady && store.selectedModel != nil
     }
 
     private var canSendBusy: Bool {
-        hasDraftContent && store.isSending && !isRunningCommand && store.isReady
+        hasDraftContent && store.currentSessionID != nil && store.isSending && !isRunningCommand && store.isReady
             && store.selectedModel != nil && !store.busySendInFlight
     }
 
@@ -335,7 +341,7 @@ struct ChatView: View {
                 }
                 composer
                 // 统计条回到 composer 正下方（用户确认的底部布局），点开明细弹层能力保留。
-                if store.sessionStats.hasVisibleStats {
+                if showsSessionStatsBar {
                     SessionStatsBar(stats: store.sessionStats) { section in
                         HMHaptics.tap()
                         statsDetailSection = section
@@ -481,11 +487,22 @@ struct ChatView: View {
     }
 
     private var floatingPanelBottomPadding: CGFloat {
-        // 统计条已回到 composer 正下方；模型面板底部留白需覆盖 composer + 统计条（以及目标/待办条）。
-        var padding: CGFloat = store.sessionStats.hasVisibleStats ? 164 : 140
+        // 统计条紧贴 composer 下方；模型面板底部留白覆盖两者与各自底部间距，保持与原上部净空一致（以及目标/待办条）。
+        var padding: CGFloat = showsSessionStatsBar ? 154 : 138
         if store.goal != nil { padding += 52 }
         if !store.todos.isEmpty { padding += 50 }
         return padding
+    }
+
+    /// 当前显示模式下确实有可展示的统计组（避免简洁模式只有总 token 时出现空白条；键盘隐藏时才参与底部布局）。
+    private var hasAvailableSessionStats: Bool {
+        store.sessionStats.hasVisibleStats
+            && !SessionStatsBar.groups(for: store.sessionStats, detail: settings.usageDetail).isEmpty
+    }
+
+    /// 实际显示统计条：键盘可见时按无统计条处理，composer 用最小底部间距、模型浮层用无统计条基准。
+    private var showsSessionStatsBar: Bool {
+        hasAvailableSessionStats && !isKeyboardVisible
     }
 
     // MARK: - 消息区域
@@ -503,16 +520,14 @@ struct ChatView: View {
                         emptyState
                     }
 
-                    if hiddenEarlierCount > 0 {
-                        earlierMessagesButton(proxy)
-                            .frame(maxWidth: .infinity)
-                    }
+                    historyTopLoader()
 
                     ForEach(visibleMessages) { message in
                         if message.role != .tool {
                             let isLastAssistant = message.role == .assistant && message.id == lastAssistantID
-                            let isStreamingMessage = store.isSending && isLastAssistant
-                            let showActions = isLastAssistant && !store.isSending && !message.text.isEmpty
+                            // 新一轮发送期间的最后一条助手可能还是上一轮已完成回复：只有真正位于消息末尾、仍在流式输出的那条隐藏复制。
+                            let isStreamingMessage = store.isSending && isLastAssistant && store.messages.last?.id == message.id
+                            let showActions = message.role == .assistant && !isStreamingMessage && !message.text.isEmpty
                             if message.role == .assistant,
                                message.id == lastAssistantID,
                                store.turnStartedAt != nil,
@@ -525,14 +540,13 @@ struct ChatView: View {
                                     MessageBubble(
                                         message: message,
                                         isStreaming: false,
-                                        showsActions: true,
+                                        showsCopyAction: true,
                                         copied: copiedMessageID == message.id,
                                         onCopy: { copyMessageText(message) },
-                                        onFork: { forkCurrentConversation() },
                                         onOpenImage: openSessionImage
                                     )
                                 } else {
-                                    // 普通消息只传稳定的画廊入口闭包，不携带逐帧变化的复制/分叉闭包。
+                                    // 普通消息只传稳定的画廊入口闭包，不携带逐帧变化的复制闭包。
                                     MessageBubble(message: message, isStreaming: isStreamingMessage, onOpenImage: openSessionImage)
                                 }
                             }
@@ -576,6 +590,10 @@ struct ChatView: View {
             .coordinateSpace(name: "hmChatScroll")
             .onPreferenceChange(ChatContentTopPreferenceKey.self) { minY in
                 scrollMetrics.contentMinY = minY
+                let nearTop = minY > -120
+                if nearTop != isNearHistoryTop {
+                    isNearHistoryTop = nearTop
+                }
             }
             .onPreferenceChange(ChatContentHeightPreferenceKey.self) { height in
                 scrollMetrics.contentHeight = height
@@ -620,6 +638,11 @@ struct ChatView: View {
                     await store.refreshSlashCommands()
                 }
             }
+            .task(id: historyPrefetchKey) {
+                guard !store.isSending, store.pendingBusySends.isEmpty,
+                      store.hasMoreHistory, store.olderHistoryError == nil else { return }
+                await prefetchOlderHistory(maxPages: maxAutomaticHistoryPages, retryAfterError: false)
+            }
             .onDisappear {
                 settleToken &+= 1
                 if composerFocused || !draft.isEmpty || !pendingImages.isEmpty || !pendingFiles.isEmpty {
@@ -639,20 +662,29 @@ struct ChatView: View {
                     Task { await store.refreshSlashCommands() }
                 }
             }
-            .onChange(of: store.messages.count) { oldCount, newCount in
-                if oldCount == 0 && newCount > 0 {
-                    // 空消息区 → 首个快照批量填充：直接跳到底部，不播放从顶部滑到底部的长动画。
-                    // 若用户已主动上翻脱离跟随，则不可重置跟随或冻结窗口。
+            .onChange(of: store.messages.last?.id) { oldID, newID in
+                if newID == nil {
+                    oldestVisibleID = nil
+                    followBottom = true
+                } else if oldID == nil {
+                    // 空消息区 → 快照批量填充：无动画直接定位到底部；用户已上翻脱离时不抢位置。
                     if followBottom {
                         oldestVisibleID = nil
                         performInitialScroll(proxy)
                     }
-                } else if newCount == 0 {
-                    oldestVisibleID = nil
-                    followBottom = true
                 } else if followBottom {
                     scrollToBottom(proxy, animated: true)
                 }
+            }
+            .onChange(of: isNearHistoryTop) { _, nearTop in
+                guard nearTop else { return }
+                autoExpandEarlierWindow(proxy)
+                requestOlderHistoryAtLoadedFrontier()
+            }
+            .onChange(of: hiddenEarlierCount) { _, _ in
+                // 小体重建后若插入高度仍不足阈值，继续自动展开，直到这一批本地隐藏消息全部露出。
+                scheduleAutoExpandEarlierWindow(proxy)
+                requestOlderHistoryAtLoadedFrontier()
             }
             .onChange(of: store.isSending) { _, sending in
                 if sending {
@@ -689,10 +721,12 @@ struct ChatView: View {
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
+                isKeyboardVisible = true
                 guard followBottom else { return }
                 settleBottom(proxy, delays: [0.03, 0.12, 0.26, 0.45, 0.7])
             }
             .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) { _ in
+                isKeyboardVisible = true
                 guard followBottom else { return }
                 settleBottom(proxy, delays: [0.0, 0.08, 0.2, 0.4])
             }
@@ -706,15 +740,19 @@ struct ChatView: View {
                 settleBottom(proxy, delays: [0.0, 0.05, 0.12, 0.22, 0.35, 0.55, 0.8, 1.05, 1.35])
             }
             .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidHideNotification)) { _ in
+                // 收起动画完成后再恢复统计条，避免它在键盘下滑期间短暂出现在键盘上方。
+                isKeyboardVisible = false
                 guard followBottom else { return }
                 settleBottom(proxy, delays: [0.0, 0.06, 0.16, 0.3, 0.5, 0.75])
             }
-            .onChange(of: store.sessionStats.hasVisibleStats) { _, _ in
+            .onChange(of: showsSessionStatsBar) { _, _ in
                 // 统计条出现在 composer 下方会改变消息区高度；短会话由 minHeight 锚定，长会话补滚保持贴底。
                 guard followBottom else { return }
                 settleBottom(proxy, delays: [0.02, 0.1, 0.25, 0.45])
             }
             .onChange(of: scenePhase) { _, phase in
+                // 进入后台时系统会收起软键盘；即使极少数情况下漏发 DidHide，回前台也不会永久隐藏统计条。
+                if phase == .background { isKeyboardVisible = false }
                 handleChatScenePhase(phase, proxy)
             }
         }
@@ -1041,7 +1079,8 @@ struct ChatView: View {
         .modifier(HMGlassContainerModifier())
         .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: composerActive)
         .padding(.horizontal, 12)
-        .padding(.bottom, 8)
+        // 有统计条时由统计条直接衔接并负责底部安全区留白；无统计条时保留 6pt 最小间距（无 Home Indicator 设备也不贴底）。
+        .padding(.bottom, showsSessionStatsBar ? 0 : 6)
         .padding(.top, 4)
     }
 
@@ -1700,11 +1739,14 @@ struct ChatView: View {
         store.send(text, images: images, busyMode: effectiveBusyMode)
     }
 
-    // MARK: - 长会话尾窗分段渲染（VStack 真实行高 + 显式加载更早消息）
+    // MARK: - 长会话尾窗分段渲染（VStack 真实行高 + 到顶自动展开 + 官方历史分页）
 
-    /// 跟随底部时只渲染最近 30 条；用户上翻或加载更早后从 oldestVisibleID 起渲染到最新。
+    /// 跟随底部时只渲染最近 30 条；用户上翻靠近顶部时自动向前扩展，旧的已加载消息不再需要手动点击按钮。
     private var historyWindowSize: Int { 30 }
     private var historyPageSize: Int { 30 }
+    private var historyPrefetchKey: String {
+        "\(store.historySnapshotVersion)-\(store.isSending)-\(store.pendingBusySends.count)"
+    }
 
     private var visibleMessages: [ChatMessage] {
         let all = store.messages
@@ -1722,36 +1764,109 @@ struct ChatView: View {
         return index
     }
 
+    /// 列表顶部的加载哨兵：本地已加载的旧消息展开时不显示占位；到达已加载历史开头后显示网络分页状态/错误重试。
     @ViewBuilder
-    private func earlierMessagesButton(_ proxy: ScrollViewProxy) -> some View {
+    private func historyTopLoader() -> some View {
         let hidden = hiddenEarlierCount
-        let step = min(historyPageSize, hidden)
-        Button {
-            loadEarlierMessages(proxy)
-        } label: {
-            HStack(spacing: 6) {
-                Image(systemName: "chevron.up.circle.fill")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(HMColor.accent)
-                Text("显示更早的 \(step) 条消息")
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(HMColor.textPrimary)
-                Text("还有 \(hidden) 条")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(HMColor.textTertiary)
+        if hidden == 0, let error = store.olderHistoryError, !store.isLoadingOlderHistory {
+            VStack(spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(HMColor.warning)
+                    Text("更早的消息加载失败")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(HMColor.textPrimary)
+                }
+                Text(error)
+                    .font(.system(size: 11.5, weight: .regular))
+                    .foregroundStyle(HMColor.textSecondary)
+                    .lineSpacing(2)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button {
+                    HMHaptics.tap()
+                    Task {
+                        await prefetchOlderHistory(maxPages: maxAutomaticHistoryPages, retryAfterError: true)
+                    }
+                } label: {
+                    Text("重试")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(HMColor.accent)
+                        .padding(.horizontal, 14)
+                        .frame(height: 32)
+                        .background(HMColor.accentSoft, in: Capsule())
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(HMScaleButtonStyle())
+                .disabled(store.isLoadingOlderHistory)
+                .accessibilityLabel("重新加载更早的消息")
             }
-            .padding(.horizontal, 13)
-            .frame(height: 34)
-            .background(HMColor.surface, in: Capsule())
-            .overlay(Capsule().strokeBorder(HMColor.hairline, lineWidth: 0.8))
-            .shadow(color: HMColor.shadow, radius: 8, x: 0, y: 3)
-            .contentShape(Capsule())
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity)
+        } else if store.isLoadingOlderHistory
+                    || (hidden == 0 && store.pendingBusySends.isEmpty && store.hasMoreHistory
+                        && store.olderHistoryError == nil && isNearHistoryTop) {
+            HStack(spacing: 6) {
+                ProgressView()
+                    .controlSize(.mini)
+                    .tint(HMColor.textSecondary)
+                Text("正在加载更早的消息…")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(HMColor.textSecondary)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 8)
+            .accessibilityElement(children: .combine)
+        } else {
+            Color.clear
+                .frame(height: 1)
+                .accessibilityHidden(true)
         }
-        .buttonStyle(HMScaleButtonStyle())
-        .accessibilityLabel("显示更早的 \(step) 条消息，当前还有 \(hidden) 条更早消息未显示")
     }
 
-    /// 向更早方向扩展窗口，并把原先第一条可见消息锚定在视口顶部，保持阅读位置不跳。
+    /// 顺序预取剩余的更早历史页。snapshot 改变或发送状态变化会取消本任务；store 另有 generation / 单请求防重入。
+    @MainActor
+    private func prefetchOlderHistory(maxPages: Int, retryAfterError: Bool) async {
+        var pages = 0
+        var allowExistingError = retryAfterError
+        while pages < maxPages, !Task.isCancelled, store.hasMoreHistory,
+              !store.isSending, store.pendingBusySends.isEmpty {
+            if !allowExistingError, store.olderHistoryError != nil { break }
+            allowExistingError = false
+            guard await store.loadOlderHistory() else { break }
+            pages += 1
+            await Task.yield()
+        }
+    }
+
+    /// 用户靠近顶部：若还有已加载但未渲染的更早消息，立即自动扩展本地窗口；已到内存开头则由后台/顶部哨兵向 store 翻页。
+    private func autoExpandEarlierWindow(_ proxy: ScrollViewProxy) {
+        guard isNearHistoryTop, hiddenEarlierCount > 0 else { return }
+        loadEarlierMessages(proxy)
+    }
+
+    /// 窗口条数变化后等锚点滚动的布局稳定，再决定是否还需要继续展开，避免同一帧把整段已加载历史一次性摊开。
+    private func scheduleAutoExpandEarlierWindow(_ proxy: ScrollViewProxy) {
+        guard isNearHistoryTop, hiddenEarlierCount > 0 else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+            guard isNearHistoryTop, hiddenEarlierCount > 0 else { return }
+            loadEarlierMessages(proxy)
+        }
+    }
+
+    /// 已加载消息全部显示且人还在顶部：继续向 store 要更早的持久化历史（后台首批达到安全上限后的自动续取也走这里）。
+    private func requestOlderHistoryAtLoadedFrontier() {
+        guard isNearHistoryTop, hiddenEarlierCount == 0, store.hasMoreHistory,
+              store.olderHistoryError == nil, !store.isSending, store.pendingBusySends.isEmpty,
+              !store.isLoadingOlderHistory else { return }
+        Task {
+            await prefetchOlderHistory(maxPages: 20, retryAfterError: false)
+        }
+    }
+
+    /// 本地窗口自动向更早方向扩展一段，并把原先第一条可见消息锚定在视口顶部，保持阅读位置不跳。
     private func loadEarlierMessages(_ proxy: ScrollViewProxy) {
         let all = store.messages
         guard hiddenEarlierCount > 0,
@@ -1759,7 +1874,6 @@ struct ChatView: View {
               let anchorIndex = all.firstIndex(where: { $0.id == anchor.id }) else { return }
         let newIndex = max(0, anchorIndex - historyPageSize)
         guard newIndex < anchorIndex else { return }
-        HMHaptics.tap()
         settleToken &+= 1
         oldestVisibleID = all[newIndex].id
         followBottom = false
@@ -1888,7 +2002,7 @@ struct ChatView: View {
         .transition(.opacity.combined(with: .move(edge: .bottom)))
     }
 
-    // MARK: - 消息操作（复制 / 分叉）
+    // MARK: - 消息操作（仅复制单条回复；会话级分叉在侧栏 contextMenu）
 
     private func copyMessageText(_ message: ChatMessage) {
         UIPasteboard.general.string = message.text
@@ -1908,17 +2022,6 @@ struct ChatView: View {
         let all = store.messages.flatMap { $0.images }
         guard let index = all.firstIndex(where: { $0.id == attachment.id }) else { return }
         imagePreview.presentGallery(initialIndex: index)
-    }
-
-    /// 分叉当前会话（官方 session/fork），成功后切到分支会话；仅非生成中可用。
-    private func forkCurrentConversation() {
-        guard !store.isSending, let sid = store.currentSessionID else { return }
-        HMHaptics.tap()
-        Task {
-            if let child = await store.forkSession(id: sid) {
-                await store.switchSession(child)
-            }
-        }
     }
 
     private func scrollTarget() -> AnyHashable? {
@@ -2261,71 +2364,144 @@ struct SessionStatsBar: View {
     let stats: SessionStatsSummary
     let onOpen: (StatsDetailSection) -> Void
 
-    private var items: [(icon: String, text: String, section: StatsDetailSection)] {
-        var out: [(icon: String, text: String, section: StatsDetailSection)] = []
-        let detailed = settings.usageDetail == .detailed
-        if stats.turns > 0 || stats.steps > 0 {
-            out.append((icon: "arrow.triangle.2.circlepath", text: "\(stats.turns) 轮", section: .session))
-            out.append((icon: "list.number", text: "\(stats.steps) 步", section: .session))
+    struct StatGroup: Identifiable {
+        enum Icon {
+            case symbol(String)
+            case ring(Int)
         }
-        if detailed, let tokensPerSecond = stats.tokensPerSecond {
-            out.append((icon: "bolt.fill", text: "\(tokensPerSecond) tok/s", section: .session))
+
+        let section: StatsDetailSection
+        let icon: Icon
+        let text: String
+        let accessibilityLabel: String
+        var id: StatsDetailSection { section }
+    }
+
+    /// 官方桌面三组统计：会话速度 / Token 与缓存 / 上下文占用。按模式与数据可用性生成，缺失组与连接符不显示。
+    static func groups(for stats: SessionStatsSummary, detail: UsageDetail) -> [StatGroup] {
+        var out: [StatGroup] = []
+
+        if detail == .detailed {
+            var sessionParts: [String] = []
+            var sessionLabels: [String] = []
+            var countParts: [String] = []
+            if stats.turns > 0 { countParts.append("\(stats.turns) 轮") }
+            if stats.steps > 0 { countParts.append("\(stats.steps) 步") }
+            if !countParts.isEmpty {
+                let counts = countParts.joined(separator: " ")
+                sessionParts.append(counts)
+                sessionLabels.append("轮次与步数：\(counts)")
+            }
+            if let speed = stats.tokensPerSecond {
+                sessionParts.append("\(speed) tok/s")
+                sessionLabels.append("生成速度：\(speed) tok/s")
+            }
+            if !sessionParts.isEmpty {
+                out.append(StatGroup(section: .session,
+                                     icon: .symbol("gauge"),
+                                     text: sessionParts.joined(separator: " · "),
+                                     accessibilityLabel: sessionLabels.joined(separator: "，")))
+            }
+
+            var tokenParts: [String] = []
+            var tokenLabels: [String] = []
+            if stats.totalTokens > 0 {
+                let total = HMStatsFormat.compact(stats.totalTokens)
+                tokenParts.append("\(total) tok")
+                tokenLabels.append("总 Token：\(total) tok")
+            }
+            if let cache = stats.cacheHitPercent {
+                tokenParts.append("缓存命中 \(cache)%")
+                tokenLabels.append("缓存命中率：\(cache)%")
+            }
+            if !tokenParts.isEmpty {
+                out.append(StatGroup(section: .tokens,
+                                     icon: .symbol("cylinder"),
+                                     text: tokenParts.joined(separator: " · "),
+                                     accessibilityLabel: tokenLabels.joined(separator: "，")))
+            }
+        } else {
+            if let speed = stats.tokensPerSecond {
+                out.append(StatGroup(section: .session,
+                                     icon: .symbol("gauge"),
+                                     text: "\(speed) tok/s",
+                                     accessibilityLabel: "生成速度：\(speed) tok/s"))
+            }
+            if let cache = stats.cacheHitPercent {
+                out.append(StatGroup(section: .tokens,
+                                     icon: .symbol("cylinder"),
+                                     text: "缓存命中 \(cache)%",
+                                     accessibilityLabel: "缓存命中率：\(cache)%"))
+            }
         }
-        if stats.totalTokens > 0 {
-            out.append((icon: "sum", text: "\(HMStatsFormat.compact(stats.totalTokens)) tok", section: .tokens))
-        }
-        if detailed, let cacheHitPercent = stats.cacheHitPercent {
-            out.append((icon: "square.stack", text: "缓存命中 \(cacheHitPercent)%", section: .tokens))
-        }
-        if detailed, let contextPercent = stats.contextPercent {
-            out.append((icon: "gauge", text: "上下文 \(contextPercent)%", section: .context))
+
+        if let context = stats.contextPercent {
+            out.append(StatGroup(section: .context,
+                                 icon: .ring(context),
+                                 text: "\(context)%",
+                                 accessibilityLabel: "上下文占用：\(context)%"))
         }
         return out
     }
 
+    @ViewBuilder
+    private func groupIcon(_ group: StatGroup) -> some View {
+        switch group.icon {
+        case .symbol(let name):
+            Image(systemName: name)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(HMColor.textSecondary)
+                .frame(width: 12, height: 12)
+                .accessibilityHidden(true)
+        case .ring(let percent):
+            let clamped = CGFloat(max(0, min(100, percent))) / 100
+            ZStack {
+                Circle()
+                    .stroke(HMColor.textSecondary.opacity(0.24), lineWidth: 1.6)
+                Circle()
+                    .trim(from: 0, to: clamped)
+                    .stroke(HMColor.textSecondary, style: StrokeStyle(lineWidth: 1.6, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+            }
+            .frame(width: 12, height: 12)
+            .accessibilityHidden(true)
+        }
+    }
+
+    private func groupLabel(_ group: StatGroup) -> some View {
+        return HStack(spacing: 4) {
+            groupIcon(group)
+            Text(group.text)
+                .font(.system(size: 11, weight: .regular).monospacedDigit())
+                .foregroundStyle(HMColor.textSecondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.72)
+                .allowsTightening(true)
+        }
+        .padding(.horizontal, 2)
+        .frame(height: 30)
+        .contentShape(Rectangle())
+    }
+
+    @ViewBuilder
     var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                ForEach(items.indices, id: \.self) { index in
+        let groups = Self.groups(for: stats, detail: settings.usageDetail)
+        if !groups.isEmpty {
+            HStack(spacing: 10) {
+                ForEach(groups) { group in
                     Button {
-                        HMHaptics.tap()
-                        onOpen(items[index].section)
+                        onOpen(group.section)
                     } label: {
-                        HStack(spacing: 4) {
-                            Text(items[index].text)
-                                .font(.system(size: 11, weight: .regular).monospacedDigit())
-                                .foregroundStyle(HMColor.textSecondary)
-                                .lineLimit(1)
-                        }
-                        .padding(.horizontal, 4)
-                        .frame(height: 26)
-                        .contentShape(Rectangle())
+                        groupLabel(group)
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("\(items[index].text)，轻点查看明细")
+                    .accessibilityLabel(group.accessibilityLabel)
+                    .accessibilityHint("轻点查看\(group.section.title)明细")
                 }
-                Button {
-                    HMHaptics.tap()
-                    onOpen(.session)
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "chart.bar")
-                            .font(.system(size: 10, weight: .regular))
-                        Text("明细")
-                            .font(.system(size: 11, weight: .medium))
-                    }
-                    .foregroundStyle(HMColor.accent)
-                    .padding(.horizontal, 4)
-                    .frame(height: 26)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("查看会话统计、Token 用量与上下文明细")
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 2)
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 10)
         }
-        .padding(.bottom, 2)
     }
 }
 
@@ -2610,10 +2786,9 @@ struct MessageBubble: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let message: ChatMessage
     var isStreaming: Bool = false
-    var showsActions: Bool = false
+    var showsCopyAction: Bool = false
     var copied: Bool = false
     var onCopy: (() -> Void)? = nil
-    var onFork: (() -> Void)? = nil
     var onOpenImage: ((ChatImageAttachment) -> Void)? = nil
     /// 多图默认折叠（前 2 张 + "+N"），每条消息独立，点击 +N 展开 / 点"收起"复原。
     @State private var imagesExpanded = false
@@ -2865,7 +3040,7 @@ struct MessageBubble: View {
                 if let footer = message.footer {
                     usageFooter(footer)
                 }
-                if showsActions && !isStreaming {
+                if showsCopyAction && !isStreaming {
                     messageActionsRow
                 }
             }
@@ -2892,7 +3067,7 @@ struct MessageBubble: View {
         .accessibilityElement(children: .combine)
     }
 
-    /// 完成后的回复操作：复制与分叉（均为现有官方能力）。
+    /// 已完成的助手回复只提供逐条「复制」；分叉是整段会话级操作，统一由侧栏原生 contextMenu 提供。
     /// 重新生成/点赞点踩暂未接入（官方移动端 overlay 已禁用 feedback 类插件，且无 regenerate RPC），故不放置假按钮。
     private var messageActionsRow: some View {
         HStack(spacing: 8) {
@@ -2915,28 +3090,6 @@ struct MessageBubble: View {
             .buttonStyle(HMScaleButtonStyle())
             .disabled(onCopy == nil)
             .accessibilityLabel(copied ? "已复制回复" : "复制回复")
-
-            Button {
-                onFork?()
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: "arrow.triangle.branch")
-                        .font(.system(size: 10.5, weight: .semibold))
-                    Text("分叉")
-                        .font(.system(size: 11.5, weight: .semibold))
-                }
-                .foregroundStyle(HMColor.textSecondary)
-                .padding(.horizontal, 10)
-                .frame(height: 28)
-                .background(HMColor.fillSoft.opacity(0.7), in: Capsule())
-                .overlay(Capsule().strokeBorder(HMColor.hairline, lineWidth: 0.8))
-                .contentShape(Capsule())
-            }
-            .buttonStyle(HMScaleButtonStyle())
-            .disabled(onFork == nil)
-            .opacity(onFork == nil ? 0.45 : 1)
-            .accessibilityLabel("分叉为新会话")
-
             Spacer(minLength: 0)
         }
         .padding(.top, 1)

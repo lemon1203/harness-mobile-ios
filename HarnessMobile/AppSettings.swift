@@ -148,8 +148,8 @@ enum UsageDetail: String, CaseIterable, Identifiable, Hashable {
 
     var detail: String {
         switch self {
-        case .concise: return "底部统计只显示轮次、步数与总 token；每轮只显示完成时间"
-        case .detailed: return "显示 tok/s、缓存命中、上下文占用，以及每轮 token 用量与时间"
+        case .concise: return "底部统计只显示速度、缓存命中与上下文占用；每轮只显示完成时间"
+        case .detailed: return "显示轮次、步数、速度、总 token、缓存命中与上下文占用，以及每轮 token 用量与时间"
         }
     }
 }

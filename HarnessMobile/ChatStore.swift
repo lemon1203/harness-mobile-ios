@@ -67,21 +67,25 @@ struct ChatMessage: Identifiable, Equatable {
     var images: [ChatImageAttachment]
     var footer: TurnUsageFooter?
     var changedFiles: [TurnChangedFile]
+    /// 冻结历史事件对应的稳定来源 seq（本地乐观消息在官方回显后回填），用于重建时复用同一 UUID 锚点。
+    var sourceSeq: Int? = nil
 
-    init(role: Role, text: String, images: [Data] = []) {
-        self.id = UUID(); self.role = role; self.text = text
+    init(role: Role, text: String, images: [Data] = [], id: UUID = UUID(), sourceSeq: Int? = nil) {
+        self.id = id; self.role = role; self.text = text
         self.toolName = nil; self.toolDetail = nil; self.toolStatus = nil; self.toolCallId = nil
         self.images = images.map { ChatImageAttachment.local(data: $0) }
         self.footer = nil
         self.changedFiles = []
+        self.sourceSeq = sourceSeq
     }
 
-    init(role: Role, text: String, imageAttachments: [ChatImageAttachment]) {
-        self.id = UUID(); self.role = role; self.text = text
+    init(role: Role, text: String, imageAttachments: [ChatImageAttachment], id: UUID = UUID(), sourceSeq: Int? = nil) {
+        self.id = id; self.role = role; self.text = text
         self.toolName = nil; self.toolDetail = nil; self.toolStatus = nil; self.toolCallId = nil
         self.images = imageAttachments
         self.footer = nil
         self.changedFiles = []
+        self.sourceSeq = sourceSeq
     }
 
     init(toolName: String, detail: String?, callId: String) {
@@ -467,6 +471,12 @@ final class ChatStore: ObservableObject {
     @Published private(set) var pendingApproval: ApprovalInfo?
     @Published private(set) var isRespondingApproval = false
     @Published private(set) var isReady = false
+    /// 当前 follow snapshot 是否还有更早的持久化历史；对应官方 `session/follow` opening frame 的 hasMore。
+    @Published private(set) var hasMoreHistory = false
+    @Published private(set) var isLoadingOlderHistory = false
+    @Published private(set) var olderHistoryError: String?
+    /// 每次 follow snapshot 重置历史窗口时递增，供界面在新会话快照后重新启动后台顺序预取。
+    @Published private(set) var historySnapshotVersion = 0
     @Published private(set) var models: [ModelChoice] = []
     @Published private(set) var selectedModel: ModelChoice?
     @Published private(set) var selectedEffort: String?
@@ -522,6 +532,15 @@ final class ChatStore: ObservableObject {
     private var reasoningIndex: Int?
     private var turnUsage: [Int: TurnUsageTotals] = [:]
     private var lastAssistantByTurn: [Int: UUID] = [:]
+    /// 当前快照窗口 + 已向更早翻页得到的完整原始事件（按 seq 升序）；只用于重建消息/活动等派生状态。
+    private var historyEvents: [JSONObject] = []
+    /// follow snapshot 的 cursor（throughSeq 截断点）；翻页请求只以它为上限，不随 live event 改写。
+    private var historyCursor: Int?
+    /// 翻页版本：snapshot / 切换会话 / 新建 / 清空时递增；在途分页结果版本不符直接丢弃。
+    private var historyGeneration = 0
+    private var historyLoadToken: UUID?
+    /// 会话内 event seq → ChatMessage UUID；重建时复用，保证滚动锚点、复制状态不漂移。
+    private var historyMessageIDs: [Int: UUID] = [:]
     private var pendingFileCalls: [String: PendingFileCall] = [:]
     private var turnFiles: [Int: TurnFileAccumulator] = [:]
     private var didConfigure = false
@@ -956,11 +975,17 @@ final class ChatStore: ObservableObject {
         let type = frame["type"] as? String ?? ""
         switch type {
         case "snapshot":
-            messages = []; liveAssistantId = nil; toolCalls = [:]
-            activityItems = []; activityIndexByCallId = [:]; reasoningIndex = nil
-            turnStartedAt = nil; turnEndedAt = nil; lastTurnFailed = false
-            turnUsage.removeAll(); lastAssistantByTurn.removeAll()
-            pendingFileCalls.removeAll(); turnFiles.removeAll()
+            let snapshotEvents = (frame["records"] as? [JSONObject] ?? []).compactMap { $0["event"] as? JSONObject }
+            historyGeneration &+= 1
+            historyLoadToken = nil
+            isLoadingOlderHistory = false
+            olderHistoryError = nil
+            historyEvents = snapshotEvents
+            let snapshotCursor = (frame["cursor"] as? NSNumber)?.intValue
+            historyCursor = snapshotCursor ?? snapshotEvents.compactMap(Self.eventSeq).max()
+            hasMoreHistory = (frame["hasMore"] as? Bool) ?? false
+            historySnapshotVersion &+= 1
+            resetMessageDerivedStateForHistory()
             todos = []; goal = nil
             if let projections = frame["projections"] as? JSONObject,
                let values = projections["values"] as? JSONObject {
@@ -978,9 +1003,7 @@ final class ChatStore: ObservableObject {
                 todos = ChatStore.parseTodos(values)
                 goal = ChatStore.parseGoal(values)
             }
-            for record in frame["records"] as? [JSONObject] ?? [] {
-                if let event = record["event"] as? JSONObject { applyEvent(event, fromSnapshot: true) }
-            }
+            for event in historyEvents { applyEvent(event, fromSnapshot: true) }
             if let sid = sessionId {
                 // 快照若已包含某条待落位繁忙发送的正文，说明它已经进入对话流，清掉待落位条目避免重复落位。
                 let snapshotUserTexts = Set(messages.filter { $0.role == .user && !$0.text.isEmpty }.map(\.text))
@@ -991,11 +1014,167 @@ final class ChatStore: ObservableObject {
             }
             scheduleStatsRefresh()
         case "event":
-            if let event = frame["event"] as? JSONObject { applyEvent(event, fromSnapshot: false) }
+            if let event = frame["event"] as? JSONObject {
+                appendLiveHistoryEvent(event)
+                applyEvent(event, fromSnapshot: false)
+            }
         case "assistant-stream":
             if let inner = frame["frame"] as? JSONObject { applyStream(inner) }
         default:
             break
+        }
+    }
+
+    // MARK: - 官方会话历史分页（session/follow snapshot + session/page 向更早翻页）
+
+    nonisolated private static func eventSeq(_ event: JSONObject) -> Int? {
+        (event["seq"] as? NSNumber)?.intValue
+    }
+
+    /// 仅清理由持久化历史事件重放得到的消息/活动/工具/用量/文件改动状态；不动草稿、发送队列、投影统计与待审批。
+    private func resetMessageDerivedStateForHistory() {
+        messages = []
+        liveAssistantId = nil
+        toolCalls = [:]
+        activityItems = []
+        activityIndexByCallId = [:]
+        reasoningIndex = nil
+        turnStartedAt = nil
+        turnEndedAt = nil
+        lastTurnFailed = false
+        turnUsage.removeAll()
+        lastAssistantByTurn.removeAll()
+        pendingFileCalls.removeAll()
+        turnFiles.removeAll()
+    }
+
+    /// 完整清理当前会话的历史缓存与在途翻页归属（切换/新建/清空时调用，下一次 snapshot 再填充）。
+    private func resetHistoryState() {
+        historyGeneration &+= 1
+        historyLoadToken = nil
+        isLoadingOlderHistory = false
+        historyEvents = []
+        historyCursor = nil
+        hasMoreHistory = false
+        olderHistoryError = nil
+        historyMessageIDs.removeAll()
+        historySnapshotVersion &+= 1
+    }
+
+    /// live event 也进入原始历史，之后向前翻页重建时不会丢失已发生的消息、工具与 turn/end 用量/文件改动。
+    private func appendLiveHistoryEvent(_ event: JSONObject) {
+        if let seq = Self.eventSeq(event),
+           let lastSeq = historyEvents.compactMap(Self.eventSeq).last,
+           seq <= lastSeq {
+            return
+        }
+        historyEvents.append(event)
+    }
+
+    /// 同一事件 seq 永远映射到同一消息 UUID；snapshot 初次分配后，翻页重建复用，保护 SwiftUI 滚动锚点。
+    private func stableHistoryMessageID(for seq: Int) -> UUID {
+        if let existing = historyMessageIDs[seq] { return existing }
+        let id = UUID()
+        historyMessageIDs[seq] = id
+        return id
+    }
+
+    /// 用完整原始历史事件（已拉到的更早页 + 当前 snapshot + live events）重建消息、思考/工具活动、用量 footer 与文件改动。
+    /// 不调用 `resetSessionStats`：投影统计、todos、goal 来自官方 projections，不由事件重放重算；当前错误与待审批保持。
+    private func rebuildMessagesFromHistory() {
+        let savedErrorText = errorText
+        let savedPendingApproval = pendingApproval
+        resetMessageDerivedStateForHistory()
+        for event in historyEvents {
+            applyEvent(event, fromSnapshot: true)
+        }
+        errorText = savedErrorText
+        pendingApproval = savedPendingApproval
+    }
+
+    /// 向更早翻一页官方 `session/page`（冷读安全、消息对齐）；成功后按 seq 升序去重 prepend 并重建派生时间线。
+    /// 生成中 / 有在途繁忙发送时不翻页；新 snapshot、切换/新建会话或清空后旧请求结果按 generation 丢弃。
+    @discardableResult
+    func loadOlderHistory() async -> Bool {
+        guard !isSending, pendingBusySends.isEmpty, !busySendInFlight else { return false }
+        guard hasMoreHistory, !isLoadingOlderHistory else { return false }
+        guard let client, let sid = sessionId else {
+            olderHistoryError = "当前没有可加载历史的会话。"
+            return false
+        }
+        guard let cursor = historyCursor else {
+            olderHistoryError = "官方快照未提供历史游标（cursor），暂时无法加载更早的消息。"
+            return false
+        }
+        let seqs = historyEvents.compactMap(Self.eventSeq)
+        guard let beforeSeq = seqs.min() else {
+            olderHistoryError = "未找到可继续向前加载的历史位置（缺少事件 seq）。"
+            return false
+        }
+
+        let generation = historyGeneration
+        let token = UUID()
+        historyLoadToken = token
+        isLoadingOlderHistory = true
+        olderHistoryError = nil
+        defer {
+            if historyLoadToken == token {
+                historyLoadToken = nil
+                isLoadingOlderHistory = false
+            }
+        }
+
+        do {
+            let request: JSONObject = [
+                "address": ["kind": "session", "sessionId": sid],
+                "throughSeq": cursor,
+                "beforeSeq": beforeSeq,
+                "maxMessages": 500,
+                "turnWindow": ["minMessages": 50, "minTurns": 2],
+            ]
+            let reply = try await client.call("session/page", args: ["request": request]) as? JSONObject
+            guard !Task.isCancelled, generation == historyGeneration, sessionId == sid else { return false }
+            guard !isSending, pendingBusySends.isEmpty, !busySendInFlight else { return false }
+            guard let reply,
+                  let records = reply["records"] as? [JSONObject],
+                  let more = reply["hasMore"] as? Bool else {
+                olderHistoryError = "加载更早的消息失败：分页响应缺少 records 或 hasMore。"
+                return false
+            }
+            // 请求期间首次加载位置不应改变（正常只由本方法 prepend；若已变则此页不能安全拼接）。
+            guard historyEvents.compactMap(Self.eventSeq).min() == beforeSeq else { return false }
+
+            var existing = Set(historyEvents.compactMap(Self.eventSeq))
+            var added: [(seq: Int, event: JSONObject)] = []
+            for record in records {
+                guard let event = record["event"] as? JSONObject, let seq = Self.eventSeq(event) else { continue }
+                guard seq < beforeSeq, !existing.contains(seq) else { continue }
+                existing.insert(seq)
+                added.append((seq, event))
+            }
+            if added.isEmpty {
+                if !more {
+                    hasMoreHistory = false
+                    olderHistoryError = nil
+                } else {
+                    // 服务端称还有但未给出任何更早的新事件：停止自动循环并允许手动重试，不能反复请求同一页。
+                    olderHistoryError = "未获取到更早的历史消息，请稍后重试。"
+                }
+                return false
+            }
+            added.sort { $0.seq < $1.seq }
+            historyEvents.insert(contentsOf: added.map { $0.event }, at: 0)
+            hasMoreHistory = more
+            olderHistoryError = nil
+            rebuildMessagesFromHistory()
+            loadMissingAttachments(sessionID: sid)
+            return true
+        } catch is CancellationError {
+            return false
+        } catch {
+            guard !Task.isCancelled, generation == historyGeneration, sessionId == sid else { return false }
+            olderHistoryError = "加载更早的消息失败：\(error.localizedDescription)"
+            return false
         }
     }
 
@@ -1039,10 +1218,22 @@ final class ChatStore: ObservableObject {
         case "user/message":
             guard let source = data["source"] as? JSONObject, source["kind"] as? String == "user" else { break }
             if fromSnapshot {
-                if let message = parseUserMessageEvent(data) { messages.append(message) }
+                let seq = Self.eventSeq(event)
+                let stableID = seq.map { stableHistoryMessageID(for: $0) } ?? UUID()
+                if let message = parseUserMessageEvent(data, messageID: stableID, sourceSeq: seq) {
+                    messages.append(message)
+                    if let seq { historyMessageIDs[seq] = message.id }
+                }
             } else if let sid = sessionId, pendingBusySends.contains(where: { $0.sessionID == sid }) {
                 // 繁忙发送已接受：用本地内容落位（保留本地图片数据），不依赖事件里的附件读取。
-                _ = materializePendingBusySend(for: sid)
+                _ = materializePendingBusySend(for: sid, sourceSeq: Self.eventSeq(event))
+            } else if let seq = Self.eventSeq(event) {
+                // 普通发送的本地乐观气泡已在 messages 中：把官方回显的 seq 绑定到它，重建时复用该 UUID。
+                let echoedText = textBlocks(data["content"])
+                if let index = messages.lastIndex(where: { $0.role == .user && $0.sourceSeq == nil && $0.text == echoedText }) {
+                    messages[index].sourceSeq = seq
+                    historyMessageIDs[seq] = messages[index].id
+                }
             }
         case "assistant/message":
             let message = data["message"] as? JSONObject ?? [:]
@@ -1059,10 +1250,17 @@ final class ChatStore: ObservableObject {
             if !text.isEmpty {
                 if let live = liveAssistantId, let index = messages.firstIndex(where: { $0.id == live }) {
                     messages[index].text = text
+                    if let seq = Self.eventSeq(event) {
+                        messages[index].sourceSeq = seq
+                        historyMessageIDs[seq] = live
+                    }
                     assistantMessageID = live
                 } else {
-                    let appended = ChatMessage(role: .assistant, text: text)
+                    let seq = Self.eventSeq(event)
+                    let stableID = seq.map { stableHistoryMessageID(for: $0) } ?? UUID()
+                    let appended = ChatMessage(role: .assistant, text: text, id: stableID, sourceSeq: seq)
                     messages.append(appended)
+                    if let seq { historyMessageIDs[seq] = appended.id }
                     assistantMessageID = appended.id
                 }
                 liveAssistantId = nil
@@ -1148,7 +1346,7 @@ final class ChatStore: ObservableObject {
 
     /// 解析 user/message 事件正文中的文本与图片块：图片块是 `{type:"image", attachment:{attachmentId,...}}`，
     /// 历史图片按 attachmentId 调官方 `session/attachment` 读取；读取前/失败保持占位，不归到 Agent 侧。
-    private func parseUserMessageEvent(_ data: JSONObject) -> ChatMessage? {
+    private func parseUserMessageEvent(_ data: JSONObject, messageID: UUID = UUID(), sourceSeq: Int? = nil) -> ChatMessage? {
         let text = textBlocks(data["content"])
         let blocks = data["content"] as? [JSONObject] ?? []
         var images: [ChatImageAttachment] = []
@@ -1178,7 +1376,7 @@ final class ChatStore: ObservableObject {
             }
         }
         guard !text.isEmpty || !images.isEmpty else { return nil }
-        return ChatMessage(role: .user, text: text, imageAttachments: images)
+        return ChatMessage(role: .user, text: text, imageAttachments: images, id: messageID, sourceSeq: sourceSeq)
     }
 
     /// 一轮结束后若仍有已接受的繁忙发送待落位，稍后读官方 `session/state`：
@@ -1992,10 +2190,12 @@ final class ChatStore: ObservableObject {
 
     /// 下一轮开始时把最早一条已接受的繁忙发送落位为用户消息（带本地图片数据）。
     @discardableResult
-    private func materializePendingBusySend(for sid: String) -> Bool {
+    private func materializePendingBusySend(for sid: String, sourceSeq: Int? = nil) -> Bool {
         guard let index = pendingBusySends.firstIndex(where: { $0.sessionID == sid }) else { return false }
         let item = pendingBusySends.remove(at: index)
-        messages.append(ChatMessage(role: .user, text: item.text, imageAttachments: item.images))
+        let message = ChatMessage(role: .user, text: item.text, imageAttachments: item.images, sourceSeq: sourceSeq)
+        messages.append(message)
+        if let sourceSeq { historyMessageIDs[sourceSeq] = message.id }
         return true
     }
 
@@ -2533,6 +2733,7 @@ final class ChatStore: ObservableObject {
                 // 显式选择工作区后同步 defaultWorkspaceId，让空态胶囊标题与 ✓ 立即更新。
                 defaultWorkspaceId = workspace.id
             }
+            resetHistoryState()
             sessionId = sid; messages = []; toolCalls = [:]; liveAssistantId = nil; pendingApproval = nil; currentTitle = "新会话"
             pendingBusySends.removeAll()
             activityItems = []; activityIndexByCallId = [:]; reasoningIndex = nil; turnStartedAt = nil; turnEndedAt = nil; lastTurnFailed = false
@@ -2549,6 +2750,7 @@ final class ChatStore: ObservableObject {
     func switchSession(_ id: String) async {
         guard let client, let mux, id != sessionId, !isSending else { return }
         followTask?.cancel()
+        resetHistoryState()
         sessionId = id; messages = []; toolCalls = [:]; liveAssistantId = nil; pendingApproval = nil
         pendingBusySends.removeAll()
         activityItems = []; activityIndexByCallId = [:]; reasoningIndex = nil; turnStartedAt = nil; turnEndedAt = nil; lastTurnFailed = false
@@ -2607,6 +2809,7 @@ final class ChatStore: ObservableObject {
             pendingBusySends.removeAll { $0.sessionID == id }
             if sessionId == id {
                 // 当前会话归档后回到空白新会话状态
+                resetHistoryState()
                 sessionId = nil; messages = []; currentTitle = "新会话"; isReady = false
                 activityItems = []; activityIndexByCallId = [:]; reasoningIndex = nil; turnStartedAt = nil; turnEndedAt = nil; lastTurnFailed = false
                 resetSessionStats()
@@ -2723,6 +2926,7 @@ final class ChatStore: ObservableObject {
         let previousTitle = currentTitle
         followTask?.cancel()
         followTask = nil
+        resetHistoryState()
         pendingBusySends.removeAll { $0.sessionID == id }
         statsRefreshTask?.cancel()
         statsRefreshTask = nil
@@ -2775,7 +2979,7 @@ final class ChatStore: ObservableObject {
     }
 
     /// 把会话（含其子会话组）移入本机回收站，可恢复。成功后从本地列表/工作区移除。
-    /// 当前会话：先从活动状态脱离（失败会恢复原会话），成功后自动新建/复用新的空白会话。
+    /// 当前会话：先从活动状态脱离（失败会恢复原会话）；成功后只恢复引擎就绪态并刷新列表，不自动新建空白会话。
     /// 失败（插件不可用 / 运行中 sessiondelete/live / 回执失败）一律 throw 中文错误，不把失败当成功、不误删本地行。
     func moveSessionToTrash(id: String) async throws -> SessionTrashOutcome {
         guard let client else { throw WebEngineError(message: "引擎未连接") }
@@ -2847,9 +3051,9 @@ final class ChatStore: ObservableObject {
         let sizeBytes = (receipt.value?["sizeBytes"] as? NSNumber)?.intValue
 
         if isCurrent {
-            // 当前会话已被移入回收站：新建/复用新的空白会话并刷新列表。
-            await startNewSession()
-            if sessionId == nil { await loadSessions() }
+            // 当前会话已成功移入回收站：客户端/Mux 仍在线，仅无活动会话；不擅自新建，由用户显式点「新会话」。
+            isReady = true
+            await loadSessions()
         } else {
             await loadSessions()
         }
@@ -3162,9 +3366,11 @@ final class ChatStore: ObservableObject {
         return finalRow
     }
 
-    /// 空白页 Agent / 聊天 模式切换：Agent = 官方原版 standard preset（与 Fish Pocket/桌面一致），聊天 = 官方 chat preset。
+    /// 空白页 Agent / 聊天 模式切换：Agent = 官方原版 standard preset，聊天 = 官方 chat preset。
+    /// 官方 preset 只在创建会话时确定；仅空态/空白会话（无消息且不在生成）可切换并新建/复用空白会话，
+    /// 已有历史的消息禁止从任何入口换 preset，避免误改当前对话或另起空白会话丢失上下文。
     func switchPreset(_ preset: String) async {
-        guard preset != selectedPreset, !isSending else { return }
+        guard preset != selectedPreset, messages.isEmpty, !isSending else { return }
         selectedPreset = preset
         if isReady { await startNewSession() }
     }

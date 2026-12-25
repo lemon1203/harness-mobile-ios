@@ -30,9 +30,12 @@ private struct SessionManagementNotice: Identifiable, Equatable {
     let isError: Bool
 }
 
-struct SessionManagementView: View {
+/// 回收站/归档的唯一逻辑与内容实现：设置二级页直接嵌入；侧栏快捷入口由下方 `SessionManagementView` 包成原生大 sheet。
+/// `embedded == false` 时在内容所属 NavigationStack 上提供原生刷新 + 关闭 toolbar；嵌入设置页时仅保留原生返回，刷新由下拉完成。
+struct SessionManagementContent: View {
     @ObservedObject var chat: ChatStore
-    @Environment(\.dismiss) private var dismiss
+    var embedded: Bool = false
+    var onClose: (() -> Void)? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var tab: SessionManagementTab = .trash
@@ -59,41 +62,39 @@ struct SessionManagementView: View {
     }
 
     var body: some View {
-        NavigationStack {
-            VStack(spacing: 0) {
-                HMSegmentedPicker(
-                    options: SessionManagementTab.allCases,
-                    selection: $tab,
-                    title: { $0.title },
-                    icon: { $0.icon }
-                )
-                .padding(.horizontal, HMMetrics.pagePadding)
-                .padding(.bottom, 8)
-                if let notice {
-                    noticeBanner(notice)
-                        .padding(.horizontal, HMMetrics.pagePadding)
-                        .padding(.bottom, 6)
-                }
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 12) {
-                        switch tab {
-                        case .trash:
-                            trashContent
-                        case .archive:
-                            archiveContent
-                        }
-                    }
+        VStack(spacing: 0) {
+            HMSegmentedPicker(
+                options: SessionManagementTab.allCases,
+                selection: $tab,
+                title: { $0.title },
+                icon: { $0.icon }
+            )
+            .padding(.horizontal, HMMetrics.pagePadding)
+            .padding(.bottom, 8)
+            if let notice {
+                noticeBanner(notice)
                     .padding(.horizontal, HMMetrics.pagePadding)
-                    .padding(.top, 4)
-                    .padding(.bottom, 28)
-                    .frame(maxWidth: 700)
-                    .frame(maxWidth: .infinity)
-                }
-                .refreshable { await refreshCurrent() }
+                    .padding(.bottom, 6)
             }
-            .navigationTitle("回收站与归档")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 12) {
+                    switch tab {
+                    case .trash:
+                        trashContent
+                    case .archive:
+                        archiveContent
+                    }
+                }
+                .padding(.horizontal, HMMetrics.pagePadding)
+                .padding(.top, 4)
+                .padding(.bottom, 28)
+                .frame(maxWidth: 700)
+                .frame(maxWidth: .infinity)
+            }
+            .refreshable { await refreshCurrent() }
+        }
+        .toolbar {
+            if !embedded {
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button {
                         HMHaptics.tap()
@@ -105,7 +106,7 @@ struct SessionManagementView: View {
                     .accessibilityLabel(isCurrentLoading ? "正在刷新列表" : "刷新列表")
                     Button {
                         HMHaptics.tap()
-                        dismiss()
+                        onClose?()
                     } label: {
                         Image(systemName: "xmark")
                     }
@@ -113,9 +114,6 @@ struct SessionManagementView: View {
                 }
             }
         }
-        .hmSolidSheet()
-        .presentationDetents([.large])
-        .presentationDragIndicator(.visible)
         .task { await loadTrash() }
         .onChange(of: tab) { _, newValue in
             guard newValue == .archive, !archiveLoaded, !archiveLoading else { return }
@@ -693,6 +691,23 @@ struct SessionManagementView: View {
         }
         let last = (row.projectDir as NSString).lastPathComponent
         return last.isEmpty ? "未知原工作区" : last
+    }
+}
+
+/// 侧栏底部「回收站与归档」快捷入口：保留原有原生大 sheet 形态（toolbar 刷新 + 关闭、large detent、拖拽指示）。
+struct SessionManagementView: View {
+    @ObservedObject var chat: ChatStore
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            SessionManagementContent(chat: chat, embedded: false, onClose: { dismiss() })
+                .navigationTitle("回收站与归档")
+                .navigationBarTitleDisplayMode(.inline)
+        }
+        .hmSolidSheet()
+        .presentationDetents([.large])
+        .presentationDragIndicator(.visible)
     }
 }
 

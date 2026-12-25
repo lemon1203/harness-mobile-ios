@@ -181,7 +181,7 @@ struct SettingsConversationDisplayPage: View {
                         .disabled(settings.activityVisibility != .full)
                     }
                 }
-                HMSettingsGroup(header: "用量与性能", footer: "简洁：底部只显示轮次、步数与总 token；详细：显示速度、缓存命中、上下文与每轮用量。") {
+                HMSettingsGroup(header: "用量与性能", footer: "详细显示轮次、步数、速度、总 token、缓存命中与上下文占用；简洁只显示速度、缓存命中与上下文占用（每轮详细显示用量、简洁只显示时间）。") {
                     HMSettingControlBlock(title: "底部与每轮显示") {
                         HMSegmentedPicker(
                             options: UsageDetail.allCases,
@@ -323,14 +323,11 @@ struct SettingsSendingPage: View {
 
 struct SettingsPermissionPage: View {
     @ObservedObject var chat: ChatStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var permissionNotice: String?
     @State private var permissionError: String?
     @State private var savingDefaultPermission = false
-
-    private var defaultPermissionTint: Color {
-        let value = chat.defaultPermission
-        return (value == "danger-full-access" || value == "auto") ? HMColor.warning : HMColor.accent
-    }
+    @State private var pendingDefaultPermission: PermissionOption?
 
     private var defaultPermissionOptionsList: [PermissionOption] {
         if !chat.defaultPermissionOptions.isEmpty { return chat.defaultPermissionOptions }
@@ -342,96 +339,8 @@ struct SettingsPermissionPage: View {
         ]
     }
 
-    private var currentDefaultPermissionName: String {
-        let value = chat.defaultPermission
-        if let hit = defaultPermissionOptionsList.first(where: { $0.value == value }) { return hit.name }
-        return ChatStore.permissionDisplayName(value: value, fallback: value)
-    }
-
     var body: some View {
         SettingsDetailScaffold(title: "默认权限") {
-            VStack(alignment: .leading, spacing: 22) {
-                HMSettingsGroup(
-                    header: "新会话",
-                    footer: "只决定之后新建会话的默认权限，不影响已有会话。当前会话的权限仍在输入栏盾牌按钮里即时切换；选为完全访问或自动前会再次确认。"
-                ) {
-                    NavigationLink {
-                        SettingsDefaultPermissionPickerPage(
-                            chat: chat,
-                            options: defaultPermissionOptionsList,
-                            savingDefaultPermission: $savingDefaultPermission,
-                            permissionNotice: $permissionNotice,
-                            permissionError: $permissionError
-                        )
-                    } label: {
-                        HStack(spacing: 10) {
-                            HMPermissionGlyph(value: chat.defaultPermission, size: 26)
-                            Text("新会话默认权限")
-                                .font(.system(size: 15, weight: .regular))
-                                .foregroundStyle(HMColor.textPrimary)
-                                .lineLimit(1)
-                            Spacer(minLength: 8)
-                            if savingDefaultPermission {
-                                ProgressView().controlSize(.mini).tint(HMColor.textSecondary)
-                            } else {
-                                Text(currentDefaultPermissionName)
-                                    .font(.system(size: 13, weight: .medium))
-                                    .foregroundStyle(defaultPermissionTint)
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.8)
-                                Image(systemName: "chevron.right")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(HMColor.textTertiary)
-                            }
-                        }
-                        .padding(.horizontal, 14)
-                        .frame(minHeight: 54)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(HMScaleButtonStyle(pressedScale: 0.995))
-                    .disabled(savingDefaultPermission)
-                    .accessibilityLabel("新会话默认权限：\(currentDefaultPermissionName)，轻点进入选择")
-
-                    if let permissionError {
-                        HMDivider(leadingInset: 14)
-                        HMNotice(text: permissionError, tone: .error, icon: "exclamationmark.triangle.fill")
-                            .padding(11)
-                    }
-                    if let permissionNotice {
-                        HMDivider(leadingInset: 14)
-                        HStack(alignment: .top, spacing: 8) {
-                            Image(systemName: "checkmark.circle.fill")
-                                .font(.system(size: 12.5, weight: .semibold))
-                                .foregroundStyle(HMColor.success)
-                                .padding(.top, 1)
-                            Text(permissionNotice)
-                                .font(.system(size: 12.5, weight: .regular))
-                                .foregroundStyle(HMColor.textPrimary)
-                                .fixedSize(horizontal: false, vertical: true)
-                            Spacer(minLength: 0)
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 11)
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// 设置 → 默认权限 → 新会话默认权限：原生完整二级选择页（inset grouped 单选行），
-/// 不再使用会话页的底部玻璃 sheet。保存状态与上一级页共享，二次确认、保存与失败提示语义不变。
-struct SettingsDefaultPermissionPickerPage: View {
-    @ObservedObject var chat: ChatStore
-    let options: [PermissionOption]
-    @Binding var savingDefaultPermission: Bool
-    @Binding var permissionNotice: String?
-    @Binding var permissionError: String?
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var pendingDefaultPermission: PermissionOption?
-
-    var body: some View {
-        SettingsDetailScaffold(title: "新会话默认权限") {
             VStack(alignment: .leading, spacing: 14) {
                 statusArea
 
@@ -439,9 +348,9 @@ struct SettingsDefaultPermissionPickerPage: View {
                     header: "选择默认权限",
                     footer: "保存到官方 permission 设置；只对之后新建的会话生效，已有会话保持各自权限。当前会话的权限仍在输入栏盾牌按钮里即时切换。选择「完全访问」或「自动」前会再次确认；保存失败不会改变当前默认值。"
                 ) {
-                    ForEach(options.indices, id: \.self) { index in
-                        optionRow(options[index])
-                        if index < options.count - 1 { HMDivider(leadingInset: 55) }
+                    ForEach(defaultPermissionOptionsList.indices, id: \.self) { index in
+                        optionRow(defaultPermissionOptionsList[index])
+                        if index < defaultPermissionOptionsList.count - 1 { HMDivider(leadingInset: 55) }
                     }
                 }
             }
@@ -607,49 +516,14 @@ struct SettingsImageAttachmentsPage: View {
     }
 }
 
-// MARK: - 存储与会话（回收站与归档入口）
+// MARK: - 存储与会话（直接嵌入回收站与归档，不再弹抽屉）
 
 struct SettingsStoragePage: View {
     @ObservedObject var chat: ChatStore
-    @State private var showSessionManagement = false
 
     var body: some View {
-        SettingsDetailScaffold(title: "存储与会话") {
-            VStack(alignment: .leading, spacing: 22) {
-                HMSettingsGroup(
-                    header: "会话数据",
-                    footer: "移入回收站的会话可恢复到原工作区；彻底删除前会再次确认，且无法恢复。归档会话不再显示在会话列表，可取消归档重新取回。"
-                ) {
-                    Button {
-                        HMHaptics.tap()
-                        showSessionManagement = true
-                    } label: {
-                        HStack(spacing: 10) {
-                            HMSettingGlyph(systemName: "archivebox")
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text("回收站与归档")
-                                    .font(.system(size: 15, weight: .regular))
-                                    .foregroundStyle(HMColor.textPrimary)
-                                Text("恢复或彻底删除回收站条目、取消归档")
-                                    .font(.system(size: 11.5, weight: .regular))
-                                    .foregroundStyle(HMColor.textTertiary)
-                            }
-                            Spacer(minLength: 8)
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(HMColor.textTertiary)
-                        }
-                        .padding(.horizontal, 14)
-                        .frame(minHeight: 56)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(HMScaleButtonStyle(pressedScale: 0.995))
-                    .accessibilityLabel("回收站与归档")
-                }
-            }
-        }
-        .sheet(isPresented: $showSessionManagement) {
-            SessionManagementView(chat: chat)
+        SettingsDetailScaffold(title: "存储与会话", scrolls: false) {
+            SessionManagementContent(chat: chat, embedded: true)
         }
     }
 }
