@@ -107,9 +107,8 @@ if (hasDesktopPlugin) {
 }
 
 const overlay = fs.readFileSync(path.join(here, '..', 'patches', 'web-ios.yml'), 'utf8');
-assert.match(overlay, /- id: web-search-free\s*\n\s*name: dsh-web-search-free/);
-assert.equal((overlay.match(/id: web-search-free/g) ?? []).length, 1);
+assert.doesNotMatch(overlay, /- id: web-search-free\s*\n\s*name: dsh-web-search-free/);
 assert.doesNotMatch(overlay, /^- id: web\s*$/m);
 
-process.stdout.write(`PASS: main.mjs resolve hook mapping, traversal guard, existing mappings, ${hasDesktopPlugin ? 'real ESM import' : 'structure only'}, overlay insert-only\n`);
+process.stdout.write(`PASS: main.mjs resolve hook mapping, traversal guard, existing mappings, ${hasDesktopPlugin ? 'real ESM import' : 'structure only'}, overlay insert-only (web-search-free moved to profile patch)\n`);
 fs.rmSync(tempRoot, { recursive: true, force: true });

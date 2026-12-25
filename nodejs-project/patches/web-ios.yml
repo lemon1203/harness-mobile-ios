@@ -103,8 +103,9 @@
       name: ./plugins/ios-sandbox.mjs
     - id: ios-subprocess
       name: ./plugins/ios-subprocess.mjs
-    # 可选网页搜索/抓取扩展：只注册 provider，不套用插件自带的 cordis.patch.yml
-    # （那份会把 `web` 的 searchProvider/fetchProvider 直接钉成 web-search-free）。
-    # 默认保持官方 DeepSeek；用户在「设置 → 扩展 → 网页搜索与获取」里切换。
-    - id: web-search-free
-      name: dsh-web-search-free
+    # 可选网页搜索/抓取扩展的 web-search-free insert 注册行不在本 overlay 中：
+    # main.mjs 启动前将其幂等写入 $DSH_HOME/profiles/web/cordis.patch.yml。
+    # DSH config-editor 拒绝编辑命令行 overlay 声明的 entry（`overridden by a
+    # home patch or command-line overlay`），profile patch 才可保存用户引擎配置。
+    # 不套用插件自带的 cordis.patch.yml（那份会把 `web` 的 searchProvider/fetchProvider
+    # 直接钉成 web-search-free）；默认保持官方 DeepSeek，由用户在扩展页切换。

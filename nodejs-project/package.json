@@ -15,7 +15,8 @@
     "jpeg-js": "0.4.4",
     "just-bash": "3.6.2",
     "isomorphic-git": "1.45.16",
-    "node-addon-require-builtin": "file:./shims/node-addon-require-builtin-ios"
+    "node-addon-require-builtin": "file:./shims/node-addon-require-builtin-ios",
+    "yaml": "^2.9.1"
   },
   "overrides": {
     "node-addon-require-builtin": "$node-addon-require-builtin"

@@ -2,7 +2,7 @@
 
 > 只读审计本机桌面安装的 `dsh-web-search-free@1.11.1`（MIT）：`C:\Users\Administrator\.dsh\profiles\desktop\node_modules\dsh-web-search-free`，以下称 `PLUGIN`。未联网访问真实服务，未写真实 Key/URL，未改插件源码。
 >
-> 与本仓库的关系：`nodejs-project/package.json` 固定依赖 `dsh-web-search-free: 1.11.1`；`nodejs-project/patches/web-ios.yml` 只在 `- insert:` 注册 provider，**不加载**插件自带 `PLUGIN/cordis.patch.yml`，不写 `- id: web` 覆盖默认；`nodejs-project/main.mjs` 的 `registerHooks.resolve` 把 `dsh-web-search-free` 显式映射到 App 内 `node_modules/dsh-web-search-free/dist/index.js`（DSH profile loader 不会自动从该目录解析第三方包）。
+> 与本仓库的关系：`nodejs-project/package.json` 固定依赖 `dsh-web-search-free: 1.11.1`；provider 的 `insert` 注册行由 `main.mjs` 启动前通过 `patches/ensure-web-search-free-profile-patch.mjs` 幂等写入手机自己的 web profile 用户 patch `$DSH_HOME/profiles/web/cordis.patch.yml`（`DSH_HOME=HARNESS_MOBILE_DATA/home/.dsh`），**不再**写进命令行 overlay `patches/web-ios.yml`，也不加载插件自带 `PLUGIN/cordis.patch.yml`、不写 `- id: web` 覆盖默认；`main.mjs` 的 `registerHooks.resolve` 仍把 `dsh-web-search-free` 显式映射到 App 内 `node_modules/dsh-web-search-free/dist/index.js`（DSH profile loader 不会自动从该目录解析第三方包）。离线回归见 `tests/web-search-free-profile-patch.test.mjs` 与 `tests/web-search-free-hook.test.mjs`。
 
 ## 1. 依赖与包形态
 
@@ -13,7 +13,7 @@
 
 ## 2. 默认 provider 与官方包
 
-- 官方 `web` 行：`PLUGIN` 自己的 `cordis.patch.yml` 会把 `web.searchProvider/fetchProvider` 钉成 `web-search-free`；**我们的 `web-ios.yml` 刻意不应用它**，因此默认仍按 DSH rc.4 `@deepseek-ai/dsh-web/src/index.ts` 的官方 `WebRuntime` 选择规则：
+- 官方 `web` 行：`PLUGIN` 自己的 `cordis.patch.yml` 会把 `web.searchProvider/fetchProvider` 钉成 `web-search-free`；**我们的 `web-ios.yml` 与 web profile 用户 patch 刻意都不应用它**，因此默认仍按 DSH rc.4 `@deepseek-ai/dsh-web/src/index.ts` 的官方 `WebRuntime` 选择规则：
   - 未显式配置 `searchProvider` 时，DeepSeek 模型路由（`deepseek-official` / `deepseek-account`）优选 `deepseek-official`；其它模型路由或非模型请求优选 `deepseek-search-api`。
   - 未显式配置 `fetchProvider` 时，只有一个可用 provider 才自动选中；多个可用时需显式配置，否则 `WEB_PROVIDER_AMBIGUOUS`。
   - `web` 行 `static.Config` 为 `z.object({ searchProvider: z.string().volatile(), fetchProvider: z.string().volatile() })`；每次调用实时读取，设置变更无需重启。
@@ -31,7 +31,8 @@
   - `settings/describe` 返回 `{writable, hasDocument, namespaces:[{ns, schema, value, base?, user?, secrets, revision, ...}]}`；`value` 经 `redactSecrets` 脱敏（`role('secret')` 字段才脱敏）。
   - 未保存过配置时 `web-search-free` 是否仍在 `namespaces`：按 rc.4 `SettingsForms.describe()`，只要 entry 已激活且 `volatileForm(schema)` 非空就列出该 ns，跟 `user` 是否为空无关；插件 `Config` 全字段 `.volatile()`，因此**理论上必定出现**（`value` 含 schema 默认值，`user` 可为空，`revision` 从 0 起）。真机仍需确认 entry 激活无异常；若前端要额外保险，可用 `GET /api/web-search-free/stats`（200 即 host 已加载，404 即未加载）做二次探测，但该路由无 `ok/value` 外壳，不能直接用 `rawRouteJSON` 解析。
   - `settings/mutate` args：`{ ns, ops:[{op:'set', path:[...], value} | {op:'unset', path:[...]}], expectedRevision? }`。`expectedRevision` 来自 `describe` 对应 namespace 的 `revision`，省略则无条件写；版本漂移返回 `settings/conflict {expected, actual}`，需重读再写。
-  - 本次加载后 `namespaces` 应包含 `ns:'web'`（`value.searchProvider` / `value.fetchProvider`，`revision`）与 `ns:'web-search-free'`（`value` / `user` / `revision`）。典型切换：`settings/mutate` ns=`web` set `['searchProvider']='web-search-free'` 与 `['fetchProvider']='web-search-free'`，或 `unset` 二者恢复官方默认；写后回读 `settings/describe` 确认 `revision` 与新值。作用域是 profile 的 `cordis.patch.yml`，重启保留。
+- 本次加载后 `namespaces` 应包含 `ns:'web'`（`value.searchProvider` / `value.fetchProvider`，`revision`）与 `ns:'web-search-free'`（`value` / `user` / `revision`）。典型切换：`settings/mutate` ns=`web` set `['searchProvider']='web-search-free'` 与 `['fetchProvider']='web-search-free'`，或 `unset` 二者恢复官方默认；写后回读 `settings/describe` 确认 `revision` 与新值。作用域是 profile 的 `cordis.patch.yml`，重启保留。
+- **build42 真机保存失败根因与架构结论**：`dsh-config-editor/src/index.ts` 的 `replaceConfig()` 要求 entry 的声明 `index < prefix.length`（即声明必须在 bundle/profile patch 前缀内）。build42 把 `- insert: - id: web-search-free` 放在 `--patch patches/web-ios.yml` 命令行 overlay 中，overlay 位于 prefix 之后，因此 `settings/mutate` 对 `web-search-free` 必抛 `Configuration for "web-search-free" is overridden by a home patch or command-line overlay`。修复后 `main.mjs` 启动前用 `patches/ensure-web-search-free-profile-patch.mjs` 把该 insert 行幂等迁入 `$DSH_HOME/profiles/web/cordis.patch.yml`（profile patch 属 prefix），并保留其余 overlay 内容与所有已保存的用户配置行；DSH 写设置时会在同一文件追加 `- id: web-search-free ... config:`，再次启动的 seed 只检查 insert 声明、不覆盖该 config。本地已用真实 DSH config-editor/settings HTTP 接口复现「overlay 拒绝 / profile patch 保存成功」两态（见 `tests/web-search-free-profile-patch.test.mjs`）；iOS 真机仍需重新构建安装后验收。
 - `PLUGIN/dist/index.js:63-120` 的 `Config` 把全部字段 `.volatile()`，因此可直接 `settings/mutate` 写入 `web-search-free` 并即时生效，无需重启；`liveConfig()` 在每次 search/fetch 时读 volatile 引用（`dist/index.js:124-144,430`）。
   - `searxngApiKey`：`Schema.string()`，多行一行一个 SearXNG 实例 URL（带 `/search` 或尾斜杠会被 `searxng.js:6-21` 清理）；实例需启用 JSON 格式（`search.formats` 含 `json`），否则 403。SearXNG 只支持搜索，`supportsFetch:false`（`dist/providers/searxng.js:22-25,65-68`）。
   - `tinyfishApiKey`：`Schema.string()`，多行一行一个 TinyFish API Key；支持搜索 + 抓取（`supportsFetch:true`，`dist/providers/tinyfish.js:9-11,22-99`）。
@@ -61,6 +62,6 @@
 ## 6. 前端注意事项摘要
 
 1. 默认仍走官方 DeepSeek；`web` 行没有 `- id: web` 覆盖，用户切到 `web-search-free` 后 `settings/mutate` 写 `web.searchProvider/fetchProvider`。
-2. `web-search-free` 的设置字段可直接 `settings/mutate` 写，即时生效且持久化；`tinyfishApiKey`/`searxngApiKey` 在 `describe` 中是明文，前端只判空、不回显。
+2. `web-search-free` 的 provider 注册行必须在 `$DSH_HOME/profiles/web/cordis.patch.yml`（由 `main.mjs` 幂等 seed，不能回退到 `--patch` overlay），之后设置字段可直接 `settings/mutate` 写，即时生效且持久化；`tinyfishApiKey`/`searxngApiKey` 在 `describe` 中是明文，前端只判空、不回显。
 3. 只启用 SearXNG + TinyFish 时，`providerOrder` 写 `["searxng","tinyfish"]` 或 `["tinyfish","searxng"]`，并把其它 `*ApiKey` `unset`；SearXNG 只搜索、不抓取，抓取由 TinyFish / keyless Jina / `http` 本地兜底负责。
 4. `/api/web-search-free/test-keys` 的路径/Cookie 与 `rawRouteJSON` 匹配，但响应没有 `ok/value` 包装；需新增裸 JSON 解析或上游适配，且失败时错误体是 `{error:string}` 而非 `{error:{code,message}}`。

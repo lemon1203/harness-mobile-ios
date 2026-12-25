@@ -13,6 +13,7 @@ import { registerHooks } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isAttachmentLocalModuleURL, patchAttachmentLocalSource } from './patches/attachment-local-ios.mjs';
 import { installSafeIntlSegmenter, shouldInstallSafeIntlSegmenter } from './patches/intl-segmenter-ios.mjs';
+import { ensureWebSearchFreeProfilePatch } from './patches/ensure-web-search-free-profile-patch.mjs';
 
 const scriptDirectory = path.dirname(fileURLToPath(import.meta.url));
 const data = process.env.HARNESS_MOBILE_DATA;
@@ -311,6 +312,10 @@ async function main() {
   process.env.TMPDIR = dirs.tmp;
   process.env.DSH_TELEMETRY_DISABLED = '1';
   if (!process.env.DSH_CONTEXT_WINDOW) process.env.DSH_CONTEXT_WINDOW = '128000';
+  // `web-search-free` is declared in the web profile's own cordis.patch.yml
+  // instead of the --patch overlay below: DSH config-editor only allows
+  // settings/mutate on entries declared inside the profile patch prefix.
+  ensureWebSearchFreeProfilePatch(dirs.dshHome, { log });
   process.chdir(dirs.workspace);
   const overlay = path.join(scriptDirectory, 'patches', 'web-ios.yml');
   process.argv = [process.execPath, dshBin, '--profile', 'web', '--patch', overlay, '--no-open', '--host', '127.0.0.1', '--port', '0'];
