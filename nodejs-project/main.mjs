@@ -12,6 +12,7 @@ import path from 'node:path';
 import { registerHooks } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isAttachmentLocalModuleURL, patchAttachmentLocalSource } from './patches/attachment-local-ios.mjs';
+import { installSafeIntlSegmenter, shouldInstallSafeIntlSegmenter } from './patches/intl-segmenter-ios.mjs';
 
 const scriptDirectory = path.dirname(fileURLToPath(import.meta.url));
 const data = process.env.HARNESS_MOBILE_DATA;
@@ -37,6 +38,17 @@ const startedAt = Date.now();
 function log(text) {
   const line = `[${new Date().toISOString()}] ${String(text).replace(/token=[^&\s]+/g, 'token=<redacted>')}\n`;
   try { logStream.write(line); } catch { /* ignore */ }
+}
+
+// Node builds with small-icu can lack a safe native Intl.Segmenter on iOS
+// NodeMobile; it may segfault inside V8/ICU while the official DeepSeek model
+// listing measures badge text. Use the build capability check
+// (process.config.variables.icu_small === true, as in Fish Pocket), not a
+// platform string: only actual small-icu builds get the pure-JS fallback;
+// full-ICU builds keep native. Install before any DSH module is imported.
+if (shouldInstallSafeIntlSegmenter(process)) {
+  installSafeIntlSegmenter(Intl);
+  log('intl segmenter small-icu fallback installed');
 }
 
 function publish(state, extra = {}) {
