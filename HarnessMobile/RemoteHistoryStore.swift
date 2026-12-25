@@ -1,0 +1,264 @@
+import Combine
+import Foundation
+
+/// 单台远程电脑、单个会话的只读历史状态。每个会话独立持有一份 store，
+/// 所有异步请求带 UUID 代次校验，离开页面或切换会话后旧响应不会串写。
+@MainActor
+final class RemoteHistoryStore: ObservableObject {
+    let profile: ConnectionProfile
+    let sessionID: String
+    @Published private(set) var title: String
+    @Published private(set) var sessionDetail: RemoteSessionDetail?
+    @Published private(set) var items: [RemoteHistoryItem] = []
+    @Published private(set) var isLoading = false
+    @Published private(set) var isLoadingOlder = false
+    @Published private(set) var isRefreshing = false
+    @Published private(set) var hasMore = false
+    @Published private(set) var lastSeq = 0
+    @Published private(set) var oldestSeq: Int?
+    @Published private(set) var errorMessage: String?
+    @Published private(set) var olderErrorMessage: String?
+    @Published private(set) var needsRepair = false
+    /// 头部补页成功后递增，视图据此把滚动位置锚定到补页前的首条。
+    @Published private(set) var prependRequestID = 0
+    @Published private(set) var prependAnchorID: String?
+
+    private var client: AIHubDirectClient?
+    private var generation = UUID()
+    private var activeTask: Task<Void, Never>?
+
+    init(profile: ConnectionProfile, session: RemoteSessionRow) {
+        self.profile = profile
+        self.sessionID = session.id
+        self.title = session.title
+    }
+
+    var subtitle: String? {
+        guard let cwd = sessionDetail?.cwd, !cwd.isEmpty else { return nil }
+        return cwd
+    }
+
+    var isEmpty: Bool { items.isEmpty && !isLoading }
+
+    var canLoadOlder: Bool {
+        hasMore && !isLoading && !isLoadingOlder && !isRefreshing
+    }
+
+    private func resetFlags() {
+        isLoading = false
+        isLoadingOlder = false
+        isRefreshing = false
+    }
+
+    /// 每次开始新操作前递增 generation、取消旧任务并复位全部并发标志，避免被取消的旧任务 defer 不执行而卡死。
+    private func beginOperation() -> UUID {
+        let token = UUID()
+        generation = token
+        activeTask?.cancel()
+        activeTask = nil
+        resetFlags()
+        return token
+    }
+
+    func cancel() {
+        generation = UUID()
+        activeTask?.cancel()
+        activeTask = nil
+        resetFlags()
+    }
+
+    // MARK: - 权威快照 / 翻页 / 增量刷新
+
+    /// 首屏：GET /session（尽力读取元数据）+ GET /session/messages?limit=50&thin=1。
+    func load() async {
+        let token = beginOperation()
+        isLoading = true
+        errorMessage = nil
+        olderErrorMessage = nil
+        needsRepair = false
+        let task = Task<Void, Never> { @MainActor in
+            defer { if self.isCurrent(token) { self.isLoading = false } }
+            do {
+                let client = try self.makeClient()
+                await self.refreshMetadata(client: client, token: token)
+                guard self.isCurrent(token) else { return }
+                try await self.fetchAuthoritativeSnapshot(client: client, token: token)
+            } catch {
+                guard self.isCurrent(token) else { return }
+                self.apply(error)
+            }
+        }
+        activeTask = task
+        await task.value
+    }
+
+    /// 向前翻页：beforeSeq = 当前首条 seq；合并头部去重，保持 hasMore 由服务端判定。
+    func loadOlder() async {
+        guard canLoadOlder, let before = items.first?.seq ?? oldestSeq else { return }
+        let token = beginOperation()
+        isLoadingOlder = true
+        olderErrorMessage = nil
+        let task = Task<Void, Never> { @MainActor in
+            defer { if self.isCurrent(token) { self.isLoadingOlder = false } }
+            do {
+                let client = try self.makeClient()
+                let reply = try await client.sessionMessages(sessionId: self.sessionID,
+                                                             limit: 50,
+                                                             beforeSeq: before)
+                guard self.isCurrent(token) else { return }
+                let page = try RemoteHistoryPage.parse(reply)
+                let anchor = self.items.first?.id
+                let previousCount = self.items.count
+                var merged = RemoteHistoryMerge.mergeOlder(existing: self.items,
+                                                          incoming: page.items)
+                RemoteHistoryMerge.applyToolPatches(page.toolResults, to: &merged)
+                let hasNewRows = merged.count > previousCount
+                self.items = merged
+                // 没有新增更早行时停止，避免同一 beforeSeq 被哨兵/按钮反复拉取。
+                self.hasMore = page.hasMore && hasNewRows
+                self.oldestSeq = page.oldestSeq ?? merged.first?.seq
+                if hasNewRows, let anchor {
+                    self.prependAnchorID = anchor
+                    self.prependRequestID += 1
+                }
+            } catch {
+                guard self.isCurrent(token) else { return }
+                let friendly = Self.friendlyError(error)
+                self.olderErrorMessage = friendly.message
+                self.needsRepair = friendly.needsRepair
+            }
+        }
+        activeTask = task
+        await task.value
+    }
+
+    /// 手动刷新：用 afterSeq=lastSeq 增量合并；resyncRequired 时丢弃旧页重拉权威快照。
+    func refresh() async {
+        guard !isLoading, !isLoadingOlder, !isRefreshing else { return }
+        let token = beginOperation()
+        isRefreshing = true
+        errorMessage = nil
+        olderErrorMessage = nil
+        let task = Task<Void, Never> { @MainActor in
+            defer { if self.isCurrent(token) { self.isRefreshing = false } }
+            do {
+                let client = try self.makeClient()
+                await self.refreshMetadata(client: client, token: token)
+                guard self.isCurrent(token) else { return }
+                if self.lastSeq > 0, !self.items.isEmpty {
+                    let reply = try await client.sessionMessages(sessionId: self.sessionID,
+                                                                 limit: 200,
+                                                                 afterSeq: self.lastSeq)
+                    guard self.isCurrent(token) else { return }
+                    let page = try RemoteHistoryPage.parse(reply)
+                    if page.resyncRequired {
+                        self.olderErrorMessage = nil
+                        self.prependAnchorID = nil
+                        try await self.fetchAuthoritativeSnapshot(client: client, token: token)
+                        return
+                    }
+                    var merged = RemoteHistoryMerge.merge(existing: self.items,
+                                                          incoming: page.items,
+                                                          preferIncoming: true)
+                    RemoteHistoryMerge.applyToolPatches(page.toolResults, to: &merged)
+                    self.items = merged
+                    self.lastSeq = page.lastSeq ?? self.lastSeq
+                    self.errorMessage = nil
+                } else {
+                    try await self.fetchAuthoritativeSnapshot(client: client, token: token)
+                }
+            } catch {
+                guard self.isCurrent(token) else { return }
+                self.apply(error)
+            }
+        }
+        activeTask = task
+        await task.value
+    }
+
+    // MARK: - 内部请求
+
+    private func makeClient() throws -> AIHubDirectClient {
+        if let client { return client }
+        guard let baseURL = profile.resolvedBaseURL else { throw AIHubDirectError.invalidBaseURL }
+        guard let credentials = AIHubPairedCredentials.load(profileID: profile.id.uuidString) else {
+            throw AIHubDirectError.invalidCredentials
+        }
+        let created = AIHubDirectClient(baseURL: baseURL, credentials: credentials)
+        client = created
+        return created
+    }
+
+    private func isCurrent(_ token: UUID) -> Bool {
+        generation == token && !Task.isCancelled
+    }
+
+    /// 会话元数据只是标题/cwd 的增强；失败不阻断历史正文读取。
+    private func refreshMetadata(client: AIHubDirectClient, token: UUID) async {
+        do {
+            let reply = try await client.getSession(sessionId: sessionID)
+            guard isCurrent(token), let detail = RemoteSessionDetail.parse(reply) else { return }
+            sessionDetail = detail
+            if !detail.title.isEmpty { title = detail.title }
+        } catch {
+            // 真正的 404 / 401 / 403 由 session/messages 报出并统一展示。
+        }
+    }
+
+    private func fetchAuthoritativeSnapshot(client: AIHubDirectClient, token: UUID) async throws {
+        let reply = try await client.sessionMessages(sessionId: sessionID, limit: 50, thin: true)
+        guard isCurrent(token) else { return }
+        var page = try RemoteHistoryPage.parse(reply)
+        // thin=1 可能把整轮过程裁掉导致空窗；仅回退一次非 thin 权威页，仍空才展示空态。
+        if page.items.isEmpty && page.hasMore {
+            let fallbackReply = try await client.sessionMessages(sessionId: sessionID, limit: 50, thin: false)
+            guard isCurrent(token) else { return }
+            page = try RemoteHistoryPage.parse(fallbackReply)
+        }
+        var merged = RemoteHistoryMerge.merge(existing: [], incoming: page.items, preferIncoming: true)
+        RemoteHistoryMerge.applyToolPatches(page.toolResults, to: &merged)
+        items = merged
+        hasMore = page.hasMore
+        lastSeq = page.lastSeq ?? merged.map(\.seq).max() ?? 0
+        oldestSeq = page.oldestSeq ?? merged.first?.seq
+        errorMessage = nil
+        olderErrorMessage = nil
+        prependAnchorID = nil
+    }
+
+    private func apply(_ error: Error) {
+        let friendly = Self.friendlyError(error)
+        errorMessage = friendly.message
+        needsRepair = friendly.needsRepair
+    }
+
+    private static func friendlyError(_ error: Error) -> (message: String, needsRepair: Bool) {
+        guard let hubError = error as? AIHubDirectError else {
+            return ("读取远程历史失败：\(error.localizedDescription)", false)
+        }
+        switch hubError {
+        case .unauthorized, .invalidCredentials, .invalidBaseURL:
+            return (hubError.localizedDescription, true)
+        case .network(let message):
+            return ("无法读取远程历史：\(message)", false)
+        case .http(let status, let code, _, _):
+            if status == 404 || code == "session-not-found" || code == "subagent-not-found" {
+                return ("会话不存在或已在电脑端删除。", false)
+            }
+            if status == 403 || code == "subagent-unauthorized" {
+                return ("没有权限读取该会话，请返回远程列表重新配对或检查电脑端权限。", true)
+            }
+            if status == 401 {
+                return ("设备凭据已失效，请返回远程列表重新配对。", true)
+            }
+            if status >= 500 {
+                return ("电脑端历史服务暂时不可用（HTTP \(status)），请稍后重试。", false)
+            }
+            return (hubError.localizedDescription, false)
+        case .invalidTicket, .invalidRequest, .invalidResponse, .decryptionFailed, .unsupportedCompression:
+            return ("远程历史响应无法解析，请重试或刷新；若持续出现请检查电脑端插件版本。", false)
+        case .rateLimited:
+            return (hubError.localizedDescription, false)
+        }
+    }
+}

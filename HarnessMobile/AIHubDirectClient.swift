@@ -520,13 +520,34 @@ final class AIHubDirectClient {
         return try await send(method: "GET", path: "workspaces", query: Self.queryString(pairs))
     }
 
+    /// GET `/api/mobile/v1/session`：读取单个远程会话的只读元数据（标题/cwd/blank/lastSeq）。
+    func getSession(sessionId: String) async throws -> JSONObject {
+        let trimmed = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw AIHubDirectError.invalidRequest("缺少 sessionId。") }
+        return try await send(method: "GET",
+                              path: "session",
+                              query: Self.queryString([("sessionId", trimmed)]))
+    }
+
     /// GET `/api/mobile/v1/session/messages`：普通会话按 sessionId 读取；子代理必须同时提供 parentSessionId 与有效 mode。
     func sessionMessages(sessionId: String,
                          limit: Int = 50,
                          beforeSeq: Int? = nil,
+                         afterSeq: Int? = nil,
+                         thin: Bool = false,
                          parentSessionId: String? = nil,
                          mode: String? = nil) async throws -> JSONObject {
-        guard !sessionId.isEmpty else { throw AIHubDirectError.invalidRequest("缺少 sessionId。") }
+        let trimmedSessionId = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedSessionId.isEmpty else { throw AIHubDirectError.invalidRequest("缺少 sessionId。") }
+        if beforeSeq != nil && afterSeq != nil {
+            throw AIHubDirectError.invalidRequest("beforeSeq 与 afterSeq 不能同时使用。")
+        }
+        if let beforeSeq, beforeSeq < 0 {
+            throw AIHubDirectError.invalidRequest("beforeSeq 不能为负数。")
+        }
+        if let afterSeq, afterSeq < 0 {
+            throw AIHubDirectError.invalidRequest("afterSeq 不能为负数。")
+        }
         var validatedParent: String?
         var validatedMode: String?
         if parentSessionId != nil || mode != nil {
@@ -539,10 +560,13 @@ final class AIHubDirectClient {
         }
         let effectiveLimit = min(max(limit, 1), 200)
         var pairs: [(name: String, value: String)] = [
-            ("sessionId", sessionId),
+            ("sessionId", trimmedSessionId),
             ("limit", String(effectiveLimit)),
         ]
         if let beforeSeq { pairs.append(("beforeSeq", String(beforeSeq))) }
+        if let afterSeq { pairs.append(("afterSeq", String(afterSeq))) }
+        // 契约规定 thin=1 只在无前后游标时生效；有游标时忽略 thin，避免把增量页裁成薄窗口。
+        if thin && beforeSeq == nil && afterSeq == nil { pairs.append(("thin", "1")) }
         if let validatedParent { pairs.append(("parentSessionId", validatedParent)) }
         if let validatedMode { pairs.append(("mode", validatedMode)) }
         return try await send(method: "GET", path: "session/messages", query: Self.queryString(pairs))

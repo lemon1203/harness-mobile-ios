@@ -1263,7 +1263,7 @@ private struct RemoteConnectionDetailView: View {
             if !collapsed {
                 VStack(spacing: 2) {
                     ForEach(group.sessions) { row in
-                        RemoteSessionRowView(row: row)
+                        RemoteSessionRowView(profile: currentProfile, row: row)
                     }
                 }
             }
@@ -1278,7 +1278,7 @@ private struct RemoteConnectionDetailView: View {
                     .foregroundStyle(HMColor.warning)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            Text("远程侧边栏只读；点击打开会话将在后续接入。")
+            Text("远程侧边栏只读；点击会话可查看电脑端历史记录，不支持在此发送或操作。")
                 .font(.system(size: 13, weight: .regular))
                 .foregroundStyle(HMColor.textTertiary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -1309,6 +1309,7 @@ private struct RemoteConnectionDetailView: View {
 }
 
 private struct RemoteSessionRowView: View {
+    let profile: ConnectionProfile
     let row: RemoteSessionRow
 
     private var updatedText: String? {
@@ -1325,17 +1326,23 @@ private struct RemoteSessionRowView: View {
     }
 
     var body: some View {
-        return HMSidebarSessionRowContent(title: row.title) {
-            if row.running {
-                Circle()
-                    .fill(HMColor.success)
-                    .frame(width: 7, height: 7)
-            } else {
-                EmptyView()
+        return NavigationLink {
+            RemoteHistoryView(profile: profile, session: row)
+                .id(row.id)
+        } label: {
+            HMSidebarSessionRowContent(title: row.title) {
+                if row.running {
+                    Circle()
+                        .fill(HMColor.success)
+                        .frame(width: 7, height: 7)
+                } else {
+                    EmptyView()
+                }
             }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(accessibilityText)
         }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(accessibilityText)
+        .buttonStyle(.plain)
     }
 
     private static func shortTimestamp(_ raw: Double) -> String {
