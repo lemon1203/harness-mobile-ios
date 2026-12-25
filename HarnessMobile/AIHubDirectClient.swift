@@ -513,6 +513,13 @@ final class AIHubDirectClient {
         return try await send(method: "GET", path: "sessions", query: Self.queryString(pairs))
     }
 
+    /// GET `/api/mobile/v1/workspaces`：只读工作区清单（v2 E2EE）；fresh 按需跳电脑端仓库识别缓存。
+    func listWorkspaces(fresh: Bool = false) async throws -> JSONObject {
+        var pairs: [(name: String, value: String)] = []
+        if fresh { pairs.append(("fresh", "1")) }
+        return try await send(method: "GET", path: "workspaces", query: Self.queryString(pairs))
+    }
+
     /// GET `/api/mobile/v1/session/messages`：普通会话按 sessionId 读取；子代理必须同时提供 parentSessionId 与有效 mode。
     func sessionMessages(sessionId: String,
                          limit: Int = 50,
@@ -705,9 +712,41 @@ final class AIHubDirectClient {
         } catch let error as AIHubDirectError {
             throw error
         } catch let error as URLError {
-            throw AIHubDirectError.network(error.localizedDescription)
+            throw AIHubDirectError.network(friendlyNetworkMessage(for: error))
+        } catch is CancellationError {
+            throw AIHubDirectError.network("请求已取消。")
         } catch {
-            throw AIHubDirectError.network(error.localizedDescription)
+            throw AIHubDirectError.network("网络请求失败：\(error.localizedDescription)")
+        }
+    }
+
+    /// 将常见 URLError 转成面向直连场景的中文可操作提示；不把系统「无互联网」笼统文案直接当结论。
+    private static func friendlyNetworkMessage(for error: URLError) -> String {
+        switch error.code {
+        case .notConnectedToInternet:
+            return "手机无法访问本地网络。请确认 iPhone「设置 → 隐私与安全性 → 本地网络」中 LiveContainer（若用 LiveContainer 安装，不是 Harness Mobile）或 Harness Mobile 的权限已开启；同时确认手机与电脑在同一 Wi‑Fi、未设置 HTTP 代理后重试。"
+        case .timedOut, .cannotConnectToHost:
+            return "连接电脑超时或被拒绝。请确认电脑上的 AI Hub 正在运行、地址与端口正确、防火墙已放行，且手机与电脑在同一局域网或 VPN 后重试。"
+        case .cannotFindHost, .dnsLookupFailed:
+            return "找不到电脑主机名。请检查直连地址或域名是否正确、手机与电脑是否在同一局域网或 VPN，以及 DNS 是否可用后重试。"
+        case .appTransportSecurityRequiresSecureConnection:
+            return "系统传输安全（ATS）要求 HTTPS，当前 HTTP 直连被拦截。请改用受支持的 HTTPS 直连地址，或检查应用网络配置后重试。"
+        case .secureConnectionFailed, .serverCertificateUntrusted, .serverCertificateHasBadDate,
+             .serverCertificateNotYetValid, .serverCertificateHasUnknownRoot,
+             .clientCertificateRejected, .clientCertificateRequired:
+            return "HTTPS 握手或证书校验失败。请确认电脑证书有效、手机系统时间正确，并使用该证书覆盖的直连地址后重试。"
+        case .networkConnectionLost:
+            return "与电脑的连接中断。请确认电脑仍在线、AI Hub 未重启，且 Wi‑Fi 或 VPN 稳定后重试。"
+        case .badURL, .unsupportedURL:
+            return "AI Hub 直连地址无法使用，请检查地址格式、主机与端口。"
+        case .dataNotAllowed, .internationalRoamingOff:
+            return "系统当前不允许此网络访问。请检查蜂窝数据、本地网络权限与 HTTP 代理设置后重试。"
+        case .callIsActive:
+            return "当前通话占用网络，请稍后重试。"
+        case .cancelled:
+            return "请求已取消。"
+        default:
+            return "网络请求失败：\(error.localizedDescription)"
         }
     }
 

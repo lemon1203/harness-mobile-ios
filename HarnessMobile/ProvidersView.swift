@@ -18,6 +18,10 @@ struct ProvidersView: View {
     @State private var providers: [ProviderConfigDraft] = []
     @State private var loading = false
     @State private var editorRoute: ProviderEditorRoute?
+    @State private var pendingDelete: ProviderConfigDraft?
+    @State private var deletingProviderID: String?
+    @State private var noticeText: String?
+    @State private var showNotice = false
 
     var body: some View {
         if embedded {
@@ -30,89 +34,7 @@ struct ProvidersView: View {
     private var content: some View {
         ZStack {
             HMBackdrop()
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    officialDeepSeekCard
-
-                    HStack(spacing: 8) {
-                        HMSectionLabel(title: "已添加 \(providers.count) 个供应商")
-                        Spacer(minLength: 0)
-                        Button {
-                            HMHaptics.tap()
-                            openEditor(nil)
-                        } label: {
-                            HMBarIcon(systemName: "plus", size: 30, iconSize: 12)
-                                .frame(width: 44, height: 44)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(HMScaleButtonStyle())
-                        .accessibilityLabel("添加模型供应商")
-                    }
-                    .padding(.top, 2)
-
-                    if loading && providers.isEmpty {
-                        HStack(spacing: 10) {
-                            ProgressView().tint(HMColor.accent)
-                            Text("正在读取手动添加的供应商…")
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(HMColor.textSecondary)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.vertical, 12)
-                        .padding(.horizontal, 4)
-                    } else if providers.isEmpty {
-                        Text("其余供应商可点＋手动添加")
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(HMColor.textSecondary)
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 4)
-                    } else {
-                        ForEach(providers) { provider in
-                            Button {
-                                HMHaptics.tap()
-                                openEditor(provider)
-                            } label: {
-                                HStack(spacing: 12) {
-                                    HMIconTile(systemName: "shippingbox.fill", tint: HMColor.accent, size: 38, iconSize: 16)
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Text(provider.displayName)
-                                            .font(.system(size: 15.5, weight: .semibold))
-                                            .foregroundStyle(HMColor.textPrimary)
-                                            .lineLimit(1)
-                                        Text("\(provider.models.count) 个模型 · \(provider.baseURL)")
-                                            .font(.system(size: 12, weight: .medium))
-                                            .foregroundStyle(HMColor.textSecondary)
-                                            .lineLimit(1)
-                                            .truncationMode(.middle)
-                                    }
-                                    Spacer(minLength: 6)
-                                    HMBadge(text: "\(provider.models.count)", tint: HMColor.accent)
-                                    Image(systemName: "chevron.right")
-                                        .font(.system(size: 11, weight: .bold))
-                                        .foregroundStyle(HMColor.textTertiary)
-                                }
-                                .padding(13)
-                                .hmCard(radius: 18, fill: HMColor.surface, shadow: false)
-                                .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                            }
-                            .buttonStyle(HMScaleButtonStyle())
-                        }
-
-                        Text("点开手动添加的供应商可编辑名称 / 地址 / Key，并管理模型列表；保存后会刷新聊天页的模型目录。")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(HMColor.textTertiary)
-                            .lineSpacing(2)
-                            .padding(.horizontal, 4)
-                            .padding(.top, 2)
-                    }
-                }
-                .padding(.horizontal, HMMetrics.pagePadding)
-                .padding(.top, 10)
-                .padding(.bottom, 28)
-                .frame(maxWidth: 720, alignment: .leading)
-                .frame(maxWidth: .infinity)
-            }
-            .refreshable { await reload() }
+            providerList
         }
         .task { await reload() }
         .onAppear { Task { await reload() } }
@@ -128,6 +50,162 @@ struct ProvidersView: View {
                             .id(route.id)
                     }
                 }
+            }
+        }
+        .confirmationDialog("删除供应商？", isPresented: bindingForPendingDelete, titleVisibility: .visible) {
+            if let pendingDelete {
+                Button("删除供应商", role: .destructive) {
+                    confirmDelete(pendingDelete)
+                }
+            }
+            Button("取消", role: .cancel) { pendingDelete = nil }
+        } message: {
+            if let pendingDelete {
+                Text(deleteConfirmationMessage(pendingDelete))
+            }
+        }
+        .alert("删除结果", isPresented: $showNotice) {
+            Button("好") { noticeText = nil }
+        } message: {
+            Text(noticeText ?? "")
+        }
+    }
+
+    private var bindingForPendingDelete: Binding<Bool> {
+        Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } })
+    }
+
+    private var providerList: some View {
+        List {
+            Section {
+                officialDeepSeekCard
+                    .listRowInsets(EdgeInsets(top: 6, leading: 4, bottom: 6, trailing: 4))
+                    .listRowBackground(Color.clear)
+            } footer: {
+                Text("DeepSeek 官方是 DSH 内置提供商，不可删除；在卡片内管理官方 API Key。")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(HMColor.textTertiary)
+            }
+
+            Section {
+                HStack(spacing: 8) {
+                    HMSectionLabel(title: "已添加 \(providers.count) 个供应商")
+                    Spacer(minLength: 0)
+                    Button {
+                        HMHaptics.tap()
+                        openEditor(nil)
+                    } label: {
+                        HMBarIcon(systemName: "plus", size: 30, iconSize: 12)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(HMScaleButtonStyle())
+                    .accessibilityLabel("添加模型供应商")
+                }
+                .padding(.vertical, 2)
+                .listRowInsets(EdgeInsets(top: 4, leading: 4, bottom: 4, trailing: 4))
+                .listRowBackground(Color.clear)
+
+                if loading && providers.isEmpty {
+                    HStack(spacing: 10) {
+                        ProgressView().tint(HMColor.accent)
+                        Text("正在读取手动添加的供应商…")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(HMColor.textSecondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 12)
+                    .listRowBackground(Color.clear)
+                } else if providers.isEmpty {
+                    Text("其余供应商可点＋手动添加")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(HMColor.textSecondary)
+                        .padding(.vertical, 4)
+                        .listRowBackground(Color.clear)
+                } else {
+                    ForEach(providers) { provider in
+                        providerRow(provider)
+                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                Button(role: .destructive) {
+                                    HMHaptics.tap()
+                                    pendingDelete = provider
+                                } label: {
+                                    Label("删除", systemImage: "trash")
+                                }
+                                .disabled(deletingProviderID != nil)
+                                .accessibilityLabel("删除\(provider.displayName)")
+                            }
+                    }
+                }
+            } footer: {
+                Text("点开手动添加的供应商可编辑名称 / 地址 / Key，并管理模型列表；保存后会刷新聊天页的模型目录。滑动自定义供应商可删除配置并清理本机 Key；官方 DeepSeek 在卡片内管理。")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(HMColor.textTertiary)
+                    .lineSpacing(2)
+            }
+        }
+        .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .listRowBackground(HMColor.surface)
+        .listRowSeparatorTint(HMColor.hairline)
+        .refreshable { await reload() }
+    }
+
+    private func providerRow(_ provider: ProviderConfigDraft) -> some View {
+        return Button {
+            HMHaptics.tap()
+            openEditor(provider)
+        } label: {
+            HStack(spacing: 12) {
+                HMIconTile(systemName: "shippingbox.fill", tint: HMColor.accent, size: 38, iconSize: 16)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(provider.displayName)
+                        .font(.system(size: 15.5, weight: .semibold))
+                        .foregroundStyle(HMColor.textPrimary)
+                        .lineLimit(1)
+                    Text("\(provider.models.count) 个模型 · \(provider.baseURL)")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(HMColor.textSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                Spacer(minLength: 6)
+                HMBadge(text: "\(provider.models.count)", tint: HMColor.accent)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(HMColor.textTertiary)
+            }
+            .padding(13)
+            .hmCard(radius: 18, fill: HMColor.surface, shadow: false)
+            .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        }
+        .buttonStyle(HMScaleButtonStyle())
+        .listRowInsets(EdgeInsets(top: 4, leading: 4, bottom: 4, trailing: 4))
+        .listRowBackground(Color.clear)
+        .accessibilityLabel("\(provider.displayName)，\(provider.models.count) 个模型，点击编辑")
+    }
+
+    private func deleteConfirmationMessage(_ provider: ProviderConfigDraft) -> String {
+        return "将删除「\(provider.displayName)」（\(provider.models.count) 个模型）：从电脑 DSH 的模型与供应商配置中移除，并清理已保存的 API Key。若当前会话仍使用该供应商，需要重新选择模型。此操作不可撤销。"
+    }
+
+    private func confirmDelete(_ provider: ProviderConfigDraft) {
+        guard deletingProviderID == nil, provider.id != OfficialDeepSeekProvider.id else { return }
+        deletingProviderID = provider.id
+        pendingDelete = nil
+        Task {
+            defer { deletingProviderID = nil }
+            do {
+                let warning = try await chat.deleteProviderConfig(provider)
+                await reload()
+                HMHaptics.success()
+                noticeText = warning ?? "已删除供应商「\(provider.displayName)」。"
+                showNotice = true
+            } catch {
+                HMHaptics.error()
+                noticeText = error.localizedDescription
+                showNotice = true
+                await reload()
             }
         }
     }

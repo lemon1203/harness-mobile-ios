@@ -11,6 +11,7 @@
     "@deepseek-ai/dsh-user-approval": "0.3.0-rc.4",
     "@deepseek-ai/schemastery": "~3.20.1",
     "@xrn1997/dsh-session-delete": "0.23.0",
+    "dsh-web-search-free": "1.11.1",
     "jpeg-js": "0.4.4",
     "just-bash": "3.6.2",
     "isomorphic-git": "1.45.16",

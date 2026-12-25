@@ -74,9 +74,12 @@ struct MainTabView: View {
             RemoteConnectionsView()
                 .tabItem { Label("远程", systemImage: "desktopcomputer") }
                 .tag(1)
+            ExtensionsView(chat: chat)
+                .tabItem { Label("扩展", systemImage: "puzzlepiece.extension") }
+                .tag(2)
             SettingsView(chat: chat)
                 .tabItem { Label("设置", systemImage: "gearshape") }
-                .tag(2)
+                .tag(3)
         }
         .tint(HMColor.accent)
     }

@@ -121,11 +121,87 @@ struct RemoteSessionRow: Identifiable, Equatable {
     }
 }
 
+/// 远程侧栏的工作区分组；仅含至少一条可见会话的工作区，未归属会话归入末尾 `__ungrouped__`。
+struct RemoteWorkspaceGroup: Identifiable, Equatable {
+    static let ungroupedID = "__ungrouped__"
+
+    let id: String
+    let title: String
+    let path: String
+    let sessions: [RemoteSessionRow]
+
+    var isUngrouped: Bool { id == Self.ungroupedID }
+
+    /// 按工作区返回顺序分组，保持 sessions 原始顺序；同一会话只归属第一个命中的工作区。
+    /// workspaces 响应缺失/形状无效时降级为末尾单个「未分组」，不影响已成功取得的 sessions。
+    static func groups(sessions: [RemoteSessionRow],
+                       workspaceReply: JSONObject?) -> (groups: [RemoteWorkspaceGroup], degraded: Bool) {
+        var uniqueSessions: [RemoteSessionRow] = []
+        var seenSessionIDs = Set<String>()
+        for row in sessions where seenSessionIDs.insert(row.id).inserted {
+            uniqueSessions.append(row)
+        }
+        guard !uniqueSessions.isEmpty else { return ([], false) }
+
+        guard let workspaceReply,
+              let workspaceItems = workspaceReply["items"] as? [JSONObject] else {
+            return ([ungrouped(uniqueSessions)], true)
+        }
+
+        var groups: [RemoteWorkspaceGroup] = []
+        var assigned = Set<String>()
+        var seenWorkspaceIDs = Set<String>()
+        var degraded = false
+        for item in workspaceItems {
+            guard let workspaceID = item["workspaceId"] as? String, !workspaceID.isEmpty else {
+                degraded = true
+                continue
+            }
+            guard seenWorkspaceIDs.insert(workspaceID).inserted else { continue }
+            let path = (item["path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let rawTitle = (item["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let title = rawTitle.isEmpty ? fallbackWorkspaceTitle(path) : rawTitle
+            let memberIDs = Set((item["sessionIds"] as? [String]) ?? [])
+            var members: [RemoteSessionRow] = []
+            for row in uniqueSessions where !assigned.contains(row.id) && memberIDs.contains(row.id) {
+                assigned.insert(row.id)
+                members.append(row)
+            }
+            if !members.isEmpty {
+                groups.append(RemoteWorkspaceGroup(id: workspaceID,
+                                                   title: title,
+                                                   path: path,
+                                                   sessions: members))
+            }
+        }
+
+        let unassigned = uniqueSessions.filter { !assigned.contains($0.id) }
+        if !unassigned.isEmpty {
+            groups.append(ungrouped(unassigned))
+        }
+        return (groups, degraded)
+    }
+
+    private static func ungrouped(_ sessions: [RemoteSessionRow]) -> RemoteWorkspaceGroup {
+        RemoteWorkspaceGroup(id: ungroupedID, title: "未分组", path: "", sessions: sessions)
+    }
+
+    private static func fallbackWorkspaceTitle(_ path: String) -> String {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = trimmed.split(whereSeparator: { $0 == "/" || $0 == "\\" })
+        if let last = parts.last, !last.isEmpty { return String(last) }
+        return "未命名工作区"
+    }
+}
+
 /// 每个远程档案独立的前端状态：连接状态、只读会话列表与最近一次错误。不含任何密钥/token。
 @MainActor
 final class RemoteConnectionState: ObservableObject {
     @Published private(set) var status: RemoteConnectionStatus
     @Published private(set) var sessions: [RemoteSessionRow] = []
+    @Published private(set) var workspaceGroups: [RemoteWorkspaceGroup] = []
+    /// workspaces 拉取/解析失败时，会话仍照常展示为「未分组」；此处保留可读的降级说明。
+    @Published private(set) var workspaceGroupingNotice: String?
     @Published private(set) var isLoading = false
     @Published private(set) var errorMessage: String?
     @Published private(set) var needsRepair = false
@@ -142,17 +218,19 @@ final class RemoteConnectionState: ObservableObject {
         client = nil
         isLoading = false
         sessions = []
+        workspaceGroups = []
+        workspaceGroupingNotice = nil
         errorMessage = nil
         needsRepair = false
         status = .disconnected
     }
 
-    /// 离开详情页时释放客户端引用；本协议无持久连接，下次进入会重新读取。
+    /// 离开详情页时释放客户端引用；无持久连接，但保留上次 `.online` 与列表作为“上次在线”展示，下次进入重新读取。
     func disconnect() {
         loadToken = UUID()
         client = nil
         isLoading = false
-        if status == .online || status == .connecting { status = .disconnected }
+        if status == .connecting { status = .disconnected }
     }
 
     func load(profile: ConnectionProfile) async {
@@ -169,6 +247,8 @@ final class RemoteConnectionState: ObservableObject {
         guard let baseURL = profile.resolvedBaseURL else {
             client = nil
             sessions = []
+            workspaceGroups = []
+            workspaceGroupingNotice = nil
             status = .unpaired
             needsRepair = true
             errorMessage = "远程电脑地址无效，请重新配对。"
@@ -177,6 +257,8 @@ final class RemoteConnectionState: ObservableObject {
         guard let credentials = AIHubPairedCredentials.load(profileID: profile.id.uuidString) else {
             client = nil
             sessions = []
+            workspaceGroups = []
+            workspaceGroupingNotice = nil
             status = .unpaired
             needsRepair = true
             errorMessage = nil
@@ -187,32 +269,45 @@ final class RemoteConnectionState: ObservableObject {
         self.client = client
         status = .connecting
         do {
-            let reply = try await client.listSessions()
-            guard loadToken == token else { return }
-            let rows = try RemoteSessionRow.rows(from: reply)
-            guard loadToken == token else { return }
+            let sessionsReply = try await client.listSessions()
+            guard loadToken == token, !Task.isCancelled else { return }
+            let workspacesReply: JSONObject?
+            do {
+                workspacesReply = try await client.listWorkspaces()
+            } catch {
+                // 工作区接口失败只降级为未分组，不影响已成功取得的会话列表。
+                workspacesReply = nil
+            }
+            guard loadToken == token, !Task.isCancelled else { return }
+            let rows = try RemoteSessionRow.rows(from: sessionsReply)
+            let grouping = RemoteWorkspaceGroup.groups(sessions: rows, workspaceReply: workspacesReply)
+            guard loadToken == token, !Task.isCancelled else { return }
             sessions = rows
+            workspaceGroups = grouping.groups
+            workspaceGroupingNotice = grouping.degraded ? "工作区列表暂不可用，已按「未分组」显示会话。" : nil
             status = .online
             errorMessage = nil
             needsRepair = false
         } catch let error as AIHubDirectError {
-            guard loadToken == token else { return }
+            guard loadToken == token, !Task.isCancelled else { return }
             self.client = nil
             switch error {
             case .unauthorized, .invalidCredentials, .invalidBaseURL:
                 sessions = []
+                workspaceGroups = []
+                workspaceGroupingNotice = nil
                 status = .unpaired
                 needsRepair = true
                 errorMessage = error.localizedDescription
             case .network:
                 status = .offline
-                errorMessage = "\(error.localizedDescription)\n请确认手机与电脑在同一局域网或 VPN，且地址和端口正确后重试。"
+                errorMessage = error.localizedDescription
             default:
                 status = .offline
                 errorMessage = error.localizedDescription
             }
         } catch {
-            guard loadToken == token else { return }
+            guard loadToken == token, !Task.isCancelled else { return }
             self.client = nil
             status = .offline
             errorMessage = "读取远程会话失败：\(error.localizedDescription)"
@@ -664,7 +759,7 @@ private struct AIHubPairingSheet: View {
         } header: {
             sectionHeader("连接地址（\(invite.candidates.count)）")
         } footer: {
-            sectionFooter("按顺序列出局域网/手填直连、IPv6 直连与 routes 中的 HTTP 线路；已忽略中转、public 与 TCP 路由。")
+            sectionFooter("按顺序列出局域网/手填直连、IPv6 直连与 routes 中的 HTTP 线路；公网域名或 TryCloudflare 临时隧道可能经外部隧道转发，不一定是局域网直连。已忽略 relay/public 与 TCP 路由。")
         }
     }
 
@@ -738,7 +833,7 @@ private struct AIHubPairingSheet: View {
         case .rateLimited:
             return error.localizedDescription
         case .network:
-            return "\(error.localizedDescription)\n请确认手机与电脑在同一局域网或 VPN，且地址和端口正确后重试。"
+            return error.localizedDescription
         case .http(let status, _, _, _):
             if status >= 500 { return "电脑端配对服务暂时不可用（HTTP \(status)），请稍后重试。" }
             return error.localizedDescription
@@ -907,10 +1002,16 @@ private struct RemoteConnectionDetailView: View {
     let profile: ConnectionProfile
     @ObservedObject var state: RemoteConnectionState
     @ObservedObject var registry: ConnectionRegistry
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showRepair = false
+    @State private var collapsedWorkspaceIDs: Set<String> = []
 
     private var currentProfile: ConnectionProfile {
         registry.profiles.first(where: { $0.id == profile.id }) ?? profile
+    }
+
+    private var collapsedDefaultsKey: String {
+        "harness-mobile.remote.collapsed-workspaces.\(profile.id.uuidString)"
     }
 
     var body: some View {
@@ -935,6 +1036,7 @@ private struct RemoteConnectionDetailView: View {
             }
         }
         .task(id: profile.id) {
+            loadCollapsedWorkspaceIDs()
             await state.load(profile: currentProfile)
         }
         .onDisappear {
@@ -1057,23 +1159,99 @@ private struct RemoteConnectionDetailView: View {
 
     private var sessionList: some View {
         List {
-            Section {
-                ForEach(state.sessions) { row in
-                    RemoteSessionRowView(row: row)
-                }
-            } header: {
-                HMSectionLabel(title: "会话（\(state.sessions.count)）")
-            } footer: {
-                Text("当前为只读远程会话列表；打开会话查看只读历史将在下一步接入。")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(HMColor.textTertiary)
-                    .lineSpacing(2)
+            ForEach(state.workspaceGroups) { group in
+                workspaceSection(group, isLast: group.id == state.workspaceGroups.last?.id)
             }
         }
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
         .listRowBackground(HMColor.surface)
         .listRowSeparatorTint(HMColor.hairline)
+    }
+
+    private func workspaceSection(_ group: RemoteWorkspaceGroup, isLast: Bool) -> some View {
+        return Section {
+            if !isWorkspaceCollapsed(group.id) {
+                ForEach(group.sessions) { row in
+                    RemoteSessionRowView(row: row)
+                }
+            }
+        } header: {
+            workspaceHeader(group)
+        } footer: {
+            if isLast {
+                VStack(alignment: .leading, spacing: 4) {
+                    if let notice = state.workspaceGroupingNotice {
+                        Text(notice)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(HMColor.warning)
+                    }
+                    Text("当前为只读远程侧边栏雏形：按工作区分组，打开会话查看只读历史将在下一步接入。")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(HMColor.textTertiary)
+                        .lineSpacing(2)
+                }
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func workspaceHeader(_ group: RemoteWorkspaceGroup) -> some View {
+        return Button {
+            toggleWorkspaceGroup(group.id)
+        } label: {
+            let collapsed = isWorkspaceCollapsed(group.id)
+            HStack(spacing: 7) {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(HMColor.textTertiary)
+                    .frame(width: 14)
+                    .rotationEffect(.degrees(collapsed ? -90 : 0))
+                Image(systemName: group.isUngrouped ? "tray" : "folder")
+                    .font(.system(size: 12, weight: .regular))
+                    .foregroundStyle(HMColor.textSecondary)
+                Text(group.title)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(HMColor.textSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Text("\(group.sessions.count)")
+                    .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                    .foregroundStyle(HMColor.textTertiary)
+                Spacer(minLength: 4)
+            }
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .textCase(nil)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: isWorkspaceCollapsed(group.id))
+        .accessibilityLabel("\(group.title)，\(group.sessions.count) 个会话，\(isWorkspaceCollapsed(group.id) ? "已折叠" : "已展开")")
+        .accessibilityHint(isWorkspaceCollapsed(group.id) ? "轻点展开此工作区" : "轻点收起此工作区")
+    }
+
+    private func isWorkspaceCollapsed(_ id: String) -> Bool {
+        return collapsedWorkspaceIDs.contains(id)
+    }
+
+    private func loadCollapsedWorkspaceIDs() {
+        let stored = UserDefaults.standard.stringArray(forKey: collapsedDefaultsKey) ?? []
+        collapsedWorkspaceIDs = Set(stored)
+    }
+
+    private func toggleWorkspaceGroup(_ id: String) {
+        HMHaptics.select()
+        if collapsedWorkspaceIDs.contains(id) {
+            collapsedWorkspaceIDs.remove(id)
+        } else {
+            collapsedWorkspaceIDs.insert(id)
+        }
+        if collapsedWorkspaceIDs.isEmpty {
+            UserDefaults.standard.removeObject(forKey: collapsedDefaultsKey)
+        } else {
+            UserDefaults.standard.set(Array(collapsedWorkspaceIDs).sorted(), forKey: collapsedDefaultsKey)
+        }
     }
 }
 

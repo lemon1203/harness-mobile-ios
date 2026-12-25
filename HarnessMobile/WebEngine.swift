@@ -36,6 +36,8 @@ protocol ChatTransport: AnyObject {
 
     func call(_ method: String, args: JSONObject, timeout: TimeInterval?) async throws -> Any
     func rawRouteJSON(path: String, method: String, body: JSONObject?, timeout: TimeInterval?) async throws -> Any
+    /// 读取普通 HTTP 路由的裸 JSON 响应（无 `{ok, value}` 外壳），供内置插件自有响应格式使用。
+    func rawRouteJSONObjectBare(path: String, method: String, body: JSONObject?, timeout: TimeInterval?) async throws -> Any
     func makeMux() -> WebEngineStreamMux?
 }
 
@@ -58,6 +60,10 @@ extension ChatTransport {
 
     func rawRouteJSON(path: String, method: String, timeout: TimeInterval?) async throws -> Any {
         try await rawRouteJSON(path: path, method: method, body: nil, timeout: timeout)
+    }
+
+    func rawRouteJSONObjectBare(path: String, method: String, body: JSONObject?, timeout: TimeInterval?) async throws -> Any {
+        throw WebEngineError(message: "此连接不支持读取裸 JSON 路由")
     }
 }
 
@@ -145,20 +151,7 @@ final class WebEngineClient: ChatTransport {
         guard let cookieHeader else {
             throw WebEngineError(message: "尚未连接引擎")
         }
-        let normalized = path.hasPrefix("/") ? path : "/" + path
-        guard let url = URL(string: origin.absoluteString + normalized) else {
-            throw WebEngineError(message: "接口地址无效")
-        }
-        var request = URLRequest(url: url)
-        request.httpMethod = method.uppercased()
-        if let timeout { request.timeoutInterval = timeout }
-        request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
-        request.setValue("application/json", forHTTPHeaderField: "content-type")
-        request.setValue("application/json", forHTTPHeaderField: "accept")
-        if let body {
-            request.httpBody = try JSONSerialization.data(withJSONObject: body)
-        }
-        let (data, response) = try await session.data(for: request)
+        let (data, response, normalized) = try await sendRawRouteRequest(path: path, method: method, body: body, timeout: timeout)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         if status == 404 {
             throw WebEngineError(message: "接口不存在或插件未启用（HTTP 404）", statusCode: 404, code: "not-found")
@@ -182,6 +175,68 @@ final class WebEngineClient: ChatTransport {
             throw WebEngineError(message: message, statusCode: status)
         }
         throw WebEngineError(message: "\(normalized) 调用失败（HTTP \(status)）", statusCode: status)
+    }
+
+    /// 裸 JSON HTTP 路由：与 `rawRouteJSON` 使用相同的登录 Cookie、Content-Type/accept、404 与错误处理；
+    /// 但 HTTP 200 直接返回整个 JSON 对象（如 `{ok:true, value}` 则拆出 `value`），兼容不带外壳的插件响应。
+    func rawRouteJSONObjectBare(path: String,
+                                method: String = "GET",
+                                body: JSONObject? = nil,
+                                timeout: TimeInterval? = nil) async throws -> Any {
+        let (data, response, normalized) = try await sendRawRouteRequest(path: path, method: method, body: body, timeout: timeout)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if status == 404 {
+            throw WebEngineError(message: "接口不存在或插件未启用（HTTP 404）", statusCode: 404, code: "not-found")
+        }
+        guard let reply = (try? JSONSerialization.jsonObject(with: data)) as? JSONObject else {
+            throw WebEngineError(message: "\(normalized) 返回了无法解析的响应（HTTP \(status)）", statusCode: status)
+        }
+        if (reply["ok"] as? Bool) == true {
+            return reply["value"] ?? NSNull()
+        }
+        let error = reply["error"] as? JSONObject
+        let code = (error?["code"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let message = (error?["message"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            ?? (reply["error"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            ?? (reply["message"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if (reply["ok"] as? Bool) == false {
+            let text = message.map { !$0.isEmpty ? $0 : "\(normalized) 调用失败（HTTP \(status)）" }
+                ?? "\(normalized) 调用失败（HTTP \(status)）"
+            throw WebEngineError(message: text, statusCode: status, code: code)
+        }
+        guard (200...299).contains(status) else {
+            let text = message.map { !$0.isEmpty ? $0 : "\(normalized) 调用失败（HTTP \(status)）" }
+                ?? "\(normalized) 调用失败（HTTP \(status)）"
+            throw WebEngineError(message: text, statusCode: status, code: code)
+        }
+        if let message, !message.isEmpty, reply["error"] != nil {
+            throw WebEngineError(message: message, statusCode: status, code: code)
+        }
+        return reply
+    }
+
+    private func sendRawRouteRequest(path: String,
+                                     method: String,
+                                     body: JSONObject?,
+                                     timeout: TimeInterval?) async throws -> (Data, URLResponse, String) {
+        guard let cookieHeader else {
+            throw WebEngineError(message: "尚未连接引擎")
+        }
+        let normalized = path.hasPrefix("/") ? path : "/" + path
+        guard let url = URL(string: origin.absoluteString + normalized) else {
+            throw WebEngineError(message: "接口地址无效")
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = method.uppercased()
+        if let timeout { request.timeoutInterval = timeout }
+        request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+        request.setValue("application/json", forHTTPHeaderField: "content-type")
+        request.setValue("application/json", forHTTPHeaderField: "accept")
+        if let body {
+            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        }
+        let (data, response) = try await session.data(for: request)
+        return (data, response, normalized)
     }
 
     func makeMux() -> WebEngineStreamMux? {

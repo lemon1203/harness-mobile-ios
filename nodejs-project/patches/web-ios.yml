@@ -103,3 +103,8 @@
       name: ./plugins/ios-sandbox.mjs
     - id: ios-subprocess
       name: ./plugins/ios-subprocess.mjs
+    # 可选网页搜索/抓取扩展：只注册 provider，不套用插件自带的 cordis.patch.yml
+    # （那份会把 `web` 的 searchProvider/fetchProvider 直接钉成 web-search-free）。
+    # 默认保持官方 DeepSeek；用户在「设置 → 扩展 → 网页搜索与获取」里切换。
+    - id: web-search-free
+      name: dsh-web-search-free

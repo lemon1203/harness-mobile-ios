@@ -597,6 +597,7 @@ struct ChatView: View {
             let showActions = message.role == .assistant && !isStreamingMessage && !message.text.isEmpty
             if message.role == .assistant,
                message.id == lastAssistantID,
+               store.messages.last?.id == message.id,
                store.turnStartedAt != nil,
                settings.showsActivityBlock {
                 ActivityBlock(store: store)
@@ -660,7 +661,8 @@ struct ChatView: View {
             .coordinateSpace(name: "hmChatScroll")
             .onPreferenceChange(ChatContentTopPreferenceKey.self) { minY in
                 scrollMetrics.contentMinY = minY
-                let nearTop = minY > -120
+                // 提前约一屏进入“靠近顶部”，在用户撞到首条前就开始展开更早内容/提示。
+                let nearTop = minY > -Self.historyNearTopDistance
                 if nearTop != isNearHistoryTop {
                     isNearHistoryTop = nearTop
                 }
@@ -755,7 +757,8 @@ struct ChatView: View {
                 }
             }
             .onChange(of: isNearHistoryTop) { _, nearTop in
-                guard nearTop, !followBottom else { return }
+                // 几何近顶是自动展开的主判据：即使 pause detector 未把 followBottom 切 false 也能展开。
+                guard nearTop else { return }
                 autoExpandEarlierWindow(proxy)
                 requestOlderHistoryAtLoadedFrontier()
             }
@@ -793,8 +796,9 @@ struct ChatView: View {
             .onChange(of: store.turnStartedAt) { _ in
                 scrollToBottom(proxy, animated: false)
             }
-            .onChange(of: store.activityItems.count) { _ in
-                scrollToBottom(proxy, animated: false)
+            .onChange(of: store.activityItems) { _, items in
+                // 自动展开时思考文本是原地追加（count 不变），需逐 delta 贴底；followBottom=false 时 scrollToBottom 自带守卫。
+                if store.isSending || !items.isEmpty { scrollToBottom(proxy, animated: false) }
             }
             .onChange(of: store.todos) { _ in
                 scrollToBottom(proxy, animated: false)
@@ -1839,7 +1843,9 @@ struct ChatView: View {
 
     /// 跟随底部时只渲染最近 30 条；用户上翻靠近顶部时自动向前扩展，旧的已加载消息不再需要手动点击按钮。
     private var historyWindowSize: Int { 30 }
-    private var historyPageSize: Int { 30 }
+    private var historyPageSize: Int { 60 }
+    /// 距时间线顶端多近即开始自动展开/加载（约一屏，避免撞到最早一条才停住等待）。
+    private static let historyNearTopDistance: CGFloat = 320
     private var historyPrefetchKey: String {
         "\(store.historySnapshotVersion)-\(store.isSending)-\(store.pendingBusySends.count)"
     }
@@ -1860,16 +1866,16 @@ struct ChatView: View {
         return index
     }
 
-    /// 列表顶部的加载哨兵：本地已加载的旧消息展开时不显示占位；到达已加载历史开头后显示网络分页状态/错误重试。
+    /// 列表顶部的加载哨兵：远离顶部时恒为 1pt 透明，避免后台预取改变底部布局；
+    /// 几何接近顶部时显示剩余隐藏数、加载中或失败重试，让“截断”有明确反馈。
     @ViewBuilder
     private func historyTopLoader() -> some View {
         let hidden = hiddenEarlierCount
-        if followBottom || !isNearHistoryTop {
-            // 跟随底部时后台仍可预取，但顶部哨兵永远保持 1pt 透明，不因 loading/error 改变列表高度。
+        if !isNearHistoryTop {
             Color.clear
                 .frame(height: 1)
                 .accessibilityHidden(true)
-        } else if hidden == 0, let error = store.olderHistoryError, !store.isLoadingOlderHistory {
+        } else if let error = store.olderHistoryError, !store.isLoadingOlderHistory {
             VStack(spacing: 6) {
                 HStack(spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")
@@ -1906,9 +1912,31 @@ struct ChatView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
             .frame(maxWidth: .infinity)
-        } else if store.isLoadingOlderHistory
-                    || (hidden == 0 && store.pendingBusySends.isEmpty && store.hasMoreHistory
-                        && store.olderHistoryError == nil) {
+        } else if store.isLoadingOlderHistory {
+            HStack(spacing: 6) {
+                ProgressView()
+                    .controlSize(.mini)
+                    .tint(HMColor.textSecondary)
+                Text("正在加载更早的消息…")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(HMColor.textSecondary)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 8)
+            .accessibilityElement(children: .combine)
+        } else if hidden > 0 {
+            HStack(spacing: 6) {
+                Image(systemName: "chevron.up")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(HMColor.textTertiary)
+                Text("还有 \(hidden) 条更早消息，继续上滑自动加载")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(HMColor.textTertiary)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 4)
+            .accessibilityElement(children: .combine)
+        } else if store.pendingBusySends.isEmpty && store.hasMoreHistory && store.olderHistoryError == nil {
             HStack(spacing: 6) {
                 ProgressView()
                     .controlSize(.mini)
@@ -1944,22 +1972,22 @@ struct ChatView: View {
 
     /// 用户靠近顶部：若还有已加载但未渲染的更早消息，立即自动扩展本地窗口；已到内存开头则由后台/顶部哨兵向 store 翻页。
     private func autoExpandEarlierWindow(_ proxy: ScrollViewProxy) {
-        guard !followBottom, isNearHistoryTop, hiddenEarlierCount > 0 else { return }
+        guard isNearHistoryTop, hiddenEarlierCount > 0 else { return }
         loadEarlierMessages(proxy)
     }
 
     /// 窗口条数变化后等锚点滚动的布局稳定，再决定是否还需要继续展开，避免同一帧把整段已加载历史一次性摊开。
     private func scheduleAutoExpandEarlierWindow(_ proxy: ScrollViewProxy) {
-        guard !followBottom, isNearHistoryTop, hiddenEarlierCount > 0 else { return }
+        guard isNearHistoryTop, hiddenEarlierCount > 0 else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
-            guard !self.followBottom, self.isNearHistoryTop, self.hiddenEarlierCount > 0 else { return }
+            guard self.isNearHistoryTop, self.hiddenEarlierCount > 0 else { return }
             self.loadEarlierMessages(proxy)
         }
     }
 
     /// 已加载消息全部显示且人还在顶部：继续向 store 要更早的持久化历史（后台首批达到安全上限后的自动续取也走这里）。
     private func requestOlderHistoryAtLoadedFrontier() {
-        guard !followBottom, isNearHistoryTop, hiddenEarlierCount == 0, store.hasMoreHistory,
+        guard isNearHistoryTop, hiddenEarlierCount == 0, store.hasMoreHistory,
               store.olderHistoryError == nil, !store.isSending, store.pendingBusySends.isEmpty,
               !store.isLoadingOlderHistory else { return }
         Task {
@@ -1970,9 +1998,18 @@ struct ChatView: View {
     /// 本地窗口自动向更早方向扩展一段，并把原先第一条可见消息锚定在视口顶部，保持阅读位置不跳。
     private func loadEarlierMessages(_ proxy: ScrollViewProxy) {
         let all = store.messages
-        guard hiddenEarlierCount > 0,
-              let anchor = visibleMessages.first,
-              let anchorIndex = all.firstIndex(where: { $0.id == anchor.id }) else { return }
+        let hidden = hiddenEarlierCount
+        guard hidden > 0 else { return }
+        // 旧锚点 UUID 在快照重建后找不到时不静默卡住：按当前尾窗规则恢复可见起点。
+        let anchorIndex: Int
+        let anchor: ChatMessage
+        if let oldAnchor = oldestVisibleID, let index = all.firstIndex(where: { $0.id == oldAnchor }) {
+            anchorIndex = index
+            anchor = all[index]
+        } else {
+            anchorIndex = max(0, all.count - historyWindowSize)
+            anchor = all[anchorIndex]
+        }
         let newIndex = max(0, anchorIndex - historyPageSize)
         guard newIndex < anchorIndex else { return }
         settleToken &+= 1

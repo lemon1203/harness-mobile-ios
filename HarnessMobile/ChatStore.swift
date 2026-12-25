@@ -738,18 +738,11 @@ final class ChatStore: ObservableObject {
                 workspace = nil
             }
             defaultWorkspaceId = workspace?.id
-            // 复用仍空白、未归档的旧会话（不传 sessionId 时官方每次都会铸出新的 blank 行）。
-            let sid = try await createOrReuseBlankSession(client: client,
-                                                          requestedWorkspace: workspace,
-                                                          workdir: workdir ?? "",
-                                                          agentPreset: selectedPreset)
-            sessionId = sid
-            try await applyModel(choice, effort: selectedEffort)
-            try await openFollow(mux, sessionId: sid)
+            // 冷启动只准备默认工作区并加载已有会话列表；不自动创建/复用空白会话，也不占用 follow 通道。
+            // 只有用户点「新会话」或打开某条会话时才建立/恢复 sessionId 与模型绑定。
+            _ = choice
             isReady = true
             await loadSessions()
-            await refreshSlashCommands()
-            await cleanupDuplicateBlankSessions()
         } catch {
             errorText = error.localizedDescription
         }
@@ -2442,6 +2435,308 @@ final class ChatStore: ObservableObject {
         await refreshAfterProviderChange()
     }
 
+    /// 删除自定义供应商：先通过 settings/mutate 精确 unset 配置并回读确认，再清理未被其它供应商引用的凭据。
+    /// 返回可选 warning（配置已删除但电脑端凭据清理失败）；官方 DeepSeek 禁止在此删除。
+    @discardableResult
+    func deleteProviderConfig(_ draft: ProviderConfigDraft) async throws -> String? {
+        guard let client else { throw WebEngineError(message: "引擎未连接") }
+        let id = draft.id.trimmingCharacters(in: .whitespacesAndNewlines)
+        let keyRef = draft.keyRef.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty, !keyRef.isEmpty else {
+            throw WebEngineError(message: "供应商标识无效，请刷新列表后重试")
+        }
+        guard id != OfficialDeepSeekProvider.id, keyRef != OfficialDeepSeekProvider.keyRef else {
+            throw WebEngineError(message: "DeepSeek 官方供应商不可删除，请在官方卡片内管理 API Key。")
+        }
+
+        let before = try await providerSettingsSnapshot(client)
+        guard let stored = before.providers[id] as? JSONObject else {
+            throw WebEngineError(message: "要删除的供应商已不存在，请刷新后重试。")
+        }
+        guard ChatStore.providerKeyRef(of: stored, id: id) == keyRef else {
+            throw WebEngineError(message: "要删除的供应商标识已变化，请刷新后重试。")
+        }
+
+        var unsetOp: JSONObject = ["op": "unset", "path": ["providers", id]]
+        var mutateArgs: JSONObject = [
+            "ns": "llm-pi-ai",
+            "ops": [unsetOp],
+        ]
+        if let revision = before.revision { mutateArgs["expectedRevision"] = revision }
+        do {
+            _ = try await client.call("settings/mutate", args: mutateArgs)
+        } catch {
+            let detail = error.localizedDescription
+            if detail.contains("changed since it was read") || detail.contains("settings/conflict") {
+                throw WebEngineError(message: "供应商设置已被其他操作修改，请刷新后重试。")
+            }
+            throw WebEngineError(message: "删除供应商失败：\(detail)")
+        }
+
+        let after: ProviderSettingsSnapshot
+        do {
+            after = try await providerSettingsSnapshot(client)
+        } catch {
+            throw WebEngineError(message: "删除请求已发送，但回读验证失败：\(error.localizedDescription)。请刷新列表确认后再操作。")
+        }
+        guard after.providers[id] == nil else {
+            throw WebEngineError(message: "删除后回读验证失败：服务端仍存在该供应商，请刷新列表核对。")
+        }
+        let missingOthers = before.providers.keys.filter { otherID in
+            otherID != id && after.providers[otherID] == nil
+        }
+        guard missingOthers.isEmpty else {
+            throw WebEngineError(message: "删除后回读验证失败：检测到其他供应商意外丢失，请刷新列表核对。")
+        }
+
+        var warning: String?
+        var keyRefStillUsed = false
+        for (otherID, raw) in after.providers where otherID != id {
+            guard let other = raw as? JSONObject else { continue }
+            if ChatStore.providerKeyRef(of: other, id: otherID) == keyRef {
+                keyRefStillUsed = true
+                break
+            }
+        }
+        if !keyRefStillUsed {
+            do {
+                _ = try await client.call("credentials/unset", args: ["ref": keyRef])
+            } catch {
+                warning = "供应商配置已删除，但清理电脑上的 API Key 失败：\(error.localizedDescription)"
+            }
+            // 无论引擎凭据清理是否成功，本机 Keychain 副本都随已删供应商一起清理。
+            KeychainStore.deleteProviderKey(ref: keyRef)
+        }
+
+        await refreshAfterProviderChange()
+        return warning
+    }
+
+    // MARK: - 本机扩展：网页搜索与获取（仅影响本机 DSH）
+
+    struct WebSearchSettings: Equatable {
+        var webValues: JSONObject = [:]
+        var pluginValues: JSONObject? = nil
+        var pluginAvailable: Bool = false
+        var searchProvider: String? { stringValue(webValues["searchProvider"]) }
+        var fetchProvider: String? { stringValue(webValues["fetchProvider"]) }
+        var searxngURLs: String {
+            guard let raw = stringValue(pluginValues?["searxngApiKey"]) else { return "" }
+            return raw.split(whereSeparator: { $0.isNewline })
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .joined(separator: "\n")
+        }
+        var hasSearxngURLs: Bool { !searxngURLs.isEmpty }
+        var hasTinyFishKey: Bool {
+            guard let raw = stringValue(pluginValues?["tinyfishApiKey"]) else { return false }
+            return !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        var providerOrder: [String] {
+            guard let raw = pluginValues?["providerOrder"] as? [String] else { return [] }
+            return raw.filter { $0 == "searxng" || $0 == "tinyfish" }
+        }
+        var searxngFirst: Bool {
+            guard let first = providerOrder.first else { return true }
+            return first == "searxng"
+        }
+        var enableFetch: Bool {
+            guard let value = pluginValues?["enableFetch"] else { return true }
+            if let bool = value as? Bool { return bool }
+            if let number = value as? NSNumber { return number.boolValue }
+            return true
+        }
+
+        private func stringValue(_ value: Any?) -> String? {
+            guard let value else { return nil }
+            if let text = value as? String {
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : trimmed
+            }
+            return nil
+        }
+    }
+
+    struct WebSearchKeyTestResult: Identifiable, Equatable {
+        let id = UUID()
+        let key: String
+        let ok: Bool
+        let ms: Int?
+        let results: Int?
+        let error: String?
+    }
+
+    struct WebSearchKeyTestReport: Equatable {
+        let engine: String
+        let results: [WebSearchKeyTestResult]
+    }
+
+    private static let webSearchWebNamespace = "web"
+    private static let webSearchFreeNamespace = "web-search-free"
+    private static let webSearchTestRoute = "/api/web-search-free/test-keys"
+
+    private struct WebSettingsSnapshot {
+        let web: JSONObject
+        let webRevision: Int?
+        let free: JSONObject?
+        let freeRevision: Int?
+    }
+
+    private func webSettingsSnapshot(_ client: ChatTransport) async throws -> WebSettingsSnapshot {
+        let raw = try await client.call("settings/describe")
+        guard let described = raw as? JSONObject,
+              let namespaces = described["namespaces"] as? [JSONObject] else {
+            throw WebEngineError(message: "读取网页搜索设置失败：响应格式异常")
+        }
+        var web: JSONObject = [:]
+        var free: JSONObject? = nil
+        var freeRevision: Int? = nil
+        var webRevision: Int? = nil
+        for ns in namespaces {
+            guard let name = ns["ns"] as? String else { continue }
+            let revision = (ns["revision"] as? NSNumber)?.intValue
+            if name == Self.webSearchWebNamespace {
+                if let value = ns["value"] as? JSONObject { web = value }
+                webRevision = revision
+            } else if name == Self.webSearchFreeNamespace {
+                if let value = ns["value"] as? JSONObject {
+                    free = value
+                    freeRevision = revision
+                } else {
+                    free = [:]
+                    freeRevision = revision
+                }
+            }
+        }
+        return WebSettingsSnapshot(web: web, webRevision: webRevision, free: free, freeRevision: freeRevision)
+    }
+
+    @discardableResult
+    private func mutateWebSettings(_ client: ChatTransport,
+                                   namespace: String,
+                                   ops: [JSONObject],
+                                   expectedRevision: Int?,
+                                   label: String) async throws -> Int? {
+        guard !ops.isEmpty else { return expectedRevision }
+        var args: JSONObject = ["ns": namespace, "ops": ops]
+        if let expectedRevision { args["expectedRevision"] = expectedRevision }
+        do {
+            _ = try await client.call("settings/mutate", args: args)
+        } catch {
+            let detail = error.localizedDescription
+            if detail.contains("changed since it was read") || detail.contains("settings/conflict") {
+                throw WebEngineError(message: "\(label)失败：设置已被其他操作修改，请刷新后重试。")
+            }
+            throw WebEngineError(message: "\(label)失败：\(detail)")
+        }
+        return expectedRevision
+    }
+
+    func loadWebSearchSettings() async -> WebSearchSettings {
+        guard let client else { return WebSearchSettings() }
+        do {
+            let snapshot = try await webSettingsSnapshot(client)
+            return WebSearchSettings(webValues: snapshot.web,
+                                     pluginValues: snapshot.free,
+                                     pluginAvailable: snapshot.free != nil)
+        } catch {
+            errorText = error.localizedDescription
+            return WebSearchSettings()
+        }
+    }
+
+    func saveWebProviders(searchProvider: String?, fetchProvider: String?) async throws {
+        guard let client else { throw WebEngineError(message: "引擎未连接") }
+        let snapshot = try await webSettingsSnapshot(client)
+        var ops: [JSONObject] = []
+        if let searchProvider, snapshot.web["searchProvider"] as? String != searchProvider {
+            ops.append(["op": "set", "path": ["searchProvider"], "value": searchProvider])
+        }
+        if let fetchProvider, snapshot.web["fetchProvider"] as? String != fetchProvider {
+            ops.append(["op": "set", "path": ["fetchProvider"], "value": fetchProvider])
+        }
+        guard !ops.isEmpty else { return }
+        try await mutateWebSettings(client,
+                                    namespace: Self.webSearchWebNamespace,
+                                    ops: ops,
+                                    expectedRevision: snapshot.webRevision,
+                                    label: "保存搜索与抓取通道")
+    }
+
+    func saveWebSearchFreeConfig(searxngURLs: String,
+                                 tinyfishKey: String?,
+                                 providerOrder: [String],
+                                 enableFetch: Bool) async throws {
+        guard let client else { throw WebEngineError(message: "引擎未连接") }
+        let snapshot = try await webSettingsSnapshot(client)
+        guard snapshot.free != nil else {
+            throw WebEngineError(message: "内置搜索插件未加载，请更新 App 后重试。")
+        }
+        let normalizedURLs = searxngURLs.split(whereSeparator: { $0.isNewline })
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+        let normalizedKey = tinyfishKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        var ops: [JSONObject] = [
+            ["op": "set", "path": ["searxngApiKey"], "value": normalizedURLs],
+            ["op": "set", "path": ["providerOrder"], "value": providerOrder],
+            ["op": "set", "path": ["enableFetch"], "value": enableFetch],
+        ]
+        if !normalizedKey.isEmpty {
+            ops.append(["op": "set", "path": ["tinyfishApiKey"], "value": normalizedKey])
+        }
+        try await mutateWebSettings(client,
+                                    namespace: Self.webSearchFreeNamespace,
+                                    ops: ops,
+                                    expectedRevision: snapshot.freeRevision,
+                                    label: "保存自建搜索配置")
+    }
+
+    func clearTinyFishKey() async throws {
+        guard let client else { throw WebEngineError(message: "引擎未连接") }
+        let snapshot = try await webSettingsSnapshot(client)
+        guard snapshot.free != nil else {
+            throw WebEngineError(message: "内置搜索插件未加载，请更新 App 后重试。")
+        }
+        try await mutateWebSettings(client,
+                                    namespace: Self.webSearchFreeNamespace,
+                                    ops: [["op": "set", "path": ["tinyfishApiKey"], "value": ""]],
+                                    expectedRevision: snapshot.freeRevision,
+                                    label: "清除 TinyFish Key")
+    }
+
+    func testWebSearchKeys(engine: String, keys: [String]?) async throws -> WebSearchKeyTestReport {
+        guard let client else { throw WebEngineError(message: "引擎未连接") }
+        var body: JSONObject = ["engine": engine]
+        if let keys { body["keys"] = keys }
+        let raw: Any
+        do {
+            raw = try await client.rawRouteJSONObjectBare(path: Self.webSearchTestRoute,
+                                                          method: "POST",
+                                                          body: body,
+                                                          timeout: 30)
+        } catch let error as WebEngineError where error.statusCode == 404 {
+            throw WebEngineError(message: "内置搜索插件未加载，请更新 App。")
+        } catch {
+            throw WebEngineError(message: "测试\(engine == "tinyfish" ? " TinyFish" : " SearXNG")失败：\(error.localizedDescription)")
+        }
+        guard let payload = raw as? JSONObject else {
+            throw WebEngineError(message: "测试响应格式异常，请稍后重试。")
+        }
+        guard let rows = payload["results"] as? [JSONObject] else {
+            throw WebEngineError(message: "测试响应缺少结果列表，请稍后重试。")
+        }
+        let results: [WebSearchKeyTestResult] = rows.map { row in
+            WebSearchKeyTestResult(key: row["key"] as? String ?? "",
+                                   ok: (row["ok"] as? Bool) ?? false,
+                                   ms: (row["ms"] as? NSNumber)?.intValue,
+                                   results: (row["results"] as? NSNumber)?.intValue,
+                                   error: row["error"] as? String)
+        }
+        return WebSearchKeyTestReport(engine: (payload["engine"] as? String) ?? engine,
+                                      results: results)
+    }
+
     func saveProvider(id: String, displayName: String, api: String, baseURL: String, apiKey: String,
                       modelIDs: [String], includeImages: Bool, reasoningLevels: [String]) async throws {
         guard let client else { throw WebEngineError(message: "引擎未连接") }
@@ -2490,17 +2785,14 @@ final class ChatStore: ObservableObject {
                 try await applyModel(choice, effort: selectedEffort)
                 _ = sid
             } else {
-                let workdir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-                    .appendingPathComponent("harness-mobile/workspace", isDirectory: true).path
-                let workspace = await ensureDefaultWorkspace(client, path: workdir)
-                defaultWorkspaceId = workspace?.id
-                let sid = try await createOrReuseBlankSession(client: client,
-                                                              requestedWorkspace: workspace,
-                                                              workdir: workdir,
-                                                              agentPreset: selectedPreset)
-                sessionId = sid
-                try await applyModel(choice, effort: selectedEffort)
-                try await openFollow(mux, sessionId: sid)
+                // 无会话时仅刷新模型目录与默认工作区，不自动创建/复用空白会话或打开 follow。
+                if defaultWorkspaceId == nil {
+                    let workdir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+                        .appendingPathComponent("harness-mobile/workspace", isDirectory: true).path
+                    let workspace = await ensureDefaultWorkspace(client, path: workdir)
+                    defaultWorkspaceId = workspace?.id
+                }
+                _ = choice
             }
             isReady = true
             errorText = nil

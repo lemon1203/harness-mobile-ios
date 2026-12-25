@@ -169,8 +169,9 @@ struct AIHubPairingInvite: Equatable, CustomStringConvertible, CustomDebugString
 
         // 优先级：局域网/手填直连 → directUrl → IPv6 直连 → routes 中声明为 HTTP 的线路。
         // relayUrl/relayUrls、public 路由与 tcp 路由一律不作为本版本的直连候选。
-        for url in lanUrls {
-            appendCandidate(url, label: "局域网 / 手填直连候选")
+        for rawURL in lanUrls {
+            guard let url = AIHubDirectAddress.normalizedBaseURL(from: rawURL) else { continue }
+            appendCandidate(rawURL, label: lanCandidateLabel(for: url))
         }
         if let directUrl {
             appendCandidate(directUrl, label: "手填直连地址")
@@ -201,5 +202,50 @@ struct AIHubPairingInvite: Equatable, CustomStringConvertible, CustomDebugString
             (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
                 || byte == 45 || byte == 95
         }
+    }
+
+    /// 仅按 host 分类 lanUrls 标签；不改变候选顺序、去重与 http/https 直连筛选。
+    private static func lanCandidateLabel(for url: URL) -> String {
+        var host = (url.host ?? "").lowercased()
+        while host.hasSuffix(".") { host.removeLast() }
+        if host.hasPrefix("[") && host.hasSuffix("]") && host.count > 2 {
+            host.removeFirst()
+            host.removeLast()
+        }
+        guard !host.isEmpty else { return "手填直连 / 公网地址" }
+
+        if host.hasSuffix(".local") { return "局域网直连（mDNS）" }
+        if host == "trycloudflare.com" || host.hasSuffix(".trycloudflare.com") {
+            return "Cloudflare 临时隧道（公网）"
+        }
+        if isPrivateIPv4(host) { return "局域网直连" }
+        if host.contains(":"), isLocalIPv6(host) { return "局域网直连" }
+        return "手填直连 / 公网地址"
+    }
+
+    private static func isPrivateIPv4(_ host: String) -> Bool {
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return false }
+        var octets: [Int] = []
+        for part in parts {
+            guard let value = Int(part), value >= 0, value <= 255 else { return false }
+            octets.append(value)
+        }
+        let first = octets[0]
+        let second = octets[1]
+        if first == 10 { return true }
+        if first == 172, second >= 16, second <= 31 { return true }
+        if first == 192, second == 168 { return true }
+        if first == 169, second == 254 { return true }
+        return false
+    }
+
+    private static func isLocalIPv6(_ host: String) -> Bool {
+        let address = host.split(separator: "%", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? host
+        let firstGroup = address.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
+        guard let prefix = UInt16(firstGroup, radix: 16) else { return false }
+        if (prefix & 0xFFC0) == 0xFE80 { return true } // fe80::/10 link-local
+        if (prefix & 0xFE00) == 0xFC00 { return true } // fc00::/7 ULA
+        return false
     }
 }
