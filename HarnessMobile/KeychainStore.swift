@@ -75,4 +75,25 @@ enum KeychainStore {
         guard !ref.isEmpty else { return }
         SecItemDelete(query(for: providerAccount(for: ref)) as CFDictionary)
     }
+
+    // MARK: - AI Hub 直连设备凭据（按档案 id 隔离；含 deviceKey，只存 Keychain）
+
+    private static func aiHubCredentialAccount(for profileID: String) -> String {
+        "aihub.credential.\(profileID)"
+    }
+
+    static func saveAIHubCredential(_ value: String, profileID: String) throws {
+        guard !profileID.isEmpty else { throw StoreError.unexpectedStatus(errSecParam) }
+        try save(value, account: aiHubCredentialAccount(for: profileID))
+    }
+
+    static func readAIHubCredential(profileID: String) -> String? {
+        guard !profileID.isEmpty else { return nil }
+        return read(account: aiHubCredentialAccount(for: profileID))
+    }
+
+    static func deleteAIHubCredential(profileID: String) {
+        guard !profileID.isEmpty else { return }
+        SecItemDelete(query(for: aiHubCredentialAccount(for: profileID)) as CFDictionary)
+    }
 }

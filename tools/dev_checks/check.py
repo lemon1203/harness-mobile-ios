@@ -35,6 +35,8 @@ SWIFT_IMPORT_ALLOWLIST = {
     "UIKit",
     "Combine",
     "Security",
+    "CryptoKit",
+    "AVFoundation",
     "PhotosUI",
     "Photos",
     "ImageIO",

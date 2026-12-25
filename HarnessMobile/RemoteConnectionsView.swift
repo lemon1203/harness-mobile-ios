@@ -1,20 +1,223 @@
 import SwiftUI
+import UIKit
 
-/// 一台远程电脑的本地配置。远程传输协议在 M3 接入；当前只保存连接档案，
-/// 不发起网络请求、不保存密钥。
+/// 一台远程电脑的本地连接档案。旧档案只有 id/name/host/port；配对后追加 baseURL/instanceId/pairedAt。
+/// 这里只保存非敏感连接信息；设备密钥、设备凭据与 ticket 绝不写入 UserDefaults。
 struct ConnectionProfile: Identifiable, Codable, Equatable {
     let id: UUID
     var name: String
     var host: String
     var port: Int
+    var baseURLString: String?
+    var instanceId: String?
+    var pairedAt: Double?
+
+    init(id: UUID = UUID(),
+         name: String,
+         host: String,
+         port: Int,
+         baseURLString: String? = nil,
+         instanceId: String? = nil,
+         pairedAt: Double? = nil) {
+        self.id = id
+        self.name = name
+        self.host = host
+        self.port = port
+        self.baseURLString = baseURLString
+        self.instanceId = instanceId
+        self.pairedAt = pairedAt
+    }
+
+    /// 配对档案优先使用保存的完整基址（可含部署前缀）；旧档案回退 http://host:port。
+    var resolvedBaseURL: URL? {
+        if let baseURLString, let url = AIHubDirectAddress.normalizedBaseURL(from: baseURLString) {
+            return url
+        }
+        let rawHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawHost.isEmpty else { return nil }
+        let shownHost = rawHost.contains(":") && !rawHost.hasPrefix("[") ? "[\(rawHost)]" : rawHost
+        return AIHubDirectAddress.normalizedBaseURL(from: "http://\(shownHost):\(port)")
+    }
+
+    var displayAddress: String {
+        if let url = resolvedBaseURL { return AIHubDirectAddress.hostPortDisplay(for: url) }
+        return host.isEmpty ? "地址无效" : "\(host):\(port)"
+    }
 }
 
-/// 每个远程连接一份独立的前端状态（草稿、当前会话、连接状态）。
+enum RemoteConnectionStatus: Equatable {
+    case unpaired
+    case disconnected
+    case connecting
+    case online
+    case offline
+
+    var title: String {
+        switch self {
+        case .unpaired: return "未配对"
+        case .disconnected: return "未连接"
+        case .connecting: return "连接中"
+        case .online: return "在线"
+        case .offline: return "离线"
+        }
+    }
+
+    var tint: Color {
+        switch self {
+        case .unpaired, .disconnected: return HMColor.textSecondary
+        case .connecting: return HMColor.warning
+        case .online: return HMColor.success
+        case .offline: return HMColor.danger
+        }
+    }
+}
+
+/// 远程会话列表行（只读）。子代理/带 parentSessionId 的行在解析时已过滤。
+struct RemoteSessionRow: Identifiable, Equatable {
+    let id: String
+    let title: String
+    let running: Bool
+    let updatedAt: Double?
+    let preview: String?
+
+    static func rows(from response: JSONObject) throws -> [RemoteSessionRow] {
+        guard let items = response["items"] as? [JSONObject] else {
+            throw AIHubDirectError.invalidResponse
+        }
+        var rows: [RemoteSessionRow] = []
+        for item in items {
+            guard let sessionId = item["sessionId"] as? String, !sessionId.isEmpty else { continue }
+            if let origin = item["origin"] as? String, origin == "subagent" { continue }
+            if item["parentSessionId"] is String { continue }
+
+            let rawTitle = (item["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let isBlank = (item["blank"] as? Bool) ?? false
+            let title: String
+            if !rawTitle.isEmpty {
+                title = rawTitle
+            } else {
+                title = isBlank ? "新会话" : "未命名会话"
+            }
+            let running = (item["running"] as? Bool) ?? false
+            let updatedAt: Double?
+            if let value = (item["updatedAt"] as? NSNumber)?.doubleValue, value > 0 {
+                updatedAt = value
+            } else {
+                updatedAt = nil
+            }
+            var preview: String?
+            if let lastMessage = item["lastMessage"] as? JSONObject,
+               let rawText = lastMessage["text"] as? String {
+                let collapsed = rawText.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+                preview = collapsed.isEmpty ? nil : collapsed
+            }
+            rows.append(RemoteSessionRow(id: sessionId,
+                                         title: title,
+                                         running: running,
+                                         updatedAt: updatedAt,
+                                         preview: preview))
+        }
+        return rows
+    }
+}
+
+/// 每个远程档案独立的前端状态：连接状态、只读会话列表与最近一次错误。不含任何密钥/token。
 @MainActor
 final class RemoteConnectionState: ObservableObject {
-    @Published var draft = ""
-    @Published var lastSessionTitle = "新会话"
-    @Published var status = "未连接"
+    @Published private(set) var status: RemoteConnectionStatus
+    @Published private(set) var sessions: [RemoteSessionRow] = []
+    @Published private(set) var isLoading = false
+    @Published private(set) var errorMessage: String?
+    @Published private(set) var needsRepair = false
+
+    private var client: AIHubDirectClient?
+    private var loadToken = UUID()
+
+    init(hasCredential: Bool) {
+        self.status = hasCredential ? .disconnected : .unpaired
+    }
+
+    func markPaired() {
+        loadToken = UUID()
+        client = nil
+        isLoading = false
+        sessions = []
+        errorMessage = nil
+        needsRepair = false
+        status = .disconnected
+    }
+
+    /// 离开详情页时释放客户端引用；本协议无持久连接，下次进入会重新读取。
+    func disconnect() {
+        loadToken = UUID()
+        client = nil
+        isLoading = false
+        if status == .online || status == .connecting { status = .disconnected }
+    }
+
+    func load(profile: ConnectionProfile) async {
+        guard !isLoading else { return }
+        let token = UUID()
+        loadToken = token
+        isLoading = true
+        errorMessage = nil
+        needsRepair = false
+        defer {
+            if loadToken == token { isLoading = false }
+        }
+
+        guard let baseURL = profile.resolvedBaseURL else {
+            client = nil
+            sessions = []
+            status = .unpaired
+            needsRepair = true
+            errorMessage = "远程电脑地址无效，请重新配对。"
+            return
+        }
+        guard let credentials = AIHubPairedCredentials.load(profileID: profile.id.uuidString) else {
+            client = nil
+            sessions = []
+            status = .unpaired
+            needsRepair = true
+            errorMessage = nil
+            return
+        }
+
+        let client = AIHubDirectClient(baseURL: baseURL, credentials: credentials)
+        self.client = client
+        status = .connecting
+        do {
+            let reply = try await client.listSessions()
+            guard loadToken == token else { return }
+            let rows = try RemoteSessionRow.rows(from: reply)
+            guard loadToken == token else { return }
+            sessions = rows
+            status = .online
+            errorMessage = nil
+            needsRepair = false
+        } catch let error as AIHubDirectError {
+            guard loadToken == token else { return }
+            self.client = nil
+            switch error {
+            case .unauthorized, .invalidCredentials, .invalidBaseURL:
+                sessions = []
+                status = .unpaired
+                needsRepair = true
+                errorMessage = error.localizedDescription
+            case .network:
+                status = .offline
+                errorMessage = "\(error.localizedDescription)\n请确认手机与电脑在同一局域网或 VPN，且地址和端口正确后重试。"
+            default:
+                status = .offline
+                errorMessage = error.localizedDescription
+            }
+        } catch {
+            guard loadToken == token else { return }
+            self.client = nil
+            status = .offline
+            errorMessage = "读取远程会话失败：\(error.localizedDescription)"
+        }
+    }
 }
 
 @MainActor
@@ -27,22 +230,82 @@ final class ConnectionRegistry: ObservableObject {
 
     func state(for id: UUID) -> RemoteConnectionState {
         if let existing = states[id] { return existing }
-        let created = RemoteConnectionState()
+        let hasCredential = AIHubPairedCredentials.load(profileID: id.uuidString) != nil
+        let created = RemoteConnectionState(hasCredential: hasCredential)
         states[id] = created
         return created
     }
 
+    /// 配对前确定目标档案 id：优先同一实例号，其次同一基址（含旧档案）；否则新 id。
+    func targetProfileID(instanceId: String, baseURL: URL) -> UUID {
+        let normalized = AIHubDirectAddress.normalizedBaseURL(from: baseURL.absoluteString)?.absoluteString
+            ?? baseURL.absoluteString
+        if let existing = profiles.first(where: { $0.instanceId == instanceId })
+            ?? profiles.first(where: { $0.resolvedBaseURL?.absoluteString == normalized }) {
+            return existing.id
+        }
+        return UUID()
+    }
+
+    @discardableResult
+    func upsertPaired(profileID: UUID, name: String, baseURL: URL, instanceId: String) -> ConnectionProfile {
+        let normalized = AIHubDirectAddress.normalizedBaseURL(from: baseURL.absoluteString) ?? baseURL
+        let host = normalized.host ?? baseURL.host ?? ""
+        let scheme = normalized.scheme?.lowercased() ?? "http"
+        let port = normalized.port ?? (scheme == "https" ? 443 : 80)
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayName = trimmedName.isEmpty ? "远程电脑" : trimmedName
+        let pairedAt = Date().timeIntervalSince1970
+
+        if let index = profiles.firstIndex(where: { $0.id == profileID }) {
+            profiles[index].name = displayName
+            profiles[index].host = host
+            profiles[index].port = port
+            profiles[index].baseURLString = normalized.absoluteString
+            profiles[index].instanceId = instanceId
+            profiles[index].pairedAt = pairedAt
+            save()
+            state(for: profileID).markPaired()
+            return profiles[index]
+        }
+
+        let profile = ConnectionProfile(id: profileID,
+                                        name: displayName,
+                                        host: host,
+                                        port: port,
+                                        baseURLString: normalized.absoluteString,
+                                        instanceId: instanceId,
+                                        pairedAt: pairedAt)
+        profiles.append(profile)
+        save()
+        state(for: profileID).markPaired()
+        return profile
+    }
+
+    /// 兼容旧调用：仅添加未配对档案，不联网。新界面只通过配对流程添加。
     func add(name: String, host: String, port: Int) {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty, !trimmedHost.isEmpty else { return }
-        profiles.append(ConnectionProfile(id: UUID(), name: trimmedName, host: trimmedHost, port: port))
+        profiles.append(ConnectionProfile(name: trimmedName, host: trimmedHost, port: port))
         save()
     }
 
     func remove(at offsets: IndexSet) {
-        for index in offsets { states.removeValue(forKey: profiles[index].id) }
+        for profile in offsets.compactMap({ profiles.indices.contains($0) ? profiles[$0] : nil }) {
+            states.removeValue(forKey: profile.id)
+            AIHubPairedCredentials.delete(profileID: profile.id.uuidString)
+        }
         profiles.remove(atOffsets: offsets)
+        save()
+    }
+
+    func remove(profileID: UUID) {
+        guard let index = profiles.firstIndex(where: { $0.id == profileID }) else { return }
+        let profile = profiles[index]
+        states.removeValue(forKey: profile.id)
+        AIHubPairedCredentials.delete(profileID: profile.id.uuidString)
+        profiles.remove(at: index)
         save()
     }
 
@@ -61,68 +324,15 @@ final class ConnectionRegistry: ObservableObject {
 
 struct RemoteConnectionsView: View {
     @StateObject private var registry = ConnectionRegistry()
-    @State private var showAdd = false
+    @State private var showPairing = false
 
     var body: some View {
         NavigationStack {
             Group {
                 if registry.profiles.isEmpty {
-                    ScrollView {
-                        VStack(spacing: 12) {
-                            HMStateCard(
-                                icon: "desktopcomputer",
-                                title: "远程电脑",
-                                message: "每台远程 PC 一份独立的工作区、会话列表与草稿。\n远程连接协议将在 M3 接入；当前只保存连接档案，不发起网络连接。",
-                                tint: HMColor.accent,
-                                actionTitle: "添加远程电脑",
-                                action: { showAdd = true }
-                            )
-                            HMNotice(text: "M3 接入远程协议前，这里不会向任何地址发起网络请求，也不保存密钥。", tone: .info, icon: "wifi.slash")
-                        }
-                        .padding(.horizontal, HMMetrics.pagePadding)
-                        .padding(.top, 30)
-                        .padding(.bottom, 28)
-                        .frame(maxWidth: 600)
-                        .frame(maxWidth: .infinity)
-                    }
+                    emptyState
                 } else {
-                    List {
-                        Section {
-                            ForEach(registry.profiles) { profile in
-                                NavigationLink {
-                                    RemoteConnectionDetailView(profile: profile, state: registry.state(for: profile.id))
-                                } label: {
-                                    HStack(spacing: 11) {
-                                        HMIconTile(systemName: "desktopcomputer", tint: HMColor.accent, size: 36, iconSize: 15)
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(profile.name)
-                                                .font(.system(size: 15.5, weight: .semibold))
-                                                .foregroundStyle(HMColor.textPrimary)
-                                                .lineLimit(1)
-                                            Text("\(profile.host):\(profile.port)")
-                                                .font(.system(size: 12, weight: .medium, design: .monospaced))
-                                                .foregroundStyle(HMColor.textSecondary)
-                                                .lineLimit(1)
-                                        }
-                                        Spacer(minLength: 4)
-                                        HMBadge(text: "未连接", tint: HMColor.textSecondary)
-                                    }
-                                    .padding(.vertical, 3)
-                                }
-                            }
-                            .onDelete { registry.remove(at: $0) }
-                        } header: {
-                            HMSectionLabel(title: "连接档案")
-                        } footer: {
-                            Text("每台电脑各自保存草稿与当前会话状态；删除连接档案不会影响本机会话。左滑可删除档案。")
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(HMColor.textTertiary)
-                        }
-                    }
-                    .listStyle(.insetGrouped)
-                    .scrollContentBackground(.hidden)
-                    .listRowBackground(HMColor.surface)
-                    .listRowSeparatorTint(HMColor.hairline)
+                    profileList
                 }
             }
             .navigationTitle("远程")
@@ -132,28 +342,156 @@ struct RemoteConnectionsView: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         HMHaptics.tap()
-                        showAdd = true
+                        showPairing = true
                     } label: {
                         Image(systemName: "plus")
                     }
-                    .accessibilityLabel("添加远程电脑")
+                    .accessibilityLabel("配对远程电脑")
                 }
             }
-            .sheet(isPresented: $showAdd) { AddRemoteConnectionView(registry: registry) }
+            .sheet(isPresented: $showPairing) {
+                AIHubPairingSheet(registry: registry)
+            }
             .tint(HMColor.accent)
         }
     }
+
+    private var emptyState: some View {
+        ScrollView {
+            VStack(spacing: 12) {
+                HMStateCard(
+                    icon: "desktopcomputer",
+                    title: "直连远程电脑",
+                    message: "扫描电脑面板上的 AI Hub 配对二维码，或粘贴配对链接，完成加密配对后即可只读查看远程会话列表。",
+                    tint: HMColor.accent,
+                    actionTitle: "配对远程电脑",
+                    action: { showPairing = true }
+                )
+                HMNotice(text: "只接受局域网、VPN 或手填的 HTTP/HTTPS 直连地址；中转与 TCP 线路不在当前版本支持范围。配对成功后二维码即失效。", tone: .info, icon: "wifi")
+            }
+            .padding(.horizontal, HMMetrics.pagePadding)
+            .padding(.top, 30)
+            .padding(.bottom, 28)
+            .frame(maxWidth: 600)
+            .frame(maxWidth: .infinity)
+        }
+    }
+
+    private var profileList: some View {
+        List {
+            Section {
+                ForEach(registry.profiles) { profile in
+                    NavigationLink {
+                        RemoteConnectionDetailView(profile: profile,
+                                                   state: registry.state(for: profile.id),
+                                                   registry: registry)
+                    } label: {
+                        RemoteProfileRow(profile: profile, state: registry.state(for: profile.id))
+                    }
+                }
+                .onDelete { registry.remove(at: $0) }
+            } header: {
+                HMSectionLabel(title: "已配对 / 已保存的电脑")
+            } footer: {
+                Text("设备凭据只保存在本机 Keychain；删除档案会同时删除本机保存的远程凭据，不影响本机会话。左滑可删除。")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(HMColor.textTertiary)
+            }
+        }
+        .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .listRowBackground(HMColor.surface)
+        .listRowSeparatorTint(HMColor.hairline)
+    }
 }
 
-private struct AddRemoteConnectionView: View {
-    @ObservedObject var registry: ConnectionRegistry
-    @Environment(\.dismiss) private var dismiss
-    @State private var name = ""
-    @State private var host = ""
-    @State private var portText = "8765"
+private struct RemoteProfileRow: View {
+    let profile: ConnectionProfile
+    @ObservedObject var state: RemoteConnectionState
 
-    private var canSave: Bool {
-        !name.trimmingCharacters(in: .whitespaces).isEmpty && !host.trimmingCharacters(in: .whitespaces).isEmpty
+    var body: some View {
+        HStack(spacing: 11) {
+            HMIconTile(systemName: "desktopcomputer", tint: HMColor.accent, size: 36, iconSize: 15)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(profile.name)
+                    .font(.system(size: 15.5, weight: .semibold))
+                    .foregroundStyle(HMColor.textPrimary)
+                    .lineLimit(1)
+                Text(profile.displayAddress)
+                    .font(.system(size: 12, weight: .medium, design: .monospaced))
+                    .foregroundStyle(HMColor.textSecondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            HMBadge(text: state.status.title, tint: state.status.tint)
+        }
+        .padding(.vertical, 3)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(profile.name)，\(profile.displayAddress)，\(state.status.title)")
+    }
+}
+
+/// 配对流程：扫码或粘贴 dshpair 数据 → 解析确认 → 加密配对 → Keychain 保存 → 更新档案。
+private struct AIHubPairingSheet: View {
+    @ObservedObject var registry: ConnectionRegistry
+    var repairProfileID: UUID? = nil
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var inviteText = ""
+    @State private var invite: AIHubPairingInvite?
+    @State private var selectedCandidateID: String?
+    @State private var parseError: String?
+    @State private var pairingError: String?
+    @State private var isPairing = false
+    @State private var pairingTask: Task<Void, Never>?
+    @State private var showScanner = false
+
+    private var selectedCandidate: AIHubPairingCandidate? {
+        guard let invite, let selectedCandidateID else { return nil }
+        return invite.candidates.first(where: { $0.id == selectedCandidateID })
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                scannerSection
+                pasteSection
+                if let parseError {
+                    errorSection(parseError)
+                }
+                if let invite {
+                    inviteSummarySection(invite)
+                    candidateSection(invite)
+                    actionSection
+                }
+                if let pairingError {
+                    errorSection(pairingError)
+                }
+            }
+            .hmFormBackground()
+            .navigationTitle("配对远程电脑")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button {
+                        HMHaptics.tap()
+                        pairingTask?.cancel()
+                        dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                    }
+                    .accessibilityLabel("取消配对")
+                }
+            }
+        }
+        .tint(HMColor.accent)
+        .interactiveDismissDisabled(isPairing)
+        .onDisappear { pairingTask?.cancel() }
+        .fullScreenCover(isPresented: $showScanner) {
+            AIHubQRScannerScreen { code in
+                handleScanned(code)
+            }
+        }
     }
 
     private func sectionHeader(_ title: String) -> some View {
@@ -163,163 +501,655 @@ private struct AddRemoteConnectionView: View {
             .tracking(0.4)
     }
 
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    HStack(spacing: 10) {
-                        Image(systemName: "desktopcomputer")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(HMColor.textTertiary)
-                            .frame(width: 18)
-                        TextField("名称（如 家里 PC）", text: $name)
-                            .font(.system(size: 15))
+    private func sectionFooter(_ text: String) -> some View {
+        return Text(text)
+            .font(.system(size: 11.5))
+            .foregroundStyle(HMColor.textTertiary)
+            .lineSpacing(2)
+    }
+
+    private func errorSection(_ message: String) -> some View {
+        return Section {
+            HMNotice(text: message, tone: .error, icon: "exclamationmark.triangle.fill")
+                .listRowInsets(EdgeInsets(top: 6, leading: 4, bottom: 6, trailing: 4))
+                .listRowBackground(Color.clear)
+        }
+    }
+
+    private var scannerSection: some View {
+        return Section {
+            Button {
+                HMHaptics.tap()
+                pairingError = nil
+                showScanner = true
+            } label: {
+                HStack(spacing: 10) {
+                    HMIconTile(systemName: "qrcode.viewfinder", tint: HMColor.accent, size: 32, iconSize: 16)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("扫码配对")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(HMColor.textPrimary)
+                        Text("扫描电脑面板上的 AI Hub 配对二维码")
+                            .font(.system(size: 12))
+                            .foregroundStyle(HMColor.textSecondary)
                     }
-                    HStack(spacing: 10) {
-                        Image(systemName: "globe")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(HMColor.textTertiary)
-                            .frame(width: 18)
-                        TextField("主机地址（IP 或域名）", text: $host)
-                            .font(.system(size: 15))
-                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    Spacer(minLength: 4)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(HMColor.textTertiary)
+                }
+                .padding(.vertical, 3)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(isPairing)
+            .accessibilityLabel("扫码配对")
+        } header: {
+            sectionHeader("扫码配对")
+        } footer: {
+            sectionFooter("相机只识别 dshpair:// 配对二维码；配对成功后二维码即失效。")
+        }
+    }
+
+    private var pasteSection: some View {
+        return Section {
+            TextField("粘贴 dshpair://v1?... 或配对二维码中的 JSON", text: $inviteText, axis: .vertical)
+                .font(.system(size: 13, weight: .regular, design: .monospaced))
+                .lineLimit(4...8)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .disabled(isPairing)
+                .onChange(of: inviteText) { _, _ in
+                    if invite != nil {
+                        invite = nil
+                        selectedCandidateID = nil
+                        pairingError = nil
                     }
-                    HStack(spacing: 10) {
-                        Image(systemName: "number")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(HMColor.textTertiary)
-                            .frame(width: 18)
-                        TextField("端口", text: $portText)
-                            .font(.system(size: 15, weight: .medium, design: .monospaced))
-                            .keyboardType(.numberPad)
+                }
+                .accessibilityLabel("粘贴配对链接或 JSON")
+            Button {
+                parseInviteText()
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "text.magnifyingglass")
+                    Text("解析配对内容")
+                    Spacer(minLength: 4)
+                }
+                .font(.system(size: 14.5, weight: .medium))
+                .foregroundStyle(HMColor.accent)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(isPairing || inviteText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .accessibilityLabel("解析配对内容")
+        } header: {
+            sectionHeader("粘贴配对链接")
+        } footer: {
+            sectionFooter("可粘贴电脑面板提供的 dshpair://v1?... 链接，或原始配对 JSON。配对内容只在内存中解析，不会保存原始二维码或票据。")
+        }
+    }
+
+    private func infoRow(icon: String, title: String, value: String, monospaced: Bool = false) -> some View {
+        return HStack(spacing: 10) {
+            Image(systemName: icon)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(HMColor.textTertiary)
+                .frame(width: 18)
+            Text(title)
+                .font(.system(size: 14))
+                .foregroundStyle(HMColor.textSecondary)
+            Spacer(minLength: 8)
+            Text(value)
+                .font(monospaced ? .system(size: 13.5, weight: .medium, design: .monospaced)
+                                 : .system(size: 14.5, weight: .semibold))
+                .foregroundStyle(HMColor.textPrimary)
+                .multilineTextAlignment(.trailing)
+                .lineLimit(2)
+        }
+    }
+
+    private func inviteSummarySection(_ invite: AIHubPairingInvite) -> some View {
+        return Section {
+            infoRow(icon: "desktopcomputer", title: "电脑名称", value: invite.name)
+            infoRow(icon: "number", title: "实例号", value: invite.maskedInstanceId, monospaced: true)
+            HMNotice(text: "配对成功后二维码即失效；配对内容含一次性票据，请勿截图或分享。", tone: .warning, icon: "exclamationmark.triangle.fill")
+                .listRowInsets(EdgeInsets(top: 6, leading: 4, bottom: 6, trailing: 4))
+                .listRowBackground(Color.clear)
+        } header: {
+            sectionHeader("确认配对")
+        } footer: {
+            sectionFooter("请确认电脑名称与下面的连接地址。当前版本只支持局域网、VPN 或手填直连地址。")
+        }
+    }
+
+    private func candidateSection(_ invite: AIHubPairingInvite) -> some View {
+        return Section {
+            ForEach(invite.candidates) { candidate in
+                let selected = candidate.id == selectedCandidateID
+                Button {
+                    HMHaptics.select()
+                    selectedCandidateID = candidate.id
+                    pairingError = nil
+                } label: {
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(selected ? HMColor.accent : HMColor.textTertiary)
+                            .padding(.top, 1)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(candidate.displayAddress)
+                                .font(.system(size: 15, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(HMColor.textPrimary)
+                                .lineLimit(1)
+                            Text(candidate.label)
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(HMColor.textSecondary)
+                            if candidate.urlString != candidate.displayAddress {
+                                Text(candidate.urlString)
+                                    .font(.system(size: 11.5, weight: .regular, design: .monospaced))
+                                    .foregroundStyle(HMColor.textTertiary)
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.leading)
+                            }
+                        }
+                        Spacer(minLength: 0)
                     }
-                } header: {
-                    sectionHeader("远程电脑档案")
+                    .padding(.vertical, 3)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(isPairing)
+                .accessibilityLabel("\(candidate.label)，\(candidate.urlString)\(selected ? "，已选" : "")")
+            }
+        } header: {
+            sectionHeader("连接地址（\(invite.candidates.count)）")
+        } footer: {
+            sectionFooter("按顺序列出局域网/手填直连、IPv6 直连与 routes 中的 HTTP 线路；已忽略中转、public 与 TCP 路由。")
+        }
+    }
+
+    private var actionSection: some View {
+        return Section {
+            Button {
+                startPairing()
+            } label: {
+                HStack(spacing: 8) {
+                    if isPairing {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(HMColor.brandOn)
+                    }
+                    Text(isPairing ? "正在配对…" : "配对并连接")
+                        .font(.system(size: 15.5, weight: .semibold))
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(HMButtonStyle(kind: .primary, height: 50, fullWidth: true))
+            .disabled(isPairing || selectedCandidate == nil)
+            .listRowInsets(EdgeInsets(top: 6, leading: 4, bottom: 6, trailing: 4))
+            .listRowBackground(Color.clear)
+            .accessibilityLabel(isPairing ? "正在配对" : "配对并连接")
+        } footer: {
+            sectionFooter("将向选中的直连地址发送加密配对请求；成功后设备密钥与凭据只保存在本机 Keychain。取消不会保存任何凭据。")
+        }
+    }
+
+    private func parseInviteText() {
+        guard !isPairing else { return }
+        do {
+            let parsed = try AIHubPairingInvite.parse(inviteText)
+            invite = parsed
+            selectedCandidateID = parsed.candidates.first?.id
+            parseError = nil
+            pairingError = nil
+            HMHaptics.success()
+        } catch {
+            invite = nil
+            selectedCandidateID = nil
+            pairingError = nil
+            parseError = error.localizedDescription
+            HMHaptics.error()
+        }
+    }
+
+    private func handleScanned(_ code: String) {
+        showScanner = false
+        guard !isPairing else { return }
+        do {
+            let parsed = try AIHubPairingInvite.parse(code)
+            invite = parsed
+            selectedCandidateID = parsed.candidates.first?.id
+            parseError = nil
+            pairingError = nil
+            HMHaptics.success()
+        } catch {
+            invite = nil
+            selectedCandidateID = nil
+            pairingError = nil
+            parseError = error.localizedDescription
+            HMHaptics.error()
+        }
+    }
+
+    private func friendlyPairingMessage(_ error: AIHubDirectError) -> String {
+        switch error {
+        case .unauthorized:
+            return "\(error.localizedDescription) 这张二维码为一次性，请重新出码后再试。"
+        case .rateLimited:
+            return error.localizedDescription
+        case .network:
+            return "\(error.localizedDescription)\n请确认手机与电脑在同一局域网或 VPN，且地址和端口正确后重试。"
+        case .http(let status, _, _, _):
+            if status >= 500 { return "电脑端配对服务暂时不可用（HTTP \(status)），请稍后重试。" }
+            return error.localizedDescription
+        default:
+            return error.localizedDescription
+        }
+    }
+
+    private func startPairing() {
+        guard !isPairing, let invite, let candidate = selectedCandidate else { return }
+        pairingTask?.cancel()
+        HMHaptics.tap()
+        isPairing = true
+        pairingError = nil
+        parseError = nil
+
+        let targetID = repairProfileID ?? registry.targetProfileID(instanceId: invite.instanceId, baseURL: candidate.url)
+        let profileKey = targetID.uuidString
+        let previousRaw = KeychainStore.readAIHubCredential(profileID: profileKey)
+        let registry = registry
+
+        pairingTask = Task { @MainActor in
+            defer { isPairing = false }
+            do {
+                let credentials = try await AIHubDirectClient.pair(baseURL: candidate.url,
+                                                                  ticketBase64URL: invite.ticket,
+                                                                  instanceId: invite.instanceId)
+                guard !Task.isCancelled else { return }
+                do {
+                    try credentials.save(profileID: profileKey)
+                } catch {
+                    if let previousRaw {
+                        try? KeychainStore.saveAIHubCredential(previousRaw, profileID: profileKey)
+                    } else {
+                        AIHubPairedCredentials.delete(profileID: profileKey)
+                    }
+                    guard !Task.isCancelled else { return }
+                    pairingError = "配对已在电脑端成功，但保存本机凭据失败：\(error.localizedDescription)。请重新出码再配对。"
+                    self.invite = nil
+                    selectedCandidateID = nil
+                    inviteText = ""
+                    HMHaptics.error()
+                    return
+                }
+                if Task.isCancelled {
+                    if let previousRaw {
+                        try? KeychainStore.saveAIHubCredential(previousRaw, profileID: profileKey)
+                    } else {
+                        AIHubPairedCredentials.delete(profileID: profileKey)
+                    }
+                    return
                 }
 
-                Section {
-                    HMNotice(text: "当前版本只保存档案，不会连接该地址；远程协议与认证在 M3 接入。", tone: .info, icon: "info.circle")
-                        .listRowInsets(EdgeInsets(top: 6, leading: 4, bottom: 6, trailing: 4))
-                        .listRowBackground(Color.clear)
+                registry.upsertPaired(profileID: targetID,
+                                      name: invite.name,
+                                      baseURL: candidate.url,
+                                      instanceId: invite.instanceId)
+                HMHaptics.success()
+                self.invite = nil
+                selectedCandidateID = nil
+                inviteText = ""
+                dismiss()
+            } catch let error as AIHubDirectError {
+                guard !Task.isCancelled else { return }
+                HMHaptics.error()
+                pairingError = friendlyPairingMessage(error)
+                if case .unauthorized = error {
+                    self.invite = nil
+                    selectedCandidateID = nil
+                    inviteText = ""
                 }
+            } catch {
+                guard !Task.isCancelled else { return }
+                HMHaptics.error()
+                pairingError = "配对失败：\(error.localizedDescription)"
             }
-            .hmFormBackground()
-            .navigationTitle("添加远程电脑")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
+        }
+    }
+}
+
+/// 全屏扫码界面：只负责相机预览、权限/不可用提示与关闭；识别到 dshpair:// 后回传并关闭。
+private struct AIHubQRScannerScreen: View {
+    let onCode: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var cameraMessage: String?
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            AIHubQRScannerView(onCode: { code in
+                dismiss()
+                onCode(code)
+            }, onError: { message in
+                cameraMessage = message
+            })
+            .ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                HStack {
+                    Spacer(minLength: 0)
                     Button {
                         HMHaptics.tap()
                         dismiss()
                     } label: {
                         Image(systemName: "xmark")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(Color.white)
+                            .frame(width: 44, height: 44)
+                            .background(Color.black.opacity(0.46), in: Circle())
+                            .contentShape(Circle())
                     }
-                    .accessibilityLabel("取消添加远程电脑")
+                    .accessibilityLabel("关闭扫码")
                 }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button {
-                        registry.add(name: name, host: host, port: Int(portText) ?? 8765)
-                        HMHaptics.success()
-                        dismiss()
-                    } label: {
-                        Image(systemName: "checkmark")
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+
+                Spacer(minLength: 0)
+
+                if let cameraMessage {
+                    VStack(spacing: 12) {
+                        Image(systemName: "camera.fill")
+                            .font(.system(size: 28, weight: .semibold))
+                            .foregroundStyle(HMColor.textSecondary)
+                        Text("无法扫码")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(HMColor.textPrimary)
+                        Text(cameraMessage)
+                            .font(.system(size: 13))
+                            .foregroundStyle(HMColor.textSecondary)
+                            .multilineTextAlignment(.center)
+                            .lineSpacing(3)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Button("关闭") {
+                            HMHaptics.tap()
+                            dismiss()
+                        }
+                        .buttonStyle(HMButtonStyle(kind: .primary, height: 44, fullWidth: false))
+                        .padding(.top, 2)
                     }
-                    .disabled(!(canSave))
-                    .accessibilityLabel("保存远程电脑")
+                    .padding(22)
+                    .frame(maxWidth: 320)
+                    .background(HMColor.surface, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(HMColor.hairline, lineWidth: 0.8))
+                    .padding(.bottom, 36)
+                } else {
+                    HStack(spacing: 7) {
+                        Image(systemName: "qrcode.viewfinder")
+                            .font(.system(size: 13, weight: .semibold))
+                        Text("对准电脑面板上的 AI Hub 配对二维码")
+                            .font(.system(size: 13.5, weight: .medium))
+                    }
+                    .foregroundStyle(Color.white)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(Color.black.opacity(0.58), in: Capsule())
+                    .padding(.bottom, 36)
                 }
             }
         }
-        .tint(HMColor.accent)
+        .preferredColorScheme(.dark)
     }
 }
 
-/// 远程连接详情占位：各自独立的 RemoteConnectionState（草稿等），不共享本机 ChatStore。
+/// 远程只读详情：读取 Keychain 凭据 → E2EE 拉取 sessions → 顶层会话列表；不提供发送/模型/归档等写操作。
 private struct RemoteConnectionDetailView: View {
     let profile: ConnectionProfile
     @ObservedObject var state: RemoteConnectionState
+    @ObservedObject var registry: ConnectionRegistry
+    @State private var showRepair = false
 
-    @Environment(\.dismiss) private var dismiss
+    private var currentProfile: ConnectionProfile {
+        registry.profiles.first(where: { $0.id == profile.id }) ?? profile
+    }
 
     var body: some View {
         ZStack {
             HMBackdrop()
-            VStack(spacing: 16) {
-                HStack(spacing: 12) {
-                    HMIconTile(systemName: "desktopcomputer", tint: HMColor.accent, size: 38, iconSize: 16)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(profile.name)
-                            .font(.system(size: 15.5, weight: .semibold))
-                            .foregroundStyle(HMColor.textPrimary)
-                            .lineLimit(1)
-                        Text("\(profile.host):\(profile.port)")
-                            .font(.system(size: 12, weight: .medium, design: .monospaced))
-                            .foregroundStyle(HMColor.textSecondary)
-                            .lineLimit(1)
-                    }
-                    Spacer(minLength: 6)
-                    HMBadge(text: state.status, tint: HMColor.textSecondary)
-                }
-                .padding(13)
-                .hmCard(radius: 18, fill: HMColor.surface, shadow: false)
-                .padding(.horizontal, 16)
-                .padding(.top, 10)
-
-                Spacer(minLength: 12)
-
-                VStack(spacing: 12) {
-                    HMIconTile(systemName: "network.slash", tint: HMColor.textSecondary, size: 58, iconSize: 24)
-                    Text("远程协议将在 M3 接入")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(HMColor.textPrimary)
-                    Text("这台电脑会拥有自己的工作区、会话列表、模型选择与草稿。")
-                        .font(.system(size: 13))
-                        .foregroundStyle(HMColor.textSecondary)
-                        .multilineTextAlignment(.center)
-                        .lineSpacing(3)
-                        .padding(.horizontal, 30)
-                }
-
-                Spacer(minLength: 12)
-
-                HStack(alignment: .bottom, spacing: 8) {
-                    TextField("发消息…（本连接的草稿）", text: $state.draft, axis: .vertical)
-                        .lineLimit(1...4)
-                        .font(.system(size: 15))
-                        .foregroundStyle(HMColor.textPrimary)
-                        .padding(.leading, 14)
-                        .padding(.trailing, 4)
-                        .padding(.vertical, 10)
-                        .accessibilityLabel("远程连接草稿")
-                    Button {} label: {
-                        Image(systemName: "arrow.up")
-                            .font(.system(size: 14, weight: .bold))
-                            .foregroundStyle(HMColor.textTertiary)
-                            .frame(width: 34, height: 34)
-                            .background(HMColor.surfaceMuted, in: Circle())
-                    }
-                    .disabled(true)
-                    .padding(.trailing, 7)
-                    .padding(.bottom, 4)
-                    .accessibilityLabel("发送（远程未接入）")
-                }
-                .background(HMColor.surface, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(HMColor.hairline, lineWidth: 0.9))
-                .padding(.horizontal, 12)
-                .padding(.bottom, 10)
+            VStack(spacing: 0) {
+                profileHeader
+                content
             }
         }
-        .navigationTitle(profile.name)
+        .navigationTitle(currentProfile.name)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .navigationBarLeading) {
+            ToolbarItemGroup(placement: .topBarTrailing) {
                 Button {
-                    HMHaptics.tap()
-                    dismiss()
+                    Task { await state.load(profile: currentProfile) }
                 } label: {
-                    Image(systemName: "chevron.left")
+                    Image(systemName: "arrow.clockwise")
                 }
-                .accessibilityLabel("返回远程列表")
+                .disabled(state.isLoading || state.status == .unpaired || state.status == .connecting)
+                .accessibilityLabel(state.isLoading ? "正在刷新远程会话" : "刷新远程会话")
             }
         }
+        .task(id: profile.id) {
+            await state.load(profile: currentProfile)
+        }
+        .onDisappear {
+            state.disconnect()
+        }
+        .sheet(isPresented: $showRepair, onDismiss: {
+            Task { await state.load(profile: currentProfile) }
+        }) {
+            AIHubPairingSheet(registry: registry, repairProfileID: currentProfile.id)
+        }
+    }
+
+    private var profileHeader: some View {
+        HStack(spacing: 12) {
+            HMIconTile(systemName: "desktopcomputer", tint: HMColor.accent, size: 38, iconSize: 16)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(currentProfile.name)
+                    .font(.system(size: 15.5, weight: .semibold))
+                    .foregroundStyle(HMColor.textPrimary)
+                    .lineLimit(1)
+                Text(currentProfile.displayAddress)
+                    .font(.system(size: 12, weight: .medium, design: .monospaced))
+                    .foregroundStyle(HMColor.textSecondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 6)
+            HMBadge(text: state.status.title, tint: state.status.tint)
+        }
+        .padding(13)
+        .hmCard(radius: 18, fill: HMColor.surface, shadow: false)
+        .padding(.horizontal, 16)
+        .padding(.top, 10)
+        .padding(.bottom, 8)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(currentProfile.name)，\(currentProfile.displayAddress)，\(state.status.title)")
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        if state.needsRepair || state.status == .unpaired {
+            repairState
+        } else if state.isLoading || state.status == .connecting
+                    || (state.sessions.isEmpty && state.status == .disconnected && state.errorMessage == nil) {
+            loadingState
+        } else if let error = state.errorMessage {
+            errorState(error)
+        } else if state.sessions.isEmpty {
+            emptyState
+        } else {
+            sessionList
+        }
+    }
+
+    private var repairState: some View {
+        VStack(spacing: 12) {
+            HMStateCard(
+                icon: "qrcode.viewfinder",
+                title: "需要重新配对",
+                message: state.errorMessage ?? "尚未配对或凭据已失效，请重新扫码配对。",
+                tint: HMColor.accent,
+                actionTitle: "重新配对",
+                action: { showRepair = true }
+            )
+            Text("也可以返回远程列表，左滑删除这台电脑的档案。")
+                .font(.system(size: 12))
+                .foregroundStyle(HMColor.textTertiary)
+                .multilineTextAlignment(.center)
+        }
+        .padding(.horizontal, HMMetrics.pagePadding)
+        .padding(.top, 26)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+    }
+
+    private var loadingState: some View {
+        VStack(spacing: 12) {
+            ProgressView()
+                .controlSize(.regular)
+                .tint(HMColor.accent)
+            Text("正在读取远程会话…")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(HMColor.textSecondary)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityElement(children: .combine)
+    }
+
+    private func errorState(_ message: String) -> some View {
+        return VStack(spacing: 0) {
+            HMStateCard(
+                icon: "wifi.exclamationmark",
+                title: "无法读取远程会话",
+                message: message,
+                tint: HMColor.warning,
+                actionTitle: "重试",
+                action: {
+                    Task { await state.load(profile: currentProfile) }
+                }
+            )
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, HMMetrics.pagePadding)
+        .padding(.top, 26)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+    }
+
+    private var emptyState: some View {
+        VStack(spacing: 0) {
+            HMStateCard(
+                icon: "bubble.left.and.bubble.right",
+                title: "这台电脑还没有会话",
+                message: "电脑上的 AI Hub 会话出现后会显示在这里。当前版本只读展示会话列表。",
+                tint: HMColor.textSecondary
+            )
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, HMMetrics.pagePadding)
+        .padding(.top, 26)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+    }
+
+    private var sessionList: some View {
+        List {
+            Section {
+                ForEach(state.sessions) { row in
+                    RemoteSessionRowView(row: row)
+                }
+            } header: {
+                HMSectionLabel(title: "会话（\(state.sessions.count)）")
+            } footer: {
+                Text("当前为只读远程会话列表；打开会话查看只读历史将在下一步接入。")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(HMColor.textTertiary)
+                    .lineSpacing(2)
+            }
+        }
+        .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .listRowBackground(HMColor.surface)
+        .listRowSeparatorTint(HMColor.hairline)
+    }
+}
+
+private struct RemoteSessionRowView: View {
+    let row: RemoteSessionRow
+
+    private var updatedText: String? {
+        guard let updatedAt = row.updatedAt else { return nil }
+        return Self.shortTimestamp(updatedAt)
+    }
+
+    private var accessibilityText: String {
+        var parts = [row.title]
+        if row.running { parts.append("正在运行") }
+        if let updatedText { parts.append("更新于 \(updatedText)") }
+        if let preview = row.preview { parts.append(preview) }
+        return parts.joined(separator: "，")
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            HMIconTile(systemName: "bubble.left.fill",
+                       tint: row.running ? HMColor.accent : HMColor.textSecondary,
+                       size: 32,
+                       iconSize: 13)
+                .padding(.top, 1)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(row.title)
+                        .font(.system(size: 15.5, weight: .semibold))
+                        .foregroundStyle(HMColor.textPrimary)
+                        .lineLimit(1)
+                    if row.running {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(HMColor.accent)
+                            .accessibilityHidden(true)
+                    }
+                    Spacer(minLength: 4)
+                    if let updatedText {
+                        Text(updatedText)
+                            .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                            .foregroundStyle(HMColor.textTertiary)
+                            .lineLimit(1)
+                    }
+                }
+                if let preview = row.preview {
+                    Text(preview)
+                        .font(.system(size: 12.5, weight: .regular))
+                        .foregroundStyle(HMColor.textSecondary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .padding(.vertical, 3)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(accessibilityText)
+    }
+
+    private static func shortTimestamp(_ raw: Double) -> String {
+        let seconds = raw > 100_000_000_000 ? raw / 1000 : raw
+        let date = Date(timeIntervalSince1970: seconds)
+        let calendar = Calendar.current
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        if calendar.isDateInToday(date) {
+            formatter.dateFormat = "今天 HH:mm"
+        } else if calendar.isDateInYesterday(date) {
+            formatter.dateFormat = "昨天 HH:mm"
+        } else if calendar.component(.year, from: date) == calendar.component(.year, from: Date()) {
+            formatter.dateFormat = "M月d日 HH:mm"
+        } else {
+            formatter.dateFormat = "yyyy年M月d日 HH:mm"
+        }
+        return formatter.string(from: date)
     }
 }

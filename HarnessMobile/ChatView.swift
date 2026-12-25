@@ -224,8 +224,8 @@ struct ChatView: View {
     /// nil = 跟随底部时只渲染最近 historyWindowSize 条；用户上翻/加载更早后固定在这个锚点上，
     /// 新消息继续追加也不会把正在阅读的更早消息挤出窗口。
     @State private var oldestVisibleID: UUID?
-    /// 内容顶端接近视口顶部时为 true：自动展开本地渲染窗口，必要时继续向 store 请求更早的持久化历史。
-    @State private var isNearHistoryTop = true
+    /// 内容顶端接近视口顶部时为 true（初始 false）：只有已脱离跟随、确实在阅读历史时才自动展开更早消息。
+    @State private var isNearHistoryTop = false
     @State private var copiedMessageID: UUID?
     @State private var copyResetToken = 0
     @State private var commandNotice: HMChatCommandNotice?
@@ -248,6 +248,8 @@ struct ChatView: View {
     private let maxDraftImages = 20
     /// 每次进入 snapshot 后后台顺序预取的页数上限（URL 安全阀）；用户到达顶部仍可按需继续，错误不自动重试。
     private let maxAutomaticHistoryPages = 80
+    /// 时间线末尾的稳定滚动哨兵；不随最后一条消息的高度、可见性或流式状态变化。
+    private static let chatBottomAnchorID = "hm-chat-bottom-anchor"
 
     // 草稿提升到 ChatStore（按会话 id 隔离；视图销毁/切 Tab/切侧栏后仍保留）。
     private var draftKey: String { store.currentDraftKey }
@@ -365,6 +367,8 @@ struct ChatView: View {
                 .zIndex(2)
             }
         }
+        // 只忽略 container 底部安全区，让输入栏/统计条贴近屏幕底部；键盘安全区仍由系统正常上推 composer。
+        .ignoresSafeArea(.container, edges: .bottom)
         .tint(HMColor.accent)
         .sheet(item: approvalBinding) { approval in
             ApprovalSheet(approval: approval, isBusy: store.isRespondingApproval) { allow in
@@ -487,8 +491,17 @@ struct ChatView: View {
     }
 
     private var floatingPanelBottomPadding: CGFloat {
-        // 统计条紧贴 composer 下方；模型面板底部留白覆盖两者与各自底部间距，保持与原上部净空一致（以及目标/待办条）。
-        var padding: CGFloat = showsSessionStatsBar ? 154 : 138
+        // 根视图忽略 container 底部后，模型浮层与 composer/统计条一起下移。
+        // 相对新底边保持原上部净空：统计条显示时原154 + 新增8pt底部留白 = 162；
+        // 无统计条隐藏键盘时原138 + composer底部6→12的差值 = 144；键盘可见时 composer仍为6，基准保持138。
+        var padding: CGFloat
+        if showsSessionStatsBar {
+            padding = 162
+        } else if isKeyboardVisible {
+            padding = 138
+        } else {
+            padding = 144
+        }
         if store.goal != nil { padding += 52 }
         if !store.todos.isEmpty { padding += 50 }
         return padding
@@ -558,10 +571,16 @@ struct ChatView: View {
                         ActivityBlock(store: store)
                             .id("activity-live")
                     }
+
+                    Color.clear
+                        .frame(height: 1)
+                        .id(Self.chatBottomAnchorID)
+                        .accessibilityHidden(true)
                 }
                 .padding(.horizontal, HMMetrics.pagePadding)
                 .padding(.top, 12)
-                .padding(.bottom, 20)
+                // 末尾 1pt 滚动哨兵前已有 VStack 的 18pt 间距；这里只补 2pt，使最后一条消息下方总留白保持约 20–21pt。
+                .padding(.bottom, 2)
                 .frame(maxWidth: HMMetrics.readableWidth, alignment: .leading)
                 .frame(maxWidth: .infinity)
                 .background(
@@ -677,7 +696,13 @@ struct ChatView: View {
                 }
             }
             .onChange(of: isNearHistoryTop) { _, nearTop in
-                guard nearTop else { return }
+                guard nearTop, !followBottom else { return }
+                autoExpandEarlierWindow(proxy)
+                requestOlderHistoryAtLoadedFrontier()
+            }
+            .onChange(of: followBottom) { _, following in
+                // 内容较短或用户刚开始上滑时视口已在顶部：脱离跟随后立即按需展开/续取，不需要先离开顶部再回来。
+                guard !following, isNearHistoryTop else { return }
                 autoExpandEarlierWindow(proxy)
                 requestOlderHistoryAtLoadedFrontier()
             }
@@ -1079,8 +1104,9 @@ struct ChatView: View {
         .modifier(HMGlassContainerModifier())
         .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: composerActive)
         .padding(.horizontal, 12)
-        // 有统计条时由统计条直接衔接并负责底部安全区留白；无统计条时保留 6pt 最小间距（无 Home Indicator 设备也不贴底）。
-        .padding(.bottom, showsSessionStatsBar ? 0 : 6)
+        // 根视图已忽略 container 底部安全区：有统计条时由统计条紧接并负责底部显式留白；
+        // 无统计条且键盘隐藏保留 12pt；键盘可见保留 6pt，不贴死键盘。
+        .padding(.bottom, showsSessionStatsBar ? 0 : (isKeyboardVisible ? 6 : 12))
         .padding(.top, 4)
     }
 
@@ -1768,7 +1794,12 @@ struct ChatView: View {
     @ViewBuilder
     private func historyTopLoader() -> some View {
         let hidden = hiddenEarlierCount
-        if hidden == 0, let error = store.olderHistoryError, !store.isLoadingOlderHistory {
+        if followBottom || !isNearHistoryTop {
+            // 跟随底部时后台仍可预取，但顶部哨兵永远保持 1pt 透明，不因 loading/error 改变列表高度。
+            Color.clear
+                .frame(height: 1)
+                .accessibilityHidden(true)
+        } else if hidden == 0, let error = store.olderHistoryError, !store.isLoadingOlderHistory {
             VStack(spacing: 6) {
                 HStack(spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")
@@ -1807,7 +1838,7 @@ struct ChatView: View {
             .frame(maxWidth: .infinity)
         } else if store.isLoadingOlderHistory
                     || (hidden == 0 && store.pendingBusySends.isEmpty && store.hasMoreHistory
-                        && store.olderHistoryError == nil && isNearHistoryTop) {
+                        && store.olderHistoryError == nil) {
             HStack(spacing: 6) {
                 ProgressView()
                     .controlSize(.mini)
@@ -1843,22 +1874,22 @@ struct ChatView: View {
 
     /// 用户靠近顶部：若还有已加载但未渲染的更早消息，立即自动扩展本地窗口；已到内存开头则由后台/顶部哨兵向 store 翻页。
     private func autoExpandEarlierWindow(_ proxy: ScrollViewProxy) {
-        guard isNearHistoryTop, hiddenEarlierCount > 0 else { return }
+        guard !followBottom, isNearHistoryTop, hiddenEarlierCount > 0 else { return }
         loadEarlierMessages(proxy)
     }
 
     /// 窗口条数变化后等锚点滚动的布局稳定，再决定是否还需要继续展开，避免同一帧把整段已加载历史一次性摊开。
     private func scheduleAutoExpandEarlierWindow(_ proxy: ScrollViewProxy) {
-        guard isNearHistoryTop, hiddenEarlierCount > 0 else { return }
+        guard !followBottom, isNearHistoryTop, hiddenEarlierCount > 0 else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
-            guard isNearHistoryTop, hiddenEarlierCount > 0 else { return }
-            loadEarlierMessages(proxy)
+            guard !self.followBottom, self.isNearHistoryTop, self.hiddenEarlierCount > 0 else { return }
+            self.loadEarlierMessages(proxy)
         }
     }
 
     /// 已加载消息全部显示且人还在顶部：继续向 store 要更早的持久化历史（后台首批达到安全上限后的自动续取也走这里）。
     private func requestOlderHistoryAtLoadedFrontier() {
-        guard isNearHistoryTop, hiddenEarlierCount == 0, store.hasMoreHistory,
+        guard !followBottom, isNearHistoryTop, hiddenEarlierCount == 0, store.hasMoreHistory,
               store.olderHistoryError == nil, !store.isSending, store.pendingBusySends.isEmpty,
               !store.isLoadingOlderHistory else { return }
         Task {
@@ -2025,11 +2056,9 @@ struct ChatView: View {
     }
 
     private func scrollTarget() -> AnyHashable? {
-        if settings.showsActivityBlock, store.turnStartedAt != nil, store.messages.last?.role != .assistant {
-            return AnyHashable("activity-live")
+        if !store.messages.isEmpty || store.isSending || store.turnStartedAt != nil {
+            return AnyHashable(Self.chatBottomAnchorID)
         }
-        if let last = store.messages.last { return AnyHashable(last.id) }
-        if settings.showsActivityBlock, store.turnStartedAt != nil { return AnyHashable("activity-live") }
         return nil
     }
 
@@ -2065,6 +2094,7 @@ struct ChatView: View {
     private func performInitialScroll(_ proxy: ScrollViewProxy) {
         followBottom = true
         oldestVisibleID = nil
+        isNearHistoryTop = false
         if let target = scrollTarget() {
             proxy.scrollTo(target, anchor: .bottom)
         }
@@ -2087,14 +2117,20 @@ struct ChatView: View {
     /// 点击“回到底部”：恢复跟随并以短动画滑到底部，之后再补滚几次确保停在真正的末尾。
     private func resumeFollow(_ proxy: ScrollViewProxy) {
         HMHaptics.tap()
+        settleToken &+= 1
         followBottom = true
         oldestVisibleID = nil
-        if let target = scrollTarget() {
-            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.22)) {
-                proxy.scrollTo(target, anchor: .bottom)
+        isNearHistoryTop = false
+        // 先让 SwiftUI 完成 oldestVisibleID=nil 的尾窗收缩布局，再动画贴到真正最后一条；随后多次补滚覆盖尾窗高度变化。
+        DispatchQueue.main.async {
+            guard self.followBottom else { return }
+            if let target = self.scrollTarget() {
+                withAnimation(self.reduceMotion ? nil : .easeOut(duration: 0.22)) {
+                    proxy.scrollTo(target, anchor: .bottom)
+                }
             }
+            self.settleBottom(proxy, delays: [0.0, 0.1, 0.25, 0.5, 0.9])
         }
-        settleBottom(proxy, delays: [0.1, 0.28, 0.55])
     }
 
     /// 用户上翻阅读历史：立即脱离跟随、作废所有已排队的延迟补滚，并冻结当前可见窗口起点。
@@ -2501,6 +2537,7 @@ struct SessionStatsBar: View {
             }
             .frame(maxWidth: .infinity)
             .padding(.horizontal, 10)
+            .padding(.bottom, 8)
         }
     }
 }
