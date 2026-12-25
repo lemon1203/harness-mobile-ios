@@ -529,6 +529,16 @@ final class AIHubDirectClient {
                               query: Self.queryString([("sessionId", trimmed)]))
     }
 
+    /// POST `/api/mobile/v1/workspace/unarchive-session`：把归档会话恢复到活跃列表（需 files.write 权限）。
+    func unarchiveSession(sessionId: String, requestId: String = UUID().uuidString) async throws -> JSONObject {
+        let trimmed = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw AIHubDirectError.invalidRequest("缺少 sessionId。") }
+        var body: JSONObject = ["sessionId": trimmed]
+        let trimmedRequestID = requestId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedRequestID.isEmpty { body["requestId"] = trimmedRequestID }
+        return try await send(method: "POST", path: "workspace/unarchive-session", jsonBody: body)
+    }
+
     /// GET `/api/mobile/v1/session/messages`：普通会话按 sessionId 读取；子代理必须同时提供 parentSessionId 与有效 mode。
     func sessionMessages(sessionId: String,
                          limit: Int = 50,

@@ -22,10 +22,16 @@ final class RemoteHistoryStore: ObservableObject {
     /// 头部补页成功后递增，视图据此把滚动位置锚定到补页前的首条。
     @Published private(set) var prependRequestID = 0
     @Published private(set) var prependAnchorID: String?
+    /// 权威快照或尾部追加新行后递增，视图据此决定是否贴底或提示「有新内容」。
+    @Published private(set) var appendRequestID = 0
 
     private var client: AIHubDirectClient?
     private var generation = UUID()
     private var activeTask: Task<Void, Never>?
+    private static let pollIntervalNanoseconds: UInt64 = 2_800_000_000
+    private var pollingEnabled = false
+    private var isPolling = false
+    private var pollTask: Task<Void, Never>?
 
     init(profile: ConnectionProfile, session: RemoteSessionRow) {
         self.profile = profile
@@ -48,6 +54,7 @@ final class RemoteHistoryStore: ObservableObject {
         isLoading = false
         isLoadingOlder = false
         isRefreshing = false
+        isPolling = false
     }
 
     /// 每次开始新操作前递增 generation、取消旧任务并复位全部并发标志，避免被取消的旧任务 defer 不执行而卡死。
@@ -64,7 +71,73 @@ final class RemoteHistoryStore: ObservableObject {
         generation = UUID()
         activeTask?.cancel()
         activeTask = nil
+        pollingEnabled = false
+        pollTask?.cancel()
+        pollTask = nil
         resetFlags()
+    }
+
+    // MARK: - 可见且前台时的准实时轮询（非 SSE）
+
+    func startPolling() {
+        guard !pollingEnabled else { return }
+        pollingEnabled = true
+        scheduleNextPoll()
+    }
+
+    func stopPolling() {
+        pollingEnabled = false
+        pollTask?.cancel()
+        pollTask = nil
+        isPolling = false
+    }
+
+    private func scheduleNextPoll() {
+        guard pollingEnabled, pollTask == nil else { return }
+        pollTask = Task { @MainActor in
+            defer { pollTask = nil }
+            while pollingEnabled, !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: Self.pollIntervalNanoseconds)
+                guard pollingEnabled, !Task.isCancelled else { return }
+                await self.pollOnce()
+            }
+        }
+    }
+
+    /// 只拉 afterSeq 增量，不重复读 /session；失败静默，不与首屏/翻页/手动刷新并发。
+    private func pollOnce() async {
+        guard pollingEnabled, !isPolling, !isLoading, !isLoadingOlder, !isRefreshing else { return }
+        let token = generation
+        isPolling = true
+        defer { if generation == token { isPolling = false } }
+        do {
+            let client = try makeClient()
+            // 空会话或尚无水位时不能走 afterSeq，否则电脑端首条消息永远不会自动出现。
+            if items.isEmpty || lastSeq <= 0 {
+                try await fetchAuthoritativeSnapshot(client: client, token: token)
+                return
+            }
+            let reply = try await client.sessionMessages(sessionId: sessionID,
+                                                         limit: 200,
+                                                         afterSeq: lastSeq)
+            guard generation == token, pollingEnabled, !Task.isCancelled,
+                  !isLoading, !isLoadingOlder, !isRefreshing else { return }
+            let page = try RemoteHistoryPage.parse(reply)
+            if page.resyncRequired {
+                olderErrorMessage = nil
+                prependAnchorID = nil
+                try await fetchAuthoritativeSnapshot(client: client, token: token)
+                return
+            }
+            var merged = RemoteHistoryMerge.merge(existing: items, incoming: page.items, preferIncoming: true)
+            RemoteHistoryMerge.applyToolPatches(page.toolResults, to: &merged)
+            let changed = merged != items
+            items = merged
+            lastSeq = page.lastSeq ?? lastSeq
+            if changed { appendRequestID += 1 }
+        } catch {
+            // 静默降级：轮询错误不刷横幅、不清空已有内容；下一次 tick 继续尝试。
+        }
     }
 
     // MARK: - 权威快照 / 翻页 / 增量刷新
@@ -161,8 +234,10 @@ final class RemoteHistoryStore: ObservableObject {
                                                           incoming: page.items,
                                                           preferIncoming: true)
                     RemoteHistoryMerge.applyToolPatches(page.toolResults, to: &merged)
+                    let changed = merged != self.items
                     self.items = merged
                     self.lastSeq = page.lastSeq ?? self.lastSeq
+                    if changed { self.appendRequestID += 1 }
                     self.errorMessage = nil
                 } else {
                     try await self.fetchAuthoritativeSnapshot(client: client, token: token)
@@ -217,10 +292,12 @@ final class RemoteHistoryStore: ObservableObject {
         }
         var merged = RemoteHistoryMerge.merge(existing: [], incoming: page.items, preferIncoming: true)
         RemoteHistoryMerge.applyToolPatches(page.toolResults, to: &merged)
+        let changed = merged != items
         items = merged
         hasMore = page.hasMore
         lastSeq = page.lastSeq ?? merged.map(\.seq).max() ?? 0
         oldestSeq = page.oldestSeq ?? merged.first?.seq
+        if changed { appendRequestID += 1 }
         errorMessage = nil
         olderErrorMessage = nil
         prependAnchorID = nil

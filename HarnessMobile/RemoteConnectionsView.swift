@@ -92,11 +92,13 @@ struct RemoteSessionRow: Identifiable, Equatable {
 
             let rawTitle = (item["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let isBlank = (item["blank"] as? Bool) ?? false
+            // 只读历史入口不展示电脑端建了但未发消息的空会话；仅前端展示过滤，不改服务端数据。
+            if isBlank { continue }
             let title: String
             if !rawTitle.isEmpty {
                 title = rawTitle
             } else {
-                title = isBlank ? "新会话" : "未命名会话"
+                title = "未命名会话"
             }
             let running = (item["running"] as? Bool) ?? false
             let updatedAt: Double?
@@ -205,6 +207,12 @@ final class RemoteConnectionState: ObservableObject {
     @Published private(set) var isLoading = false
     @Published private(set) var errorMessage: String?
     @Published private(set) var needsRepair = false
+    /// 已归档会话（只读列表 + 恢复入口）；归档请求失败只降级提示，不阻塞活跃列表。
+    @Published private(set) var archivedSessions: [RemoteSessionRow] = []
+    @Published private(set) var archivedGroupingNotice: String?
+    @Published private(set) var isRestoringSessionID: String?
+    @Published private(set) var archivedActionError: String?
+    @Published private(set) var archivedActionSuccess: String?
 
     private var client: AIHubDirectClient?
     private var loadToken = UUID()
@@ -220,6 +228,11 @@ final class RemoteConnectionState: ObservableObject {
         sessions = []
         workspaceGroups = []
         workspaceGroupingNotice = nil
+        archivedSessions = []
+        archivedGroupingNotice = nil
+        isRestoringSessionID = nil
+        archivedActionError = nil
+        archivedActionSuccess = nil
         errorMessage = nil
         needsRepair = false
         status = .disconnected
@@ -230,6 +243,9 @@ final class RemoteConnectionState: ObservableObject {
         loadToken = UUID()
         client = nil
         isLoading = false
+        isRestoringSessionID = nil
+        archivedActionError = nil
+        archivedActionSuccess = nil
         if status == .connecting { status = .disconnected }
     }
 
@@ -240,6 +256,8 @@ final class RemoteConnectionState: ObservableObject {
         isLoading = true
         errorMessage = nil
         needsRepair = false
+        archivedActionError = nil
+        archivedActionSuccess = nil
         defer {
             if loadToken == token { isLoading = false }
         }
@@ -249,6 +267,9 @@ final class RemoteConnectionState: ObservableObject {
             sessions = []
             workspaceGroups = []
             workspaceGroupingNotice = nil
+            archivedSessions = []
+            archivedGroupingNotice = nil
+            isRestoringSessionID = nil
             status = .unpaired
             needsRepair = true
             errorMessage = "远程电脑地址无效，请重新配对。"
@@ -259,6 +280,9 @@ final class RemoteConnectionState: ObservableObject {
             sessions = []
             workspaceGroups = []
             workspaceGroupingNotice = nil
+            archivedSessions = []
+            archivedGroupingNotice = nil
+            isRestoringSessionID = nil
             status = .unpaired
             needsRepair = true
             errorMessage = nil
@@ -288,6 +312,7 @@ final class RemoteConnectionState: ObservableObject {
             status = .online
             errorMessage = nil
             needsRepair = false
+            await loadArchivedSessions(client: client, token: token, activeIDs: Set(rows.map(\.id)))
         } catch let error as AIHubDirectError {
             guard loadToken == token, !Task.isCancelled else { return }
             self.client = nil
@@ -296,6 +321,9 @@ final class RemoteConnectionState: ObservableObject {
                 sessions = []
                 workspaceGroups = []
                 workspaceGroupingNotice = nil
+                archivedSessions = []
+                archivedGroupingNotice = nil
+                isRestoringSessionID = nil
                 status = .unpaired
                 needsRepair = true
                 errorMessage = error.localizedDescription
@@ -311,6 +339,68 @@ final class RemoteConnectionState: ObservableObject {
             self.client = nil
             status = .offline
             errorMessage = "读取远程会话失败：\(error.localizedDescription)"
+        }
+    }
+
+    /// 归档列表是只读增强：失败不影响活跃会话；过滤口径与活跃列表一致（subagent/parent/blank 跳过）。
+    private func loadArchivedSessions(client: AIHubDirectClient, token: UUID, activeIDs: Set<String>) async {
+        do {
+            let reply = try await client.listSessions(archived: true)
+            guard loadToken == token, !Task.isCancelled else { return }
+            let rows = try RemoteSessionRow.rows(from: reply)
+            archivedSessions = rows.filter { !activeIDs.contains($0.id) }
+            archivedGroupingNotice = nil
+        } catch {
+            guard loadToken == token, !Task.isCancelled else { return }
+            archivedSessions = []
+            archivedGroupingNotice = "归档列表暂不可用，请稍后重试。"
+        }
+    }
+
+    /// 恢复单个归档会话；成功后立即移除该行并重载活跃+归档，失败给中文可操作提示。
+    func restoreArchivedSession(_ row: RemoteSessionRow, profile: ConnectionProfile) async {
+        guard isRestoringSessionID == nil, !isLoading, let client else { return }
+        isRestoringSessionID = row.id
+        archivedActionError = nil
+        archivedActionSuccess = nil
+        defer {
+            if isRestoringSessionID == row.id { isRestoringSessionID = nil }
+        }
+        do {
+            _ = try await client.unarchiveSession(sessionId: row.id)
+            guard isRestoringSessionID == row.id, !Task.isCancelled else { return }
+            archivedSessions.removeAll { $0.id == row.id }
+            await load(profile: profile)
+            guard isRestoringSessionID == row.id, !Task.isCancelled else { return }
+            archivedActionSuccess = "已恢复「\(row.title)」，现可在会话列表中打开。"
+        } catch {
+            guard isRestoringSessionID == row.id, !Task.isCancelled else { return }
+            archivedActionError = Self.friendlyRestoreError(error)
+        }
+    }
+
+    private static func friendlyRestoreError(_ error: Error) -> String {
+        guard let hubError = error as? AIHubDirectError else {
+            return "恢复归档会话失败：\(error.localizedDescription)"
+        }
+        switch hubError {
+        case .http(let status, let code, _, _):
+            if status == 403 || code == "forbidden" {
+                return "当前配对权限不足，无法在手机上恢复归档会话（需要电脑端完整权限 files.write）。请在电脑端取消归档，或重新以完整权限配对。"
+            }
+            if status == 404 || code == "session-not-found" {
+                return "该会话已不存在或已被删除，无法恢复。"
+            }
+            if status >= 500 {
+                return "电脑端暂时无法恢复该会话（HTTP \(status)），请稍后重试。"
+            }
+            return hubError.localizedDescription
+        case .unauthorized, .invalidCredentials:
+            return "设备凭据已失效，请返回远程列表重新扫码配对后再试。"
+        case .network:
+            return "无法连接电脑：\(hubError.localizedDescription) 请确认电脑在线后重试。"
+        default:
+            return "恢复归档会话失败：\(hubError.localizedDescription)"
         }
     }
 }
@@ -997,7 +1087,7 @@ private struct AIHubQRScannerScreen: View {
     }
 }
 
-/// 远程只读详情：读取 Keychain 凭据 → E2EE 拉取 sessions → 顶层会话列表；不提供发送/模型/归档等写操作。
+/// 远程只读详情：读取 Keychain 凭据 → E2EE 拉取 sessions 与归档列表；仅提供归档恢复，不提供发送/模型/归档等其它写操作。
 private struct RemoteConnectionDetailView: View {
     let profile: ConnectionProfile
     @ObservedObject var state: RemoteConnectionState
@@ -1007,6 +1097,7 @@ private struct RemoteConnectionDetailView: View {
     @State private var collapsedWorkspaceIDs: Set<String> = []
     @State private var searchText = ""
     @State private var selectedWorkspaceFilter: String?
+    @State private var archivedCollapsed = false
 
     private var currentProfile: ConnectionProfile {
         registry.profiles.first(where: { $0.id == profile.id }) ?? profile
@@ -1202,12 +1293,14 @@ private struct RemoteConnectionDetailView: View {
             LazyVStack(alignment: .leading, spacing: 12) {
                 HMSidebarSearchField(placeholder: "搜索远程会话", text: $searchText, dismissKeyboardOnSubmit: true)
                 remoteFilterChips
+                archivedActionNotice
                 ForEach(filteredGroups) { group in
                     remoteWorkspaceSection(group)
                 }
                 if filteredGroups.isEmpty {
                     HMSidebarEmptyHint(text: isSearching ? "没有匹配的会话" : "这个工作区还没有会话")
                 }
+                archivedSection
                 remoteFooter
             }
             .padding(.horizontal, HMMetrics.pagePadding)
@@ -1278,7 +1371,7 @@ private struct RemoteConnectionDetailView: View {
                     .foregroundStyle(HMColor.warning)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            Text("远程侧边栏只读；点击会话可查看电脑端历史记录，不支持在此发送或操作。")
+            Text("点击会话可查看电脑端历史记录；已归档会话可恢复，不支持在此发送或操作。")
                 .font(.system(size: 13, weight: .regular))
                 .foregroundStyle(HMColor.textTertiary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -1286,6 +1379,111 @@ private struct RemoteConnectionDetailView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private var archivedActionNotice: some View {
+        if let success = state.archivedActionSuccess {
+            HMNotice(text: success, tone: .success, icon: "checkmark.circle.fill")
+        } else if let error = state.archivedActionError {
+            HMNotice(text: error, tone: .error, icon: "exclamationmark.triangle.fill")
+        }
+    }
+
+    @ViewBuilder
+    private var archivedSection: some View {
+        if !state.archivedSessions.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                HMSidebarWorkspaceHeader(
+                    title: "已归档",
+                    count: state.archivedSessions.count,
+                    collapsed: archivedCollapsed,
+                    iconName: "archivebox",
+                    accessibilityText: "已归档，共 \(state.archivedSessions.count) 个会话，\(archivedCollapsed ? "已折叠，轻点展开" : "已展开，轻点折叠")",
+                    onToggle: { toggleArchivedSection() }
+                ) {
+                    EmptyView()
+                }
+                if !archivedCollapsed {
+                    VStack(spacing: 4) {
+                        ForEach(state.archivedSessions) { row in
+                            RemoteArchivedSessionRow(
+                                row: row,
+                                isRestoring: state.isRestoringSessionID == row.id,
+                                onRestore: {
+                                    Task { await state.restoreArchivedSession(row, profile: currentProfile) }
+                                }
+                            )
+                        }
+                    }
+                }
+                if let notice = state.archivedGroupingNotice {
+                    Text(notice)
+                        .font(.system(size: 12))
+                        .foregroundStyle(HMColor.warning)
+                        .padding(.horizontal, 12)
+                }
+            }
+        } else if let notice = state.archivedGroupingNotice {
+            HMNotice(text: notice, tone: .warning, icon: "exclamationmark.triangle.fill")
+        }
+    }
+
+    private func toggleArchivedSection() {
+        HMHaptics.select()
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+            archivedCollapsed.toggle()
+        }
+    }
+
+    private struct RemoteArchivedSessionRow: View {
+        let row: RemoteSessionRow
+        let isRestoring: Bool
+        let onRestore: () -> Void
+
+        var body: some View {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(row.title)
+                        .font(.system(size: 14, weight: .regular))
+                        .foregroundStyle(HMColor.textPrimary)
+                        .lineLimit(1)
+                    if let preview = row.preview, !preview.isEmpty {
+                        Text(preview)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(HMColor.textTertiary)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 6)
+                if isRestoring {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(HMColor.textSecondary)
+                        .frame(width: 52)
+                } else {
+                    Button {
+                        HMHaptics.tap()
+                        onRestore()
+                    } label: {
+                        Text("恢复")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(HMColor.accent)
+                            .padding(.horizontal, 10)
+                            .frame(height: 28)
+                            .background(HMColor.control, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 12)
+            .frame(minHeight: 44)
+            .background(HMColor.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .disabled(isRestoring)
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("已归档，\(row.title)\(isRestoring ? "，正在恢复" : "，轻点恢复")")
+        }
     }
 
     private func loadCollapsedWorkspaceIDs() {

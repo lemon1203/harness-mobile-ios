@@ -3,6 +3,12 @@ import SwiftUI
 /// 远程会话只读历史首版：权威薄窗口 + 向前翻页 + 手动刷新，不提供任何写操作入口。
 struct RemoteHistoryView: View {
     @StateObject private var store: RemoteHistoryStore
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var followBottom = true
+    @State private var hasNewContentWhileReading = false
+    @State private var didInitialScroll = false
+
+    private static let bottomID = "remote-history-bottom"
 
     init(profile: ConnectionProfile, session: RemoteSessionRow) {
         _store = StateObject(wrappedValue: RemoteHistoryStore(profile: profile, session: session))
@@ -32,9 +38,20 @@ struct RemoteHistoryView: View {
             }
         }
         .task(id: store.sessionID) {
+            didInitialScroll = false
+            followBottom = true
+            hasNewContentWhileReading = false
             await store.load()
         }
+        .task(id: scenePhase == .active) {
+            if scenePhase == .active {
+                store.startPolling()
+            } else {
+                store.stopPolling()
+            }
+        }
         .onDisappear {
+            store.stopPolling()
             store.cancel()
         }
     }
@@ -127,38 +144,108 @@ struct RemoteHistoryView: View {
 
     private var timeline: some View {
         ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 14) {
-                    RemoteHistoryTopSentinel(canLoad: store.canLoadOlder) {
-                        Task { await store.loadOlder() }
-                    }
-                    .id(store.items.first?.id ?? "top")
+            ZStack(alignment: .bottomTrailing) {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 14) {
+                        RemoteHistoryTopSentinel(canLoad: store.canLoadOlder) {
+                            Task { await store.loadOlder() }
+                        }
+                        .id(store.items.first?.id ?? "top")
 
-                    if let error = store.errorMessage {
-                        inlineError(error)
-                    }
-                    olderLoader
+                        if let error = store.errorMessage {
+                            inlineError(error)
+                        }
+                        olderLoader
 
-                    ForEach(store.items) { item in
-                        RemoteHistoryItemRow(item: item)
-                            .id(item.id)
+                        ForEach(store.items) { item in
+                            RemoteHistoryItemRow(item: item)
+                                .id(item.id)
+                        }
                     }
+                    .padding(.horizontal, HMMetrics.pagePadding)
+                    .padding(.top, 10)
+                    .frame(maxWidth: 720)
+                    .frame(maxWidth: .infinity)
+
+                    bottomSentinel
                     readOnlyFooter
                 }
-                .padding(.horizontal, HMMetrics.pagePadding)
-                .padding(.top, 10)
-                .padding(.bottom, 28)
-                .frame(maxWidth: 720)
-                .frame(maxWidth: .infinity)
-            }
-            .scrollDismissesKeyboard(.interactively)
-            .refreshable { await store.refresh() }
-            .onChange(of: store.prependRequestID) { _, _ in
-                guard let anchor = store.prependAnchorID else { return }
-                withTransaction(Transaction(animation: nil)) {
-                    proxy.scrollTo(anchor, anchor: .top)
+                .scrollDismissesKeyboard(.interactively)
+                .defaultScrollAnchor(.bottom)
+                .refreshable { await store.refresh() }
+                .onAppear {
+                    if !didInitialScroll, !store.items.isEmpty {
+                        didInitialScroll = true
+                        proxy.scrollTo(Self.bottomID, anchor: .bottom)
+                    }
+                }
+                .onChange(of: store.prependRequestID) { _, _ in
+                    guard let anchor = store.prependAnchorID else { return }
+                    withTransaction(Transaction(animation: nil)) {
+                        proxy.scrollTo(anchor, anchor: .top)
+                    }
+                }
+                .onChange(of: store.appendRequestID) { _, _ in
+                    handleContentAppend(proxy: proxy)
+                }
+
+                if !followBottom && hasNewContentWhileReading {
+                    Button {
+                        scrollToBottom(proxy: proxy)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "arrow.down")
+                            Text("有新内容")
+                        }
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(HMColor.onInk)
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 8)
+                        .background(HMColor.ink, in: Capsule())
+                    }
+                    .buttonStyle(HMScaleButtonStyle())
+                    .padding(.trailing, HMMetrics.pagePadding)
+                    .padding(.bottom, 22)
+                    .accessibilityLabel("有新内容，回到最新消息")
                 }
             }
+        }
+    }
+
+    private var bottomSentinel: some View {
+        Color.clear
+            .frame(height: 1)
+            .id(Self.bottomID)
+            .onAppear {
+                followBottom = true
+                hasNewContentWhileReading = false
+            }
+            .onDisappear { followBottom = false }
+    }
+
+    private func handleContentAppend(proxy: ScrollViewProxy) {
+        if !didInitialScroll {
+            didInitialScroll = true
+            withTransaction(Transaction(animation: nil)) {
+                proxy.scrollTo(Self.bottomID, anchor: .bottom)
+            }
+            return
+        }
+        if followBottom {
+            withTransaction(Transaction(animation: nil)) {
+                proxy.scrollTo(Self.bottomID, anchor: .bottom)
+            }
+        } else {
+            hasNewContentWhileReading = true
+        }
+    }
+
+    private func scrollToBottom(proxy: ScrollViewProxy) {
+        HMHaptics.tap()
+        followBottom = true
+        hasNewContentWhileReading = false
+        withTransaction(Transaction(animation: .easeOut(duration: 0.2))) {
+            proxy.scrollTo(Self.bottomID, anchor: .bottom)
         }
     }
 
