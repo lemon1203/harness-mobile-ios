@@ -69,10 +69,8 @@ struct ExtensionsView: View {
     private var summaryText: String {
         guard summaryLoaded else { return "读取中 / 暂不可用" }
         let search = WebSearchSettingsView.providerLabel(for: summary.searchProvider, kind: .search)
-        let instanceCount = summary.searxngURLs.split(whereSeparator: { $0.isNewline }).count
-        let tinyFish = summary.hasTinyFishKey ? "已配置" : "未配置"
         let fetch = summary.enableFetch ? "开启" : "关闭"
-        return "\(search) · SearXNG \(instanceCount) 个实例 · TinyFish \(tinyFish) · 网页抓取\(fetch)"
+        return "\(search) · 自建引擎 \(summary.configuredEngineCount)/\(ChatStore.WebSearchSettings.supportedEngineIDs.count) 已配置 · 网页抓取\(fetch)"
     }
 
     private func refreshSummary() async {

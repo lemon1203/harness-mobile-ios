@@ -16,13 +16,13 @@ struct WebSearchSettingsView: View {
     private static let searchOptions: [ProviderOption] = [
         ProviderOption(id: "deepseek-search-api", title: "DeepSeek Search API", subtitle: "官方 · 按搜索 API 计费"),
         ProviderOption(id: "deepseek-official", title: "DeepSeek 服务端搜索", subtitle: "官方 · 使用已保存的 DeepSeek 官方 Key"),
-        ProviderOption(id: "web-search-free", title: "自建搜索（SearXNG + TinyFish）", subtitle: "手机内置 · 优先 SearXNG，TinyFish 兜底"),
+        ProviderOption(id: "web-search-free", title: "自建搜索（SearXNG + API 引擎）", subtitle: "手机内置 · 按优先级自动轮换/兜底"),
     ]
 
     private static let fetchOptions: [ProviderOption] = [
         ProviderOption(id: "http", title: "本机直接获取", subtitle: "官方本地抓取 · 免费，不渲染 JS"),
         ProviderOption(id: "deepseek-fetch-api", title: "DeepSeek Fetch API", subtitle: "官方 · 按官方计费"),
-        ProviderOption(id: "web-search-free", title: "自建插件抓取", subtitle: "TinyFish 抓取 + 插件回退；SearXNG 只负责搜索"),
+        ProviderOption(id: "web-search-free", title: "自建插件抓取", subtitle: "TinyFish / Keenable / AnySearch 抓取 + 回退；SearXNG、Baidu Qianfan 仅搜索"),
     ]
 
     static func providerLabel(for id: String?, kind: ProviderKind) -> String {
@@ -44,14 +44,13 @@ struct WebSearchSettingsView: View {
     @State private var providerSuccess = false
 
     @State private var searxngText = ""
-    @State private var tinyfishInput = ""
-    @State private var searxngFirst = true
+    @State private var apiKeyInputs: [String: String] = [:]
+    @State private var engineOrder: [String] = WebSearchEngineSpecs.defaultOrder
     @State private var enableFetch = true
     @State private var savingCustom = false
     @State private var customError: String?
     @State private var customSuccess = false
-    @State private var clearingTinyFish = false
-    @State private var showClearTinyFishConfirm = false
+    @State private var engineToClear: String?
 
     @State private var testingEngine: String?
     @State private var testError: String?
@@ -61,41 +60,50 @@ struct WebSearchSettingsView: View {
         SettingsDetailScaffold(title: "网页搜索与获取") {
             VStack(alignment: .leading, spacing: 14) {
                 HMNotice(text: "仅影响手机本机 Agent；远程电脑使用电脑上的搜索配置。", tone: .info, icon: "iphone")
-
-                if let loadError {
-                    HMNotice(text: loadError, tone: .error)
-                }
-                if loading {
-                    HStack(spacing: 8) {
-                        ProgressView().tint(HMColor.accent)
-                        Text("正在读取网页搜索设置…")
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(HMColor.textSecondary)
-                    }
-                    .padding(.vertical, 6)
-                }
-
+                if let loadError { HMNotice(text: loadError, tone: .error) }
+                if loading { loadingSettingsRow }
                 HMSectionLabel(title: "网页搜索提供方")
                 providerOptionsSection(.search)
                 HMSectionLabel(title: "网页获取提供方")
                 providerOptionsSection(.fetch)
                 providerSaveSection
-
-                HMSectionLabel(title: "自建搜索配置（SearXNG + TinyFish）")
+                HMSectionLabel(title: "自建搜索配置（SearXNG + API 引擎）")
                 customConfigSection
                 testSection
             }
         }
         .task { await load() }
         .onAppear { Task { await load() } }
-        .confirmationDialog("清除 TinyFish Key？", isPresented: $showClearTinyFishConfirm, titleVisibility: .visible) {
+        .confirmationDialog(clearDialogTitle,
+                            isPresented: Binding(get: { engineToClear != nil }, set: { if !$0 { engineToClear = nil } }),
+                            titleVisibility: .visible) {
             Button("清除 Key", role: .destructive) {
-                Task { await clearTinyFish() }
+                if let engine = engineToClear { clearEngineKey(engine) }
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("将清空电脑插件中保存的 TinyFish API Key 与本机记录；之后需要重新填写才能使用 TinyFish 搜索和抓取。")
+            Text(clearDialogMessage)
         }
+    }
+
+    private var loadingSettingsRow: some View {
+        return HStack(spacing: 8) {
+            ProgressView().tint(HMColor.accent)
+            Text("正在读取网页搜索设置…")
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(HMColor.textSecondary)
+        }
+        .padding(.vertical, 6)
+    }
+
+    private var clearDialogTitle: String {
+        guard let engine = engineToClear else { return "清除 Key？" }
+        return "清除 \(WebSearchEngineSpecs.title(for: engine)) Key？"
+    }
+
+    private var clearDialogMessage: String {
+        guard let engine = engineToClear else { return "" }
+        return "将清空电脑插件中保存的 \(WebSearchEngineSpecs.title(for: engine)) API Key 与本机记录；之后需要重新填写才能使用该引擎。SearXNG 实例地址请直接清空地址并保存。"
     }
 
     private func sectionHeader(_ title: String) -> some View {
@@ -105,33 +113,26 @@ struct WebSearchSettingsView: View {
     }
 
     private func providerOptionsSection(_ kind: ProviderKind) -> some View {
-        return providerOptionsRows(kind)
-    }
-
-    private func providerOptionsRows(_ kind: ProviderKind) -> some View {
-        return providerOptionsContent(kind == .search ? Self.searchOptions : Self.fetchOptions,
-                                      selection: kind == .search ? $selectedSearch : $selectedFetch)
+        return providerOptionsContent(
+            kind == .search ? Self.searchOptions : Self.fetchOptions,
+            selection: kind == .search ? $selectedSearch : $selectedFetch
+        )
     }
 
     private func providerOptionsContent(_ options: [ProviderOption], selection: Binding<String?>) -> some View {
         return VStack(spacing: 8) {
             ForEach(options) { option in
-                let selected = selection.wrappedValue == option.id
-                let disabled = option.id == "web-search-free" && !settings.pluginAvailable
-                Button {
+                providerOptionRow(option,
+                                  selected: selection.wrappedValue == option.id,
+                                  disabled: option.id == "web-search-free" && !settings.pluginAvailable) {
                     HMHaptics.select()
                     selection.wrappedValue = option.id
                     providerError = nil
                     providerSuccess = false
                     if option.id == "web-search-free" && !hasCustomConfig {
-                        customError = "请先填写自建搜索配置（SearXNG 实例或 TinyFish API Key）。"
+                        customError = "请先填写至少一个自建引擎的 Key 或 SearXNG 实例地址。"
                     }
-                } label: {
-                    providerOptionRow(option, selected: selected, disabled: disabled)
                 }
-                .buttonStyle(.plain)
-                .disabled(disabled)
-                .accessibilityLabel("\(option.title)\(selected ? "，已选" : "")\(disabled ? "，内置搜索插件未加载" : "")")
             }
             if !settings.pluginAvailable {
                 Text("内置搜索插件未加载，自建选项暂不可用；请更新 App。")
@@ -141,43 +142,43 @@ struct WebSearchSettingsView: View {
         }
     }
 
-    private func providerOptionRow(_ option: ProviderOption, selected: Bool, disabled: Bool) -> some View {
-        return HStack(spacing: 11) {
-            Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                .font(.system(size: 17, weight: .semibold))
-                .foregroundStyle(selected ? HMColor.accent : HMColor.textTertiary)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(option.title)
-                    .font(.system(size: 14.5, weight: .semibold))
-                    .foregroundStyle(disabled ? HMColor.textTertiary : HMColor.textPrimary)
-                    .lineLimit(1)
-                Text(option.subtitle)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(HMColor.textSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
+    private func providerOptionRow(_ option: ProviderOption,
+                                   selected: Bool,
+                                   disabled: Bool,
+                                   action: @escaping () -> Void) -> some View {
+        return Button(action: action) {
+            HStack(spacing: 11) {
+                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(selected ? HMColor.accent : HMColor.textTertiary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(option.title)
+                        .font(.system(size: 14.5, weight: .semibold))
+                        .foregroundStyle(disabled ? HMColor.textTertiary : HMColor.textPrimary)
+                        .lineLimit(1)
+                    Text(option.subtitle)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(HMColor.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
             }
-            Spacer(minLength: 0)
+            .padding(12)
+            .hmCard(radius: 14, fill: selected ? HMColor.accentSoft : HMColor.surface, shadow: false)
+            .contentShape(Rectangle())
         }
-        .padding(12)
-        .hmCard(radius: 14, fill: selected ? HMColor.accentSoft : HMColor.surface, shadow: false)
-        .contentShape(Rectangle())
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .accessibilityLabel("\(option.title)\(selected ? "，已选" : "")\(disabled ? "，内置搜索插件未加载" : "")")
     }
 
     private var providerSaveSection: some View {
         return VStack(alignment: .leading, spacing: 8) {
-            if let providerError {
-                HMNotice(text: providerError, tone: .error)
-            }
-            if providerSuccess {
-                HMNotice(text: "搜索与抓取通道已保存，下次搜索生效。", tone: .success)
-            }
-            Button {
-                saveProviders()
-            } label: {
+            if let providerError { HMNotice(text: providerError, tone: .error) }
+            if providerSuccess { HMNotice(text: "搜索与抓取通道已保存，下次搜索生效。", tone: .success) }
+            Button { saveProviders() } label: {
                 HStack(spacing: 8) {
-                    if savingProviders {
-                        ProgressView().controlSize(.small).tint(HMColor.brandOn)
-                    }
+                    if savingProviders { ProgressView().controlSize(.small).tint(HMColor.brandOn) }
                     Text(savingProviders ? "正在保存…" : "保存搜索与抓取通道")
                         .font(.system(size: 14.5, weight: .semibold))
                 }
@@ -194,26 +195,19 @@ struct WebSearchSettingsView: View {
             if !settings.pluginAvailable {
                 HMNotice(text: "内置搜索插件未加载，自建搜索配置暂不可保存或测试；请更新 App。", tone: .warning)
             }
-
-            searxngSection
-            tinyFishSection
-            orderSection
+            engineOrderSection
+            sectionHeader("各引擎配置")
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(WebSearchEngineSpecs.all) { spec in
+                    engineConfigCard(spec)
+                }
+            }
             fetchToggleSection
-
-            if let customError {
-                HMNotice(text: customError, tone: .error)
-            }
-            if customSuccess {
-                HMNotice(text: "自建搜索配置已保存，下次搜索生效。", tone: .success)
-            }
-
-            Button {
-                saveCustomConfig()
-            } label: {
+            if let customError { HMNotice(text: customError, tone: .error) }
+            if customSuccess { HMNotice(text: "自建搜索配置已保存，下次搜索生效。", tone: .success) }
+            Button { saveCustomConfig() } label: {
                 HStack(spacing: 8) {
-                    if savingCustom {
-                        ProgressView().controlSize(.small).tint(HMColor.brandOn)
-                    }
+                    if savingCustom { ProgressView().controlSize(.small).tint(HMColor.brandOn) }
                     Text(savingCustom ? "正在保存…" : "保存自建搜索配置")
                         .font(.system(size: 14.5, weight: .semibold))
                 }
@@ -225,9 +219,94 @@ struct WebSearchSettingsView: View {
         }
     }
 
-    private var searxngSection: some View {
+    private var engineOrderSection: some View {
         return VStack(alignment: .leading, spacing: 6) {
-            sectionHeader("SearXNG 实例地址（一行一个）")
+            sectionHeader("引擎优先级")
+            VStack(spacing: 8) {
+                ForEach(engineOrder, id: \.self) { engine in
+                    let index = engineOrder.firstIndex(of: engine) ?? 0
+                    engineOrderRow(index: index, engine: engine)
+                }
+            }
+            Text("从上到下依次尝试；未填写的引擎会被跳过，前面的失败或额度用尽时自动落到下一个可用引擎。")
+                .font(.system(size: 11.5))
+                .foregroundStyle(HMColor.textTertiary)
+                .lineSpacing(2)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    @ViewBuilder
+    private func engineOrderRow(index: Int, engine: String) -> some View {
+        let spec = WebSearchEngineSpecs.spec(engine)
+        let configured = settings.isEngineConfigured(engine: engine)
+        return HStack(spacing: 8) {
+            Text("#\(index + 1)")
+                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                .foregroundStyle(HMColor.textTertiary)
+                .frame(width: 26)
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 6) {
+                    Text(spec?.title ?? engine)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(HMColor.textPrimary)
+                        .lineLimit(1)
+                    capabilityBadge(spec?.supportsFetch ?? false)
+                }
+                Text(configured ? "已配置" : "未配置")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(configured ? HMColor.success : HMColor.textTertiary)
+            }
+            Spacer(minLength: 4)
+            orderMoveButton(systemName: "chevron.up", enabled: index > 0 && !savingCustom,
+                            label: "上移 \(spec?.title ?? engine)") {
+                moveEngine(engine, by: -1)
+            }
+            orderMoveButton(systemName: "chevron.down", enabled: index < engineOrder.count - 1 && !savingCustom,
+                            label: "下移 \(spec?.title ?? engine)") {
+                moveEngine(engine, by: 1)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .hmCard(radius: 14, fill: HMColor.surface, shadow: false)
+    }
+
+    private func orderMoveButton(systemName: String, enabled: Bool, label: String, action: @escaping () -> Void) -> some View {
+        return Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(enabled ? HMColor.accent : HMColor.textTertiary)
+                .frame(width: 30, height: 30)
+                .background(HMColor.accentSoft.opacity(enabled ? 1 : 0.4), in: Circle())
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .accessibilityLabel(label)
+    }
+
+    @ViewBuilder
+    private func engineConfigCard(_ spec: WebSearchEngineSpecs.Spec) -> some View {
+        if spec.id == "searxng" {
+            searxngCard(spec)
+        } else {
+            apiKeyCard(spec)
+        }
+    }
+
+    private func capabilityBadge(_ supportsFetch: Bool) -> some View {
+        return Text(supportsFetch ? "搜索 · 抓取" : "仅搜索")
+            .font(.system(size: 10.5, weight: .medium))
+            .foregroundStyle(supportsFetch ? HMColor.accent : HMColor.textSecondary)
+            .padding(.horizontal, 7)
+            .frame(height: 20)
+            .background((supportsFetch ? HMColor.accentSoft : HMColor.surfaceMuted), in: Capsule())
+    }
+
+    private func searxngCard(_ spec: WebSearchEngineSpecs.Spec) -> some View {
+        return VStack(alignment: .leading, spacing: 6) {
+            engineCardHeader(spec)
             TextField("http://192.168.123.2:8888\nhttps://searx.example.com",
                       text: $searxngText,
                       axis: .vertical)
@@ -238,22 +317,30 @@ struct WebSearchSettingsView: View {
                 .textFieldStyle(.roundedBorder)
                 .disabled(savingCustom)
                 .accessibilityLabel("SearXNG 实例地址，一行一个")
-            Text("按顺序尝试；SearXNG 需在 settings.yml 的 search.formats 启用 json（否则 403）。公网 HTTPS 域名排前，局域网 IP 可作备用；仅用于搜索，不负责 web_fetch。")
+            Text("按顺序尝试；SearXNG 需在 settings.yml 的 search.formats 启用 json（否则 403）。公网 HTTPS 域名排前，局域网 IP 可作备用；仅用于搜索，不负责 web_fetch。清空地址并保存即可移除。")
                 .font(.system(size: 11.5))
                 .foregroundStyle(HMColor.textTertiary)
                 .lineSpacing(2)
                 .fixedSize(horizontal: false, vertical: true)
         }
+        .padding(12)
+        .hmCard(radius: 14, fill: HMColor.surface, shadow: false)
     }
 
-    private var tinyFishSection: some View {
+    @ViewBuilder
+    private func apiKeyCard(_ spec: WebSearchEngineSpecs.Spec) -> some View {
+        let configured = settings.isEngineConfigured(engine: spec.id)
+        let keyBinding = Binding<String>(
+            get: { apiKeyInputs[spec.id] ?? "" },
+            set: { apiKeyInputs[spec.id] = $0 }
+        )
         return VStack(alignment: .leading, spacing: 6) {
-            sectionHeader("TinyFish API Key")
+            engineCardHeader(spec)
             Group {
-                if settings.hasTinyFishKey {
-                    SecureField("已保存（留空则保持不变）", text: $tinyfishInput)
+                if configured {
+                    SecureField("已保存（留空则保持不变）", text: keyBinding)
                 } else {
-                    SecureField("粘贴 TinyFish API Key", text: $tinyfishInput)
+                    SecureField(spec.keyPlaceholder, text: keyBinding)
                 }
             }
             .font(.system(size: 14))
@@ -261,69 +348,50 @@ struct WebSearchSettingsView: View {
             .autocorrectionDisabled()
             .textContentType(.password)
             .textFieldStyle(.roundedBorder)
-            .disabled(savingCustom || clearingTinyFish)
-            .accessibilityLabel("TinyFish API Key")
+            .disabled(savingCustom)
+            .accessibilityLabel("\(spec.title) API Key")
             HStack(spacing: 10) {
-                if settings.hasTinyFishKey {
+                if configured {
                     Text("已保存（留空则保持不变）")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(HMColor.success)
                 }
                 Spacer(minLength: 0)
-                if settings.hasTinyFishKey {
+                if configured {
                     Button {
                         HMHaptics.tap()
-                        showClearTinyFishConfirm = true
+                        engineToClear = spec.id
                     } label: {
                         Text("清除 Key")
                             .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(HMColor.danger)
                     }
                     .buttonStyle(.plain)
-                    .disabled(clearingTinyFish || savingCustom)
+                    .disabled(clearingKey || savingCustom)
                 }
             }
-            Text("仅在你输入新 Key 时写入；留空不回显、不覆盖已保存 Key。TinyFish 负责兜底搜索与抓取。")
+            Text(spec.helper)
                 .font(.system(size: 11.5))
                 .foregroundStyle(HMColor.textTertiary)
                 .lineSpacing(2)
                 .fixedSize(horizontal: false, vertical: true)
         }
+        .padding(12)
+        .hmCard(radius: 14, fill: HMColor.surface, shadow: false)
     }
 
-    private var orderSection: some View {
-        return VStack(alignment: .leading, spacing: 6) {
-            sectionHeader("引擎优先级")
-            HStack(spacing: 8) {
-                orderButton("SearXNG 优先 → TinyFish 兜底", selected: searxngFirst) {
-                    searxngFirst = true
-                }
-                orderButton("TinyFish 优先 → SearXNG 兜底", selected: !searxngFirst) {
-                    searxngFirst = false
-                }
-            }
+    private func engineCardHeader(_ spec: WebSearchEngineSpecs.Spec) -> some View {
+        return HStack(spacing: 8) {
+            Text(spec.title)
+                .font(.system(size: 14.5, weight: .semibold))
+                .foregroundStyle(HMColor.textPrimary)
+                .lineLimit(1)
+            capabilityBadge(spec.supportsFetch)
+            Spacer(minLength: 0)
         }
     }
 
-    private func orderButton(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
-        return Button {
-            HMHaptics.select()
-            action()
-        } label: {
-            Text(title)
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(selected ? HMColor.onInk : HMColor.textSecondary)
-                .frame(maxWidth: .infinity, minHeight: 40)
-                .padding(.horizontal, 8)
-                .background(selected ? HMColor.accent : HMColor.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(selected ? Color.clear : HMColor.hairline, lineWidth: 0.8))
-                .multilineTextAlignment(.center)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("\(title)\(selected ? "，已选" : "")")
-    }
+    private var clearingKey: Bool { engineToClear != nil }
 
     private var fetchToggleSection: some View {
         return VStack(alignment: .leading, spacing: 4) {
@@ -331,7 +399,7 @@ struct WebSearchSettingsView: View {
                 .font(.system(size: 14, weight: .medium))
                 .foregroundStyle(HMColor.textPrimary)
                 .disabled(savingCustom)
-            Text("关闭后 web_search 仍可用，web_fetch 会返回明确错误；TinyFish 负责抓取，SearXNG 只搜索。")
+            Text("关闭后 web_search 仍可用，web_fetch 会返回明确错误；TinyFish / Keenable / AnySearch 支持抓取，SearXNG 与 Baidu Qianfan 仅搜索。")
                 .font(.system(size: 11.5))
                 .foregroundStyle(HMColor.textTertiary)
                 .lineSpacing(2)
@@ -342,107 +410,111 @@ struct WebSearchSettingsView: View {
     private var testSection: some View {
         return VStack(alignment: .leading, spacing: 8) {
             HMSectionLabel(title: "测试连接")
-            HStack(spacing: 8) {
-                testButton("测试 SearXNG", engine: "searxng")
-                testButton("测试 TinyFish", engine: "tinyfish")
+            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                ForEach(WebSearchEngineSpecs.all) { spec in
+                    testButton(for: spec)
+                }
             }
-            Text("SearXNG 测试对每个实例做一次搜索；TinyFish 测试每次会消耗一次免费额度。测试不会自动保存配置。")
+            Text("每种测试都会做一次搜索，可能消耗额度或触发限额；TinyFish 测试每次消耗一次免费额度。AnySearch / Keenable / Baidu Qianfan 以服务商额度为准。测试不会自动保存配置。")
                 .font(.system(size: 11.5))
                 .foregroundStyle(HMColor.textTertiary)
                 .lineSpacing(2)
                 .fixedSize(horizontal: false, vertical: true)
-            if let testError {
-                HMNotice(text: testError, tone: .error)
-            }
-            if let report = testReport {
-                testReportView(report)
-            }
+            if let testError { HMNotice(text: testError, tone: .error) }
+            if let report = testReport { testReportView(report) }
         }
     }
 
-    private func testButton(_ title: String, engine: String) -> some View {
-        return testButtonEnabled(title, engine: engine)
+    private func testButton(for spec: WebSearchEngineSpecs.Spec) -> some View {
+        return testButtonContent(spec, enabled: testEngineEnabled(spec))
     }
 
-    private func testButtonEnabled(_ title: String, engine: String) -> some View {
-        return testButtonContent(title, engine: engine,
-                                 enabled: testButtonIsEnabled(engine))
-    }
-
-    private func testButtonIsEnabled(_ engine: String) -> Bool {
+    private func testEngineEnabled(_ spec: WebSearchEngineSpecs.Spec) -> Bool {
         guard testingEngine == nil else { return false }
-        if engine == "searxng" { return !parsedSearxngURLs.isEmpty }
-        return !tinyfishInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || settings.hasTinyFishKey
+        if spec.id == "searxng" { return !parsedSearxngURLs.isEmpty }
+        let entered = apiKeyInputs[spec.id]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return !entered.isEmpty || settings.isEngineConfigured(engine: spec.id)
     }
 
-    private func testButtonContent(_ title: String, engine: String, enabled: Bool) -> some View {
+    private func testButtonContent(_ spec: WebSearchEngineSpecs.Spec, enabled: Bool) -> some View {
         return Button {
-            runTest(engine: engine)
+            runTest(engine: spec.id)
         } label: {
             HStack(spacing: 6) {
-                if testingEngine == engine {
-                    ProgressView().controlSize(.small)
-                }
-                Text(title)
-                    .font(.system(size: 13, weight: .semibold))
+                if testingEngine == spec.id { ProgressView().controlSize(.small) }
+                Text("测试 \(spec.title)")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .lineLimit(1)
             }
             .frame(maxWidth: .infinity, minHeight: 40)
         }
         .buttonStyle(HMButtonStyle(kind: .secondary, height: 40, fullWidth: true))
         .disabled(!enabled)
-        .accessibilityLabel(title)
+        .accessibilityLabel("测试 \(spec.title)")
     }
 
     private func testReportView(_ report: ChatStore.WebSearchKeyTestReport) -> some View {
         return VStack(alignment: .leading, spacing: 6) {
-            Text(report.results.isEmpty ? "未返回测试明细" : "测试结果（\(report.results.count) 项）")
+            Text(report.results.isEmpty ? "未返回测试明细" : "\(WebSearchEngineSpecs.title(for: report.engine)) 测试结果（\(report.results.count) 项）")
                 .font(.system(size: 12.5, weight: .semibold))
                 .foregroundStyle(HMColor.textPrimary)
             ForEach(report.results) { row in
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Image(systemName: row.ok ? "checkmark.circle.fill" : "xmark.circle.fill")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(row.ok ? HMColor.success : HMColor.danger)
-                        Text(row.key.isEmpty ? "默认 Key" : row.key)
-                            .font(.system(size: 12, weight: .medium, design: .monospaced))
-                            .foregroundStyle(HMColor.textPrimary)
-                            .lineLimit(1)
-                        Spacer(minLength: 4)
-                        if let ms = row.ms {
-                            Text("\(ms) ms")
-                                .font(.system(size: 11.5, weight: .medium).monospacedDigit())
-                                .foregroundStyle(HMColor.textTertiary)
-                        }
-                    }
-                    if let results = row.results {
-                        Text("命中 \(results) 条结果")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(HMColor.textSecondary)
-                    }
-                    if let error = row.error, !error.isEmpty {
-                        Text(error)
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(HMColor.danger)
-                            .lineSpacing(2)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                .padding(10)
-                .hmCard(radius: 12, fill: HMColor.surface, shadow: false)
+                testResultRow(row)
             }
         }
     }
 
+    private func testResultRow(_ row: ChatStore.WebSearchKeyTestResult) -> some View {
+        return VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                Image(systemName: row.ok ? "checkmark.circle.fill" : "xmark.circle.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(row.ok ? HMColor.success : HMColor.danger)
+                Text(row.key.isEmpty ? "默认 Key" : row.key)
+                    .font(.system(size: 12, weight: .medium, design: .monospaced))
+                    .foregroundStyle(HMColor.textPrimary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if let ms = row.ms {
+                    Text("\(ms) ms")
+                        .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                        .foregroundStyle(HMColor.textTertiary)
+                }
+            }
+            if let results = row.results {
+                Text("命中 \(results) 条结果")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(HMColor.textSecondary)
+            }
+            if let error = row.error, !error.isEmpty {
+                Text(error)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(HMColor.danger)
+                    .lineSpacing(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(10)
+        .hmCard(radius: 12, fill: HMColor.surface, shadow: false)
+    }
+
     private var hasCustomConfig: Bool {
-        !parsedSearxngURLs.isEmpty || settings.hasTinyFishKey
-            || !tinyfishInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if !parsedSearxngURLs.isEmpty || settings.configuredEngineCount > 0 { return true }
+        return apiKeyInputs.values.contains { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     }
 
     private var parsedSearxngURLs: [String] {
-        searxngText.split(whereSeparator: { $0.isNewline })
+        return searxngText.split(whereSeparator: { $0.isNewline })
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
+    }
+
+    private func moveEngine(_ engine: String, by offset: Int) {
+        guard let index = engineOrder.firstIndex(of: engine) else { return }
+        let target = index + offset
+        guard engineOrder.indices.contains(target) else { return }
+        HMHaptics.select()
+        engineOrder.move(fromOffsets: IndexSet(integer: index), toOffset: target < index ? target : target + 1)
     }
 
     private func load() async {
@@ -451,6 +523,7 @@ struct WebSearchSettingsView: View {
         loadError = nil
         let loaded = await chat.loadWebSearchSettings()
         settings = loaded
+        engineOrder = WebSearchEngineSpecs.normalizedOrder(loaded.providerOrder)
         if !selectedSearchInitialized {
             selectedSearch = loaded.searchProvider
             selectedSearchInitialized = true
@@ -460,9 +533,8 @@ struct WebSearchSettingsView: View {
             selectedFetchInitialized = true
         }
         searxngText = loaded.searxngURLs
-        searxngFirst = loaded.searxngFirst
         enableFetch = loaded.enableFetch
-        tinyfishInput = ""
+        apiKeyInputs = [:]
         loading = false
     }
 
@@ -493,15 +565,20 @@ struct WebSearchSettingsView: View {
         customError = nil
         customSuccess = false
         let urls = parsedSearxngURLs.joined(separator: "\n")
-        let enteredKey = tinyfishInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        let order = searxngFirst ? ["searxng", "tinyfish"] : ["tinyfish", "searxng"]
+        var keys: [String: String] = [:]
+        for spec in WebSearchEngineSpecs.all where spec.id != "searxng" {
+            let value = apiKeyInputs[spec.id]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !value.isEmpty { keys[spec.id] = value }
+        }
+        let order = engineOrder
+        let fetchEnabled = enableFetch
         Task {
             defer { savingCustom = false }
             do {
                 try await chat.saveWebSearchFreeConfig(searxngURLs: urls,
-                                                       tinyfishKey: enteredKey.isEmpty ? nil : enteredKey,
+                                                       apiKeys: keys,
                                                        providerOrder: order,
-                                                       enableFetch: enableFetch)
+                                                       enableFetch: fetchEnabled)
                 await load()
                 HMHaptics.success()
                 customSuccess = true
@@ -512,14 +589,13 @@ struct WebSearchSettingsView: View {
         }
     }
 
-    private func clearTinyFish() {
-        guard !clearingTinyFish else { return }
-        clearingTinyFish = true
+    private func clearEngineKey(_ engine: String) {
+        guard !clearingKey else { return }
+        engineToClear = nil
         customError = nil
         Task {
-            defer { clearingTinyFish = false }
             do {
-                try await chat.clearTinyFishKey()
+                try await chat.clearWebSearchEngineKey(engine: engine)
                 await load()
                 HMHaptics.success()
                 customSuccess = true
@@ -539,7 +615,7 @@ struct WebSearchSettingsView: View {
         if engine == "searxng" {
             keys = parsedSearxngURLs
         } else {
-            let entered = tinyfishInput.trimmingCharacters(in: .whitespacesAndNewlines)
+            let entered = apiKeyInputs[engine]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             keys = entered.isEmpty ? nil : [entered]
         }
         Task {

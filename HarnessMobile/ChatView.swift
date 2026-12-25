@@ -10,29 +10,6 @@ struct PendingImageAttachment: Identifiable, Equatable {
     let name: String
 }
 
-/// 聊天滚动内容顶部在滚动坐标系中的位置（负值表示内容向上滚出视口；用于区分“上翻历史”与短会话回弹/交互式收键盘）。
-private struct ChatContentTopPreferenceKey: PreferenceKey {
-    static var defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
-}
-
-/// 内容自身高度（未加 minHeight 撑满前的真实高度），用于判断是否真的有可上翻的历史内容。
-private struct ChatContentHeightPreferenceKey: PreferenceKey {
-    static var defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
-}
-
-private final class ChatScrollMetrics {
-    var contentMinY: CGFloat = 0
-    var contentHeight: CGFloat = 0
-}
-
-/// iOS 18+ `onScrollGeometryChange` 的等价采样，避免依赖会过期的偏好设置度量。
-private struct ChatScrollSample: Equatable {
-    var visibleTop: CGFloat
-    var canScrollBack: Bool
-}
-
 /// 空态「Agent / 聊天」分段的强类型选项；rawValue 与官方 preset id 对齐。
 private enum ChatEmptyStateMode: String, CaseIterable, Identifiable {
     case standard
@@ -107,91 +84,204 @@ private struct HMChatScrollBoundsBridge: UIViewRepresentable {
     func updateUIView(_ uiView: HMChatScrollBoundsView, context: Context) {}
 }
 
-/// 区分“用户上翻阅读历史”与“程序化自动贴底”：
-/// - iOS 18+：用 `onScrollPhaseChange` 确认用户正在拖拽/惯性滚动，再用 `onScrollGeometryChange`
-///   观察 `visibleRect.origin.y` 减小（向更早内容移动）立即暂停跟随；程序化 `scrollTo` 的
-///   `.animating`/`.idle` 阶段与正向位移都不会触发，远高于不可靠的 `DragGesture` 并存方案。
-/// - iOS 17：回退到纵向占优的 `DragGesture`，并保留短会话橡皮筋/收键盘不过早暂停的阈值。
-private struct ChatScrollPauseDetector: ViewModifier {
-    let isFollowing: Bool
-    let hasScrollableContent: Bool
-    let isKeyboardFocused: Bool
-    let onUserScrollsUp: () -> Void
-    @Environment(\.scenePhase) private var scenePhase
+/// 初始位置与尺寸变化由系统锚点稳定（Fish Pocket 同款）；空态保持顶部对齐。
+private struct ChatTimelineAnchor: ViewModifier {
+    let isEmpty: Bool
 
-    @State private var userInteracting = false
-    @State private var userBacklog: CGFloat = 0
-    @State private var canScrollBack = false
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            if isEmpty {
+                content
+                    .defaultScrollAnchor(.top, for: .initialOffset)
+                    .defaultScrollAnchor(.top, for: .sizeChanges)
+                    .defaultScrollAnchor(.top, for: .alignment)
+            } else {
+                content
+                    .defaultScrollAnchor(.bottom, for: .initialOffset)
+                    .defaultScrollAnchor(.bottom, for: .sizeChanges)
+                    .defaultScrollAnchor(.top, for: .alignment)
+            }
+        } else {
+            content.defaultScrollAnchor(isEmpty ? .top : .bottom)
+        }
+    }
+}
+
+/// 距底 25pt 内视为跟随（Fish Pocket BottomFollow）：内容增长自动贴底，
+/// 视口因键盘/输入栏缩小而底边离开时补滚；用户上滑离开后不再强拉。
+private struct ChatBottomFollow: ViewModifier {
+    @Binding var atBottom: Bool
+    let follow: (_ animated: Bool) -> Void
+
+    private struct Metrics: Equatable {
+        var contentHeight: CGFloat
+        var distance: CGFloat
+        var offset: CGFloat
+    }
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content.onScrollGeometryChange(for: Metrics.self) { geometry in
+                Metrics(
+                    contentHeight: geometry.contentSize.height,
+                    distance: geometry.contentSize.height + geometry.contentInsets.bottom - geometry.visibleRect.maxY,
+                    offset: geometry.contentOffset.y
+                )
+            } action: { old, new in
+                if new.contentHeight > old.contentHeight, old.distance <= Self.threshold {
+                    follow(false)
+                } else if atBottom, new.contentHeight == old.contentHeight, abs(new.offset - old.offset) < 0.5,
+                          new.distance > old.distance, new.distance > Self.threshold {
+                    follow(true)
+                } else {
+                    atBottom = new.distance <= Self.threshold
+                }
+            }
+        } else {
+            content
+        }
+    }
+
+    fileprivate static let threshold: CGFloat = 25
+}
+
+/// iOS 17 无 scroll geometry：通过底部哨兵是否在可见范围内判断是否在底部。
+private struct ChatLegacyBottomFollow: ViewModifier {
+    @Binding var atBottom: Bool
 
     @ViewBuilder
     func body(content: Content) -> some View {
         if #available(iOS 18.0, *) {
             content
-                .onChange(of: scenePhase) { _, phase in
-                    // 手势可能被后台切换打断而收不到 .idle；回到前台时清零瞬时状态，
-                    // 避免旧 userInteracting 在布局变化时误触发暂停跟随。
-                    if phase == .active {
-                        userInteracting = false
-                        userBacklog = 0
-                    }
-                }
-                .onScrollPhaseChange { _, phase in
-                    switch phase {
-                    case .tracking:
-                        userBacklog = 0
-                    case .interacting, .decelerating:
-                        userInteracting = true
-                        // 用户真正开始拖拽/惯性滚动且有可翻看的历史时立即脱离跟随：
-                        // 不等待几何增量，避免流式 token 的高频程序化 scrollTo 抢先拉回底部。
-                        if isFollowing, canScrollBack {
-                            userBacklog = 0
-                            onUserScrollsUp()
-                        }
-                    default:
-                        userInteracting = false
-                        userBacklog = 0
-                    }
-                }
-                .onScrollGeometryChange(for: ChatScrollSample.self) { geometry in
-                    ChatScrollSample(
-                        visibleTop: geometry.visibleRect.origin.y,
-                        canScrollBack: geometry.contentSize.height > geometry.containerSize.height + 8
-                            || geometry.visibleRect.origin.y > 2
-                    )
-                } action: { oldValue, newValue in
-                    canScrollBack = newValue.canScrollBack
-                    guard isFollowing, userInteracting, newValue.canScrollBack else { return }
-                    let delta = newValue.visibleTop - oldValue.visibleTop
-                    // 只累计“向更早内容”的负向位移：流式 token 触发的程序化贴底是正向位移，
-                    // 不累计也不清零（避免高频 token 把用户拖拽的累计量冲掉）。
-                    if delta < -0.5 {
-                        userBacklog += -delta
-                        if userBacklog >= 2 {
-                            userBacklog = 0
-                            onUserScrollsUp()
-                        }
-                    }
-                }
         } else {
-            content
-                .onChange(of: scenePhase) { _, phase in
-                    if phase == .active {
-                        userInteracting = false
-                        userBacklog = 0
-                    }
-                }
-                .simultaneousGesture(
-                    DragGesture(minimumDistance: 8)
-                        .onChanged { value in
-                            guard isFollowing, hasScrollableContent else { return }
-                            let dy = value.translation.height
-                            let dx = value.translation.width
-                            let threshold: CGFloat = isKeyboardFocused ? 18 : 8
-                            guard dy > threshold, dy > abs(dx) * 1.15 else { return }
-                            onUserScrollsUp()
-                        }
-                )
+            content.onGeometryChange(for: Bool.self) { proxy in
+                guard let visible = proxy.bounds(of: .scrollView) else { return true }
+                return proxy.size.height - visible.maxY <= ChatBottomFollow.threshold
+            } action: { atBottom = $0 }
         }
+    }
+}
+
+private struct ChatTimelineFill: Equatable {
+    var height: CGFloat
+    var room: CGFloat
+}
+
+/// 用户自己的消息与新一轮开始才主动贴底；流式/工具增长由 ChatBottomFollow 处理。
+private struct ChatTimelineFollow: View {
+    let messages: [ChatMessage]
+    let isSending: Bool
+    let ownMessage: () -> Void
+    let turnStarted: () -> Void
+
+    var body: some View {
+        return Color.clear
+            .onChange(of: messages.last?.id) { _, _ in
+                if messages.last?.role == .user { ownMessage() }
+            }
+            .onChange(of: isSending) { _, sending in
+                if sending { turnStarted() }
+            }
+    }
+}
+
+/// 离顶部约两屏时，等布局稳定再确认 near，然后按段或按页补更早历史。
+private struct ChatLoadOlderTrigger: View {
+    let timelineTop: CGFloat
+    let settled: Bool
+    let taskKey: [String?]?
+    let isLoading: Bool
+    let errorMessage: String?
+    let hiddenCount: Int
+    let load: () async -> Void
+
+    @State private var near = false
+
+    var body: some View {
+        return Group {
+            if let errorMessage, !isLoading {
+                olderErrorCard(errorMessage)
+            } else if isLoading {
+                loadingRow
+            } else if hiddenCount > 0 {
+                hiddenHint
+            } else {
+                loadingRow
+            }
+        }
+        .onGeometryChange(for: Bool.self) { proxy in
+            proxy.frame(in: .global).maxY > timelineTop - 2 * (proxy.bounds(of: .scrollView)?.height ?? 0)
+        } action: { near = $0 }
+        .task(id: near ? taskKey : nil) {
+            guard near, errorMessage == nil else { return }
+            try? await Task.sleep(for: .milliseconds(settled ? 80 : 300))
+            guard !Task.isCancelled, near, errorMessage == nil else { return }
+            await load()
+        }
+        .accessibilityLabel("正在加载更早的消息")
+    }
+
+    private var loadingRow: some View {
+        return HStack(spacing: 6) {
+            ProgressView()
+                .controlSize(.small)
+                .tint(HMColor.textSecondary)
+            Text("正在加载更早的消息…")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(HMColor.textSecondary)
+        }
+        .frame(maxWidth: .infinity, minHeight: 36)
+    }
+
+    private var hiddenHint: some View {
+        return HStack(spacing: 6) {
+            Image(systemName: "chevron.up")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(HMColor.textTertiary)
+            Text("还有 \(hiddenCount) 条更早消息，继续上滑自动加载")
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(HMColor.textTertiary)
+        }
+        .frame(maxWidth: .infinity, minHeight: 36)
+    }
+
+    private func olderErrorCard(_ message: String) -> some View {
+        return VStack(spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(HMColor.warning)
+                Text("更早的消息加载失败")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(HMColor.textPrimary)
+            }
+            Text(message)
+                .font(.system(size: 11.5, weight: .regular))
+                .foregroundStyle(HMColor.textSecondary)
+                .lineSpacing(2)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+            Button {
+                HMHaptics.tap()
+                Task { await load() }
+            } label: {
+                Text("重试")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(HMColor.accent)
+                    .padding(.horizontal, 14)
+                    .frame(height: 32)
+                    .background(HMColor.accentSoft, in: Capsule())
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(HMScaleButtonStyle())
+            .disabled(isLoading)
+            .accessibilityLabel("重新加载更早的消息")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity)
     }
 }
 
@@ -205,6 +295,7 @@ struct ChatView: View {
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var imagePreview = ChatImagePreviewCoordinator()
     @StateObject private var screenshotCoordinator = RecentScreenshotCoordinator()
+    @StateObject private var timeline = ChatTimelineViewport()
     @State private var showModelPanel = false
     @State private var photoItems: [PhotosPickerItem] = []
     @State private var showPhotoPicker = false
@@ -214,18 +305,12 @@ struct ChatView: View {
     @State private var pendingPermission: PermissionOption?
     /// 本次繁忙发送的临时模式覆盖（默认跟随设置里的 busyEnter；点模式胶囊可切换为相反模式）。
     @State private var busyModeOverride: BusyEnterMode?
-    /// 是否跟随最新输出。初次进入 / 发送消息时为 true；用户主动上翻阅读历史后置为 false，不再被流式输出强拉。
+    /// 是否位于底部并跟随最新输出；由 ChatBottomFollow 的 25pt 距底阈值驱动，不再依赖手势探测。
     @State private var followBottom = true
-    /// 只读滚动度量（引用类型，不触发 SwiftUI 重绘）：记录内容顶部是否已滚出视口，用于区分上翻与短会话回弹。
-    @State private var scrollMetrics = ChatScrollMetrics()
-    /// 贴底补滚的调度令牌：新的调度或页面消失会让旧的延迟补滚自动作废。
-    @State private var settleToken = 0
-    /// 非懒加载消息列表的“最早可见消息”锚点。
-    /// nil = 跟随底部时只渲染最近 historyWindowSize 条；用户上翻/加载更早后固定在这个锚点上，
-    /// 新消息继续追加也不会把正在阅读的更早消息挤出窗口。
-    @State private var oldestVisibleID: UUID?
-    /// 内容顶端接近视口顶部时为 true（初始 false）：只有已脱离跟随、确实在阅读历史时才自动展开更早消息。
-    @State private var isNearHistoryTop = false
+    /// ScrollView 顶部在全局坐标中的位置，供顶部加载触发器判断距离。
+    @State private var timelineTop: CGFloat = 0
+    /// 发送/回到底部时请求一次直接贴底（不依赖多次延迟补滚）。
+    @State private var scrollRequest = 0
     @State private var copiedMessageID: UUID?
     @State private var copyResetToken = 0
     @State private var commandNotice: HMChatCommandNotice?
@@ -246,10 +331,21 @@ struct ChatView: View {
 
     /// 与官方 dsh-attachment-local 的 maxImagesPerMessage=20 对齐；前端不再写死 4 张。
     private let maxDraftImages = 20
-    /// 每次进入 snapshot 后后台顺序预取的页数上限（URL 安全阀）；用户到达顶部仍可按需继续，错误不自动重试。
-    private let maxAutomaticHistoryPages = 80
     /// 时间线末尾的稳定滚动哨兵；不随最后一条消息的高度、可见性或流式状态变化。
     private static let chatBottomAnchorID = "hm-chat-bottom-anchor"
+
+    private var sessionKey: String { store.currentSessionID ?? "" }
+    private var messageIDs: [String] { store.messages.map(\.id.uuidString) }
+    private var timelineStart: Int {
+        timeline.window.start(in: messageIDs, session: sessionKey)
+    }
+    private var visibleMessages: [ChatMessage] {
+        let all = store.messages
+        let start = timelineStart
+        guard start < all.count else { return [] }
+        return Array(all[start...])
+    }
+    private var hiddenEarlierCount: Int { timelineStart }
 
     // 草稿提升到 ChatStore（按会话 id 隔离；视图销毁/切 Tab/切侧栏后仍保留）。
     private var draftKey: String { store.currentDraftKey }
@@ -528,63 +624,97 @@ struct ChatView: View {
         }
     }
 
-    /// 把超长 modifier 链按职责分段，每段仅 2–6 个修饰符，避免 SwiftUI 泛型链在单个表达式内触发类型检查超时。
-    /// 顺序与原链一致：基础滚动 → 生命周期 → 会话/草稿 → 消息/历史 → 发送/流式 → 进度/目标 → 焦点/键盘 → 统计/场景。
+    /// 按 Fish Pocket 的 TimelineAnchor / BottomFollow / LoadOlderTrigger 组合滚动与历史窗口。
     private func timelineScrollSurface(viewport: GeometryProxy, proxy: ScrollViewProxy) -> some View {
-        return timelineLateScrollEvents(timelineEarlyScrollEvents(viewport: viewport, proxy: proxy),
-                                        proxy: proxy)
-    }
-
-    private func timelineEarlyScrollEvents(viewport: GeometryProxy, proxy: ScrollViewProxy) -> some View {
-        return timelineMessageIdentityEvents(
-            timelineSessionAndDraftEvents(
-                timelineLifecycleEvents(
-                    timelineScrollBaseModifiers(timelineScroll(viewport: viewport),
-                                                viewport: viewport,
-                                                proxy: proxy),
-                    proxy: proxy),
-                proxy: proxy),
+        return timelineLateEvents(
+            timelineEarlyEvents(timelineScroll(viewport: viewport, proxy: proxy), proxy: proxy),
             proxy: proxy)
     }
 
-    private func timelineLateScrollEvents<Base: View>(_ base: Base, proxy: ScrollViewProxy) -> some View {
-        return timelineStatsAndSceneEvents(
-            timelineFocusAndKeyboardEvents(
-                timelineProgressEvents(
-                    timelineSendingAndStreamEvents(base, proxy: proxy),
-                    proxy: proxy),
-                proxy: proxy),
-            proxy: proxy)
-    }
-
-    private func timelineScroll(viewport: GeometryProxy) -> some View {
+    private func timelineScroll(viewport: GeometryProxy, proxy: ScrollViewProxy) -> some View {
         return ScrollView {
-            timelineStackMeasurement(timelineStackLayout(timelineMessageStack()), viewport: viewport)
+            timelineRows(viewport: viewport)
+        }
+        .id(sessionKey)
+        .modifier(ChatTimelineAnchor(isEmpty: store.messages.isEmpty && !store.isSending))
+        .modifier(ChatBottomFollow(atBottom: $followBottom) { scrollToBottom(proxy, animated: $0) })
+        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { timelineTop = $0 }
+        .scrollDismissesKeyboard(.interactively)
+        .overlay(alignment: .bottomTrailing) {
+            if !followBottom && (!store.messages.isEmpty || store.isSending || store.turnStartedAt != nil) {
+                backToBottomButton(proxy)
+                    .padding(.trailing, 14)
+                    .padding(.bottom, 10)
+                    .transition(.opacity.combined(with: .scale(scale: 0.9, anchor: .bottomTrailing)))
+            }
         }
     }
 
-    private func timelineMessageStack() -> some View {
-        // 必须是 VStack（非懒加载），不能用 LazyVStack：用真实行高定位，配合尾窗分段渲染控制行数。
-        return VStack(alignment: .leading, spacing: 18) {
-            if store.messages.isEmpty && !store.isSending {
+    private func timelineRows(viewport: GeometryProxy) -> some View {
+        return timelineRowsContent(viewport: viewport, ids: messageIDs, start: timelineStart, rows: visibleMessages)
+    }
+
+    @ViewBuilder
+    private func timelineRowsContent(viewport: GeometryProxy, ids: [String], start: Int, rows: [ChatMessage]) -> some View {
+        let firstDrawnID: String? = ids.indices.contains(start) ? ids[start] : nil
+        let drawnKey: [String]? = rows.isEmpty ? nil : [sessionKey, firstDrawnID ?? ""]
+        return VStack(alignment: .leading, spacing: ChatTimelineWindow.rowSpacing) {
+            if rows.isEmpty && !store.isSending {
                 emptyState
             }
-
-            historyTopLoader()
-
-            ForEach(visibleMessages) { message in
+            if start > 0 {
+                ChatLoadOlderTrigger(
+                    timelineTop: timelineTop,
+                    settled: timeline.settled,
+                    taskKey: [sessionKey, firstDrawnID, ids.first],
+                    isLoading: false,
+                    errorMessage: nil,
+                    hiddenCount: start,
+                    load: { await loadOlderPart(start: start, ids: ids) }
+                )
+            } else if store.hasMoreHistory {
+                ChatLoadOlderTrigger(
+                    timelineTop: timelineTop,
+                    settled: timeline.settled,
+                    taskKey: [sessionKey, ids.first, ids.first],
+                    isLoading: store.isLoadingOlderHistory,
+                    errorMessage: store.olderHistoryError,
+                    hiddenCount: 0,
+                    load: { await loadOlderPage() }
+                )
+            }
+            ForEach(rows) { message in
                 timelineMessageItem(message)
             }
-
             if store.turnStartedAt != nil, store.messages.last?.role != .assistant, settings.showsActivityBlock {
                 ActivityBlock(store: store)
                     .id("activity-live")
             }
-
             Color.clear
                 .frame(height: 1)
+                .modifier(ChatLegacyBottomFollow(atBottom: $followBottom))
                 .id(Self.chatBottomAnchorID)
                 .accessibilityHidden(true)
+        }
+        .padding(.horizontal, HMMetrics.pagePadding)
+        .padding(.top, 12)
+        .padding(.bottom, 2)
+        .frame(maxWidth: HMMetrics.readableWidth, alignment: .leading)
+        .frame(maxWidth: .infinity)
+        .onGeometryChange(for: ChatTimelineFill.self) { geometry in
+            ChatTimelineFill(height: geometry.size.height,
+                             room: geometry.bounds(of: .scrollView)?.height ?? 0)
+        } action: { fill in
+            timeline.short = fill.room > 0 && fill.height < fill.room
+            guard timeline.short, start > 0 else { return }
+            timeline.hold(ChatTimelineWindow.back(from: start), in: ids, session: sessionKey)
+        }
+        .frame(minHeight: max(viewport.size.height, 1), alignment: .top)
+        .background(HMChatScrollBoundsBridge())
+        .background(ChatScrollViewFinder(viewport: timeline))
+        .onChange(of: drawnKey, initial: true) { _, drawn in
+            guard drawn != nil else { return }
+            timeline.hold(start, in: ids, session: sessionKey)
         }
     }
 
@@ -592,7 +722,6 @@ struct ChatView: View {
     private func timelineMessageItem(_ message: ChatMessage) -> some View {
         if message.role != .tool {
             let isLastAssistant = message.role == .assistant && message.id == lastAssistantID
-            // 新一轮发送期间的最后一条助手可能还是上一轮已完成回复：只有真正位于消息末尾、仍在流式输出的那条隐藏复制。
             let isStreamingMessage = store.isSending && isLastAssistant && store.messages.last?.id == message.id
             let showActions = message.role == .assistant && !isStreamingMessage && !message.text.isEmpty
             if message.role == .assistant,
@@ -614,7 +743,6 @@ struct ChatView: View {
                         onOpenImage: openSessionImage
                     )
                 } else {
-                    // 普通消息只传稳定的画廊入口闭包，不携带逐帧变化的复制闭包。
                     MessageBubble(message: message, isStreaming: isStreamingMessage, onOpenImage: openSessionImage)
                 }
             }
@@ -622,82 +750,14 @@ struct ChatView: View {
         }
     }
 
-    private func timelineStackLayout<Content: View>(_ content: Content) -> some View {
-        return content
-            .padding(.horizontal, HMMetrics.pagePadding)
-            .padding(.top, 12)
-            // 末尾 1pt 滚动哨兵前已有 VStack 的 18pt 间距；这里只补 2pt，使最后一条消息下方总留白保持约 20–21pt。
-            .padding(.bottom, 2)
-            .frame(maxWidth: HMMetrics.readableWidth, alignment: .leading)
-            .frame(maxWidth: .infinity)
+    private func timelineEarlyEvents<Base: View>(_ base: Base, proxy: ScrollViewProxy) -> some View {
+        return timelineSessionEvents(timelineLifecycleEvents(base), proxy: proxy)
     }
 
-    private func timelineStackMeasurement<Content: View>(_ content: Content, viewport: GeometryProxy) -> some View {
-        return content
-            .background(
-                GeometryReader { geometry in
-                    Color.clear
-                        .preference(
-                            key: ChatContentTopPreferenceKey.self,
-                            value: geometry.frame(in: .named("hmChatScroll")).minY
-                        )
-                        .preference(
-                            key: ChatContentHeightPreferenceKey.self,
-                            value: geometry.size.height
-                        )
-                }
-            )
-            // 短会话（含仅一条长回复）底部锚定；空会话欢迎页保持顶部对齐。
-            .frame(
-                minHeight: max(viewport.size.height, 1),
-                alignment: (store.messages.isEmpty && !store.isSending) ? .top : .bottom
-            )
-            // 挂在 ScrollView 内容内部，保证桥接 UIView 是底层 UIScrollView 的后代。
-            .background(HMChatScrollBoundsBridge())
-    }
-
-    private func timelineScrollBaseModifiers<Base: View>(_ base: Base, viewport: GeometryProxy, proxy: ScrollViewProxy) -> some View {
-        return base
-            .coordinateSpace(name: "hmChatScroll")
-            .onPreferenceChange(ChatContentTopPreferenceKey.self) { minY in
-                scrollMetrics.contentMinY = minY
-                // 提前约一屏进入“靠近顶部”，在用户撞到首条前就开始展开更早内容/提示。
-                let nearTop = minY > -Self.historyNearTopDistance
-                if nearTop != isNearHistoryTop {
-                    isNearHistoryTop = nearTop
-                }
-            }
-            .onPreferenceChange(ChatContentHeightPreferenceKey.self) { height in
-                scrollMetrics.contentHeight = height
-            }
-            .scrollDismissesKeyboard(.interactively)
-            .overlay(alignment: .bottomTrailing) {
-                // 生成中思考卡片先于消息出现时也应给出“回到底部”胶囊（带脉冲点）。
-                if !followBottom && (!store.messages.isEmpty || store.isSending || store.turnStartedAt != nil) {
-                    backToBottomButton(proxy)
-                        .padding(.trailing, 14)
-                        .padding(.bottom, 10)
-                        .transition(.opacity.combined(with: .scale(scale: 0.9, anchor: .bottomTrailing)))
-                }
-            }
-            .modifier(
-                ChatScrollPauseDetector(
-                    isFollowing: followBottom,
-                    hasScrollableContent: (scrollMetrics.contentMinY < -2
-                        || scrollMetrics.contentHeight > viewport.size.height + 8)
-                        && !store.messages.isEmpty,
-                    isKeyboardFocused: composerFocused,
-                    onUserScrollsUp: pauseFollowForHistoryReading
-                )
-            )
-    }
-
-    private func timelineLifecycleEvents<Base: View>(_ base: Base, proxy: ScrollViewProxy) -> some View {
+    private func timelineLifecycleEvents<Base: View>(_ base: Base) -> some View {
         return base
             .onAppear {
-                performInitialScroll(proxy)
                 screenshotCoordinator.refresh()
-                // 回到同一会话且草稿非空时，尽量恢复输入焦点与光标（切 Tab / 侧栏再回来不丢编辑状态）。
                 let key = draftKey
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.32) {
                     guard store.consumeDraftFocus(for: key) else { return }
@@ -710,23 +770,16 @@ struct ChatView: View {
                     await store.refreshSlashCommands()
                 }
             }
-            .task(id: historyPrefetchKey) {
-                guard !store.isSending, store.pendingBusySends.isEmpty,
-                      store.hasMoreHistory, store.olderHistoryError == nil else { return }
-                await prefetchOlderHistory(maxPages: maxAutomaticHistoryPages, retryAfterError: false)
-            }
             .onDisappear {
-                settleToken &+= 1
                 if composerFocused || !draft.isEmpty || !pendingImages.isEmpty || !pendingFiles.isEmpty {
                     store.noteDraftFocus(for: draftKey)
                 }
             }
     }
 
-    private func timelineSessionAndDraftEvents<Base: View>(_ base: Base, proxy: ScrollViewProxy) -> some View {
+    private func timelineSessionEvents<Base: View>(_ base: Base, proxy: ScrollViewProxy) -> some View {
         return base
             .onChange(of: store.currentSessionID) { _, _ in
-                performInitialScroll(proxy)
                 Task { await store.refreshSlashCommands() }
             }
             .onChange(of: store.selectedPreset) { _ in
@@ -738,124 +791,70 @@ struct ChatView: View {
                     Task { await store.refreshSlashCommands() }
                 }
             }
-    }
-
-    private func timelineMessageIdentityEvents<Base: View>(_ base: Base, proxy: ScrollViewProxy) -> some View {
-        return base
-            .onChange(of: store.messages.last?.id) { oldID, newID in
-                if newID == nil {
-                    oldestVisibleID = nil
+            .background {
+                ChatTimelineFollow(messages: store.messages, isSending: store.isSending) {
                     followBottom = true
-                } else if oldID == nil {
-                    // 空消息区 → 快照批量填充：无动画直接定位到底部；用户已上翻脱离时不抢位置。
-                    if followBottom {
-                        oldestVisibleID = nil
-                        performInitialScroll(proxy)
-                    }
-                } else if followBottom {
-                    scrollToBottom(proxy, animated: true)
+                    scrollToBottom(proxy, animated: false)
+                } turnStarted: {
+                    if followBottom { scrollToBottom(proxy, animated: false) }
                 }
-            }
-            .onChange(of: isNearHistoryTop) { _, nearTop in
-                // 几何近顶是自动展开的主判据：即使 pause detector 未把 followBottom 切 false 也能展开。
-                guard nearTop else { return }
-                autoExpandEarlierWindow(proxy)
-                requestOlderHistoryAtLoadedFrontier()
-            }
-            .onChange(of: followBottom) { _, following in
-                // 内容较短或用户刚开始上滑时视口已在顶部：脱离跟随后立即按需展开/续取。
-                guard !following, isNearHistoryTop else { return }
-                autoExpandEarlierWindow(proxy)
-                requestOlderHistoryAtLoadedFrontier()
-            }
-            .onChange(of: hiddenEarlierCount) { _, _ in
-                scheduleAutoExpandEarlierWindow(proxy)
-                requestOlderHistoryAtLoadedFrontier()
             }
     }
 
-    private func timelineSendingAndStreamEvents<Base: View>(_ base: Base, proxy: ScrollViewProxy) -> some View {
-        return base
-            .onChange(of: store.isSending) { _, sending in
-                if sending {
-                    followBottom = true
-                    oldestVisibleID = nil
-                }
-                scrollToBottom(proxy, animated: true)
-            }
-            .onChange(of: store.messages.last?.text) { _ in
-                if store.isSending { scrollToBottom(proxy, animated: false) }
-            }
-            .onChange(of: store.messages.last?.changedFiles) { _ in
-                scrollToBottom(proxy, animated: true)
-            }
+    private func timelineLateEvents<Base: View>(_ base: Base, proxy: ScrollViewProxy) -> some View {
+        return timelineStatsAndSceneEvents(
+            timelineKeyboardEvents(timelineScrollRequestEvents(base, proxy: proxy)),
+            proxy: proxy)
     }
 
-    private func timelineProgressEvents<Base: View>(_ base: Base, proxy: ScrollViewProxy) -> some View {
-        return base
-            .onChange(of: store.turnStartedAt) { _ in
-                scrollToBottom(proxy, animated: false)
-            }
-            .onChange(of: store.activityItems) { _, items in
-                // 自动展开时思考文本是原地追加（count 不变），需逐 delta 贴底；followBottom=false 时 scrollToBottom 自带守卫。
-                if store.isSending || !items.isEmpty { scrollToBottom(proxy, animated: false) }
-            }
-            .onChange(of: store.todos) { _ in
-                scrollToBottom(proxy, animated: false)
-            }
-            .onChange(of: store.goal) { _ in
-                scrollToBottom(proxy, animated: false)
-            }
+    private func timelineScrollRequestEvents<Base: View>(_ base: Base, proxy: ScrollViewProxy) -> some View {
+        return base.onChange(of: scrollRequest) { _, _ in
+            if followBottom { scrollToBottom(proxy, animated: false) }
+        }
     }
 
-    private func timelineFocusAndKeyboardEvents<Base: View>(_ base: Base, proxy: ScrollViewProxy) -> some View {
+    private func timelineKeyboardEvents<Base: View>(_ base: Base) -> some View {
         return base
-            .onChange(of: composerFocused) { _, focused in
-                guard followBottom else { return }
-                if focused {
-                    settleBottom(proxy, delays: [0.05, 0.16, 0.32, 0.55, 0.85])
-                } else {
-                    settleBottom(proxy, delays: [0.0, 0.05, 0.12, 0.22, 0.35, 0.55, 0.8, 1.05, 1.35])
-                }
-            }
             .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
                 isKeyboardVisible = true
-                guard followBottom else { return }
-                settleBottom(proxy, delays: [0.03, 0.12, 0.26, 0.45, 0.7])
             }
             .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) { _ in
                 isKeyboardVisible = true
-                guard followBottom else { return }
-                settleBottom(proxy, delays: [0.0, 0.08, 0.2, 0.4])
-            }
-            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { _ in
-                guard followBottom else { return }
-                settleBottom(proxy, delays: [0.04, 0.16, 0.35, 0.6])
-            }
-            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
-                guard followBottom else { return }
-                settleBottom(proxy, delays: [0.0, 0.05, 0.12, 0.22, 0.35, 0.55, 0.8, 1.05, 1.35])
             }
             .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidHideNotification)) { _ in
-                // 收起动画完成后再恢复统计条。
                 isKeyboardVisible = false
-                guard followBottom else { return }
-                settleBottom(proxy, delays: [0.0, 0.06, 0.16, 0.3, 0.5, 0.75])
             }
     }
 
     private func timelineStatsAndSceneEvents<Base: View>(_ base: Base, proxy: ScrollViewProxy) -> some View {
         return base
-            .onChange(of: showsSessionStatsBar) { _, _ in
-                // 统计条显隐改变消息区高度；短会话由 minHeight 锚定，长会话补滚保持贴底。
-                guard followBottom else { return }
-                settleBottom(proxy, delays: [0.02, 0.1, 0.25, 0.45])
+            .onChange(of: followBottom) { _, now in
+                guard !now else { return }
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(250))
+                    if !followBottom, timeline.atEnd { followBottom = true }
+                }
             }
             .onChange(of: scenePhase) { _, phase in
-                // 进入后台时系统会收起软键盘；兜底复位统计条可见性，再交给场景处理补滚/越界修正。
                 if phase == .background { isKeyboardVisible = false }
                 handleChatScenePhase(phase, proxy)
             }
+    }
+
+    @MainActor
+    private func loadOlderPart(start: Int, ids: [String]) async {
+        guard !Task.isCancelled, ids.indices.contains(start) else { return }
+        let above = ChatTimelineWindow.back(from: start)
+        guard timeline.window.session == sessionKey,
+              timeline.window.first == ids[start] else { return }
+        timeline.addAbove { timeline.hold(above, in: ids, session: sessionKey) }
+    }
+
+    @MainActor
+    private func loadOlderPage() async {
+        guard !Task.isCancelled, !store.isSending, store.pendingBusySends.isEmpty,
+              store.hasMoreHistory, !store.isLoadingOlderHistory else { return }
+        _ = await store.loadOlderHistory()
     }
 
     private var isChatMode: Bool { store.selectedPreset == "chat" }
@@ -1814,7 +1813,7 @@ struct ChatView: View {
         HMHaptics.tap()
         closeModelPanel()
         followBottom = true
-        oldestVisibleID = nil
+        scrollRequest &+= 1
         commandNotice = nil
         // 草稿由 ChatStore.send 在确认接受后清空；session/prompt 失败时自动还原到原会话草稿。
         store.send(text, images: images)
@@ -1835,192 +1834,8 @@ struct ChatView: View {
         HMHaptics.tap()
         closeModelPanel()
         followBottom = true
-        oldestVisibleID = nil
+        scrollRequest &+= 1
         store.send(text, images: images, busyMode: effectiveBusyMode)
-    }
-
-    // MARK: - 长会话尾窗分段渲染（VStack 真实行高 + 到顶自动展开 + 官方历史分页）
-
-    /// 跟随底部时只渲染最近 30 条；用户上翻靠近顶部时自动向前扩展，旧的已加载消息不再需要手动点击按钮。
-    private var historyWindowSize: Int { 30 }
-    private var historyPageSize: Int { 60 }
-    /// 距时间线顶端多近即开始自动展开/加载（约一屏，避免撞到最早一条才停住等待）。
-    private static let historyNearTopDistance: CGFloat = 320
-    private var historyPrefetchKey: String {
-        "\(store.historySnapshotVersion)-\(store.isSending)-\(store.pendingBusySends.count)"
-    }
-
-    private var visibleMessages: [ChatMessage] {
-        let all = store.messages
-        guard !all.isEmpty else { return [] }
-        if let anchor = oldestVisibleID, let index = all.firstIndex(where: { $0.id == anchor }) {
-            return Array(all[index...])
-        }
-        if all.count <= historyWindowSize { return all }
-        return Array(all.suffix(historyWindowSize))
-    }
-
-    private var hiddenEarlierCount: Int {
-        guard let first = visibleMessages.first,
-              let index = store.messages.firstIndex(where: { $0.id == first.id }) else { return 0 }
-        return index
-    }
-
-    /// 列表顶部的加载哨兵：远离顶部时恒为 1pt 透明，避免后台预取改变底部布局；
-    /// 几何接近顶部时显示剩余隐藏数、加载中或失败重试，让“截断”有明确反馈。
-    @ViewBuilder
-    private func historyTopLoader() -> some View {
-        let hidden = hiddenEarlierCount
-        if !isNearHistoryTop {
-            Color.clear
-                .frame(height: 1)
-                .accessibilityHidden(true)
-        } else if let error = store.olderHistoryError, !store.isLoadingOlderHistory {
-            VStack(spacing: 6) {
-                HStack(spacing: 6) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(HMColor.warning)
-                    Text("更早的消息加载失败")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(HMColor.textPrimary)
-                }
-                Text(error)
-                    .font(.system(size: 11.5, weight: .regular))
-                    .foregroundStyle(HMColor.textSecondary)
-                    .lineSpacing(2)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-                Button {
-                    HMHaptics.tap()
-                    Task {
-                        await prefetchOlderHistory(maxPages: maxAutomaticHistoryPages, retryAfterError: true)
-                    }
-                } label: {
-                    Text("重试")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(HMColor.accent)
-                        .padding(.horizontal, 14)
-                        .frame(height: 32)
-                        .background(HMColor.accentSoft, in: Capsule())
-                        .contentShape(Capsule())
-                }
-                .buttonStyle(HMScaleButtonStyle())
-                .disabled(store.isLoadingOlderHistory)
-                .accessibilityLabel("重新加载更早的消息")
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .frame(maxWidth: .infinity)
-        } else if store.isLoadingOlderHistory {
-            HStack(spacing: 6) {
-                ProgressView()
-                    .controlSize(.mini)
-                    .tint(HMColor.textSecondary)
-                Text("正在加载更早的消息…")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(HMColor.textSecondary)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 8)
-            .accessibilityElement(children: .combine)
-        } else if hidden > 0 {
-            HStack(spacing: 6) {
-                Image(systemName: "chevron.up")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(HMColor.textTertiary)
-                Text("还有 \(hidden) 条更早消息，继续上滑自动加载")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(HMColor.textTertiary)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 4)
-            .accessibilityElement(children: .combine)
-        } else if store.pendingBusySends.isEmpty && store.hasMoreHistory && store.olderHistoryError == nil {
-            HStack(spacing: 6) {
-                ProgressView()
-                    .controlSize(.mini)
-                    .tint(HMColor.textSecondary)
-                Text("正在加载更早的消息…")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(HMColor.textSecondary)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 8)
-            .accessibilityElement(children: .combine)
-        } else {
-            Color.clear
-                .frame(height: 1)
-                .accessibilityHidden(true)
-        }
-    }
-
-    /// 顺序预取剩余的更早历史页。snapshot 改变或发送状态变化会取消本任务；store 另有 generation / 单请求防重入。
-    @MainActor
-    private func prefetchOlderHistory(maxPages: Int, retryAfterError: Bool) async {
-        var pages = 0
-        var allowExistingError = retryAfterError
-        while pages < maxPages, !Task.isCancelled, store.hasMoreHistory,
-              !store.isSending, store.pendingBusySends.isEmpty {
-            if !allowExistingError, store.olderHistoryError != nil { break }
-            allowExistingError = false
-            guard await store.loadOlderHistory() else { break }
-            pages += 1
-            await Task.yield()
-        }
-    }
-
-    /// 用户靠近顶部：若还有已加载但未渲染的更早消息，立即自动扩展本地窗口；已到内存开头则由后台/顶部哨兵向 store 翻页。
-    private func autoExpandEarlierWindow(_ proxy: ScrollViewProxy) {
-        guard isNearHistoryTop, hiddenEarlierCount > 0 else { return }
-        loadEarlierMessages(proxy)
-    }
-
-    /// 窗口条数变化后等锚点滚动的布局稳定，再决定是否还需要继续展开，避免同一帧把整段已加载历史一次性摊开。
-    private func scheduleAutoExpandEarlierWindow(_ proxy: ScrollViewProxy) {
-        guard isNearHistoryTop, hiddenEarlierCount > 0 else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
-            guard self.isNearHistoryTop, self.hiddenEarlierCount > 0 else { return }
-            self.loadEarlierMessages(proxy)
-        }
-    }
-
-    /// 已加载消息全部显示且人还在顶部：继续向 store 要更早的持久化历史（后台首批达到安全上限后的自动续取也走这里）。
-    private func requestOlderHistoryAtLoadedFrontier() {
-        guard isNearHistoryTop, hiddenEarlierCount == 0, store.hasMoreHistory,
-              store.olderHistoryError == nil, !store.isSending, store.pendingBusySends.isEmpty,
-              !store.isLoadingOlderHistory else { return }
-        Task {
-            await prefetchOlderHistory(maxPages: 20, retryAfterError: false)
-        }
-    }
-
-    /// 本地窗口自动向更早方向扩展一段，并把原先第一条可见消息锚定在视口顶部，保持阅读位置不跳。
-    private func loadEarlierMessages(_ proxy: ScrollViewProxy) {
-        let all = store.messages
-        let hidden = hiddenEarlierCount
-        guard hidden > 0 else { return }
-        // 旧锚点 UUID 在快照重建后找不到时不静默卡住：按当前尾窗规则恢复可见起点。
-        let anchorIndex: Int
-        let anchor: ChatMessage
-        if let oldAnchor = oldestVisibleID, let index = all.firstIndex(where: { $0.id == oldAnchor }) {
-            anchorIndex = index
-            anchor = all[index]
-        } else {
-            anchorIndex = max(0, all.count - historyWindowSize)
-            anchor = all[anchorIndex]
-        }
-        let newIndex = max(0, anchorIndex - historyPageSize)
-        guard newIndex < anchorIndex else { return }
-        settleToken &+= 1
-        oldestVisibleID = all[newIndex].id
-        followBottom = false
-        DispatchQueue.main.async {
-            proxy.scrollTo(anchor.id, anchor: .top)
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-            proxy.scrollTo(anchor.id, anchor: .top)
-        }
     }
 
     // MARK: - 斜杠命令面板 / 命令结果反馈
@@ -2162,13 +1977,6 @@ struct ChatView: View {
         imagePreview.presentGallery(initialIndex: index)
     }
 
-    private func scrollTarget() -> AnyHashable? {
-        if !store.messages.isEmpty || store.isSending || store.turnStartedAt != nil {
-            return AnyHashable(Self.chatBottomAnchorID)
-        }
-        return nil
-    }
-
     /// 用户主动上翻后浮在消息区右下角的“回到底部”胶囊；生成中附带脉冲点提示仍在输出。
     private func backToBottomButton(_ proxy: ScrollViewProxy) -> some View {
         return Button {
@@ -2196,57 +2004,11 @@ struct ChatView: View {
         .accessibilityLabel(store.isSending ? "正在生成，回到底部并跟随最新输出" : "回到底部")
     }
 
-    /// 无动画直接定位到底部，并在布局稳定前补滚若干次。
-    /// 覆盖：导航 push 动画、LazyVStack 懒加载行、图片解码、Markdown 代码块 / 文件改动卡片 / 用量尾部的后续高度变化。
-    private func performInitialScroll(_ proxy: ScrollViewProxy) {
-        followBottom = true
-        oldestVisibleID = nil
-        isNearHistoryTop = false
-        if let target = scrollTarget() {
-            proxy.scrollTo(target, anchor: .bottom)
-        }
-        settleBottom(proxy, delays: [0.0, 0.05, 0.16, 0.35, 0.7, 1.25])
-    }
-
-    /// 在接下来的若干时间点继续贴底（补滚）。新的调度会让旧调度作废；用户上翻后（followBottom == false）自动停止补滚。
-    private func settleBottom(_ proxy: ScrollViewProxy, delays: [Double]) {
-        settleToken &+= 1
-        let token = settleToken
-        for delay in delays {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-                guard token == self.settleToken, self.followBottom else { return }
-                guard let target = self.scrollTarget() else { return }
-                proxy.scrollTo(target, anchor: .bottom)
-            }
-        }
-    }
-
-    /// 点击“回到底部”：恢复跟随并以短动画滑到底部，之后再补滚几次确保停在真正的末尾。
+    /// 点击“回到底部”：恢复跟随并滚到稳定底部哨兵；不需要多次延迟补滚。
     private func resumeFollow(_ proxy: ScrollViewProxy) {
         HMHaptics.tap()
-        settleToken &+= 1
         followBottom = true
-        oldestVisibleID = nil
-        isNearHistoryTop = false
-        // 先让 SwiftUI 完成 oldestVisibleID=nil 的尾窗收缩布局，再动画贴到真正最后一条；随后多次补滚覆盖尾窗高度变化。
-        DispatchQueue.main.async {
-            guard self.followBottom else { return }
-            if let target = self.scrollTarget() {
-                withAnimation(self.reduceMotion ? nil : .easeOut(duration: 0.22)) {
-                    proxy.scrollTo(target, anchor: .bottom)
-                }
-            }
-            self.settleBottom(proxy, delays: [0.0, 0.1, 0.25, 0.5, 0.9])
-        }
-    }
-
-    /// 用户上翻阅读历史：立即脱离跟随、作废所有已排队的延迟补滚，并冻结当前可见窗口起点。
-    /// 幂等：重复触发不会改写已冻结的锚点。
-    private func pauseFollowForHistoryReading() {
-        guard followBottom else { return }
-        settleToken &+= 1
-        followBottom = false
-        if oldestVisibleID == nil { oldestVisibleID = visibleMessages.first?.id }
+        scrollToBottom(proxy, animated: true)
     }
 
     /// App 退到后台/回桌面再切回前台时，视口高度、error banner、安全区可能在几帧内变化。
@@ -2254,37 +2016,25 @@ struct ChatView: View {
     /// 仅由 `HMChatScrollBoundsBridge` 对越界 offset 做 clamp 保证内容可见。
     private func handleChatScenePhase(_ phase: ScenePhase, _ proxy: ScrollViewProxy) {
         switch phase {
-        case .background:
-            settleToken &+= 1
         case .active:
-            settleToken &+= 1
             screenshotCoordinator.refresh()
             guard followBottom else { return }
-            if let target = scrollTarget() {
-                proxy.scrollTo(target, anchor: .bottom)
-            }
-            settleBottom(proxy, delays: [0.05, 0.18, 0.4, 0.8, 1.3])
+            scrollToBottom(proxy, animated: false)
         default:
             break
         }
     }
 
-    private func scrollToBottom(_ proxy: ScrollViewProxy, animated: Bool) {
-        guard followBottom else { return }
-        // 等 SwiftUI 完成这一轮布局后再滚动。
-        DispatchQueue.main.async {
-            guard self.followBottom, let target = self.scrollTarget() else { return }
-            if animated {
-                withAnimation(.easeOut(duration: 0.15)) {
-                    proxy.scrollTo(target, anchor: .bottom)
+    /// 下一轮布局后滚到稳定底部哨兵（Fish Pocket 同款）；是否应滚由调用方根据 followBottom 决定。
+    private func scrollToBottom(_ proxy: ScrollViewProxy, animated: Bool = true) {
+        Task { @MainActor in
+            if animated, !reduceMotion {
+                withAnimation(.easeOut(duration: 0.2)) {
+                    proxy.scrollTo(Self.chatBottomAnchorID, anchor: .bottom)
                 }
             } else {
-                proxy.scrollTo(target, anchor: .bottom)
+                proxy.scrollTo(Self.chatBottomAnchorID, anchor: .bottom)
             }
-        }
-        if animated {
-            // 动画结束后继续补滚：覆盖用量 / 文件卡片 / 代码块等尾部内容的高度变化。
-            settleBottom(proxy, delays: [0.08, 0.24, 0.5])
         }
     }
 }

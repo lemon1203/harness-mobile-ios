@@ -2518,6 +2518,9 @@ final class ChatStore: ObservableObject {
         var webValues: JSONObject = [:]
         var pluginValues: JSONObject? = nil
         var pluginAvailable: Bool = false
+        static let supportedEngineIDs: [String] = WebSearchEngineSpecs.defaultOrder
+        static let engineKeyFields: [String: String] = WebSearchEngineSpecs.keyFieldsByEngine()
+
         var searchProvider: String? { stringValue(webValues["searchProvider"]) }
         var fetchProvider: String? { stringValue(webValues["fetchProvider"]) }
         var searxngURLs: String {
@@ -2528,17 +2531,22 @@ final class ChatStore: ObservableObject {
                 .joined(separator: "\n")
         }
         var hasSearxngURLs: Bool { !searxngURLs.isEmpty }
-        var hasTinyFishKey: Bool {
-            guard let raw = stringValue(pluginValues?["tinyfishApiKey"]) else { return false }
-            return !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        func isEngineConfigured(engine: String) -> Bool {
+            guard Self.supportedEngineIDs.contains(engine) else { return false }
+            if engine == "searxng" { return hasSearxngURLs }
+            guard let field = Self.engineKeyFields[engine] else { return false }
+            return stringValue(pluginValues?[field]) != nil
         }
+        func hasKey(for engine: String) -> Bool { isEngineConfigured(engine: engine) }
+        var configuredEngineIDs: [String] {
+            return Self.supportedEngineIDs.filter { isEngineConfigured(engine: $0) }
+        }
+        var configuredEngineCount: Int { configuredEngineIDs.count }
         var providerOrder: [String] {
-            guard let raw = pluginValues?["providerOrder"] as? [String] else { return [] }
-            return raw.filter { $0 == "searxng" || $0 == "tinyfish" }
-        }
-        var searxngFirst: Bool {
-            guard let first = providerOrder.first else { return true }
-            return first == "searxng"
+            guard let raw = pluginValues?["providerOrder"] as? [String] else {
+                return WebSearchEngineSpecs.normalizedOrder(nil)
+            }
+            return WebSearchEngineSpecs.normalizedOrder(raw)
         }
         var enableFetch: Bool {
             guard let value = pluginValues?["enableFetch"] else { return true }
@@ -2561,7 +2569,7 @@ final class ChatStore: ObservableObject {
                 && lhs.searchProvider == rhs.searchProvider
                 && lhs.fetchProvider == rhs.fetchProvider
                 && lhs.searxngURLs == rhs.searxngURLs
-                && lhs.hasTinyFishKey == rhs.hasTinyFishKey
+                && lhs.configuredEngineIDs == rhs.configuredEngineIDs
                 && lhs.providerOrder == rhs.providerOrder
                 && lhs.enableFetch == rhs.enableFetch
         }
@@ -2674,7 +2682,7 @@ final class ChatStore: ObservableObject {
     }
 
     func saveWebSearchFreeConfig(searxngURLs: String,
-                                 tinyfishKey: String?,
+                                 apiKeys: [String: String],
                                  providerOrder: [String],
                                  enableFetch: Bool) async throws {
         guard let client else { throw WebEngineError(message: "引擎未连接") }
@@ -2686,14 +2694,17 @@ final class ChatStore: ObservableObject {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
             .joined(separator: "\n")
-        let normalizedKey = tinyfishKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let normalizedOrder = WebSearchEngineSpecs.normalizedOrder(providerOrder)
         var ops: [JSONObject] = [
             ["op": "set", "path": ["searxngApiKey"], "value": normalizedURLs],
-            ["op": "set", "path": ["providerOrder"], "value": providerOrder],
+            ["op": "set", "path": ["providerOrder"], "value": normalizedOrder],
             ["op": "set", "path": ["enableFetch"], "value": enableFetch],
         ]
-        if !normalizedKey.isEmpty {
-            ops.append(["op": "set", "path": ["tinyfishApiKey"], "value": normalizedKey])
+        for engine in WebSearchEngineSpecs.defaultOrder where engine != "searxng" {
+            guard let field = WebSearchEngineSpecs.keyField(for: engine),
+                  let key = apiKeys[engine]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !key.isEmpty else { continue }
+            ops.append(["op": "set", "path": [field], "value": key])
         }
         try await mutateWebSettings(client,
                                     namespace: Self.webSearchFreeNamespace,
@@ -2702,7 +2713,10 @@ final class ChatStore: ObservableObject {
                                     label: "保存自建搜索配置")
     }
 
-    func clearTinyFishKey() async throws {
+    func clearWebSearchEngineKey(engine: String) async throws {
+        guard engine != "searxng", let field = WebSearchEngineSpecs.keyField(for: engine) else {
+            throw WebEngineError(message: "该引擎不支持清除 Key。")
+        }
         guard let client else { throw WebEngineError(message: "引擎未连接") }
         let snapshot = try await webSettingsSnapshot(client)
         guard snapshot.free != nil else {
@@ -2710,9 +2724,9 @@ final class ChatStore: ObservableObject {
         }
         try await mutateWebSettings(client,
                                     namespace: Self.webSearchFreeNamespace,
-                                    ops: [["op": "set", "path": ["tinyfishApiKey"], "value": ""]],
+                                    ops: [["op": "set", "path": [field], "value": ""]],
                                     expectedRevision: snapshot.freeRevision,
-                                    label: "清除 TinyFish Key")
+                                    label: "清除 \(WebSearchEngineSpecs.title(for: engine)) Key")
     }
 
     func testWebSearchKeys(engine: String, keys: [String]?) async throws -> WebSearchKeyTestReport {
@@ -2728,7 +2742,7 @@ final class ChatStore: ObservableObject {
         } catch let error as WebEngineError where error.statusCode == 404 {
             throw WebEngineError(message: "内置搜索插件未加载，请更新 App。")
         } catch {
-            throw WebEngineError(message: "测试\(engine == "tinyfish" ? " TinyFish" : " SearXNG")失败：\(error.localizedDescription)")
+            throw WebEngineError(message: "测试 \(WebSearchEngineSpecs.title(for: engine)) 失败：\(error.localizedDescription)")
         }
         guard let payload = raw as? JSONObject else {
             throw WebEngineError(message: "测试响应格式异常，请稍后重试。")

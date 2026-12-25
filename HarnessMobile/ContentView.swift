@@ -536,12 +536,12 @@ struct LocalSidebarPage: View {
     private var workspaceFilterChips: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                workspaceChip(title: "全部", count: visibleSessions.count, selected: selectedWorkspaceFilter == nil) {
+                HMSidebarFilterChip(title: "全部", count: visibleSessions.count, selected: selectedWorkspaceFilter == nil) {
                     HMHaptics.select()
                     withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) { selectedWorkspaceFilter = nil }
                 }
                 ForEach(chat.workspaces) { workspace in
-                    workspaceChip(title: workspace.title, count: sessions(in: workspace).count, selected: selectedWorkspaceFilter == workspace.id) {
+                    HMSidebarFilterChip(title: workspace.title, count: sessions(in: workspace).count, selected: selectedWorkspaceFilter == workspace.id) {
                         HMHaptics.select()
                         withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) { selectedWorkspaceFilter = workspace.id }
                     }
@@ -552,63 +552,13 @@ struct LocalSidebarPage: View {
         }
     }
 
-    private func workspaceChip(title: String, count: Int, selected: Bool, action: @escaping () -> Void) -> some View {
-        return Button {
-            action()
-        } label: {
-            HStack(spacing: 5) {
-                Text(title)
-                    .font(.system(size: 13, weight: .medium))
-                    .lineLimit(1)
-                Text("\(count)")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .opacity(0.65)
-            }
-            .foregroundStyle(selected ? HMColor.accent : HMColor.textSecondary)
-            .padding(.horizontal, 11)
-            .frame(height: 30)
-            .background(selected ? AnyShapeStyle(HMColor.control) : AnyShapeStyle(HMColor.surface), in: Capsule())
-            .contentShape(Capsule())
-        }
-        .buttonStyle(HMScaleButtonStyle())
-        .accessibilityLabel("\(title)，\(count) 个会话\(selected ? "，已选中" : "")")
-    }
-
     private var searchField: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 14, weight: .regular))
-                .foregroundStyle(HMColor.textTertiary)
-            TextField("搜索会话", text: $searchText)
-                .font(.system(size: 15.5))
-                .foregroundStyle(HMColor.textPrimary)
-                .tint(HMColor.accent)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .submitLabel(.search)
-                .onSubmit {
-                    HMHaptics.tap()
-                    Task { searchIDs = searchText.isEmpty ? nil : Set(await chat.searchSessions(searchText)) }
-                }
-            if !searchText.isEmpty {
-                Button {
-                    HMHaptics.tap()
-                    searchText = ""
-                    searchIDs = nil
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 15))
-                        .foregroundStyle(HMColor.textTertiary)
-                        .frame(width: 36, height: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("清除搜索")
-            }
-        }
-        .padding(.horizontal, 12)
-        .frame(height: 42)
-        .background(HMColor.surfaceMuted, in: Capsule())
+        return HMSidebarSearchField(placeholder: "搜索会话", text: $searchText, onSubmit: {
+            HMHaptics.tap()
+            Task { searchIDs = searchText.isEmpty ? nil : Set(await chat.searchSessions(searchText)) }
+        }, onClear: {
+            searchIDs = nil
+        })
     }
 
     // MARK: 工作区与会话
@@ -618,33 +568,13 @@ struct LocalSidebarPage: View {
         let rows = sessions(in: workspace)
         let collapsed = isWorkspaceCollapsed(workspace.id)
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 4) {
-                Button {
-                    toggleWorkspaceCollapsed(workspace.id)
-                } label: {
-                    HStack(spacing: 7) {
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(HMColor.textTertiary)
-                            .rotationEffect(.degrees(collapsed ? -90 : 0))
-                            .frame(width: 14)
-                        Image(systemName: "folder")
-                            .font(.system(size: 12, weight: .regular))
-                            .foregroundStyle(HMColor.textSecondary)
-                        Text(workspace.title)
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(HMColor.textSecondary)
-                            .lineLimit(1)
-                        Text("\(rows.count)")
-                            .font(.system(size: 11.5, weight: .regular))
-                            .foregroundStyle(HMColor.textTertiary)
-                        Spacer(minLength: 4)
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("\(workspace.title)，共 \(rows.count) 个会话，\(collapsed ? "已折叠，轻点展开" : "已展开，轻点折叠")")
-
+            HMSidebarWorkspaceHeader(
+                title: workspace.title,
+                count: rows.count,
+                collapsed: collapsed,
+                accessibilityText: "\(workspace.title)，共 \(rows.count) 个会话，\(collapsed ? "已折叠，轻点展开" : "已展开，轻点折叠")",
+                onToggle: { toggleWorkspaceCollapsed(workspace.id) }
+            ) {
                 Button {
                     HMHaptics.tap()
                     Task {
@@ -663,8 +593,6 @@ struct LocalSidebarPage: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("在 \(workspace.title) 新建会话")
             }
-            .padding(.horizontal, 4)
-            .padding(.vertical, 2)
 
             if collapsed {
                 EmptyView()
@@ -706,12 +634,7 @@ struct LocalSidebarPage: View {
     }
 
     private func emptyHint(_ text: String) -> some View {
-        return Text(text)
-            .font(.system(size: 13, weight: .regular))
-            .foregroundStyle(HMColor.textTertiary)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+        return HMSidebarEmptyHint(text: text)
     }
 
     @ViewBuilder
@@ -726,30 +649,9 @@ struct LocalSidebarPage: View {
                 onOpenChat()
             }
         } label: {
-            HStack(spacing: 8) {
-                Text(row.title)
-                    .font(.system(size: 15, weight: .regular))
-                    .foregroundStyle(HMColor.textPrimary)
-                    .lineLimit(1)
-                Spacer(minLength: 6)
-                if isPinned {
-                    Image(systemName: "pin.fill")
-                        .font(.system(size: 9, weight: .medium))
-                        .foregroundStyle(HMColor.textTertiary)
-                        .accessibilityHidden(true)
-                }
-                if deleteInProgressID == row.id {
-                    ProgressView().controlSize(.mini).tint(HMColor.warning)
-                } else if row.running {
-                    Circle().fill(HMColor.success).frame(width: 7, height: 7)
-                } else if isCurrent && chat.pendingApproval != nil {
-                    Circle().fill(HMColor.warning).frame(width: 7, height: 7)
-                }
+            HMSidebarSessionRowContent(title: row.title, highlighted: isCurrent) {
+                sessionRowTrailing(row, isCurrent: isCurrent, isPinned: isPinned, deleting: deleteInProgressID == row.id)
             }
-            .padding(.horizontal, 12)
-            .frame(height: 44)
-            .background(isCurrent ? HMColor.surfaceMuted : Color.clear, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
         .buttonStyle(HMScaleButtonStyle(pressedScale: 0.995))
         .disabled(deleteInProgressID != nil)
@@ -757,6 +659,23 @@ struct LocalSidebarPage: View {
             sessionContextMenu(for: row)
         }
         .accessibilityHint("轻点打开会话，长按打开操作菜单")
+    }
+
+    @ViewBuilder
+    private func sessionRowTrailing(_ row: SessionRow, isCurrent: Bool, isPinned: Bool, deleting: Bool) -> some View {
+        if isPinned {
+            Image(systemName: "pin.fill")
+                .font(.system(size: 9, weight: .medium))
+                .foregroundStyle(HMColor.textTertiary)
+                .accessibilityHidden(true)
+        }
+        if deleting {
+            ProgressView().controlSize(.mini).tint(HMColor.warning)
+        } else if row.running {
+            Circle().fill(HMColor.success).frame(width: 7, height: 7)
+        } else if isCurrent && chat.pendingApproval != nil {
+            Circle().fill(HMColor.warning).frame(width: 7, height: 7)
+        }
     }
 
     // MARK: 会话删除（移入回收站 / 彻底删除）

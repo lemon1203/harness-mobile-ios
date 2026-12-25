@@ -1005,6 +1005,8 @@ private struct RemoteConnectionDetailView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showRepair = false
     @State private var collapsedWorkspaceIDs: Set<String> = []
+    @State private var searchText = ""
+    @State private var selectedWorkspaceFilter: String?
 
     private var currentProfile: ConnectionProfile {
         registry.profiles.first(where: { $0.id == profile.id }) ?? profile
@@ -1012,6 +1014,44 @@ private struct RemoteConnectionDetailView: View {
 
     private var collapsedDefaultsKey: String {
         "harness-mobile.remote.collapsed-workspaces.\(profile.id.uuidString)"
+    }
+
+    private var isSearching: Bool {
+        !normalizedQuery.isEmpty
+    }
+
+    private var normalizedQuery: String {
+        searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 先按搜索词过滤标题 / 预览 / 工作区名，再按工作区统计 chip 数量；不调用任何远端搜索接口。
+    private var searchMatchedGroups: [RemoteWorkspaceGroup] {
+        let query = normalizedQuery
+        return state.workspaceGroups.map { group in
+            let rows = group.sessions.filter { row in
+                guard !query.isEmpty else { return true }
+                if row.title.localizedCaseInsensitiveContains(query) { return true }
+                if (row.preview ?? "").localizedCaseInsensitiveContains(query) { return true }
+                return group.title.localizedCaseInsensitiveContains(query)
+            }
+            return RemoteWorkspaceGroup(id: group.id, title: group.title, path: group.path, sessions: rows)
+        }
+    }
+
+    private var totalSearchMatchedCount: Int {
+        return searchMatchedGroups.reduce(0) { $0 + $1.sessions.count }
+    }
+
+    private var filteredGroups: [RemoteWorkspaceGroup] {
+        return searchMatchedGroups.filter { group in
+            guard !group.sessions.isEmpty else { return false }
+            return selectedWorkspaceFilter == nil || group.id == selectedWorkspaceFilter
+        }
+    }
+
+    private func isRemoteWorkspaceCollapsed(_ id: String) -> Bool {
+        if isSearching { return false }
+        return collapsedWorkspaceIDs.contains(id)
     }
 
     var body: some View {
@@ -1158,81 +1198,94 @@ private struct RemoteConnectionDetailView: View {
     }
 
     private var sessionList: some View {
-        List {
-            ForEach(state.workspaceGroups) { group in
-                workspaceSection(group, isLast: group.id == state.workspaceGroups.last?.id)
+        return ScrollView {
+            LazyVStack(alignment: .leading, spacing: 12) {
+                HMSidebarSearchField(placeholder: "搜索远程会话", text: $searchText, dismissKeyboardOnSubmit: true)
+                remoteFilterChips
+                ForEach(filteredGroups) { group in
+                    remoteWorkspaceSection(group)
+                }
+                if filteredGroups.isEmpty {
+                    HMSidebarEmptyHint(text: isSearching ? "没有匹配的会话" : "这个工作区还没有会话")
+                }
+                remoteFooter
+            }
+            .padding(.horizontal, HMMetrics.pagePadding)
+            .padding(.top, 6)
+            .padding(.bottom, 28)
+            .frame(maxWidth: 720)
+            .frame(maxWidth: .infinity)
+        }
+        .scrollDismissesKeyboard(.interactively)
+        .refreshable { await state.load(profile: currentProfile) }
+        .onChange(of: state.workspaceGroups) { groups in
+            if let filter = selectedWorkspaceFilter, !groups.contains(where: { $0.id == filter }) {
+                selectedWorkspaceFilter = nil
             }
         }
-        .listStyle(.insetGrouped)
-        .scrollContentBackground(.hidden)
-        .listRowBackground(HMColor.surface)
-        .listRowSeparatorTint(HMColor.hairline)
     }
 
-    private func workspaceSection(_ group: RemoteWorkspaceGroup, isLast: Bool) -> some View {
-        return Section {
-            if !isWorkspaceCollapsed(group.id) {
-                ForEach(group.sessions) { row in
-                    RemoteSessionRowView(row: row)
+    private var remoteFilterChips: some View {
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                HMSidebarFilterChip(title: "全部", count: totalSearchMatchedCount, selected: selectedWorkspaceFilter == nil) {
+                    HMHaptics.select()
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) { selectedWorkspaceFilter = nil }
                 }
-            }
-        } header: {
-            workspaceHeader(group)
-        } footer: {
-            if isLast {
-                VStack(alignment: .leading, spacing: 4) {
-                    if let notice = state.workspaceGroupingNotice {
-                        Text(notice)
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(HMColor.warning)
+                ForEach(searchMatchedGroups) { group in
+                    HMSidebarFilterChip(title: group.title, count: group.sessions.count, selected: selectedWorkspaceFilter == group.id) {
+                        HMHaptics.select()
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) { selectedWorkspaceFilter = group.id }
                     }
-                    Text("当前为只读远程侧边栏雏形：按工作区分组，打开会话查看只读历史将在下一步接入。")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(HMColor.textTertiary)
-                        .lineSpacing(2)
                 }
-                .multilineTextAlignment(.leading)
+            }
+            .padding(.horizontal, 2)
+            .padding(.vertical, 2)
+        }
+    }
+
+    private func remoteWorkspaceSection(_ group: RemoteWorkspaceGroup) -> some View {
+        return remoteWorkspaceSectionContent(group, collapsed: isRemoteWorkspaceCollapsed(group.id))
+    }
+
+    private func remoteWorkspaceSectionContent(_ group: RemoteWorkspaceGroup, collapsed: Bool) -> some View {
+        return VStack(alignment: .leading, spacing: 6) {
+            HMSidebarWorkspaceHeader(
+                title: group.title,
+                count: group.sessions.count,
+                collapsed: collapsed,
+                iconName: group.isUngrouped ? "tray.fill" : "folder",
+                accessibilityText: "\(group.title)，共 \(group.sessions.count) 个会话，\(collapsed ? "已折叠，轻点展开" : "已展开，轻点折叠")",
+                onToggle: { toggleWorkspaceGroup(group.id) }
+            ) {
+                EmptyView()
+            }
+            if !collapsed {
+                VStack(spacing: 2) {
+                    ForEach(group.sessions) { row in
+                        RemoteSessionRowView(row: row)
+                    }
+                }
+            }
+        }
+    }
+
+    private var remoteFooter: some View {
+        return VStack(alignment: .leading, spacing: 4) {
+            if let notice = state.workspaceGroupingNotice {
+                Text(notice)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(HMColor.warning)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Text("远程侧边栏只读；点击打开会话将在后续接入。")
+                .font(.system(size: 13, weight: .regular))
+                .foregroundStyle(HMColor.textTertiary)
                 .fixedSize(horizontal: false, vertical: true)
-            }
         }
-    }
-
-    private func workspaceHeader(_ group: RemoteWorkspaceGroup) -> some View {
-        return Button {
-            toggleWorkspaceGroup(group.id)
-        } label: {
-            let collapsed = isWorkspaceCollapsed(group.id)
-            HStack(spacing: 7) {
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(HMColor.textTertiary)
-                    .frame(width: 14)
-                    .rotationEffect(.degrees(collapsed ? -90 : 0))
-                Image(systemName: group.isUngrouped ? "tray" : "folder")
-                    .font(.system(size: 12, weight: .regular))
-                    .foregroundStyle(HMColor.textSecondary)
-                Text(group.title)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(HMColor.textSecondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                Text("\(group.sessions.count)")
-                    .font(.system(size: 11.5, weight: .medium).monospacedDigit())
-                    .foregroundStyle(HMColor.textTertiary)
-                Spacer(minLength: 4)
-            }
-            .padding(.vertical, 4)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .textCase(nil)
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: isWorkspaceCollapsed(group.id))
-        .accessibilityLabel("\(group.title)，\(group.sessions.count) 个会话，\(isWorkspaceCollapsed(group.id) ? "已折叠" : "已展开")")
-        .accessibilityHint(isWorkspaceCollapsed(group.id) ? "轻点展开此工作区" : "轻点收起此工作区")
-    }
-
-    private func isWorkspaceCollapsed(_ id: String) -> Bool {
-        return collapsedWorkspaceIDs.contains(id)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func loadCollapsedWorkspaceIDs() {
@@ -1272,43 +1325,15 @@ private struct RemoteSessionRowView: View {
     }
 
     var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            HMIconTile(systemName: "bubble.left.fill",
-                       tint: row.running ? HMColor.accent : HMColor.textSecondary,
-                       size: 32,
-                       iconSize: 13)
-                .padding(.top, 1)
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(row.title)
-                        .font(.system(size: 15.5, weight: .semibold))
-                        .foregroundStyle(HMColor.textPrimary)
-                        .lineLimit(1)
-                    if row.running {
-                        ProgressView()
-                            .controlSize(.mini)
-                            .tint(HMColor.accent)
-                            .accessibilityHidden(true)
-                    }
-                    Spacer(minLength: 4)
-                    if let updatedText {
-                        Text(updatedText)
-                            .font(.system(size: 11.5, weight: .medium).monospacedDigit())
-                            .foregroundStyle(HMColor.textTertiary)
-                            .lineLimit(1)
-                    }
-                }
-                if let preview = row.preview {
-                    Text(preview)
-                        .font(.system(size: 12.5, weight: .regular))
-                        .foregroundStyle(HMColor.textSecondary)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+        return HMSidebarSessionRowContent(title: row.title) {
+            if row.running {
+                Circle()
+                    .fill(HMColor.success)
+                    .frame(width: 7, height: 7)
+            } else {
+                EmptyView()
             }
         }
-        .padding(.vertical, 3)
         .accessibilityElement(children: .combine)
         .accessibilityLabel(accessibilityText)
     }

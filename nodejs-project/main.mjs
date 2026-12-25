@@ -94,6 +94,14 @@ const ripgrepStandInURL = new URL('./shims/ripgrep-ios.mjs', import.meta.url).hr
 const sessionDeleteRoot = path.join(scriptDirectory, 'node_modules', '@xrn1997', 'dsh-session-delete');
 const sessionDeletePrefix = '@xrn1997/dsh-session-delete';
 const sessionDeleteEntryURL = pathToFileURL(path.join(sessionDeleteRoot, 'lib', 'index.js')).href;
+// App-bundled third-party host plugin for optional web search/fetch. Only the
+// host entry (dist/index.js) is used; the React browser client is not loaded
+// on iOS. Its relative imports stay under the package directory, and its
+// @deepseek-ai/schemastery dependency resolves upward from the package's real
+// file URL to nodejs-project/node_modules.
+const webSearchFreeRoot = path.join(scriptDirectory, 'node_modules', 'dsh-web-search-free');
+const webSearchFreePrefix = 'dsh-web-search-free';
+const webSearchFreeEntryURL = pathToFileURL(path.join(webSearchFreeRoot, 'dist', 'index.js')).href;
 registerHooks({
   resolve(specifier, context, nextResolve) {
     if (specifier === '@deepseek-ai/node-addon-system/flock') {
@@ -113,6 +121,17 @@ registerHooks({
         shortCircuit: true,
         url: pathToFileURL(path.join(sessionDeleteRoot, specifier.slice(sessionDeletePrefix.length + 1))).href,
       };
+    }
+    if (specifier === webSearchFreePrefix) {
+      return { shortCircuit: true, url: webSearchFreeEntryURL };
+    }
+    if (specifier.startsWith(webSearchFreePrefix + '/')) {
+      const subpath = specifier.slice(webSearchFreePrefix.length + 1);
+      const resolved = path.resolve(webSearchFreeRoot, subpath);
+      if (resolved !== webSearchFreeRoot && !resolved.startsWith(webSearchFreeRoot + path.sep)) {
+        return nextResolve(specifier, context);
+      }
+      return { shortCircuit: true, url: pathToFileURL(resolved).href };
     }
     return nextResolve(specifier, context);
   },

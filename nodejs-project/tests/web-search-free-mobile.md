@@ -2,12 +2,13 @@
 
 > 只读审计本机桌面安装的 `dsh-web-search-free@1.11.1`（MIT）：`C:\Users\Administrator\.dsh\profiles\desktop\node_modules\dsh-web-search-free`，以下称 `PLUGIN`。未联网访问真实服务，未写真实 Key/URL，未改插件源码。
 >
-> 与本仓库的关系：`nodejs-project/package.json` 固定依赖 `dsh-web-search-free: 1.11.1`；`nodejs-project/patches/web-ios.yml` 只在 `- insert:` 注册 provider，**不加载**插件自带 `PLUGIN/cordis.patch.yml`，不写 `- id: web` 覆盖默认。
+> 与本仓库的关系：`nodejs-project/package.json` 固定依赖 `dsh-web-search-free: 1.11.1`；`nodejs-project/patches/web-ios.yml` 只在 `- insert:` 注册 provider，**不加载**插件自带 `PLUGIN/cordis.patch.yml`，不写 `- id: web` 覆盖默认；`nodejs-project/main.mjs` 的 `registerHooks.resolve` 把 `dsh-web-search-free` 显式映射到 App 内 `node_modules/dsh-web-search-free/dist/index.js`（DSH profile loader 不会自动从该目录解析第三方包）。
 
 ## 1. 依赖与包形态
 
 - `PLUGIN/package.json`：ESM（`"type": "module"`），`exports["."] = ./dist/index.js`，`exports["./client"] = ./dist/client.js`，`engines.dsh >= 0.2.2-rc.2`；仅生产依赖 `@deepseek-ai/schemastery: ^3.18.3`，peer 为 `@deepseek-ai/cordis: ^4.0.1`（optional）。本仓库 `package.json` 固定 `@deepseek-ai/schemastery: ~3.20.1`，满足 `^3.18.3`（同 3.x 且 ≥3.18.3），CI `npm install --omit=dev --os=ios --cpu=arm64 --ignore-scripts --no-audit --no-fund --loglevel=error` 无 lockfile，npm 会按依赖树复用 3.20.1，无需提交 lock 更新。
 - 只用插件 host 半边 `dist/index.js`；`dist/client.js` 是 React 浏览器卡片，手机 Swift 自绘，无需加载。不要把整个桌面 profile 拷进 App。
+- `main.mjs` 的解析钩子只映射根入口与受限子路径；`dist/index.js` 内部的 `./providers/*.js` 等相对导入从真实 file URL 直接解析，`@deepseek-ai/schemastery` 沿该 file URL 向上找到 `nodejs-project/node_modules/@deepseek-ai/schemastery`。回归测试见 `nodejs-project/tests/web-search-free-hook.test.mjs`。
 - 静态检查：本机 Node v24.22.3 `node --check` 对 `PLUGIN/dist/*.js`（6 个）与 `PLUGIN/dist/providers/*.js`（16 个）共 22 个文件全 PASS。
 
 ## 2. 默认 provider 与官方包
@@ -28,6 +29,7 @@
   - `ctx.web.registerFetchProvider({ id:'web-search-free', available: () => enableFetch!==false && ... , ... })`（`dist/index.js:792-807`）。
 - 在 DSH rc.4 中 `SettingsForms` 以 profile entry id 为 namespace，投影 `volatile` 字段；`SettingsController` 把 `describe()` 与 `update/replace/mutate` 暴露在 `settings` Remote：
   - `settings/describe` 返回 `{writable, hasDocument, namespaces:[{ns, schema, value, base?, user?, secrets, revision, ...}]}`；`value` 经 `redactSecrets` 脱敏（`role('secret')` 字段才脱敏）。
+  - 未保存过配置时 `web-search-free` 是否仍在 `namespaces`：按 rc.4 `SettingsForms.describe()`，只要 entry 已激活且 `volatileForm(schema)` 非空就列出该 ns，跟 `user` 是否为空无关；插件 `Config` 全字段 `.volatile()`，因此**理论上必定出现**（`value` 含 schema 默认值，`user` 可为空，`revision` 从 0 起）。真机仍需确认 entry 激活无异常；若前端要额外保险，可用 `GET /api/web-search-free/stats`（200 即 host 已加载，404 即未加载）做二次探测，但该路由无 `ok/value` 外壳，不能直接用 `rawRouteJSON` 解析。
   - `settings/mutate` args：`{ ns, ops:[{op:'set', path:[...], value} | {op:'unset', path:[...]}], expectedRevision? }`。`expectedRevision` 来自 `describe` 对应 namespace 的 `revision`，省略则无条件写；版本漂移返回 `settings/conflict {expected, actual}`，需重读再写。
   - 本次加载后 `namespaces` 应包含 `ns:'web'`（`value.searchProvider` / `value.fetchProvider`，`revision`）与 `ns:'web-search-free'`（`value` / `user` / `revision`）。典型切换：`settings/mutate` ns=`web` set `['searchProvider']='web-search-free'` 与 `['fetchProvider']='web-search-free'`，或 `unset` 二者恢复官方默认；写后回读 `settings/describe` 确认 `revision` 与新值。作用域是 profile 的 `cordis.patch.yml`，重启保留。
 - `PLUGIN/dist/index.js:63-120` 的 `Config` 把全部字段 `.volatile()`，因此可直接 `settings/mutate` 写入 `web-search-free` 并即时生效，无需重启；`liveConfig()` 在每次 search/fetch 时读 volatile 引用（`dist/index.js:124-144,430`）。
