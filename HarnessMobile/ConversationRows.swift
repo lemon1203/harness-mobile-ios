@@ -22,6 +22,21 @@ struct ConversationRowView: View {
     }
 }
 
+/// 自带每行 `activityChoice` 状态的共享行宿主：统一 ChatView 的远程富行使用；
+/// 由 ForEach 的稳定消息 id 保持手动展开/折叠选择，默认策略仍由 AppSettings 决定。
+struct ConversationRowHost: View {
+    let row: ConversationRow
+    @State private var activityChoice: Bool? = nil
+
+    init(row: ConversationRow) {
+        self.row = row
+    }
+
+    var body: some View {
+        ConversationRowView(row: row, activityChoice: $activityChoice)
+    }
+}
+
 private struct ConversationMessageRowView: View {
     let message: ConversationMessageRow
     @Binding var activityChoice: Bool?
@@ -65,6 +80,11 @@ private struct ConversationMessageRowView: View {
                                                        style: .continuous))
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
+
+            if !message.unsupportedBlocks.isEmpty {
+                ConversationUnsupportedBlocksView(blocks: message.unsupportedBlocks)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
 
             if settings.showsActivityBlock, let activity = message.activity, !activity.isEmpty {
                 ConversationActivityGroupView(activity: activity, choice: $activityChoice)
@@ -242,30 +262,75 @@ private struct ConversationMessageRowView: View {
         .accessibilityLabel("展开另外 \(count) 张图片")
     }
 
+    /// 助手富行是否有任一可见内容：正文、流式指示、只读图片、未知块、元数据，或当前设置允许显示的活动组。
+    private var assistantHasVisibleContent: Bool {
+        if !message.text.isEmpty || message.isStreaming { return true }
+        if message.showsAssistantImages, !message.images.isEmpty { return true }
+        if !message.unsupportedBlocks.isEmpty { return true }
+        if let metadata = message.metadata, !metadata.isEmpty { return true }
+        if settings.showsActivityBlock, let activity = message.activity, !activity.isEmpty { return true }
+        return false
+    }
+
+    @ViewBuilder
     private var assistantMessage: some View {
-        HStack(alignment: .top, spacing: 10) {
-            HMAssistantAvatar()
-            VStack(alignment: .leading, spacing: 10) {
-                if !message.text.isEmpty {
-                    HMMarkdownText(text: message.text, isStreaming: message.isStreaming)
-                }
-                if message.showsAssistantImages, !message.images.isEmpty {
-                    VStack(alignment: .leading, spacing: 5) {
-                        ForEach(message.images.indices, id: \.self) { imageIndex in
-                            ConversationImagePlaceholderView(image: message.images[imageIndex])
+        if assistantHasVisibleContent {
+            HStack(alignment: .top, spacing: 10) {
+                HMAssistantAvatar()
+                VStack(alignment: .leading, spacing: 10) {
+                    if !message.text.isEmpty {
+                        HMMarkdownText(text: message.text, isStreaming: message.isStreaming)
+                    }
+                    if message.showsAssistantImages, !message.images.isEmpty {
+                        VStack(alignment: .leading, spacing: 5) {
+                            ForEach(message.images.indices, id: \.self) { imageIndex in
+                                ConversationImagePlaceholderView(image: message.images[imageIndex])
+                            }
                         }
                     }
+                    if !message.unsupportedBlocks.isEmpty {
+                        ConversationUnsupportedBlocksView(blocks: message.unsupportedBlocks)
+                    }
+                    if settings.showsActivityBlock, let activity = message.activity, !activity.isEmpty {
+                        ConversationActivityGroupView(activity: activity, choice: $activityChoice)
+                    }
+                    if let metadata = message.metadata, !metadata.isEmpty {
+                        ConversationMetadataFooterView(metadata: metadata)
+                    }
                 }
-                if settings.showsActivityBlock, let activity = message.activity, !activity.isEmpty {
-                    ConversationActivityGroupView(activity: activity, choice: $activityChoice)
-                }
-                if let metadata = message.metadata, !metadata.isEmpty {
-                    ConversationMetadataFooterView(metadata: metadata)
-                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// 未知/不支持内容块的只读占位：远端新增块类型时仍可见，不把消息静默丢成空白。
+struct ConversationUnsupportedBlocksView: View {
+    let blocks: [ConversationUnsupportedBlock]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            ForEach(blocks.indices, id: \.self) { blockIndex in
+                let block = blocks[blockIndex]
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("未支持的内容块 · \(block.type)")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(HMColor.textSecondary)
+                    if let text = block.text, !text.isEmpty {
+                        Text(text)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(HMColor.textSecondary)
+                            .lineLimit(3)
+                            .textSelection(.enabled)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(HMColor.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+        }
     }
 }
 

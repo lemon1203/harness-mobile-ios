@@ -371,7 +371,7 @@ struct RemoteHistoryItem: Identifiable, Equatable {
     }
 
     var isMessage: Bool {
-        role != nil || kind == nil
+        role == "user" || role == "assistant"
     }
 
     var toolCalls: [RemoteToolCall] {
@@ -570,18 +570,16 @@ enum RemoteHistoryMerge {
         return sortedItems(byID.values)
     }
 
-    /// 向前翻页：普通消息保留首屏已加载的权威行，结构行（compaction/command/retry/question-reply）
-    /// 按 id 原地升级为更完整的版本，避免薄页半截行挡住 lookback 里的完整行。
+    /// 向前翻页：同一 id 保守保留已有行（较新/更终态，如 command done、compaction done、retry started），
+    /// 旧页只补缺失的 id，避免老页把终态回退成 running/scheduled；toolResults 补丁随后单独应用。
     static func mergeOlder(existing: [RemoteHistoryItem],
                            incoming: [RemoteHistoryItem]) -> [RemoteHistoryItem] {
         var byID: [String: RemoteHistoryItem] = [:]
         for item in existing {
             byID[item.id] = item
         }
-        for item in incoming {
-            if byID[item.id] == nil || item.kind != nil {
-                byID[item.id] = item
-            }
+        for item in incoming where byID[item.id] == nil {
+            byID[item.id] = item
         }
         return sortedItems(byID.values)
     }
@@ -628,7 +626,7 @@ enum RemoteHistoryPresentation {
     static func metadataRowIDs(in items: [RemoteHistoryItem]) -> Set<String> {
         var latestByTurn: [Int: (id: String, seq: Int)] = [:]
         var untaggedTextIDs: Set<String> = []
-        for item in items where item.isMessage && !item.isUserMessage && !item.text.isEmpty {
+        for item in items where item.role == "assistant" && !item.text.isEmpty {
             if let turn = item.turn {
                 if let existing = latestByTurn[turn], existing.seq >= item.seq { continue }
                 latestByTurn[turn] = (item.id, item.seq)

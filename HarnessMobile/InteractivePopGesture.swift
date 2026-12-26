@@ -99,21 +99,11 @@ final class HMInteractivePopCoordinator: NSObject, UIGestureRecognizerDelegate {
 
     private var navigationByGesture: [ObjectIdentifier: WeakNavigation] = [:]
     private var hookedNavigations: [ObjectIdentifier: WeakNavigation] = [:]
-    private var keyboardVisible = false
     private var observers: [NSObjectProtocol] = []
 
     private override init() {
         super.init()
         let center = NotificationCenter.default
-        observers.append(center.addObserver(forName: UIResponder.keyboardWillShowNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.keyboardVisible = true
-        })
-        observers.append(center.addObserver(forName: UIResponder.keyboardWillHideNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.keyboardVisible = false
-        })
-        observers.append(center.addObserver(forName: UIResponder.keyboardDidHideNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.keyboardVisible = false
-        })
         // SwiftUI/UIKit 在 push/pop 时会重新配置导航条；每次 didShow 后再次确保隐藏导航条场景下手势仍是启用状态。
         // The Xcode 27 SDK does not expose the Swift static for this UIKit notification;
         // use the documented Objective-C notification name so this still builds and fires.
@@ -149,8 +139,8 @@ final class HMInteractivePopCoordinator: NSObject, UIGestureRecognizerDelegate {
     }
 
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-        // 键盘显示时不抢编辑/收键盘手势，避免输入中从边缘误 pop。
-        guard !keyboardVisible else { return false }
+        // 键盘可见不再作为拒绝条件：输入中左缘右滑仍走系统原生交互返回；
+        // 滚动手势与返回手势的并存由下面的同时识别代理及 ChatView 的拖拽判断处理。
         guard let navigation = navigationByGesture[ObjectIdentifier(gestureRecognizer)]?.value else { return false }
         // 根页 / sheet 根页（stack == 1）不响应；只有真正 pushed 页面才允许原生返回。
         guard navigation.viewControllers.count > 1 else { return false }

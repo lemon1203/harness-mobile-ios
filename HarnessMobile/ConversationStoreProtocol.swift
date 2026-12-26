@@ -70,6 +70,15 @@ protocol ConversationStoreProtocol: ObservableObject {
     func draftImages(for key: String) -> [PendingImageAttachment]
     func draftFiles(for key: String) -> [PendingFileAttachment]
 
+    // MARK: - 展示与翻页差异（远程覆写；本机保持原行为）
+
+    /// 是否使用显式单页翻更早历史（顶部下拉松手 / 点击按钮）；本机仍用自动预取 + 16 行窗口。
+    var usesExplicitOlderHistoryLoading: Bool { get }
+    /// 是否渲染独立的本轮 ActivityBlock；远程本轮仅实时正文，历史活动组内嵌在富行里。
+    var showsLiveActivityBlock: Bool { get }
+    /// 可选富行映射：非 nil 时 ChatView 直接用共享 `ConversationRowView` 渲染该行（本机默认 nil）。
+    func conversationRow(for message: ChatMessage) -> ConversationRow?
+
     // MARK: - 草稿命令
 
     func setDraftText(_ text: String, for key: String?)
@@ -111,4 +120,8 @@ protocol ConversationStoreProtocol: ObservableObject {
 }
 
 /// 本机 DSH 实现显式遵循统一聊天界面协议（零行为改动；原有 `ConversationStore` 成员全部保留）。
-extension ConversationStore: ConversationStoreProtocol {}
+extension ConversationStore: ConversationStoreProtocol {
+    var usesExplicitOlderHistoryLoading: Bool { false }
+    var showsLiveActivityBlock: Bool { true }
+    func conversationRow(for message: ChatMessage) -> ConversationRow? { nil }
+}

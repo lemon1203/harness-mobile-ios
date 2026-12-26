@@ -91,6 +91,12 @@ struct ConversationSystemRow: Equatable {
     var tint: ConversationTint = .secondary
 }
 
+/// 无法识别的消息内容块（远端新块类型）：只读兜底展示，不静默丢弃。
+struct ConversationUnsupportedBlock: Equatable {
+    let type: String
+    let text: String?
+}
+
 enum ConversationTint: Equatable {
     case primary, secondary, success, warning, danger
 }
@@ -115,6 +121,8 @@ struct ConversationMessageRow {
     var images: [ConversationImage] = []
     var activity: ConversationActivityGroup? = nil
     var metadata: ConversationMetadata? = nil
+    /// 未知/不支持的内容块：在正文下以只读占位展示（本机默认空）。
+    var unsupportedBlocks: [ConversationUnsupportedBlock] = []
     var isStreaming: Bool = false
     /// 远程助手消息的顶层图片/工具结果图片以只读占位展示；本机旧行为不渲染助手图片，默认 false。
     var showsAssistantImages: Bool = false

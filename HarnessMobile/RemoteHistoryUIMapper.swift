@@ -6,13 +6,30 @@ import SwiftUI
 
 enum RemoteHistoryUIMapper {
     static func row(for item: RemoteHistoryItem, showMetadata: Bool) -> ConversationRow {
-        if item.isMessage {
-            return .message(messageRow(for: item, showMetadata: showMetadata))
+        if item.role == "user" || item.role == "assistant" {
+            let message = messageRow(for: item, showMetadata: showMetadata)
+            // 消息行必须有任一可展示内容（正文/活动/图片/元数据/未知块）；
+            // 完全空壳的畸形项走系统占位，避免出现只有头像的空白 assistant 行。
+            if hasVisibleContent(message) {
+                return .message(message)
+            }
         }
+        // 结构化行、未知 kind、既无 role 又无 kind 的未知原始项：全部给可见系统/占位行，不静默丢。
         return .system(systemRow(for: item))
     }
 
+    private static func hasVisibleContent(_ message: ConversationMessageRow) -> Bool {
+        if !message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+        if !message.images.isEmpty { return true }
+        if let activity = message.activity, !activity.isEmpty { return true }
+        if !message.unsupportedBlocks.isEmpty { return true }
+        if let metadata = message.metadata, !metadata.isEmpty { return true }
+        return false
+    }
+
+    /// 仅 `role == user/assistant` 的项走消息行；纯工具调用 assistant（text 空）与纯图片 user 都保留。
     private static func messageRow(for item: RemoteHistoryItem, showMetadata: Bool) -> ConversationMessageRow {
+        let isUser = item.isUserMessage
         let callIDs = Set(item.toolCalls.map(\.callId).filter { !$0.isEmpty })
         let dedupedSteps = (item.turnProcess?.steps ?? []).filter { step in
             guard let callID = step.callId, !callID.isEmpty else { return true }
@@ -61,6 +78,17 @@ enum RemoteHistoryUIMapper {
                               unavailable: image.unavailable)
         }
 
+        let unsupportedBlocks: [ConversationUnsupportedBlock] = item.unknownBlocks.map { block -> ConversationUnsupportedBlock in
+            switch block {
+            case .unknown(let type, let text):
+                let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines)
+                return ConversationUnsupportedBlock(type: type,
+                                                    text: (trimmed?.isEmpty ?? true) ? nil : trimmed)
+            default:
+                return ConversationUnsupportedBlock(type: "unknown", text: nil)
+            }
+        }
+
         let metadata: ConversationMetadata? = showMetadata ? ConversationMetadata(
             presentedFiles: item.presentedFiles.map(\.path),
             producedFiles: item.producedFiles,
@@ -72,12 +100,13 @@ enum RemoteHistoryUIMapper {
         ) : nil
 
         return ConversationMessageRow(id: item.id,
-                                      role: item.isUserMessage ? .user : .assistant,
+                                      role: isUser ? .user : .assistant,
                                       text: item.text,
                                       images: images,
                                       activity: activity,
                                       metadata: metadata,
-                                      showsAssistantImages: !item.isUserMessage)
+                                      unsupportedBlocks: unsupportedBlocks,
+                                      showsAssistantImages: !isUser)
     }
 
     private static func usageText(_ usage: RemoteTokenUsage?) -> String? {
@@ -139,11 +168,32 @@ enum RemoteHistoryUIMapper {
         case "turn-aborted":
             return ("stop.circle", "本轮已中止", detail, .warning)
         default:
-            if let kind = item.kind, kind.hasPrefix("tool-workflow") {
-                return ("rectangle.3.group", "工作流 · \(kind)", detail, .secondary)
-            }
-            return ("line.3.horizontal", "系统事件 · \(item.kind ?? "未知")", detail, .secondary)
+            return classifyFallback(item)
         }
+    }
+
+    /// 未知/新 kind 与畸形项的通用可见兜底：workflow 新 kind、普通系统事件、既无 role 又无 kind 的占位。
+    private static func classifyFallback(_ item: RemoteHistoryItem) ->
+        (icon: String, title: String, detail: String?, tint: ConversationTint) {
+        let trimmedKind = item.kind?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let generic = genericDetail(item)
+        let tint = conversationTint(item.status ?? item.state)
+
+        if trimmedKind.hasPrefix("tool-workflow") {
+            let label = firstNonEmpty([item.name, item.summary])
+            let title = label.map { "工作流 · \($0)" } ?? "工作流 · \(trimmedKind)"
+            return ("rectangle.3.group", title, combine(["类型：\(trimmedKind)", generic]), tint)
+        }
+        if !trimmedKind.isEmpty {
+            // 非 tool-workflow 的新 workflow / 未知系统 kind：标题优先用 name/summary/status/error 兜底。
+            let label = firstNonEmpty([item.name, item.summary, item.status, item.errorText])
+            let title = label.map { "系统事件 · \($0)" } ?? "系统事件 · \(trimmedKind)"
+            return ("line.3.horizontal", title, combine(["类型：\(trimmedKind)", generic]), tint)
+        }
+        // 既无合法 role 又无 kind 的未知原始项（或没有任何可展示内容的消息壳）：通用“未识别事件”占位。
+        return ("questionmark.circle", "未识别事件",
+                generic ?? "该记录缺少可识别的类型或正文内容，暂无法展示。",
+                conversationTint(item.state ?? item.status))
     }
 
     private static func structuredDetail(_ item: RemoteHistoryItem) -> String? {
@@ -152,6 +202,39 @@ enum RemoteHistoryUIMapper {
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         return parts.isEmpty ? nil : parts.joined(separator: "\n")
+    }
+
+    /// 通用兜底详情：把 name/status/summary/error/正文全部显式展示（未知 / 新 kind 不丢信息）。
+    private static func genericDetail(_ item: RemoteHistoryItem) -> String? {
+        var parts: [String] = []
+        var seen = Set<String>()
+        func append(_ label: String?, _ raw: String?) {
+            guard let value = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !value.isEmpty, seen.insert(value).inserted else { return }
+            parts.append(label.map { "\($0)：\(value)" } ?? value)
+        }
+        append(nil, item.questionReply?.displayText)
+        append("名称", item.name)
+        append("状态", item.status)
+        append("摘要", item.summary)
+        append(nil, item.detailMessage)
+        append(nil, item.text)
+        append("错误", item.errorText)
+        return parts.isEmpty ? nil : parts.joined(separator: "\n")
+    }
+
+    private static func combine(_ parts: [String?]) -> String? {
+        let filtered = parts.compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        return filtered.isEmpty ? nil : filtered.joined(separator: "\n")
+    }
+
+    private static func firstNonEmpty(_ candidates: [String?]) -> String? {
+        for candidate in candidates {
+            if let value = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty {
+                return value
+            }
+        }
+        return nil
     }
 
     private static func conversationTint(_ raw: String?) -> ConversationTint {

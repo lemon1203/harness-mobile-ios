@@ -28,6 +28,9 @@ final class RemoteHistoryStore: ObservableObject {
     private var client: AIHubDirectClient?
     private var generation = UUID()
     private var activeTask: Task<Void, Never>?
+    /// 独立向前翻页游标：只在明确拿到服务端更早的 oldestSeq（严格小于本次 beforeSeq）后推进；
+    /// 首轮 older 用当前 `items.first.seq`（不用 thin 初始页可能跳过被裁行的 oldestSeq）。
+    private var nextOlderBeforeSeq: Int?
     private static let pollIntervalNanoseconds: UInt64 = 2_800_000_000
     private var pollingEnabled = false
     private var isPolling = false
@@ -74,7 +77,13 @@ final class RemoteHistoryStore: ObservableObject {
         pollingEnabled = false
         pollTask?.cancel()
         pollTask = nil
+        // 取消只停任务/换代次；保留翻页游标，切 Tab 回来后由增量 refresh 保留的老页继续翻更早，
+        // 游标只由 load() / fetchAuthoritativeSnapshot() 重置或完成的新页推进。
         resetFlags()
+    }
+
+    private func resetOlderPaging() {
+        nextOlderBeforeSeq = nil
     }
 
     // MARK: - 可见且前台时的准实时轮询（非 SSE）
@@ -144,6 +153,7 @@ final class RemoteHistoryStore: ObservableObject {
 
     /// 首屏：GET /session（尽力读取元数据）+ GET /session/messages?limit=50&thin=1。
     func load() async {
+        resetOlderPaging()
         let token = beginOperation()
         isLoading = true
         errorMessage = nil
@@ -165,9 +175,24 @@ final class RemoteHistoryStore: ObservableObject {
         await task.value
     }
 
-    /// 向前翻页：beforeSeq = 当前首条 seq；合并头部去重，保持 hasMore 由服务端判定。
+    /// 向前翻页（一次一页，limit 50）：
+    /// - 首轮 beforeSeq 取当前 `items.first.seq`；之后取上一页 oldestSeq（必须严格小于本次 beforeSeq）；
+    /// - 只有服务端 `hasMore == false` 才算真正到最早；即使本页没有新增可见行，只要游标前进且 hasMore=true 就保留可继续加载；
+    /// - 服务端称还有更早但游标缺失/不前进时，保留未到头并给可重试错误，绝不误显示“已到最早记录”。
+    /// - 不改 `lastSeq`（老页的 lastSeq 不是实时续传水位）。
     func loadOlder() async {
-        guard canLoadOlder, let before = items.first?.seq ?? oldestSeq else { return }
+        guard canLoadOlder else { return }
+        let before: Int
+        if let cursor = nextOlderBeforeSeq {
+            before = cursor
+        } else if let firstSeq = items.first?.seq {
+            before = firstSeq
+        } else if let oldest = oldestSeq {
+            before = oldest
+        } else {
+            olderErrorMessage = "更早历史的分页位置不可用，请刷新后重试。"
+            return
+        }
         let token = beginOperation()
         isLoadingOlder = true
         olderErrorMessage = nil
@@ -186,10 +211,32 @@ final class RemoteHistoryStore: ObservableObject {
                                                           incoming: page.items)
                 RemoteHistoryMerge.applyToolPatches(page.toolResults, to: &merged)
                 let hasNewRows = merged.count > previousCount
+                let nextCursor = page.oldestSeq
+                let cursorAdvanced = nextCursor.map { $0 < before } ?? false
+
+                if !page.hasMore {
+                    // 只有服务端明确 end 才是真正到最早。
+                    self.hasMore = false
+                    self.olderErrorMessage = nil
+                    if cursorAdvanced, let nextCursor { self.nextOlderBeforeSeq = nextCursor }
+                } else if cursorAdvanced, let nextCursor {
+                    self.nextOlderBeforeSeq = nextCursor
+                    self.hasMore = true
+                    self.olderErrorMessage = nil
+                } else {
+                    // 服务端称还有更早，但 oldestSeq 缺失或没有严格前进：停止用同一游标重复请求，保留未到头状态。
+                    self.hasMore = true
+                    self.olderErrorMessage = "更早历史的翻页位置没有向前推进，已停止继续加载；请稍后重试。"
+                }
+
+                guard self.isCurrent(token) else { return }
                 self.items = merged
-                // 没有新增更早行时停止，避免同一 beforeSeq 被哨兵/按钮反复拉取。
-                self.hasMore = page.hasMore && hasNewRows
-                self.oldestSeq = page.oldestSeq ?? merged.first?.seq
+                if let nextCursor, cursorAdvanced {
+                    self.oldestSeq = min(self.oldestSeq ?? nextCursor, nextCursor)
+                } else if self.oldestSeq == nil {
+                    self.oldestSeq = merged.first?.seq
+                }
+                // hasNewRows 只决定是否可恢复阅读锚点 / 有无可见更新，不影响 hasMore 判定。
                 if hasNewRows, let anchor {
                     self.prependAnchorID = anchor
                     self.prependRequestID += 1
@@ -281,6 +328,7 @@ final class RemoteHistoryStore: ObservableObject {
     }
 
     private func fetchAuthoritativeSnapshot(client: AIHubDirectClient, token: UUID) async throws {
+        resetOlderPaging()
         let reply = try await client.sessionMessages(sessionId: sessionID, limit: 50, thin: true)
         guard isCurrent(token) else { return }
         var page = try RemoteHistoryPage.parse(reply)

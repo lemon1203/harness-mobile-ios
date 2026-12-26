@@ -25,6 +25,8 @@ private struct PendingSessionMenuAction {
 struct ContentView: View {
     @StateObject private var node = NodeHost.shared
     @StateObject private var chat = ConversationStore()
+    /// 远程会话草稿由 App 根级持有（仅内存）：返回远程列表、切 Tab、重进会话都按 profile.id + sessionID 恢复。
+    @StateObject private var remoteDrafts = RemoteChatDraftStore()
     @State private var tab = 0
     @Environment(\.scenePhase) private var scenePhase
 
@@ -39,7 +41,7 @@ struct ContentView: View {
         Group {
             // 封面/启动占位：官方 web 引擎就绪前不展示底部 Tab，避免切到尚未可用的页面。
             if engineReady {
-                MainTabView(node: node, chat: chat, tab: $tab)
+                MainTabView(node: node, chat: chat, remoteDrafts: remoteDrafts, tab: $tab)
             } else {
                 LaunchStatusView(phase: node.phase)
             }
@@ -63,15 +65,20 @@ struct ContentView: View {
 struct MainTabView: View {
     @ObservedObject var node: NodeHost
     @ObservedObject var chat: ConversationStore
+    let remoteDrafts: RemoteChatDraftStore
     @Binding var tab: Int
     @State private var hidesSolidTabBar = false  // 兼容 LocalRootView 绑定；始终原生 Tab
 
     var body: some View {
         TabView(selection: $tab) {
-            LocalRootView(node: node, chat: chat, hidesSolidTabBar: $hidesSolidTabBar)
+            LocalRootView(node: node,
+                          chat: chat,
+                          hidesSolidTabBar: $hidesSolidTabBar,
+                          onSwitchToRemote: { selectTab(1) })
                 .tabItem { Label("本机", systemImage: "iphone") }
                 .tag(0)
-            RemoteConnectionsView()
+            RemoteConnectionsView(remoteDrafts: remoteDrafts,
+                                  onSwitchToLocal: { selectTab(0) })
                 .tabItem { Label("远程", systemImage: "desktopcomputer") }
                 .tag(1)
             ExtensionsView(chat: chat)
@@ -83,6 +90,12 @@ struct MainTabView: View {
         }
         .tint(HMColor.accent)
     }
+
+    /// 纯 Tab 切换：只改选中标签，不触碰两边 NavigationStack 的路径（对方在聊天就回聊天，在列表就回列表）。
+    private func selectTab(_ target: Int) {
+        guard tab != target else { return }
+        tab = target
+    }
 }
 
 /// 本机 Tab 的根就是整页侧边栏（工作区/会话/新建/搜索/回收站入口）；设置由底部原生 Tab 提供，选中会话后 push 到聊天详情。
@@ -90,6 +103,7 @@ struct LocalRootView: View {
     @ObservedObject var node: NodeHost
     @ObservedObject var chat: ConversationStore
     @Binding var hidesSolidTabBar: Bool
+    var onSwitchToRemote: (() -> Void)? = nil
     @State private var path: [ChatRoute] = []
 
     var body: some View {
@@ -97,7 +111,9 @@ struct LocalRootView: View {
             LocalSidebarPage(chat: chat, onOpenChat: { path.append(.conversation) })
                 .hmEnableInteractivePop()
                 .navigationDestination(for: ChatRoute.self) { _ in
-                    ChatDetailView(chat: chat, hidesSolidTabBar: $hidesSolidTabBar)
+                    ChatDetailView(chat: chat,
+                                   hidesSolidTabBar: $hidesSolidTabBar,
+                                   onSwitchToRemote: onSwitchToRemote)
                 }
         }
     }
@@ -107,6 +123,8 @@ struct LocalRootView: View {
 struct ChatDetailView: View {
     @ObservedObject var chat: ConversationStore
     @Binding var hidesSolidTabBar: Bool
+    /// 顶部紧凑快捷入口：只切到远程 Tab，保留本机/远程各自 NavigationStack 原有路径。
+    var onSwitchToRemote: (() -> Void)? = nil
     @EnvironmentObject private var settings: AppSettings
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dismiss) private var dismiss
@@ -268,7 +286,7 @@ struct ChatDetailView: View {
         }
     }
 
-    /// 三列对称：左圆形返回 / 中真正居中玻璃胶囊 / 右圆形工作台；点胶囊弹单层玻璃操作卡片。
+    /// 左圆形返回 / 中真正居中玻璃胶囊 / 右紧凑快捷切远程 + 圆形工作台；点胶囊弹单层玻璃操作卡片。
     private var chatHeader: some View {
         HStack(alignment: .center, spacing: 8) {
             HMGlassChromeButton(systemName: "chevron.left", label: "返回侧边栏") {
@@ -306,15 +324,22 @@ struct ChatDetailView: View {
             .frame(maxWidth: 300)
             .frame(maxWidth: .infinity, alignment: .center)
 
-            if chat.isReady && chat.capabilities.canOpenWorkbench {
-                HMGlassChromeButton(systemName: "rectangle.3.group", label: "控制台/工作台") {
-                    HMHaptics.tap()
-                    showWorkbench = true
+            HStack(spacing: 2) {
+                if let onSwitchToRemote {
+                    HMChatTabQuickSwitchButton(title: "远程",
+                                               accessibilityLabel: "切换到远程聊天",
+                                               action: onSwitchToRemote)
                 }
-            } else {
-                Color.clear
-                    .frame(width: 48, height: 48)
-                    .accessibilityHidden(true)
+                if chat.isReady && chat.capabilities.canOpenWorkbench {
+                    HMGlassChromeButton(systemName: "rectangle.3.group", label: "控制台/工作台") {
+                        HMHaptics.tap()
+                        showWorkbench = true
+                    }
+                } else {
+                    Color.clear
+                        .frame(width: 48, height: 48)
+                        .accessibilityHidden(true)
+                }
             }
         }
         .padding(.horizontal, 6)
@@ -359,6 +384,33 @@ struct ChatDetailView: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(title)
+    }
+}
+
+/// 紧凑的「远程 / 本机」快捷切换胶囊：仅切换底部 Tab，不改变两侧页面栈。
+private struct HMChatTabQuickSwitchButton: View {
+    let title: String
+    let accessibilityLabel: String
+    let action: () -> Void
+
+    var body: some View {
+        Button {
+            HMHaptics.tap()
+            action()
+        } label: {
+            Text(title)
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(HMColor.textPrimary)
+                .lineLimit(1)
+                .padding(.horizontal, 10)
+                .frame(height: 30)
+                .modifier(HMGlassCapsuleModifier())
+                .contentShape(Capsule())
+                .frame(minHeight: 44)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(accessibilityLabel)
+        .accessibilityHint("只切换底部标签，保留两边页面的当前位置")
     }
 }
 

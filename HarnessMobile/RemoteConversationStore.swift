@@ -23,23 +23,17 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         let clientMessageId: String
     }
 
-    private struct RemoteDraft {
-        var text: String = ""
-        var images: [PendingImageAttachment] = []
-        var files: [PendingFileAttachment] = []
-
-        var isEmpty: Bool {
-            text.isEmpty && images.isEmpty && files.isEmpty
-        }
-    }
-
     private enum StreamApplyResult: Equatable {
         case applied
+        /// `resync-required` 且 `final: true`：流正常收尾，只需按当前游标重连，不丢 live/草稿/历史。
+        case reconnectOnly
         case resyncRequired
     }
 
     private let profile: ConnectionProfile
     private let history: RemoteHistoryStore
+    /// App 根级持有的远程草稿存储（仅内存）：页面 pop / 切 Tab / 重进会话仍按 profile.id + sessionID 恢复。
+    private let draftStore: RemoteChatDraftStore
     private var cancellables = Set<AnyCancellable>()
     private var client: AIHubDirectClient?
 
@@ -63,13 +57,19 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
 
     private var fallbackMessageIDs: [String: UUID] = [:]
     private var seqMessageIDs: [Int: UUID] = [:]
+    /// 记录 `seqMessageIDs[seq]` 归属的历史项 id：同一 seq 出现多条历史行（消息 + 结构化行）时避免 UUID 冲突。
+    private var seqMessageIDOwners: [Int: String] = [:]
+    /// `messages` 重建基线时维护的只读索引：UUID → 历史项，以及本帧应显示元数据的行 id。
+    /// 普通 private var，不发布、不触发视图刷新；供 `conversationRow(for:)` O(1) 查找，避免每行 O(N²) 扫描。
+    private var historyItemByMessageID: [UUID: RemoteHistoryItem] = [:]
+    private var metadataRowIDsCache: Set<String> = []
     private var dismissedErrorMessage: String?
     private var streamNoticeText: String?
-    private var drafts: [String: RemoteDraft] = [:]
-    private var draftFocusKey: String?
     private var activeSendClientMessageID: String?
     private var pendingRetry: PendingRetry?
     private var stopRequestInFlight = false
+    /// 远程历史翻页请求在途（同一时间只允许一个历史请求；与 `history.isLoadingOlder` 一起驱动顶部“加载中”）。
+    @Published private var olderLoadInFlight = false
 
     private var streamTask: Task<Void, Never>?
     private var streamTaskToken = UUID()
@@ -80,8 +80,9 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
 
     private static let reconnectNotice = "实时连接中断，正在重连…"
 
-    init(profile: ConnectionProfile, session: RemoteSessionRow) {
+    init(profile: ConnectionProfile, session: RemoteSessionRow, drafts: RemoteChatDraftStore) {
         self.profile = profile
+        self.draftStore = drafts
         let history = RemoteHistoryStore(profile: profile, session: session)
         self.history = history
         history.objectWillChange
@@ -105,6 +106,8 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     }
 
     func refreshRemote() async {
+        // 同一时间只允许一个历史请求：翻页在途时不并发刷新（避免 beginOperation 取消在途翻页）。
+        guard !olderLoadInFlight else { return }
         dismissedErrorMessage = nil
         await history.refresh()
         guard !Task.isCancelled else { return }
@@ -169,14 +172,22 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         var result: [ChatMessage] = []
         var baselineSeqs = Set<Int>()
         var baselineClientIDs = Set<String>()
+        var itemIndex: [UUID: RemoteHistoryItem] = [:]
+        itemIndex.reserveCapacity(history.items.count)
         for item in history.items {
             if item.role == "user", let cid = normalizedClientMessageID(item.clientMessageId) {
                 baselineClientIDs.insert(cid)
             }
-            guard let mapped = mapMessage(item) else { continue }
+            // 全部历史项（普通正文、工具/思考/图片、结构化系统行、未知项兜底）都进入统一时间线；
+            // 渲染时再由 conversationRow(for:) 决定走共享富行还是现有 MessageBubble。
+            let mapped = mapTimelineMessage(item)
+            itemIndex[mapped.id] = item
             result.append(mapped)
             baselineSeqs.insert(item.seq)
         }
+        // 每次重建基线时整体替换（同时清掉已不存在/旧代次的条目）；live/乐观/流式草稿不在索引中，仍走 MessageBubble。
+        historyItemByMessageID = itemIndex
+        metadataRowIDsCache = RemoteHistoryPresentation.metadataRowIDs(in: history.items)
         let orderedLive = liveMessages.sorted { lhs, rhs in
             switch (lhs.sourceSeq, rhs.sourceSeq) {
             case let (left?, right?): return left < right
@@ -234,36 +245,68 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     }
 
     private func baselineMessageID(for item: RemoteHistoryItem) -> UUID {
-        if let existing = seqMessageIDs[item.seq] { return existing }
+        if let owner = seqMessageIDOwners[item.seq] {
+            if owner == item.id, let existing = seqMessageIDs[item.seq] { return existing }
+            // 同一 seq 出现多条历史项（如消息与结构化行）时，后续项按 item.id 单独派生稳定 UUID，避免 ForEach 重复 id。
+            return stableMessageID(for: "item:\(item.id)")
+        }
+        if let existing = seqMessageIDs[item.seq] {
+            // live 事件先占用了该 seq 的 UUID：首个历史项接管它，保证刷新后与 live/乐观行同一身份。
+            seqMessageIDOwners[item.seq] = item.id
+            return existing
+        }
         let id = stableMessageID(for: item.id)
         seqMessageIDs[item.seq] = id
+        seqMessageIDOwners[item.seq] = item.id
         return id
     }
 
-    /// 历史基线只映射有正文的普通用户/助手消息；结构化行、工具行、纯图片/无正文行暂不显示。
-    private func mapMessage(_ item: RemoteHistoryItem) -> ChatMessage? {
-        guard let rawRole = item.role else { return nil }
+    /// 历史项 → 时间线占位 ChatMessage：保留稳定 UUID、seq、角色与纯正文 footer；富行内容由 conversationRow 提供。
+    private func mapTimelineMessage(_ item: RemoteHistoryItem) -> ChatMessage {
         let role: ChatMessage.Role
-        switch rawRole {
+        switch item.role {
         case "user": role = .user
         case "assistant": role = .assistant
-        default: return nil
+        default: role = .tool // 系统/结构化/未知原始行：不参与 lastAssistant/copy 判定，只走富行映射
         }
-        let text = item.text
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        let text = (role == .user || role == .assistant) ? item.text : ""
         var message = ChatMessage(role: role,
                                   text: text,
                                   id: baselineMessageID(for: item),
                                   sourceSeq: item.seq)
-        if let time = normalizedDate(item.time) {
-            message.footer = TurnUsageFooter(totalTokens: totalTokens(item.usage), time: time)
-        }
-        if !item.fileChanges.isEmpty {
-            message.changedFiles = item.fileChanges.map { change in
-                TurnChangedFile(path: change.path, added: change.added, removed: change.removed)
+        if role == .user || role == .assistant {
+            if let time = normalizedDate(item.time) {
+                message.footer = TurnUsageFooter(totalTokens: totalTokens(item.usage), time: time)
+            }
+            if !item.fileChanges.isEmpty {
+                message.changedFiles = item.fileChanges.map { change in
+                    TurnChangedFile(path: change.path, added: change.added, removed: change.removed)
+                }
             }
         }
         return message
+    }
+
+    // MARK: - 统一富行映射（复用 RemoteHistoryUIMapper / ConversationRowView）
+
+    func conversationRow(for message: ChatMessage) -> ConversationRow? {
+        guard let item = historyItemByMessageID[message.id] else { return nil }
+        let showMetadata = metadataRowIDsCache.contains(item.id)
+        let row = RemoteHistoryUIMapper.row(for: item, showMetadata: showMetadata)
+        switch row {
+        case .system:
+            return row
+        case .message(let messageRow):
+            // 工具调用/思考步骤/图片/未知块/无正文占位：走共享 ConversationRowView。
+            if messageRow.activity != nil
+                || !messageRow.images.isEmpty
+                || !messageRow.unsupportedBlocks.isEmpty
+                || messageRow.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return row
+            }
+            // 纯正文 user/assistant 继续走现有 MessageBubble，保留复制与用量/时间 footer。
+            return nil
+        }
     }
 
     // MARK: - 轮次 / 审批 / 活动过程 / 历史分页 / 本机专属默认
@@ -271,33 +314,32 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     var pendingApproval: ApprovalInfo? { nil }
     var isRespondingApproval: Bool { false }
     var hasMoreHistory: Bool { history.hasMore }
-    var isLoadingOlderHistory: Bool { history.isLoadingOlder }
+    var isLoadingOlderHistory: Bool { history.isLoadingOlder || olderLoadInFlight }
     var olderHistoryError: String? { history.olderErrorMessage }
     var pendingBusySends: [PendingBusySend] { [] }
     var busySendInFlight: Bool { false }
     var busyEnterMode: BusyEnterMode { .queue }
+    var usesExplicitOlderHistoryLoading: Bool { true }
+    var showsLiveActivityBlock: Bool { false }
 
+    /// 显式翻页：一次调用只请求一页（limit 50，游标与 hasMore 语义由 RemoteHistoryStore 维护）。
+    /// 返回 true 仅表示有新的历史项进入时间线（可恢复阅读锚点）；返回 false 不表示已到最早——是否到头只看 `hasMoreHistory`。
     func loadOlderHistory() async -> Bool {
-        // 只读统一视图只展示普通正文，一页 50 条原始历史可能全是工具/结构化行；
-        // 若只拉一页，可见首条 id 不变，ChatLoadOlderTrigger 的 task(id:) 不会再次触发，
-        // 顶部会永久停在「正在加载更早的消息…」。这里连续向后翻页直到出现新的可见正文、
-        // 历史取完、出错或原始行无增量（防忙循环）。
-        let initialVisible = history.items.compactMap { mapMessage($0) }
-        let initialCount = initialVisible.count
-        let initialFirstID = initialVisible.first?.id
-        var previousRawCount = history.items.count
-        while history.hasMore && !Task.isCancelled {
-            await history.loadOlder()
-            if Task.isCancelled || history.olderErrorMessage != nil { break }
-            let current = history.items.compactMap { mapMessage($0) }
-            if current.count > initialCount || current.first?.id != initialFirstID { return true }
-            if !history.hasMore { break }
-            let currentRawCount = history.items.count
-            if currentRawCount <= previousRawCount { break }
-            previousRawCount = currentRawCount
-        }
-        let current = history.items.compactMap { mapMessage($0) }
-        return current.count > initialCount || current.first?.id != initialFirstID
+        guard !olderLoadInFlight,
+              history.hasMore,
+              !history.isLoadingOlder,
+              !history.isLoading,
+              !history.isRefreshing else { return false }
+        let beforeIDs = Set(history.items.map(\.id))
+        let beforeCount = history.items.count
+        let beforeFirstID = history.items.first?.id
+        olderLoadInFlight = true
+        defer { olderLoadInFlight = false }
+        await history.loadOlder()
+        guard !Task.isCancelled else { return false }
+        let addedRows = history.items.count != beforeCount
+            || history.items.contains(where: { !beforeIDs.contains($0.id) })
+        return addedRows || history.items.first?.id != beforeFirstID
     }
 
     var permissionOptions: [PermissionOption] { [] }
@@ -318,85 +360,60 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     var goal: SessionGoal? { nil }
     var todos: [SessionTodoItem] { [] }
 
-    // MARK: - 内存草稿
+    // MARK: - 内存草稿（委托 App 根级存储，按 profile.id + sessionID 隔离）
 
-    var currentDraftKey: String { "remote-\(history.sessionID)" }
+    var currentDraftKey: String {
+        RemoteChatDraftStore.key(profileID: profile.id, sessionID: history.sessionID)
+    }
 
-    func draftText(for key: String) -> String { drafts[key]?.text ?? "" }
-    func draftImages(for key: String) -> [PendingImageAttachment] { drafts[key]?.images ?? [] }
-    func draftFiles(for key: String) -> [PendingFileAttachment] { drafts[key]?.files ?? [] }
+    func draftText(for key: String) -> String { draftStore.text(for: key) }
+    func draftImages(for key: String) -> [PendingImageAttachment] { draftStore.images(for: key) }
+    func draftFiles(for key: String) -> [PendingFileAttachment] { draftStore.files(for: key) }
 
     func setDraftText(_ text: String, for key: String?) {
-        let target = key ?? currentDraftKey
-        var draft = drafts[target] ?? RemoteDraft()
-        draft.text = text
-        storeDraft(draft, for: target)
+        objectWillChange.send()
+        draftStore.setText(text, for: key ?? currentDraftKey)
     }
 
     func appendDraftImages(_ images: [PendingImageAttachment], for key: String?) {
         guard !images.isEmpty else { return }
-        let target = key ?? currentDraftKey
-        var draft = drafts[target] ?? RemoteDraft()
-        draft.images.append(contentsOf: images)
-        storeDraft(draft, for: target)
+        objectWillChange.send()
+        draftStore.appendImages(images, for: key ?? currentDraftKey)
     }
 
     func removeDraftImage(id: UUID, for key: String?) {
-        let target = key ?? currentDraftKey
-        guard var draft = drafts[target] else { return }
-        draft.images.removeAll { $0.id == id }
-        storeDraft(draft, for: target)
+        objectWillChange.send()
+        draftStore.removeImage(id: id, for: key ?? currentDraftKey)
     }
 
     func appendDraftFiles(_ files: [PendingFileAttachment], for key: String?) {
         guard !files.isEmpty else { return }
-        let target = key ?? currentDraftKey
-        var draft = drafts[target] ?? RemoteDraft()
-        draft.files.append(contentsOf: files)
-        storeDraft(draft, for: target)
+        objectWillChange.send()
+        draftStore.appendFiles(files, for: key ?? currentDraftKey)
     }
 
     func removeDraftFile(id: UUID, for key: String?) {
-        let target = key ?? currentDraftKey
-        guard var draft = drafts[target] else { return }
-        draft.files.removeAll { $0.id == id }
-        storeDraft(draft, for: target)
+        objectWillChange.send()
+        draftStore.removeFile(id: id, for: key ?? currentDraftKey)
     }
 
     func clearDraft(for key: String?) {
-        let target = key ?? currentDraftKey
-        let removed = drafts.removeValue(forKey: target) != nil
-        if draftFocusKey == target { draftFocusKey = nil }
-        if removed { objectWillChange.send() }
+        objectWillChange.send()
+        draftStore.clear(for: key ?? currentDraftKey)
     }
 
     func noteDraftFocus(for key: String) {
-        draftFocusKey = key
+        draftStore.noteFocus(for: key)
     }
 
     func consumeDraftFocus(for key: String) -> Bool {
-        guard draftFocusKey == key else { return false }
-        draftFocusKey = nil
-        return true
-    }
-
-    private func storeDraft(_ draft: RemoteDraft, for key: String) {
-        if draft.isEmpty {
-            drafts.removeValue(forKey: key)
-        } else {
-            drafts[key] = draft
-        }
-        objectWillChange.send()
+        draftStore.consumeFocus(for: key)
     }
 
     private func restoreDraftIfEmpty(_ text: String) {
         guard !text.isEmpty else { return }
-        let target = currentDraftKey
-        let existing = drafts[target]?.text ?? ""
-        guard existing.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        var draft = drafts[target] ?? RemoteDraft()
-        draft.text = text
-        storeDraft(draft, for: target)
+        objectWillChange.send()
+        draftStore.restoreTextIfEmpty(text, for: currentDraftKey)
     }
 
     func dismissError() {
@@ -466,9 +483,12 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         pendingRetry = nil
 
         let draftKey = currentDraftKey
-        let snapshot = drafts[draftKey]
-        let restoreText = snapshot.flatMap { $0.text.isEmpty ? nil : $0.text } ?? text
-        if snapshot != nil { clearDraft(for: draftKey) }
+        let draftTextSnapshot = draftStore.text(for: draftKey)
+        let hadDraft = !draftTextSnapshot.isEmpty
+            || !draftStore.images(for: draftKey).isEmpty
+            || !draftStore.files(for: draftKey).isEmpty
+        let restoreText = draftTextSnapshot.isEmpty ? text : draftTextSnapshot
+        if hadDraft { clearDraft(for: draftKey) }
 
         let optimistic = OptimisticSend(clientMessageId: clientMessageId,
                                         text: text,
@@ -708,6 +728,7 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
             var receivedAny = false
             var needsResync = false
             var severeFailure = false
+            var endedCleanly = false
             do {
                 let client = try makeClient()
                 let cursor = streamCursor > 0 ? streamCursor : nil
@@ -718,8 +739,13 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
                     if let retry = event.retryMs, retry > 0 { serverRetryMs = retry }
                     if let seq = event.seq, seq > streamCursor { streamCursor = seq }
                     clearStreamNotice()
-                    if applyStreamEvent(event) == .resyncRequired {
+                    let result = applyStreamEvent(event)
+                    if result == .resyncRequired {
                         needsResync = true
+                        break
+                    }
+                    if result == .reconnectOnly {
+                        endedCleanly = true
                         break
                     }
                 }
@@ -731,7 +757,7 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
                     continue
                 }
                 // 正常 EOF：连接被服务端关闭/收尾，按退避重连。
-                if transientErrorText == nil || streamNoticeText != nil {
+                if !endedCleanly, transientErrorText == nil || streamNoticeText != nil {
                     setStreamNotice(Self.reconnectNotice)
                 }
             } catch {
@@ -815,7 +841,15 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
 
         switch type {
         case "session/resync-required":
-            return .resyncRequired
+            // 三种语义：普通缺口（重建快照）、oldestSeq=0 译文更新（按缺口重建）、final=true 流正常收尾（只重连）。
+            let rawFinal: Any?
+            if let value = payload["final"] {
+                rawFinal = value
+            } else {
+                rawFinal = data["final"]
+            }
+            let isFinal = (rawFinal as? Bool) ?? (((numberValue(rawFinal) ?? 0) != 0))
+            return isFinal ? .reconnectOnly : .resyncRequired
 
         case "turn/start":
             isSending = true
@@ -1167,9 +1201,15 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
 /// 远程会话统一聊天页包装：复用同一个泛型 `ChatView`，仅负责导航壳与首屏 load + SSE 生命周期。
 struct RemoteChatView: View {
     @StateObject private var store: RemoteConversationStore
+    /// 顶部「本机」快捷入口：只切到本机 Tab，保留两边 NavigationStack 原路径。
+    private let onSwitchToLocal: (() -> Void)?
 
-    init(profile: ConnectionProfile, session: RemoteSessionRow) {
-        _store = StateObject(wrappedValue: RemoteConversationStore(profile: profile, session: session))
+    init(profile: ConnectionProfile,
+         session: RemoteSessionRow,
+         drafts: RemoteChatDraftStore,
+         onSwitchToLocal: (() -> Void)? = nil) {
+        _store = StateObject(wrappedValue: RemoteConversationStore(profile: profile, session: session, drafts: drafts))
+        self.onSwitchToLocal = onSwitchToLocal
     }
 
     var body: some View {
@@ -1177,9 +1217,39 @@ struct RemoteChatView: View {
             .navigationTitle(store.currentTitle)
             .navigationBarTitleDisplayMode(.inline)
             .hmEnableInteractivePop()
-            .refreshable { await store.refreshRemote() }
+            // 远程聊天页隐藏底部 Tab；返回远程列表/侧栏时系统自动恢复。
+            .toolbar(.hidden, for: .tabBar)
+            .toolbar {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    if let onSwitchToLocal {
+                        Button {
+                            HMHaptics.tap()
+                            onSwitchToLocal()
+                        } label: {
+                            Text("本机")
+                                .font(.system(size: 13, weight: .semibold))
+                        }
+                        .accessibilityLabel("切换到本机聊天")
+                        .accessibilityHint("只切换底部标签，保留两边页面的当前位置")
+                    }
+                    // 顶部下拉专用于「加载更早一页」；最新增量刷新用这里的明确入口（不叠加 .refreshable）。
+                    Button {
+                        HMHaptics.tap()
+                        Task { await store.refreshRemote() }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .accessibilityLabel("刷新远程会话，拉取最新内容")
+                }
+            }
             .task(id: store.sessionID) {
-                await store.load()
+                if !store.isReady {
+                    // 首次进入 / 重建：拉权威快照（也重置翻页游标）。
+                    await store.load()
+                } else {
+                    // 切 Tab / 返回已 ready 的同一聊天页：afterSeq 增量刷新，保留已加载更早历史与翻页游标/位置。
+                    await store.refreshRemote()
+                }
                 guard !Task.isCancelled else { return }
                 store.startStreaming()
             }

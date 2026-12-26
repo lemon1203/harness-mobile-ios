@@ -307,6 +307,10 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
     @State private var busyModeOverride: BusyEnterMode?
     /// 是否位于底部并跟随最新输出；由 ChatBottomFollow 的 25pt 距底阈值驱动，不再依赖手势探测。
     @State private var followBottom = true
+    /// 远程显式翻页：下拉越过阈值、等待松手的状态；以及加载后要锚回的原首条消息。
+    @State private var remoteOlderPullArmed = false
+    @State private var pendingRemoteOlderAnchorID: UUID?
+    @State private var remoteOlderAnchorRestoreToken = 0
     /// ScrollView 顶部在全局坐标中的位置，供顶部加载触发器判断距离。
     @State private var timelineTop: CGFloat = 0
     /// 发送/回到底部时请求一次直接贴底（不依赖多次延迟补滚）。
@@ -337,6 +341,8 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
     private var sessionKey: String { store.currentSessionID ?? "" }
     private var messageIDs: [String] { store.messages.map(\.id.uuidString) }
     private var timelineStart: Int {
+        // 远程走显式单页翻页：始终完整展示已加载历史，不启用本机 16 行窗口/自动预取。
+        guard !store.usesExplicitOlderHistoryLoading else { return 0 }
         timeline.window.start(in: messageIDs, session: sessionKey)
     }
     private var visibleMessages: [ChatMessage] {
@@ -636,37 +642,49 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
     }
 
     private func timelineScroll(viewport: GeometryProxy, proxy: ScrollViewProxy) -> some View {
-        return ScrollView {
-            timelineRows(viewport: viewport)
-        }
-        .id(sessionKey)
-        .modifier(ChatTimelineAnchor(isEmpty: store.messages.isEmpty && !store.isSending))
-        .modifier(ChatBottomFollow(atBottom: $followBottom) { scrollToBottom(proxy, animated: $0) })
-        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { timelineTop = $0 }
-        .scrollDismissesKeyboard(.interactively)
-        .overlay(alignment: .bottomTrailing) {
-            if !followBottom && (!store.messages.isEmpty || store.isSending || store.turnStartedAt != nil) {
-                backToBottomButton(proxy)
-                    .padding(.trailing, 14)
-                    .padding(.bottom, 10)
-                    .transition(.opacity.combined(with: .scale(scale: 0.9, anchor: .bottomTrailing)))
+        return timelineRemoteOlderEvents(
+            ScrollView {
+                timelineRows(viewport: viewport)
             }
-        }
+            .id(sessionKey)
+            .modifier(ChatTimelineAnchor(isEmpty: store.messages.isEmpty && !store.isSending))
+            .modifier(ChatBottomFollow(atBottom: $followBottom) { scrollToBottom(proxy, animated: $0) })
+            .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { timelineTop = $0 }
+            .scrollDismissesKeyboard(.interactively)
+            .overlay(alignment: .bottomTrailing) {
+                if !followBottom && (!store.messages.isEmpty || store.isSending || store.turnStartedAt != nil) {
+                    backToBottomButton(proxy)
+                        .padding(.trailing, 14)
+                        .padding(.bottom, 10)
+                        .transition(.opacity.combined(with: .scale(scale: 0.9, anchor: .bottomTrailing)))
+                }
+            },
+            proxy: proxy)
     }
 
     private func timelineRows(viewport: GeometryProxy) -> some View {
-        return timelineRowsContent(viewport: viewport, ids: messageIDs, start: timelineStart, rows: visibleMessages)
+        return timelineRowsContent(viewport: viewport,
+                                   ids: messageIDs,
+                                   start: timelineStart,
+                                   rows: visibleMessages)
     }
 
     @ViewBuilder
-    private func timelineRowsContent(viewport: GeometryProxy, ids: [String], start: Int, rows: [ChatMessage]) -> some View {
+    private func timelineRowsContent(viewport: GeometryProxy,
+                                     ids: [String],
+                                     start: Int,
+                                     rows: [ChatMessage]) -> some View {
         let firstDrawnID: String? = ids.indices.contains(start) ? ids[start] : nil
         let drawnKey: [String]? = rows.isEmpty ? nil : [sessionKey, firstDrawnID ?? ""]
         return VStack(alignment: .leading, spacing: ChatTimelineWindow.rowSpacing) {
             if rows.isEmpty && !store.isSending {
                 emptyState
             }
-            if start > 0 {
+            if store.usesExplicitOlderHistoryLoading {
+                ChatRemoteOlderHistoryBar(store: store,
+                                          pullArmed: remoteOlderPullArmed,
+                                          onLoad: { beginRemoteOlderLoad() })
+            } else if start > 0 {
                 ChatLoadOlderTrigger(
                     timelineTop: timelineTop,
                     settled: timeline.settled,
@@ -690,7 +708,10 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
             ForEach(rows) { message in
                 timelineMessageItem(message)
             }
-            if store.turnStartedAt != nil, store.messages.last?.role != .assistant, settings.showsActivityBlock {
+            if store.showsLiveActivityBlock,
+               store.turnStartedAt != nil,
+               store.messages.last?.role != .assistant,
+               settings.showsActivityBlock {
                 ActivityBlock(store: store)
                     .id("activity-live")
             }
@@ -724,11 +745,17 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
 
     @ViewBuilder
     private func timelineMessageItem(_ message: ChatMessage) -> some View {
-        if message.role != .tool {
+        if let richRow = store.conversationRow(for: message) {
+            // 远程富行（工具/思考活动、只读图片、元数据、结构化系统/未知占位）统一复用共享行组件；
+            // 按稳定消息 id 保持每行 activityChoice，AppSettings 决定显示与默认折叠。
+            ConversationRowHost(row: richRow)
+                .id(message.id)
+        } else if message.role != .tool {
             let isLastAssistant = message.role == .assistant && message.id == lastAssistantID
             let isStreamingMessage = store.isSending && isLastAssistant && store.messages.last?.id == message.id
             let showActions = message.role == .assistant && !isStreamingMessage && !message.text.isEmpty
-            if message.role == .assistant,
+            if store.showsLiveActivityBlock,
+               message.role == .assistant,
                message.id == lastAssistantID,
                store.messages.last?.id == message.id,
                store.turnStartedAt != nil,
@@ -859,6 +886,109 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
         guard !Task.isCancelled, !store.isSending, store.pendingBusySends.isEmpty,
               store.hasMoreHistory, !store.isLoadingOlderHistory else { return }
         _ = await store.loadOlderHistory()
+    }
+
+    // MARK: - 远程显式单页翻更早历史（下拉松手 / 顶部按钮；一次一页）
+
+    private var canExplicitlyLoadOlder: Bool {
+        store.usesExplicitOlderHistoryLoading
+            && store.isReady
+            && store.hasMoreHistory
+            && !store.isLoadingOlderHistory
+            && (store.olderHistoryError?.isEmpty ?? true)
+    }
+
+    @ViewBuilder
+    private func timelineRemoteOlderEvents<Base: View>(_ base: Base, proxy: ScrollViewProxy) -> some View {
+        if store.usesExplicitOlderHistoryLoading {
+            base
+                .modifier(ChatRemotePullOlderModifier(enabled: canExplicitlyLoadOlder,
+                                                      threshold: 56,
+                                                      onArmedChange: { armed in
+                                                          if remoteOlderPullArmed != armed {
+                                                              remoteOlderPullArmed = armed
+                                                          }
+                                                      },
+                                                      onTrigger: { beginRemoteOlderLoad() }))
+                .onChange(of: messageIDs.first) { _, newFirst in
+                    handleRemoteFirstMessageChange(newFirst, proxy: proxy)
+                }
+                .onDisappear {
+                    if remoteOlderPullArmed { remoteOlderPullArmed = false }
+                    pendingRemoteOlderAnchorID = nil
+                    remoteOlderAnchorRestoreToken &+= 1
+                }
+        } else {
+            base
+        }
+    }
+
+    private func beginRemoteOlderLoad() {
+        // 失败重试也要能进入这里（所以不要求 olderHistoryError 为空）；在途互斥由 store 保证。
+        guard store.usesExplicitOlderHistoryLoading,
+              store.isReady,
+              store.hasMoreHistory,
+              !store.isLoadingOlderHistory,
+              let anchor = store.messages.first?.id else { return }
+        // 记录触发时的首条消息：新页插入头部并布局稳定后，把阅读位置锚回这条消息（不跳顶）。
+        pendingRemoteOlderAnchorID = anchor
+        Task { @MainActor in
+            let changed = await store.loadOlderHistory()
+            guard !Task.isCancelled else { return }
+            // 若本次调用只是被在途请求挡回（未真正发页），不要清掉真正那次的锚点。
+            if !changed, !store.isLoadingOlderHistory, pendingRemoteOlderAnchorID == anchor {
+                pendingRemoteOlderAnchorID = nil
+            }
+        }
+    }
+
+    private func handleRemoteFirstMessageChange(_ newFirst: String?, proxy: ScrollViewProxy) {
+        guard store.usesExplicitOlderHistoryLoading else { return }
+        guard let anchor = pendingRemoteOlderAnchorID else { return }
+        guard store.messages.contains(where: { $0.id == anchor }) else {
+            pendingRemoteOlderAnchorID = nil
+            return
+        }
+        guard newFirst != anchor.uuidString else { return }
+        pendingRemoteOlderAnchorID = nil
+        remoteOlderAnchorRestoreToken &+= 1
+        let token = remoteOlderAnchorRestoreToken
+        Task { @MainActor in
+            await restoreRemoteOlderAnchor(anchor, token: token, proxy: proxy)
+        }
+    }
+
+    @MainActor
+    private func restoreRemoteOlderAnchor(_ anchorID: UUID, token: Int, proxy: ScrollViewProxy) async {
+        // 先让 SwiftUI 提交新插入行的首轮布局；随后持续采样底层滚动内容高度，稳定后再锚回原首条消息。
+        await Task.yield()
+        guard !Task.isCancelled, remoteOlderAnchorRestoreToken == token else { return }
+        applyRemoteAnchorScroll(anchorID, proxy: proxy)
+        var lastHeight: CGFloat = -1
+        var stableSamples = 0
+        for _ in 0..<16 {
+            try? await Task.sleep(nanoseconds: 32_000_000)
+            guard !Task.isCancelled, remoteOlderAnchorRestoreToken == token else { return }
+            let height = timeline.scrollView?.contentSize.height ?? -1
+            if height > 0, abs(height - lastHeight) < 0.5 {
+                stableSamples += 1
+                if stableSamples >= 3 { break }
+            } else {
+                stableSamples = 0
+            }
+            lastHeight = height
+        }
+        guard !Task.isCancelled, remoteOlderAnchorRestoreToken == token else { return }
+        applyRemoteAnchorScroll(anchorID, proxy: proxy)
+    }
+
+    @MainActor
+    private func applyRemoteAnchorScroll(_ anchorID: UUID, proxy: ScrollViewProxy) {
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            proxy.scrollTo(anchorID, anchor: .top)
+        }
     }
 
     private var isChatMode: Bool { store.selectedPreset == "chat" }

@@ -788,7 +788,15 @@ final class ConnectionRegistry: ObservableObject {
 
 struct RemoteConnectionsView: View {
     @StateObject private var registry = ConnectionRegistry()
+    let remoteDrafts: RemoteChatDraftStore
+    /// 远程聊天页顶部「本机」快捷入口：只切到本机 Tab，不改变本机/远程各自的页面栈。
+    var onSwitchToLocal: (() -> Void)? = nil
     @State private var showPairing = false
+
+    init(remoteDrafts: RemoteChatDraftStore, onSwitchToLocal: (() -> Void)? = nil) {
+        self.remoteDrafts = remoteDrafts
+        self.onSwitchToLocal = onSwitchToLocal
+    }
 
     var body: some View {
         NavigationStack {
@@ -848,12 +856,20 @@ struct RemoteConnectionsView: View {
                     NavigationLink {
                         RemoteConnectionDetailView(profile: profile,
                                                    state: registry.state(for: profile.id),
-                                                   registry: registry)
+                                                   registry: registry,
+                                                   remoteDrafts: remoteDrafts,
+                                                   onSwitchToLocal: onSwitchToLocal)
                     } label: {
                         RemoteProfileRow(profile: profile, state: registry.state(for: profile.id))
                     }
                 }
-                .onDelete { registry.remove(at: $0) }
+                .onDelete { offsets in
+                    let removedIDs = Set(offsets.compactMap { index -> UUID? in
+                        registry.profiles.indices.contains(index) ? registry.profiles[index].id : nil
+                    })
+                    registry.remove(at: offsets)
+                    for id in removedIDs { remoteDrafts.removeProfileDrafts(id) }
+                }
             } header: {
                 HMSectionLabel(title: "已配对 / 已保存的电脑")
             } footer: {
@@ -1372,13 +1388,20 @@ private struct RemoteConnectionDetailView: View {
     let profile: ConnectionProfile
     @ObservedObject var state: RemoteConnectionState
     @ObservedObject var registry: ConnectionRegistry
+    let remoteDrafts: RemoteChatDraftStore
+    var onSwitchToLocal: (() -> Void)? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showRepair = false
     @State private var showNetworkLines = false
     @State private var collapsedWorkspaceIDs: Set<String> = []
     @State private var searchText = ""
-    @State private var selectedWorkspaceFilter: String?
-    @State private var archivedCollapsed = false
+    @State private var contentMode: RemoteDetailContentMode = .workspaces
+
+    /// 远程详情侧栏的两个互斥内容模式：工作区列表 / 已归档列表。
+    private enum RemoteDetailContentMode: Equatable {
+        case workspaces
+        case archived
+    }
 
     private var currentProfile: ConnectionProfile {
         registry.profiles.first(where: { $0.id == profile.id }) ?? profile
@@ -1396,7 +1419,7 @@ private struct RemoteConnectionDetailView: View {
         searchText.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// 先按搜索词过滤标题 / 预览 / 工作区名，再按工作区统计 chip 数量；不调用任何远端搜索接口。
+    /// 工作区模式：先按搜索词过滤标题 / 预览 / 工作区名；不调用任何远端搜索接口。
     private var searchMatchedGroups: [RemoteWorkspaceGroup] {
         let query = normalizedQuery
         return state.workspaceGroups.map { group in
@@ -1415,9 +1438,16 @@ private struct RemoteConnectionDetailView: View {
     }
 
     private var filteredGroups: [RemoteWorkspaceGroup] {
-        return searchMatchedGroups.filter { group in
-            guard !group.sessions.isEmpty else { return false }
-            return selectedWorkspaceFilter == nil || group.id == selectedWorkspaceFilter
+        return searchMatchedGroups.filter { !$0.sessions.isEmpty }
+    }
+
+    /// 已归档模式同样受当前搜索词过滤（标题 / 预览），计数 M 与此列表一致。
+    private var searchMatchedArchivedSessions: [RemoteSessionRow] {
+        let query = normalizedQuery
+        guard !query.isEmpty else { return state.archivedSessions }
+        return state.archivedSessions.filter { row in
+            if row.title.localizedCaseInsensitiveContains(query) { return true }
+            return (row.preview ?? "").localizedCaseInsensitiveContains(query)
         }
     }
 
@@ -1548,8 +1578,6 @@ private struct RemoteConnectionDetailView: View {
             loadingState
         } else if let error = state.errorMessage {
             errorState(error)
-        } else if state.sessions.isEmpty {
-            emptyState
         } else {
             sessionList
         }
@@ -1608,36 +1636,34 @@ private struct RemoteConnectionDetailView: View {
     }
 
     private var emptyState: some View {
-        VStack(spacing: 0) {
-            HMStateCard(
-                icon: "bubble.left.and.bubble.right",
-                title: "这台电脑还没有会话",
-                message: "电脑上的 AI Hub 会话出现后会显示在这里。当前版本只读展示会话列表。",
-                tint: HMColor.textSecondary
-            )
-            Spacer(minLength: 0)
+        VStack(spacing: 8) {
+            Image(systemName: "bubble.left.and.bubble.right")
+                .font(.system(size: 20, weight: .regular))
+                .foregroundStyle(HMColor.textTertiary)
+            Text("这台电脑还没有会话")
+                .font(.system(size: 13.5, weight: .medium))
+                .foregroundStyle(HMColor.textSecondary)
+            Text("电脑上的 AI Hub 会话出现后会显示在这里；已归档会话可在「已归档」中查看。")
+                .font(.system(size: 12))
+                .foregroundStyle(HMColor.textTertiary)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(.horizontal, HMMetrics.pagePadding)
-        .padding(.top, 26)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 26)
+        .accessibilityElement(children: .combine)
     }
 
     private var sessionList: some View {
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: 12) {
                 HMSidebarSearchField(placeholder: "搜索远程会话", text: $searchText, dismissKeyboardOnSubmit: true)
-                remoteFilterChips
+                remoteContentModeChips
                 if let notice = state.autoSelectionNotice {
                     HMNotice(text: notice, tone: .success, icon: "checkmark.circle.fill")
                 }
-                archivedActionNotice
-                ForEach(filteredGroups) { group in
-                    remoteWorkspaceSection(group)
-                }
-                if filteredGroups.isEmpty {
-                    HMSidebarEmptyHint(text: isSearching ? "没有匹配的会话" : "这个工作区还没有会话")
-                }
-                archivedSection
+                remoteModeContent
                 remoteFooter
             }
             .padding(.horizontal, HMMetrics.pagePadding)
@@ -1648,30 +1674,104 @@ private struct RemoteConnectionDetailView: View {
         }
         .scrollDismissesKeyboard(.interactively)
         .refreshable { await refreshDetail() }
-        .onChange(of: state.workspaceGroups) { groups in
-            if let filter = selectedWorkspaceFilter, !groups.contains(where: { $0.id == filter }) {
-                selectedWorkspaceFilter = nil
+    }
+
+    /// 顶部两个互斥内容模式胶囊：工作区 N / 已归档 M；计数都随当前搜索词更新。
+    private var remoteContentModeChips: some View {
+        return HStack(spacing: 8) {
+            HMSidebarFilterChip(title: "工作区",
+                                count: totalSearchMatchedCount,
+                                selected: contentMode == .workspaces) {
+                selectContentMode(.workspaces)
+            }
+            HMSidebarFilterChip(title: "已归档",
+                                count: searchMatchedArchivedSessions.count,
+                                selected: contentMode == .archived) {
+                selectContentMode(.archived)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 2)
+        .padding(.vertical, 2)
+    }
+
+    private func selectContentMode(_ mode: RemoteDetailContentMode) {
+        guard contentMode != mode else { return }
+        HMHaptics.select()
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+            contentMode = mode
+        }
+    }
+
+    @ViewBuilder
+    private var remoteModeContent: some View {
+        switch contentMode {
+        case .workspaces:
+            workspaceModeContent
+        case .archived:
+            archivedModeContent
+        }
+    }
+
+    @ViewBuilder
+    private var workspaceModeContent: some View {
+        if state.sessions.isEmpty && !isSearching {
+            emptyState
+        } else {
+            ForEach(filteredGroups) { group in
+                remoteWorkspaceSection(group)
+            }
+            if filteredGroups.isEmpty {
+                HMSidebarEmptyHint(text: isSearching ? "没有匹配的会话" : "还没有可显示的会话")
             }
         }
     }
 
-    private var remoteFilterChips: some View {
-        return ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                HMSidebarFilterChip(title: "全部", count: totalSearchMatchedCount, selected: selectedWorkspaceFilter == nil) {
-                    HMHaptics.select()
-                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) { selectedWorkspaceFilter = nil }
-                }
-                ForEach(searchMatchedGroups) { group in
-                    HMSidebarFilterChip(title: group.title, count: group.sessions.count, selected: selectedWorkspaceFilter == group.id) {
-                        HMHaptics.select()
-                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) { selectedWorkspaceFilter = group.id }
-                    }
+    /// 已归档模式：只展示归档列表（搜索同时过滤）+ 恢复/归档加载结果提示 + 空态/失败提示。
+    @ViewBuilder
+    private var archivedModeContent: some View {
+        let archivedRows = searchMatchedArchivedSessions
+        archivedActionNotice
+        if let notice = state.archivedGroupingNotice {
+            HMNotice(text: notice, tone: .warning, icon: "exclamationmark.triangle.fill")
+        }
+        if !archivedRows.isEmpty {
+            VStack(spacing: 4) {
+                ForEach(archivedRows) { row in
+                    RemoteArchivedSessionRow(
+                        row: row,
+                        isRestoring: state.isRestoringSessionID == row.id,
+                        onRestore: {
+                            Task { await state.restoreArchivedSession(row, profile: currentProfile) }
+                        }
+                    )
                 }
             }
-            .padding(.horizontal, 2)
-            .padding(.vertical, 2)
+        } else if state.archivedGroupingNotice == nil {
+            archivedEmptyState
         }
+    }
+
+    private var archivedEmptyState: some View {
+        return VStack(spacing: 8) {
+            Image(systemName: "archivebox")
+                .font(.system(size: 20, weight: .regular))
+                .foregroundStyle(HMColor.textTertiary)
+            Text(isSearching ? "没有匹配的归档会话" : "暂无已归档会话")
+                .font(.system(size: 13.5, weight: .medium))
+                .foregroundStyle(HMColor.textSecondary)
+            if !isSearching {
+                Text("电脑端归档的会话会显示在这里，可恢复到工作区列表。")
+                    .font(.system(size: 12))
+                    .foregroundStyle(HMColor.textTertiary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 26)
+        .accessibilityElement(children: .combine)
     }
 
     private func remoteWorkspaceSection(_ group: RemoteWorkspaceGroup) -> some View {
@@ -1693,7 +1793,10 @@ private struct RemoteConnectionDetailView: View {
             if !collapsed {
                 VStack(spacing: 2) {
                     ForEach(group.sessions) { row in
-                        RemoteSessionRowView(profile: currentProfile, row: row)
+                        RemoteSessionRowView(profile: currentProfile,
+                                             row: row,
+                                             remoteDrafts: remoteDrafts,
+                                             onSwitchToLocal: onSwitchToLocal)
                     }
                 }
             }
@@ -1724,52 +1827,6 @@ private struct RemoteConnectionDetailView: View {
             HMNotice(text: success, tone: .success, icon: "checkmark.circle.fill")
         } else if let error = state.archivedActionError {
             HMNotice(text: error, tone: .error, icon: "exclamationmark.triangle.fill")
-        }
-    }
-
-    @ViewBuilder
-    private var archivedSection: some View {
-        if !state.archivedSessions.isEmpty {
-            VStack(alignment: .leading, spacing: 6) {
-                HMSidebarWorkspaceHeader(
-                    title: "已归档",
-                    count: state.archivedSessions.count,
-                    collapsed: archivedCollapsed,
-                    iconName: "archivebox",
-                    accessibilityText: "已归档，共 \(state.archivedSessions.count) 个会话，\(archivedCollapsed ? "已折叠，轻点展开" : "已展开，轻点折叠")",
-                    onToggle: { toggleArchivedSection() }
-                ) {
-                    EmptyView()
-                }
-                if !archivedCollapsed {
-                    VStack(spacing: 4) {
-                        ForEach(state.archivedSessions) { row in
-                            RemoteArchivedSessionRow(
-                                row: row,
-                                isRestoring: state.isRestoringSessionID == row.id,
-                                onRestore: {
-                                    Task { await state.restoreArchivedSession(row, profile: currentProfile) }
-                                }
-                            )
-                        }
-                    }
-                }
-                if let notice = state.archivedGroupingNotice {
-                    Text(notice)
-                        .font(.system(size: 12))
-                        .foregroundStyle(HMColor.warning)
-                        .padding(.horizontal, 12)
-                }
-            }
-        } else if let notice = state.archivedGroupingNotice {
-            HMNotice(text: notice, tone: .warning, icon: "exclamationmark.triangle.fill")
-        }
-    }
-
-    private func toggleArchivedSection() {
-        HMHaptics.select()
-        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
-            archivedCollapsed.toggle()
         }
     }
 
@@ -1846,6 +1903,8 @@ private struct RemoteConnectionDetailView: View {
 private struct RemoteSessionRowView: View {
     let profile: ConnectionProfile
     let row: RemoteSessionRow
+    let remoteDrafts: RemoteChatDraftStore
+    var onSwitchToLocal: (() -> Void)? = nil
 
     private var updatedText: String? {
         guard let updatedAt = row.updatedAt else { return nil }
@@ -1862,7 +1921,10 @@ private struct RemoteSessionRowView: View {
 
     var body: some View {
         return NavigationLink {
-            RemoteChatView(profile: profile, session: row)
+            RemoteChatView(profile: profile,
+                           session: row,
+                           drafts: remoteDrafts,
+                           onSwitchToLocal: onSwitchToLocal)
                 .id(row.id)
         } label: {
             HMSidebarSessionRowContent(title: row.title) {
