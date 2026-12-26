@@ -336,6 +336,7 @@ struct RemoteHistoryItem: Identifiable, Equatable {
     let id: String
     let seq: Int
     let time: Double?
+    let turn: Int?
     let role: String?
     let kind: String?
     let text: String
@@ -450,6 +451,7 @@ struct RemoteHistoryItem: Identifiable, Equatable {
             id: id,
             seq: seq,
             time: RemoteHistoryJSON.double(raw["time"]),
+            turn: RemoteHistoryJSON.int(raw["turn"]),
             role: RemoteHistoryJSON.string(raw["role"]),
             kind: RemoteHistoryJSON.string(raw["kind"]),
             text: text,
@@ -615,5 +617,22 @@ enum RemoteHistoryMerge {
                 if changed { items[index].turnProcess = process }
             }
         }
+    }
+}
+
+/// 展示口径：同一 turn 的文件/用量/耗时元数据只在最后一条带正文的助手行出现，避免中间工具行重复刷屏。
+enum RemoteHistoryPresentation {
+    static func metadataRowIDs(in items: [RemoteHistoryItem]) -> Set<String> {
+        var latestByTurn: [Int: (id: String, seq: Int)] = [:]
+        var untaggedTextIDs: Set<String> = []
+        for item in items where item.isMessage && !item.isUserMessage && !item.text.isEmpty {
+            if let turn = item.turn {
+                if let existing = latestByTurn[turn], existing.seq >= item.seq { continue }
+                latestByTurn[turn] = (item.id, item.seq)
+            } else {
+                untaggedTextIDs.insert(item.id)
+            }
+        }
+        return Set(latestByTurn.values.map { $0.id }).union(untaggedTextIDs)
     }
 }

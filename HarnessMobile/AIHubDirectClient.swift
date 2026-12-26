@@ -169,6 +169,15 @@ final class AIHubDirectClient {
     private static let apiBasePath = "/api/mobile/v1/"
     private static let defaultTimeout: TimeInterval = 20
     private static let upperHex = Array("0123456789ABCDEF".utf8)
+    /// 匿名 health 探测独立短超时会话，不复用 E2EE 请求会话，也不持久化 cookie/凭据。
+    private static let probeSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 3.5
+        config.timeoutIntervalForResource = 5
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        return URLSession(configuration: config)
+    }()
 
     init(baseURL: URL, credentials: AIHubPairedCredentials, session: URLSession = .shared) {
         self.baseURL = baseURL
@@ -601,6 +610,33 @@ final class AIHubDirectClient {
             throw Self.mapFailure(Self.parseServerFailure(raw: raw, statusCode: 200, retryAfter: retryAfter))
         }
         return raw
+    }
+
+    /// 对任意候选直连地址做公开 `/health` 延迟探测；无需凭据，失败仅返回可读错误，不打印敏感信息。
+    static func probeHealth(baseURL: URL, timeout: TimeInterval = 3.5) async -> Result<Int, AIHubDirectError> {
+        guard let normalized = try? normalizedBaseURL(baseURL),
+              let url = URL(string: normalized.absoluteString + apiBasePath + "health") else {
+            return .failure(.invalidBaseURL)
+        }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
+        request.httpMethod = "GET"
+        let started = Date()
+        do {
+            let (data, response) = try await probeSession.data(for: request)
+            guard let http = response as? HTTPURLResponse else { return .failure(.invalidResponse) }
+            guard http.statusCode == 200 else {
+                return .failure(mapFailure(parseServerFailure(data: data, statusCode: http.statusCode, retryAfter: nil)))
+            }
+            guard let raw = jsonObject(data), !isFailurePayload(raw) else { return .failure(.invalidResponse) }
+            let elapsedMs = Int(Date().timeIntervalSince(started) * 1000.0)
+            return .success(max(elapsedMs, 0))
+        } catch let error as URLError {
+            return .failure(.network(friendlyNetworkMessage(for: error)))
+        } catch is CancellationError {
+            return .failure(.network("请求已取消。"))
+        } catch {
+            return .failure(.network("网络请求失败：\(error.localizedDescription)"))
+        }
     }
 
     // MARK: - URL / 编码 / 校验

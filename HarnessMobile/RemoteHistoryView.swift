@@ -7,6 +7,8 @@ struct RemoteHistoryView: View {
     @State private var followBottom = true
     @State private var hasNewContentWhileReading = false
     @State private var didInitialScroll = false
+    /// 活动过程展开/折叠的用户选择，按 item.id 持有，避免 2.8s 轮询替换 items 时重置。
+    @State private var activityChoiceByID: [String: Bool] = [:]
 
     private static let bottomID = "remote-history-bottom"
 
@@ -146,7 +148,7 @@ struct RemoteHistoryView: View {
         ScrollViewReader { proxy in
             ZStack(alignment: .bottomTrailing) {
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 14) {
+                    VStack(alignment: .leading, spacing: ChatTimelineWindow.rowSpacing) {
                         RemoteHistoryTopSentinel(canLoad: store.canLoadOlder) {
                             Task { await store.loadOlder() }
                         }
@@ -158,13 +160,15 @@ struct RemoteHistoryView: View {
                         olderLoader
 
                         ForEach(store.items) { item in
-                            RemoteHistoryItemRow(item: item)
+                            RemoteHistoryItemRow(item: item,
+                                                 showMetadata: metadataRowIDs.contains(item.id),
+                                                 choice: $activityChoiceByID[item.id])
                                 .id(item.id)
                         }
                     }
                     .padding(.horizontal, HMMetrics.pagePadding)
-                    .padding(.top, 10)
-                    .frame(maxWidth: 720)
+                    .padding(.top, 12)
+                    .frame(maxWidth: HMMetrics.readableWidth)
                     .frame(maxWidth: .infinity)
 
                     bottomSentinel
@@ -176,7 +180,7 @@ struct RemoteHistoryView: View {
                 .onAppear {
                     if !didInitialScroll, !store.items.isEmpty {
                         didInitialScroll = true
-                        proxy.scrollTo(Self.bottomID, anchor: .bottom)
+                        scrollToBottomAfterLayout(proxy: proxy, animated: false, force: true)
                     }
                 }
                 .onChange(of: store.prependRequestID) { _, _ in
@@ -223,18 +227,18 @@ struct RemoteHistoryView: View {
             .onDisappear { followBottom = false }
     }
 
+    private var metadataRowIDs: Set<String> {
+        RemoteHistoryPresentation.metadataRowIDs(in: store.items)
+    }
+
     private func handleContentAppend(proxy: ScrollViewProxy) {
         if !didInitialScroll {
             didInitialScroll = true
-            withTransaction(Transaction(animation: nil)) {
-                proxy.scrollTo(Self.bottomID, anchor: .bottom)
-            }
+            scrollToBottomAfterLayout(proxy: proxy, animated: false, force: true)
             return
         }
         if followBottom {
-            withTransaction(Transaction(animation: nil)) {
-                proxy.scrollTo(Self.bottomID, anchor: .bottom)
-            }
+            scrollToBottomAfterLayout(proxy: proxy, animated: false, force: false)
         } else {
             hasNewContentWhileReading = true
         }
@@ -244,8 +248,18 @@ struct RemoteHistoryView: View {
         HMHaptics.tap()
         followBottom = true
         hasNewContentWhileReading = false
-        withTransaction(Transaction(animation: .easeOut(duration: 0.2))) {
-            proxy.scrollTo(Self.bottomID, anchor: .bottom)
+        scrollToBottomAfterLayout(proxy: proxy, animated: true, force: true)
+    }
+
+    /// 等 SwiftUI 完成一轮布局后再贴底，避免流式增量刚插入、内容高度未更新时抢滚导致空白/错位。
+    private func scrollToBottomAfterLayout(proxy: ScrollViewProxy, animated: Bool, force: Bool) {
+        Task { @MainActor in
+            await Task.yield()
+            try? await Task.sleep(nanoseconds: 16_000_000)
+            guard !Task.isCancelled, force || followBottom else { return }
+            withTransaction(Transaction(animation: animated ? .easeOut(duration: 0.2) : nil)) {
+                proxy.scrollTo(Self.bottomID, anchor: .bottom)
+            }
         }
     }
 

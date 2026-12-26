@@ -2477,29 +2477,12 @@ struct ActivityBlock: View {
         }
     }
 
-    private var processTitle: String {
-        let ranked = rankedProcessKeys
-        let labels = ranked.prefix(3).map { doneLabel(for: $0.key) }
-        guard let first = labels.first else { return "" }
-        if labels.count == 1 { return first }
-        let continuation: (String) -> String = { label in
-            guard first.hasPrefix("已"), label.hasPrefix("已") else { return label }
-            return String(label.dropFirst())
-        }
-        if labels.count == 2 { return first + "并" + continuation(labels[1]) }
-        var title = first + "，" + labels.dropFirst().map(continuation).joined(separator: "，")
-        if ranked.count > 3 { title += "等" }
-        return title
-    }
-
     private var headline: String {
-        if store.isSending {
-            if store.pendingApproval != nil { return "等待你的批准，正在思考下一步" }
-            if let tool = runningTool, let name = tool.name { return "执行了\(toolDisplayName(name))，正在思考下一步" }
-            if !processTitle.isEmpty { return "\(processTitle)，正在思考下一步" }
-            return "正在分析请求"
-        }
-        return store.lastTurnFailed ? "分析未完成" : "已完成分析"
+        ConversationActivityHeadline.text(isSending: store.isSending,
+                                          hasPendingApproval: store.pendingApproval != nil,
+                                          runningToolName: runningTool?.name,
+                                          toolNames: toolItems.map(\.name),
+                                          lastTurnFailed: store.lastTurnFailed)
     }
 
     private func elapsed(at now: Date) -> Double {
@@ -2677,273 +2660,34 @@ struct ActivityBlock: View {
 
 struct MessageBubble: View {
     @EnvironmentObject private var settings: AppSettings
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let message: ChatMessage
     var isStreaming: Bool = false
     var showsCopyAction: Bool = false
     var copied: Bool = false
     var onCopy: (() -> Void)? = nil
     var onOpenImage: ((ChatImageAttachment) -> Void)? = nil
-    /// 多图默认折叠（前 2 张 + "+N"），每条消息独立，点击 +N 展开 / 点"收起"复原。
-    @State private var imagesExpanded = false
-
-    private let gridThumbSize: CGFloat = 80
-    private let gridSpacing: CGFloat = 6
-
-    private var isUser: Bool { message.role == .user }
+    @State private var activityChoice: Bool? = nil
 
     var body: some View {
-        if isUser {
-            userMessage
-        } else {
-            assistantMessage
+        let row = LocalChatUIMapper.messageRow(message,
+                                               isStreaming: isStreaming,
+                                               showsCopyAction: false,
+                                               copied: false,
+                                               onCopy: nil,
+                                               onOpenImage: onOpenImage)
+        VStack(alignment: .leading, spacing: 10) {
+            ConversationRowView(row: .message(row), activityChoice: $activityChoice)
+                .environmentObject(settings)
+            if message.role != .user {
+                if message.text.isEmpty && isStreaming { HMTypingIndicator() }
+                if !message.changedFiles.isEmpty { ChangedFilesCard(files: message.changedFiles) }
+                if let footer = message.footer { localUsageFooter(footer) }
+                if showsCopyAction && !isStreaming { localMessageActionsRow }
+            }
         }
     }
 
-    private var userMessage: some View {
-        HStack(alignment: .bottom, spacing: 0) {
-            Spacer(minLength: 48)
-            VStack(alignment: .leading, spacing: 0) {
-                if !message.images.isEmpty {
-                    userImagesView
-                }
-                if !message.text.isEmpty {
-                    Text(message.text)
-                        .font(.system(size: 16 * settings.chatFontScale))
-                        .foregroundStyle(HMColor.ink)
-                        .lineSpacing(4)
-                        .textSelection(.enabled)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, message.images.isEmpty ? 12 : 8)
-                }
-            }
-            .padding(message.images.isEmpty ? 0 : 6)
-            .background(HMColor.surfaceMuted,
-                        in: UnevenRoundedRectangle(topLeadingRadius: 22, bottomLeadingRadius: 22, bottomTrailingRadius: 6, topTrailingRadius: 22, style: .continuous))
-        }
-        .frame(maxWidth: .infinity, alignment: .trailing)
-    }
-
-    /// 用户消息图片区与文字共用同一个浅灰/深灰单色气泡：
-    /// 单图完整比例显示；2 张并排；≥3 张默认前 2 张 + "+N" 折叠，展开后 3 列网格 + "收起"按钮。
-    @ViewBuilder
-    private var userImagesView: some View {
-        let images = message.images
-        if images.count == 1 {
-            singleUserImageCell(images[0])
-                .padding(.horizontal, 6)
-                .padding(.top, 6)
-        } else if images.count == 2 {
-            HStack(spacing: 6) {
-                ForEach(images) { attachment in userImageCell(attachment, size: 124) }
-            }
-            .padding(.horizontal, 6)
-            .padding(.top, 6)
-        } else if !imagesExpanded {
-            HStack(spacing: gridSpacing) {
-                userImageCell(images[0], size: gridThumbSize)
-                userImageCell(images[1], size: gridThumbSize)
-                moreImagesTile(count: images.count - 2, size: gridThumbSize)
-            }
-            .padding(.horizontal, 6)
-            .padding(.top, 6)
-        } else {
-            VStack(alignment: .leading, spacing: gridSpacing) {
-                let rows = stride(from: 0, to: images.count, by: 3).map { start in
-                    Array(images[start..<min(start + 3, images.count)])
-                }
-                ForEach(rows.indices, id: \.self) { rowIndex in
-                    HStack(spacing: gridSpacing) {
-                        ForEach(rows[rowIndex]) { attachment in
-                            userImageCell(attachment, size: gridThumbSize)
-                        }
-                    }
-                }
-                Button {
-                    HMHaptics.tap()
-                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
-                        imagesExpanded = false
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "chevron.up")
-                            .font(.system(size: 10, weight: .bold))
-                        Text("收起")
-                            .font(.system(size: 12, weight: .semibold))
-                    }
-                    .foregroundStyle(HMColor.ink)
-                    .padding(.horizontal, 10)
-                    .frame(height: 28)
-                    .background(HMColor.fillStrong, in: Capsule())
-                    .contentShape(Capsule())
-                }
-                .buttonStyle(HMScaleButtonStyle())
-                .accessibilityLabel("收起图片")
-            }
-            .padding(.horizontal, 6)
-            .padding(.top, 6)
-            .padding(.bottom, 2)
-        }
-    }
-
-    /// 折叠态的 "+N" 格：以第 3 张降采样缩略图压暗为底，点击展开全部，热区 80×80。
-    private func moreImagesTile(count: Int, size: CGFloat) -> some View {
-        return Button {
-            HMHaptics.tap()
-            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
-                imagesExpanded = true
-            }
-        } label: {
-            ZStack {
-                if let data = message.images[2].data,
-                   let thumb = HMAttachmentThumbnail.image(for: data) {
-                    Image(uiImage: thumb)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: size, height: size)
-                        .overlay(Color.black.opacity(0.58))
-                } else {
-                    Rectangle().fill(HMColor.fillStrong)
-                }
-                Text("+\(count)")
-                    .font(.system(size: 20, weight: .bold))
-                    .foregroundStyle(Color.white)
-            }
-            .frame(width: size, height: size)
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(HMColor.hairline, lineWidth: 0.8))
-            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        }
-        .buttonStyle(HMScaleButtonStyle())
-        .accessibilityLabel("还有 \(count) 张图片，点按展开全部")
-    }
-
-    /// 单张聊天图片（尤其长截图）保持完整宽高比不裁切：按最大 220×320 等比缩放展示，
-    /// 点击仍进入整屏 aspect-fit 预览；多图网格保持原方格布局。
-    @ViewBuilder
-    private func singleUserImageCell(_ attachment: ChatImageAttachment) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
-        if let data = attachment.data,
-           let image = HMAttachmentThumbnail.image(for: data, maxPixelSize: 640) {
-            Button {
-                HMHaptics.tap()
-                onOpenImage?(attachment)
-            } label: {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(maxWidth: 220, maxHeight: 320)
-                    .clipShape(shape)
-                    .overlay(shape.strokeBorder(HMColor.hairline, lineWidth: 0.8))
-                    .contentShape(shape)
-            }
-            .buttonStyle(HMScaleButtonStyle())
-            .accessibilityLabel("查看已发送图片")
-        } else if attachment.failed {
-            ZStack {
-                shape.fill(HMColor.surfaceMuted)
-                VStack(spacing: 4) {
-                    Image(systemName: "photo.badge.exclamationmark")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(HMColor.textTertiary)
-                    Text("图片不可用")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(HMColor.textSecondary)
-                }
-            }
-            .frame(width: 176, height: 176)
-            .overlay(shape.strokeBorder(HMColor.hairline, lineWidth: 0.8))
-            .accessibilityLabel("历史图片暂不可用")
-        } else {
-            ZStack {
-                shape.fill(HMColor.surfaceMuted)
-                VStack(spacing: 5) {
-                    ProgressView().controlSize(.mini).tint(HMColor.textSecondary)
-                    Text("图片加载中…")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(HMColor.textTertiary)
-                }
-            }
-            .frame(width: 176, height: 176)
-            .overlay(shape.strokeBorder(HMColor.hairline, lineWidth: 0.8))
-            .accessibilityLabel("历史图片加载中")
-        }
-    }
-
-    @ViewBuilder
-    private func userImageCell(_ attachment: ChatImageAttachment, size: CGFloat) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
-        if let data = attachment.data, let image = HMAttachmentThumbnail.image(for: data) {
-            Button {
-                HMHaptics.tap()
-                onOpenImage?(attachment)
-            } label: {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: size, height: size)
-                    .clipShape(shape)
-                    .overlay(shape.strokeBorder(HMColor.hairline, lineWidth: 0.8))
-                    .contentShape(shape)
-            }
-            .buttonStyle(HMScaleButtonStyle())
-            .accessibilityLabel("查看已发送图片")
-        } else if attachment.failed {
-            ZStack {
-                shape.fill(HMColor.surfaceMuted)
-                VStack(spacing: 4) {
-                    Image(systemName: "photo.badge.exclamationmark")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(HMColor.textTertiary)
-                    Text("图片不可用")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(HMColor.textSecondary)
-                }
-            }
-            .frame(width: size, height: size)
-            .overlay(shape.strokeBorder(HMColor.hairline, lineWidth: 0.8))
-            .accessibilityLabel("历史图片暂不可用")
-        } else {
-            ZStack {
-                shape.fill(HMColor.surfaceMuted)
-                VStack(spacing: 5) {
-                    ProgressView().controlSize(.mini).tint(HMColor.textSecondary)
-                    Text("图片加载中…")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(HMColor.textTertiary)
-                }
-            }
-            .frame(width: size, height: size)
-            .overlay(shape.strokeBorder(HMColor.hairline, lineWidth: 0.8))
-            .accessibilityLabel("历史图片加载中")
-        }
-    }
-
-    private var assistantMessage: some View {
-        HStack(alignment: .top, spacing: 10) {
-            HMAssistantAvatar()
-            VStack(alignment: .leading, spacing: 10) {
-                if !message.text.isEmpty {
-                    HMMarkdownText(text: message.text, isStreaming: isStreaming)
-                } else if isStreaming {
-                    HMTypingIndicator()
-                }
-                if !message.changedFiles.isEmpty {
-                    ChangedFilesCard(files: message.changedFiles)
-                }
-                if let footer = message.footer {
-                    usageFooter(footer)
-                }
-                if showsCopyAction && !isStreaming {
-                    messageActionsRow
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func usageFooter(_ footer: TurnUsageFooter) -> some View {
+    private func localUsageFooter(_ footer: TurnUsageFooter) -> some View {
         return HStack(spacing: 5) {
             if footer.totalTokens > 0, settings.usageDetail == .detailed {
                 Image(systemName: "sum")
@@ -2963,12 +2707,13 @@ struct MessageBubble: View {
 
     /// 已完成的助手回复只提供逐条「复制」；分叉是整段会话级操作，统一由侧栏原生 contextMenu 提供。
     /// 重新生成/点赞点踩暂未接入（官方移动端 overlay 已禁用 feedback 类插件，且无 regenerate RPC），故不放置假按钮。
-    private var messageActionsRow: some View {
-        HStack(spacing: 8) {
+    private var localMessageActionsRow: some View {
+        HStack(spacing: 12) {
             Button {
+                HMHaptics.tap()
                 onCopy?()
             } label: {
-                HStack(spacing: 5) {
+                HStack(spacing: 4) {
                     Image(systemName: copied ? "checkmark" : "doc.on.doc")
                         .font(.system(size: 10.5, weight: .semibold))
                     Text(copied ? "已复制" : "复制")
@@ -2978,7 +2723,8 @@ struct MessageBubble: View {
                 .padding(.horizontal, 10)
                 .frame(height: 28)
                 .background(HMColor.fillSoft.opacity(0.7), in: Capsule())
-                .overlay(Capsule().strokeBorder(copied ? HMColor.success.opacity(0.28) : HMColor.hairline, lineWidth: 0.8))
+                .overlay(Capsule().strokeBorder(copied ? HMColor.success.opacity(0.28) : HMColor.hairline,
+                                                lineWidth: 0.8))
                 .contentShape(Capsule())
             }
             .buttonStyle(HMScaleButtonStyle())

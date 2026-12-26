@@ -11,6 +11,29 @@ struct ConnectionProfile: Identifiable, Codable, Equatable {
     var baseURLString: String?
     var instanceId: String?
     var pairedAt: Double?
+    /// 同一台电脑的直连候选线路；旧档案缺少该键时由 init(from:) 兜底为 []。
+    var candidateLines: [RemoteNetworkLine] = []
+    /// 自动/手动选线模式；旧档案缺省自动。
+    var lineMode: RemoteNetworkSelectionMode = .automatic
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, host, port, baseURLString, instanceId, pairedAt, candidateLines, lineMode
+    }
+
+    /// 旧 build45 档案没有 candidateLines 键；合成 Decodable 会对非可选属性直接 decode 而抛 keyNotFound，
+    /// 因此显式用 decodeIfPresent 兜底为空数组，避免升级后整份档案解码失败。Encodable 仍由编译器合成。
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        name = try container.decode(String.self, forKey: .name)
+        host = try container.decode(String.self, forKey: .host)
+        port = try container.decode(Int.self, forKey: .port)
+        baseURLString = try container.decodeIfPresent(String.self, forKey: .baseURLString)
+        instanceId = try container.decodeIfPresent(String.self, forKey: .instanceId)
+        pairedAt = try container.decodeIfPresent(Double.self, forKey: .pairedAt)
+        candidateLines = try container.decodeIfPresent([RemoteNetworkLine].self, forKey: .candidateLines) ?? []
+        lineMode = try container.decodeIfPresent(RemoteNetworkSelectionMode.self, forKey: .lineMode) ?? .automatic
+    }
 
     init(id: UUID = UUID(),
          name: String,
@@ -18,7 +41,9 @@ struct ConnectionProfile: Identifiable, Codable, Equatable {
          port: Int,
          baseURLString: String? = nil,
          instanceId: String? = nil,
-         pairedAt: Double? = nil) {
+         pairedAt: Double? = nil,
+         candidateLines: [RemoteNetworkLine] = [],
+         lineMode: RemoteNetworkSelectionMode = .automatic) {
         self.id = id
         self.name = name
         self.host = host
@@ -26,6 +51,8 @@ struct ConnectionProfile: Identifiable, Codable, Equatable {
         self.baseURLString = baseURLString
         self.instanceId = instanceId
         self.pairedAt = pairedAt
+        self.candidateLines = candidateLines
+        self.lineMode = lineMode
     }
 
     /// 配对档案优先使用保存的完整基址（可含部署前缀）；旧档案回退 http://host:port。
@@ -42,6 +69,32 @@ struct ConnectionProfile: Identifiable, Codable, Equatable {
     var displayAddress: String {
         if let url = resolvedBaseURL { return AIHubDirectAddress.hostPortDisplay(for: url) }
         return host.isEmpty ? "地址无效" : "\(host):\(port)"
+    }
+
+    /// 持久化候选 + Keychain 凭据中的 lanUrls/ipv6Candidates + 当前线路；去重且当前线路排首位。
+    /// 仅返回 http/https 直连地址，relay/public/TCP 已在配对解析时排除。
+    func resolvedCandidateLines() -> [RemoteNetworkLine] {
+        var lines: [RemoteNetworkLine] = []
+        var seen = Set<String>()
+        func append(_ raw: String, label: String) {
+            guard let url = AIHubDirectAddress.normalizedBaseURL(from: raw),
+                  seen.insert(url.absoluteString).inserted else { return }
+            lines.append(RemoteNetworkLine(urlString: url.absoluteString, label: label))
+        }
+        for line in candidateLines { append(line.urlString, label: line.label) }
+        if let credentials = AIHubPairedCredentials.load(profileID: id.uuidString) {
+            for raw in credentials.lanUrls ?? [] { append(raw, label: "局域网直连") }
+            for raw in credentials.ipv6Candidates ?? [] { append(raw, label: "IPv6 直连") }
+        }
+        if let current = resolvedBaseURL {
+            let currentURL = current.absoluteString
+            append(currentURL, label: "当前线路")
+            if let index = lines.firstIndex(where: { $0.urlString == currentURL }) {
+                lines.remove(at: index)
+            }
+            lines.insert(RemoteNetworkLine(urlString: currentURL, label: "当前线路"), at: 0)
+        }
+        return lines
     }
 }
 
@@ -213,9 +266,16 @@ final class RemoteConnectionState: ObservableObject {
     @Published private(set) var isRestoringSessionID: String?
     @Published private(set) var archivedActionError: String?
     @Published private(set) var archivedActionSuccess: String?
+    /// 当前线路最近一次公开 /health 延迟探测结果。
+    @Published private(set) var currentLineProbe: RemoteLineProbeState = .idle
+    /// 自动选线状态与最佳可达延迟。
+    @Published private(set) var isAutoSelecting = false
+    @Published private(set) var bestAutoProbe: RemoteLineProbeState = .idle
+    @Published private(set) var autoSelectionNotice: String?
 
     private var client: AIHubDirectClient?
     private var loadToken = UUID()
+    private var autoSelectGeneration = UUID()
 
     init(hasCredential: Bool) {
         self.status = hasCredential ? .disconnected : .unpaired
@@ -233,6 +293,11 @@ final class RemoteConnectionState: ObservableObject {
         isRestoringSessionID = nil
         archivedActionError = nil
         archivedActionSuccess = nil
+        currentLineProbe = .idle
+        isAutoSelecting = false
+        bestAutoProbe = .idle
+        autoSelectionNotice = nil
+        autoSelectGeneration = UUID()
         errorMessage = nil
         needsRepair = false
         status = .disconnected
@@ -246,7 +311,115 @@ final class RemoteConnectionState: ObservableObject {
         isRestoringSessionID = nil
         archivedActionError = nil
         archivedActionSuccess = nil
+        currentLineProbe = .idle
+        isAutoSelecting = false
+        autoSelectionNotice = nil
+        autoSelectGeneration = UUID()
         if status == .connecting { status = .disconnected }
+    }
+
+    /// 当前线路延迟展示（只读探测，不影响 E2EE 状态）；失败仅更新探测状态，不覆盖会话错误。
+    func probeCurrentLine(profile: ConnectionProfile) async {
+        guard let url = profile.resolvedBaseURL else {
+            currentLineProbe = .failed("地址无效")
+            return
+        }
+        currentLineProbe = .measuring
+        switch await AIHubDirectClient.probeHealth(baseURL: url) {
+        case .success(let ms):
+            currentLineProbe = .ok(ms)
+        case .failure(let error):
+            currentLineProbe = .failed(Self.shortProbeFailure(error))
+        }
+    }
+
+    func setCurrentLineProbe(_ probe: RemoteLineProbeState) {
+        currentLineProbe = probe
+    }
+
+    /// 并发探测全部直连候选，失败隔离；结果按候选 urlString 索引。
+    static func probeLines(_ lines: [RemoteNetworkLine]) async -> [String: RemoteLineProbeState] {
+        return await withTaskGroup(of: (String, RemoteLineProbeState).self) { group in
+            for line in lines {
+                group.addTask {
+                    guard let url = line.url else {
+                        return (line.id, RemoteLineProbeState.failed("地址无效"))
+                    }
+                    switch await AIHubDirectClient.probeHealth(baseURL: url) {
+                    case .success(let ms): return (line.id, RemoteLineProbeState.ok(ms))
+                    case .failure(let error):
+                        return (line.id, RemoteLineProbeState.failed(shortProbeFailure(error)))
+                    }
+                }
+            }
+            var result: [String: RemoteLineProbeState] = [:]
+            for await (id, state) in group { result[id] = state }
+            return result
+        }
+    }
+
+    /// 自动模式：并发测速后选最低延迟可达候选；当前可达且不比最佳慢超过阈值时不切换，避免抖动。
+    func autoSelectBestLine(profile: ConnectionProfile, registry: ConnectionRegistry) async {
+        guard !isAutoSelecting, !isLoading, profile.lineMode == .automatic else { return }
+        let token = UUID()
+        autoSelectGeneration = token
+        isAutoSelecting = true
+        autoSelectionNotice = nil
+        defer { if autoSelectGeneration == token { isAutoSelecting = false } }
+
+        let lines = profile.resolvedCandidateLines()
+        guard !lines.isEmpty else {
+            bestAutoProbe = .failed("无可用线路")
+            currentLineProbe = .failed("无可用线路")
+            return
+        }
+        bestAutoProbe = .measuring
+        let probes = await Self.probeLines(lines)
+        guard autoSelectGeneration == token, !Task.isCancelled else { return }
+
+        let reachable = lines.compactMap { line -> (line: RemoteNetworkLine, ms: Int)? in
+            guard case .ok(let ms) = probes[line.id] else { return nil }
+            return (line, ms)
+        }.sorted { $0.ms < $1.ms }
+
+        guard let best = reachable.first else {
+            bestAutoProbe = .failed("无可达线路")
+            currentLineProbe = .failed("当前线路不可用")
+            return
+        }
+        bestAutoProbe = .ok(best.ms)
+
+        let currentURL = profile.resolvedBaseURL?.absoluteString
+        var currentMS: Int?
+        if let currentURL, case .ok(let ms) = probes[currentURL] { currentMS = ms }
+        // 25ms 防抖阈值：当前线路可达且差距不大时保持现状，避免相邻 Wi-Fi 抖动来回切。
+        let hysteresis = 25
+        if currentURL == best.line.urlString || (currentMS != nil && currentMS! - best.ms <= hysteresis) {
+            if let currentMS { currentLineProbe = .ok(currentMS) }
+            return
+        }
+
+        guard registry.setLineMode(profileID: profile.id, mode: .automatic) != nil,
+              let updated = registry.selectLine(profileID: profile.id, urlString: best.line.urlString) else { return }
+        await load(profile: updated)
+        guard !Task.isCancelled else { return }
+        currentLineProbe = .ok(best.ms)
+        autoSelectionNotice = "已自动切换到 \(best.line.label) · \(best.ms) ms"
+    }
+
+    fileprivate static func shortProbeFailure(_ error: AIHubDirectError) -> String {
+        switch error {
+        case .invalidBaseURL:
+            return "地址无效"
+        case .network(let message):
+            if message.contains("超时") || message.contains("拒绝") { return "连接超时" }
+            if message.contains("本地网络") { return "本地网络受限" }
+            return "离线"
+        case .http(let status, _, _, _):
+            return "HTTP \(status)"
+        default:
+            return "探测失败"
+        }
     }
 
     func load(profile: ConnectionProfile) async {
@@ -258,6 +431,9 @@ final class RemoteConnectionState: ObservableObject {
         needsRepair = false
         archivedActionError = nil
         archivedActionSuccess = nil
+        autoSelectionNotice = nil
+        isAutoSelecting = false
+        autoSelectGeneration = UUID()
         defer {
             if loadToken == token { isLoading = false }
         }
@@ -433,7 +609,11 @@ final class ConnectionRegistry: ObservableObject {
     }
 
     @discardableResult
-    func upsertPaired(profileID: UUID, name: String, baseURL: URL, instanceId: String) -> ConnectionProfile {
+    func upsertPaired(profileID: UUID,
+                      name: String,
+                      baseURL: URL,
+                      instanceId: String,
+                      candidates: [AIHubPairingCandidate] = []) -> ConnectionProfile {
         let normalized = AIHubDirectAddress.normalizedBaseURL(from: baseURL.absoluteString) ?? baseURL
         let host = normalized.host ?? baseURL.host ?? ""
         let scheme = normalized.scheme?.lowercased() ?? "http"
@@ -441,6 +621,14 @@ final class ConnectionRegistry: ObservableObject {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let displayName = trimmedName.isEmpty ? "远程电脑" : trimmedName
         let pairedAt = Date().timeIntervalSince1970
+        var lines = RemoteNetworkLine.lines(from: candidates)
+        if lines.isEmpty {
+            lines = RemoteNetworkLine.lines(from: [AIHubPairingCandidate(url: normalized,
+                                                                        urlString: normalized.absoluteString,
+                                                                        label: "当前线路")])
+        } else if !lines.contains(where: { $0.urlString == normalized.absoluteString }) {
+            lines.append(RemoteNetworkLine(urlString: normalized.absoluteString, label: "当前线路"))
+        }
 
         if let index = profiles.firstIndex(where: { $0.id == profileID }) {
             profiles[index].name = displayName
@@ -449,6 +637,7 @@ final class ConnectionRegistry: ObservableObject {
             profiles[index].baseURLString = normalized.absoluteString
             profiles[index].instanceId = instanceId
             profiles[index].pairedAt = pairedAt
+            profiles[index].candidateLines = lines
             save()
             state(for: profileID).markPaired()
             return profiles[index]
@@ -460,11 +649,35 @@ final class ConnectionRegistry: ObservableObject {
                                         port: port,
                                         baseURLString: normalized.absoluteString,
                                         instanceId: instanceId,
-                                        pairedAt: pairedAt)
+                                        pairedAt: pairedAt,
+                                        candidateLines: lines)
         profiles.append(profile)
         save()
         state(for: profileID).markPaired()
         return profile
+    }
+
+    /// 手动切换同一台电脑的直连线路：只改 baseURL/host/port，不动 Keychain 凭据与 instanceId。
+    func selectLine(profileID: UUID,
+                    urlString: String,
+                    mode: RemoteNetworkSelectionMode? = nil) -> ConnectionProfile? {
+        guard let index = profiles.firstIndex(where: { $0.id == profileID }),
+              let url = AIHubDirectAddress.normalizedBaseURL(from: urlString) else { return nil }
+        let scheme = url.scheme?.lowercased() ?? "http"
+        profiles[index].baseURLString = url.absoluteString
+        profiles[index].host = url.host ?? ""
+        profiles[index].port = url.port ?? (scheme == "https" ? 443 : 80)
+        if let mode { profiles[index].lineMode = mode }
+        save()
+        return profiles[index]
+    }
+
+    /// 只更新自动/手动模式；不触碰当前线路地址或 Keychain 凭据。
+    func setLineMode(profileID: UUID, mode: RemoteNetworkSelectionMode) -> ConnectionProfile? {
+        guard let index = profiles.firstIndex(where: { $0.id == profileID }) else { return nil }
+        profiles[index].lineMode = mode
+        save()
+        return profiles[index]
     }
 
     /// 兼容旧调用：仅添加未配对档案，不联网。新界面只通过配对流程添加。
@@ -980,7 +1193,8 @@ private struct AIHubPairingSheet: View {
                 registry.upsertPaired(profileID: targetID,
                                       name: invite.name,
                                       baseURL: candidate.url,
-                                      instanceId: invite.instanceId)
+                                      instanceId: invite.instanceId,
+                                      candidates: invite.candidates)
                 HMHaptics.success()
                 self.invite = nil
                 selectedCandidateID = nil
@@ -1094,6 +1308,7 @@ private struct RemoteConnectionDetailView: View {
     @ObservedObject var registry: ConnectionRegistry
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showRepair = false
+    @State private var showNetworkLines = false
     @State private var collapsedWorkspaceIDs: Set<String> = []
     @State private var searchText = ""
     @State private var selectedWorkspaceFilter: String?
@@ -1158,7 +1373,14 @@ private struct RemoteConnectionDetailView: View {
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button {
-                    Task { await state.load(profile: currentProfile) }
+                    HMHaptics.tap()
+                    showNetworkLines = true
+                } label: {
+                    Image(systemName: "network")
+                }
+                .accessibilityLabel("网络线路")
+                Button {
+                    Task { await refreshDetail() }
                 } label: {
                     Image(systemName: "arrow.clockwise")
                 }
@@ -1168,41 +1390,92 @@ private struct RemoteConnectionDetailView: View {
         }
         .task(id: profile.id) {
             loadCollapsedWorkspaceIDs()
-            await state.load(profile: currentProfile)
+            await refreshDetail()
         }
         .onDisappear {
             state.disconnect()
         }
         .sheet(isPresented: $showRepair, onDismiss: {
-            Task { await state.load(profile: currentProfile) }
+            Task { await refreshDetail() }
         }) {
             AIHubPairingSheet(registry: registry, repairProfileID: currentProfile.id)
+        }
+        .sheet(isPresented: $showNetworkLines) {
+            RemoteNetworkLinesSheet(profile: currentProfile, registry: registry, state: state)
         }
     }
 
     private var profileHeader: some View {
-        HStack(spacing: 12) {
-            HMIconTile(systemName: "desktopcomputer", tint: HMColor.accent, size: 38, iconSize: 16)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(currentProfile.name)
-                    .font(.system(size: 15.5, weight: .semibold))
-                    .foregroundStyle(HMColor.textPrimary)
-                    .lineLimit(1)
-                Text(currentProfile.displayAddress)
-                    .font(.system(size: 12, weight: .medium, design: .monospaced))
-                    .foregroundStyle(HMColor.textSecondary)
-                    .lineLimit(1)
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 12) {
+                HMIconTile(systemName: "desktopcomputer", tint: HMColor.accent, size: 38, iconSize: 16)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(currentProfile.name)
+                        .font(.system(size: 15.5, weight: .semibold))
+                        .foregroundStyle(HMColor.textPrimary)
+                        .lineLimit(1)
+                    Text(currentProfile.displayAddress)
+                        .font(.system(size: 12, weight: .medium, design: .monospaced))
+                        .foregroundStyle(HMColor.textSecondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 6)
+                HMBadge(text: state.status.title, tint: state.status.tint)
             }
-            Spacer(minLength: 6)
-            HMBadge(text: state.status.title, tint: state.status.tint)
+            .padding(13)
+
+        HMDivider()
+
+        Button {
+            HMHaptics.tap()
+            showNetworkLines = true
+        } label: {
+            HStack(spacing: 7) {
+                Image(systemName: "network")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(HMColor.textSecondary)
+                Text("网络线路")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(HMColor.textSecondary)
+                Text(currentProfile.lineMode.title)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(HMColor.accent)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(HMColor.control, in: Capsule())
+                Text(currentProfile.displayAddress)
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundStyle(HMColor.textTertiary)
+                    .lineLimit(1)
+                Spacer(minLength: 6)
+                Text(state.isAutoSelecting ? "自动选择中…" : state.currentLineProbe.displayText)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(state.isAutoSelecting ? HMColor.textSecondary : state.currentLineProbe.tint)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(HMColor.textTertiary)
+            }
+            .padding(.horizontal, 13)
+            .padding(.vertical, 9)
+            .contentShape(Rectangle())
         }
-        .padding(13)
+        .buttonStyle(.plain)
+        .accessibilityLabel("网络线路，\(currentProfile.lineMode.title)，当前 \(currentProfile.displayAddress)，延迟 \(state.currentLineProbe.displayText)")
+        }
         .hmCard(radius: 18, fill: HMColor.surface, shadow: false)
         .padding(.horizontal, 16)
         .padding(.top, 10)
         .padding(.bottom, 8)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(currentProfile.name)，\(currentProfile.displayAddress)，\(state.status.title)")
+    }
+
+    /// 统一详情刷新：先拉会话，再按当前模式自动选最快或只探测当前线路延迟。
+    private func refreshDetail() async {
+        await state.load(profile: currentProfile)
+        if currentProfile.lineMode == .automatic {
+            await state.autoSelectBestLine(profile: currentProfile, registry: registry)
+        } else {
+            await state.probeCurrentLine(profile: currentProfile)
+        }
     }
 
     @ViewBuilder
@@ -1263,7 +1536,7 @@ private struct RemoteConnectionDetailView: View {
                 tint: HMColor.warning,
                 actionTitle: "重试",
                 action: {
-                    Task { await state.load(profile: currentProfile) }
+                    Task { await refreshDetail() }
                 }
             )
             Spacer(minLength: 0)
@@ -1293,6 +1566,9 @@ private struct RemoteConnectionDetailView: View {
             LazyVStack(alignment: .leading, spacing: 12) {
                 HMSidebarSearchField(placeholder: "搜索远程会话", text: $searchText, dismissKeyboardOnSubmit: true)
                 remoteFilterChips
+                if let notice = state.autoSelectionNotice {
+                    HMNotice(text: notice, tone: .success, icon: "checkmark.circle.fill")
+                }
                 archivedActionNotice
                 ForEach(filteredGroups) { group in
                     remoteWorkspaceSection(group)
@@ -1310,7 +1586,7 @@ private struct RemoteConnectionDetailView: View {
             .frame(maxWidth: .infinity)
         }
         .scrollDismissesKeyboard(.interactively)
-        .refreshable { await state.load(profile: currentProfile) }
+        .refreshable { await refreshDetail() }
         .onChange(of: state.workspaceGroups) { groups in
             if let filter = selectedWorkspaceFilter, !groups.contains(where: { $0.id == filter }) {
                 selectedWorkspaceFilter = nil
@@ -1559,5 +1835,218 @@ private struct RemoteSessionRowView: View {
             formatter.dateFormat = "yyyy年M月d日 HH:mm"
         }
         return formatter.string(from: date)
+    }
+}
+
+/// 同一台电脑的直连候选线路测速与手动切换；仅 /health 匿名探测与本机地址切换，不做自动故障转移。
+private struct RemoteNetworkLinesSheet: View {
+    let profile: ConnectionProfile
+    let registry: ConnectionRegistry
+    @ObservedObject var state: RemoteConnectionState
+    @Environment(\.dismiss) private var dismiss
+    @State private var probes: [String: RemoteLineProbeState] = [:]
+    @State private var isMeasuring = false
+    @State private var switchError: String?
+    @State private var measureTask: Task<Void, Never>?
+
+    private var lines: [RemoteNetworkLine] { profile.resolvedCandidateLines() }
+    private var currentURLString: String? { profile.resolvedBaseURL?.absoluteString }
+    private var autoRowProbe: RemoteLineProbeState {
+        if state.isAutoSelecting { return .measuring }
+        if profile.lineMode == .automatic { return state.bestAutoProbe }
+        if isMeasuring { return .measuring }
+        let best = lines.compactMap { line -> Int? in
+            guard case .ok(let ms) = probes[line.id] else { return nil }
+            return ms
+        }.min()
+        return best.map { .ok($0) } ?? .idle
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    autoRow
+                    ForEach(lines) { line in
+                        lineRow(line)
+                    }
+                } header: {
+                    Text("线路选择")
+                } footer: {
+                    Text("自动模式优先使用可达的最快直连线路；手动模式固定指定线路。仅同一台电脑的局域网/VPN/IPv6/HTTP 直连候选，不经过 relay 或 TCP 中转，不动设备密钥与凭据。")
+                }
+                if let switchError {
+                    Section {
+                        HMNotice(text: switchError, tone: .error, icon: "exclamationmark.triangle.fill")
+                    }
+                }
+            }
+            .hmFormBackground()
+            .navigationTitle("网络线路")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        Task { await measureAll() }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .disabled(isMeasuring)
+                    .accessibilityLabel("重新测速")
+                }
+            }
+        }
+        .task { await measureAll() }
+        .onDisappear { measureTask?.cancel() }
+    }
+
+    private var autoRow: some View {
+        let selected = profile.lineMode == .automatic
+        return HStack(spacing: 10) {
+            HMIconTile(systemName: selected ? "checkmark.circle.fill" : "wand.and.stars",
+                       tint: selected ? HMColor.accent : HMColor.textTertiary,
+                       size: 28, iconSize: 15)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text("自动")
+                        .font(.system(size: 14.5, weight: .semibold))
+                        .foregroundStyle(HMColor.textPrimary)
+                    if state.isAutoSelecting { HMBadge(text: "选择中", tint: HMColor.warning) }
+                }
+                Text("优先用可达的线路，自动选择最快直连")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(HMColor.textSecondary)
+            }
+            Spacer(minLength: 6)
+            Text(autoRowProbe.displayText)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(autoRowProbe.tint)
+        }
+        .padding(.vertical, 6)
+        .contentShape(Rectangle())
+        .onTapGesture { chooseAutomatic() }
+        .accessibilityLabel("自动，优先用可达的线路，自动选择最快直连\(selected ? "，已选中" : "")")
+    }
+
+    @ViewBuilder
+    private func lineRow(_ line: RemoteNetworkLine) -> some View {
+        let isCurrent = line.urlString == currentURLString
+        let probe = probes[line.id] ?? .idle
+        let canSelect = !isCurrent && probe.isReachable
+        HStack(spacing: 10) {
+            HMIconTile(systemName: isCurrent ? "checkmark.circle.fill" : "network",
+                       tint: isCurrent ? HMColor.accent : HMColor.textTertiary,
+                       size: 28, iconSize: 15)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(line.label)
+                        .font(.system(size: 14.5, weight: .semibold))
+                        .foregroundStyle(HMColor.textPrimary)
+                        .lineLimit(1)
+                    if isCurrent { HMBadge(text: "当前", tint: HMColor.accent) }
+                }
+                Text(line.displayAddress)
+                    .font(.system(size: 12, weight: .medium, design: .monospaced))
+                    .foregroundStyle(HMColor.textSecondary)
+                    .lineLimit(1)
+                if !isCurrent && !probe.isReachable {
+                    Text(Self.unavailableReason(probe))
+                        .font(.system(size: 11))
+                        .foregroundStyle(HMColor.textTertiary)
+                }
+            }
+            Spacer(minLength: 6)
+            Text(probe.displayText)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(probe.tint)
+            if isCurrent {
+                if profile.lineMode == .automatic {
+                    Button {
+                        lockCurrent()
+                    } label: {
+                        Text("手动固定")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(HMColor.accent)
+                            .padding(.horizontal, 10)
+                            .frame(height: 28)
+                            .background(HMColor.control, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("手动固定当前线路")
+                }
+            } else {
+                Button {
+                    select(line, probe: probe)
+                } label: {
+                    Text("切换")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(canSelect ? HMColor.onInk : HMColor.textTertiary)
+                        .padding(.horizontal, 11)
+                        .frame(height: 28)
+                        .background(canSelect ? AnyShapeStyle(HMColor.ink) : AnyShapeStyle(HMColor.control), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(!canSelect)
+                .accessibilityLabel("切换到 \(line.label) \(line.displayAddress)")
+            }
+        }
+        .padding(.vertical, 4)
+        .contentShape(Rectangle())
+        .onTapGesture { if canSelect { select(line, probe: probe) } }
+    }
+
+    private static func unavailableReason(_ probe: RemoteLineProbeState) -> String {
+        switch probe {
+        case .idle: return "未测速，暂不可切换"
+        case .measuring: return "正在测速…"
+        case .failed(let reason): return "不可切换：\(reason)"
+        case .ok: return ""
+        }
+    }
+
+    private func measureAll() async {
+        measureTask?.cancel()
+        switchError = nil
+        let snapshot = lines
+        var initial: [String: RemoteLineProbeState] = [:]
+        for line in snapshot { initial[line.id] = .measuring }
+        probes = initial
+        isMeasuring = true
+        let task = Task { @MainActor in
+            defer { isMeasuring = false }
+            let result = await RemoteConnectionState.probeLines(snapshot)
+            if !Task.isCancelled { probes = result }
+        }
+        measureTask = task
+        await task.value
+    }
+
+    private func select(_ line: RemoteNetworkLine, probe: RemoteLineProbeState) {
+        guard probe.isReachable, line.urlString != currentURLString else { return }
+        guard let updated = registry.selectLine(profileID: profile.id,
+                                                urlString: line.urlString,
+                                                mode: .manual) else {
+            switchError = "切换失败：线路地址无效。"
+            return
+        }
+        state.setCurrentLineProbe(probe)
+        dismiss()
+        Task { await state.load(profile: updated) }
+    }
+
+    private func lockCurrent() {
+        _ = registry.setLineMode(profileID: profile.id, mode: .manual)
+        HMHaptics.select()
+        dismiss()
+    }
+
+    private func chooseAutomatic() {
+        guard let updated = registry.setLineMode(profileID: profile.id, mode: .automatic) else { return }
+        HMHaptics.select()
+        dismiss()
+        Task { await state.autoSelectBestLine(profile: updated, registry: registry) }
     }
 }

@@ -293,9 +293,16 @@ final class RemoteHistoryStore: ObservableObject {
         var merged = RemoteHistoryMerge.merge(existing: [], incoming: page.items, preferIncoming: true)
         RemoteHistoryMerge.applyToolPatches(page.toolResults, to: &merged)
         let changed = merged != items
+        // 已有内容时绝不接受过渡/薄页空窗清空时间线（会导致整屏短暂变白）；保留旧 items 与水位。
+        guard !merged.isEmpty || items.isEmpty else {
+            errorMessage = nil
+            olderErrorMessage = nil
+            prependAnchorID = nil
+            return
+        }
         items = merged
         hasMore = page.hasMore
-        lastSeq = page.lastSeq ?? merged.map(\.seq).max() ?? 0
+        lastSeq = max(lastSeq, page.lastSeq ?? merged.map(\.seq).max() ?? 0)
         oldestSeq = page.oldestSeq ?? merged.first?.seq
         if changed { appendRequestID += 1 }
         errorMessage = nil
