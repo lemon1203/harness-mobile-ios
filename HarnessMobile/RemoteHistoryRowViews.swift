@@ -28,7 +28,8 @@ private struct RemoteUnknownBlocksView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            ForEach(Array(blocks.enumerated()), id: { $0.offset }) { _, block in
+            ForEach(blocks.indices, id: \.self) { blockIndex in
+                let block = blocks[blockIndex]
                 if case .unknown(let type, let text) = block {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("未支持的内容块 · \(type)")

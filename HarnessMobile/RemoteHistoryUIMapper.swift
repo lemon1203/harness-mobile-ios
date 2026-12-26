@@ -86,9 +86,9 @@ enum RemoteHistoryUIMapper {
         return "输入 \(input) · 输出 \(usage.outputTokens)"
     }
 
-    private static func systemRow(for item: RemoteHistoryItem) -> ConversationRow {
+    private static func systemRow(for item: RemoteHistoryItem) -> ConversationSystemRow {
         let info = classify(item)
-        return .system(ConversationSystemRow(
+        return ConversationSystemRow(
             id: item.id,
             kind: item.kind,
             title: info.title,
@@ -98,7 +98,7 @@ enum RemoteHistoryUIMapper {
             status: item.status,
             iconName: info.icon,
             tint: info.tint
-        ))
+        )
     }
 
     private static func classify(_ item: RemoteHistoryItem) ->

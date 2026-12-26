@@ -81,8 +81,8 @@ private struct ConversationMessageRowView: View {
                 .padding(.top, 6)
         } else if images.count == 2 {
             HStack(spacing: 6) {
-                ForEach(Array(images.enumerated()), id: { $0.offset }) { _, image in
-                    userImageCell(image, size: 124)
+                ForEach(images.indices, id: \.self) { imageIndex in
+                    userImageCell(images[imageIndex], size: 124)
                 }
             }
             .padding(.horizontal, 6)
@@ -100,10 +100,11 @@ private struct ConversationMessageRowView: View {
                 let rows = stride(from: 0, to: images.count, by: 3).map { start in
                     Array(images[start..<min(start + 3, images.count)])
                 }
-                ForEach(Array(rows.enumerated()), id: { $0.offset }) { _, row in
+                ForEach(rows.indices, id: \.self) { rowIndex in
+                    let rowItems = rows[rowIndex]
                     HStack(spacing: gridSpacing) {
-                        ForEach(Array(row.enumerated()), id: { $0.offset }) { _, image in
-                            userImageCell(image, size: gridThumbSize)
+                        ForEach(rowItems.indices, id: \.self) { imageIndex in
+                            userImageCell(rowItems[imageIndex], size: gridThumbSize)
                         }
                     }
                 }
@@ -250,8 +251,8 @@ private struct ConversationMessageRowView: View {
                 }
                 if message.showsAssistantImages, !message.images.isEmpty {
                     VStack(alignment: .leading, spacing: 5) {
-                        ForEach(Array(message.images.enumerated()), id: { $0.offset }) { _, image in
-                            ConversationImagePlaceholderView(image: image)
+                        ForEach(message.images.indices, id: \.self) { imageIndex in
+                            ConversationImagePlaceholderView(image: message.images[imageIndex])
                         }
                     }
                 }
@@ -396,7 +397,8 @@ private struct ConversationActivityGroupView: View {
                     }
                     if !activity.tools.isEmpty {
                         VStack(alignment: .leading, spacing: 0) {
-                            ForEach(Array(activity.tools.enumerated()), id: { $0.offset }) { index, tool in
+                            ForEach(activity.tools.indices, id: \.self) { toolIndex in
+                                let tool = activity.tools[toolIndex]
                                 HStack(spacing: 8) {
                                     Image(systemName: Self.statusIcon(tool.state))
                                         .font(.system(size: 12, weight: .semibold))
@@ -427,7 +429,7 @@ private struct ConversationActivityGroupView: View {
                                     }
                                 }
                                 .padding(.vertical, 7)
-                                if index < activity.tools.count - 1 { HMDivider(leadingInset: 26) }
+                                if toolIndex < activity.tools.count - 1 { HMDivider(leadingInset: 26) }
                             }
                         }
                         .padding(.horizontal, 11)
@@ -450,7 +452,8 @@ private struct ConversationActivityGroupView: View {
                                 }
                                 Spacer(minLength: 0)
                             }
-                            ForEach(Array(visibleSteps.enumerated()), id: { $0.offset }) { _, step in
+                            ForEach(visibleSteps.indices, id: \.self) { stepIndex in
+                                let step = visibleSteps[stepIndex]
                                 HStack(alignment: .top, spacing: 5) {
                                     Text(Self.kindLabel(step.kind))
                                         .font(.system(size: 11.5, weight: .semibold))

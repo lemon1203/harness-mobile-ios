@@ -407,7 +407,7 @@ final class RemoteConnectionState: ObservableObject {
         autoSelectionNotice = "已自动切换到 \(best.line.label) · \(best.ms) ms"
     }
 
-    fileprivate static func shortProbeFailure(_ error: AIHubDirectError) -> String {
+    nonisolated fileprivate static func shortProbeFailure(_ error: AIHubDirectError) -> String {
         switch error {
         case .invalidBaseURL:
             return "地址无效"
