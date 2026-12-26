@@ -163,11 +163,11 @@ struct SettingsConversationDisplayPage: View {
                 } else {
                     backendActivityGroup(
                         .local,
-                        footer: "只影响本机手机上的 DSH 对话；远程电脑使用自己的设置。过程块隐藏或收起时，最终回复、用时、用量与文件改动卡片仍会正常显示。"
+                        footer: "只影响本机手机上的 DSH 对话；远程电脑使用自己的设置。关闭“显示工作过程”时只保留最终回复；收起时回复保留策略由上方“仅最终回答/全部回复”决定。"
                     )
                     backendActivityGroup(
                         .remote,
-                        footer: "只影响远程电脑会话的过程显示与展开方式；修改这里不会影响本机手机。"
+                        footer: "只影响远程电脑会话；修改这里不会影响本机手机。远程历史缺少插件顺序字段时会在展开处明确标注确定性近似。"
                     )
                 }
                 usageGroups
@@ -178,7 +178,7 @@ struct SettingsConversationDisplayPage: View {
     private var scopeGroup: some View {
         HMSettingsGroup(
             header: "作用范围",
-            footer: "统一设置：本机与远程共用同一套工作步骤显示、展开方式与用量口径。分开设置：本机手机与远程电脑各存一套，只影响对应端，互不影响；未单独改过的一端跟随当前统一配置。切换作用域不会丢掉已保存的独立设置。"
+            footer: "统一设置：本机与远程共用同一套“显示工作过程”、四档步骤展示、折叠后回复与用量口径。分开设置：本机手机与远程电脑各存一套，互不影响；未单独改过的一端跟随当前统一配置。切换作用域不会丢掉已保存的独立设置。"
         ) {
             HMSettingControlBlock(title: "会话显示作用域", subtitle: settings.activityDisplayScope.detail) {
                 HMSegmentedPicker(
@@ -193,9 +193,13 @@ struct SettingsConversationDisplayPage: View {
     private var unifiedActivityGroup: some View {
         activityGroup(
             header: "工作过程",
-            footer: "统一设置：本机与远程会话共用这一套。过程块隐藏或收起时，最终回复、用时、用量与文件改动卡片仍会正常显示。",
-            visibility: $settings.activityVisibility,
-            expansion: $settings.activityExpansion
+            footer: "统一设置：本机与远程会话共用这一套。四档对应官方 Chat：简洁仅组头摘要；标准组头+实时摘要；详细运行中平铺；完全展开无组头且历史过程直接可见。收起只隐藏过程，最终回复及用量与文件卡仍保留。",
+            show: Binding(get: { settings.showWorkProcess },
+                         set: { value in guard value != settings.showWorkProcess else { return }; settings.showWorkProcess = value }),
+            mode: Binding(get: { settings.workStepsMode },
+                          set: { value in guard value != settings.workStepsMode else { return }; settings.workStepsMode = value }),
+            folded: Binding(get: { settings.foldedReplies },
+                            set: { value in guard value != settings.foldedReplies else { return }; settings.foldedReplies = value })
         )
     }
 
@@ -203,18 +207,25 @@ struct SettingsConversationDisplayPage: View {
         return activityGroup(
             header: backend.title,
             footer: footer,
-            visibility: Binding(
-                get: { settings.activityVisibility(for: backend) },
+            show: Binding(
+                get: { settings.showsWorkProcess(for: backend) },
                 set: { newValue in
-                    guard newValue != settings.activityVisibility(for: backend) else { return }
-                    settings.setActivityVisibility(newValue, for: backend)
+                    guard newValue != settings.showsWorkProcess(for: backend) else { return }
+                    settings.setShowWorkProcess(newValue, for: backend)
                 }
             ),
-            expansion: Binding(
-                get: { settings.activityExpansion(for: backend) },
+            mode: Binding(
+                get: { settings.workStepsMode(for: backend) },
                 set: { newValue in
-                    guard newValue != settings.activityExpansion(for: backend) else { return }
-                    settings.setActivityExpansion(newValue, for: backend)
+                    guard newValue != settings.workStepsMode(for: backend) else { return }
+                    settings.setWorkStepsMode(newValue, for: backend)
+                }
+            ),
+            folded: Binding(
+                get: { settings.foldedReplies(for: backend) },
+                set: { newValue in
+                    guard newValue != settings.foldedReplies(for: backend) else { return }
+                    settings.setFoldedReplies(newValue, for: backend)
                 }
             )
         )
@@ -222,31 +233,66 @@ struct SettingsConversationDisplayPage: View {
 
     private func activityGroup(header: String,
                                footer: String,
-                               visibility: Binding<ActivityVisibility>,
-                               expansion: Binding<ActivityExpansion>) -> some View {
+                               show: Binding<Bool>,
+                               mode: Binding<OfficialWorkStepsMode>,
+                               folded: Binding<OfficialFoldedReplies>) -> some View {
         return HMSettingsGroup(header: header, footer: footer) {
-            HMSettingControlBlock(title: "工作步骤显示", subtitle: visibility.wrappedValue.detail) {
+            HMSettingControlBlock(title: "显示工作过程", subtitle: show.wrappedValue
+                                  ? "显示并可展开工作步骤；关闭后只保留最终回复，标题仍显示官方完成/失败/停止状态。"
+                                  : "已关闭：只保留最终回复与状态，不显示思考、工具或重试过程。") {
+                HStack {
+                    Spacer(minLength: 0)
+                    Toggle("", isOn: show)
+                        .labelsHidden()
+                        .tint(HMColor.textPrimary)
+                        .accessibilityLabel("显示工作过程")
+                }
+            }
+            HMDivider(leadingInset: 14)
+            HMSettingControlBlock(title: "工作步骤展示", subtitle: modeDescription(mode.wrappedValue)) {
                 HMSegmentedPicker(
-                    options: ActivityVisibility.allCases,
-                    selection: visibility,
+                    options: OfficialWorkStepsMode.allCases,
+                    selection: mode,
                     title: { $0.title }
                 )
+                .opacity(show.wrappedValue ? 1 : 0.4)
+                .disabled(!show.wrappedValue)
             }
             HMDivider(leadingInset: 14)
             HMSettingControlBlock(
-                title: "过程展开方式",
-                subtitle: visibility.wrappedValue == .full
-                    ? expansion.wrappedValue.detail
-                    : "仅在「工作步骤显示」为完整时可调整。"
+                title: "收起后显示的回复",
+                subtitle: foldedDescription(folded.wrappedValue)
             ) {
                 HMSegmentedPicker(
-                    options: ActivityExpansion.allCases,
-                    selection: expansion,
+                    options: OfficialFoldedReplies.allCases,
+                    selection: folded,
                     title: { $0.title }
                 )
-                .opacity(visibility.wrappedValue == .full ? 1 : 0.4)
-                .disabled(visibility.wrappedValue != .full)
+                .opacity(show.wrappedValue ? 1 : 0.4)
+                .disabled(!show.wrappedValue)
             }
+        }
+    }
+
+    private func modeDescription(_ mode: OfficialWorkStepsMode) -> String {
+        switch mode {
+        case .compact:
+            return "显示组头摘要，不显示实时详情与思考预览；组正文手动打开。"
+        case .standard:
+            return "显示组头摘要与标准模式实时详情、已结算思考首行预览；组正文手动打开。"
+        case .detailed:
+            return "运行中轮次不显示组头并直接显示过程正文；历史轮次保留组头，正文手动打开。"
+        case .verbose:
+            return "无组头；运行与历史过程全部直接显示；单独步骤仍需手动打开，不整轮收起。"
+        }
+    }
+
+    private func foldedDescription(_ folded: OfficialFoldedReplies) -> String {
+        switch folded {
+        case .final:
+            return "收起工作过程时只保留最终回复；阶段回复随过程隐藏，展开后按原位置显示。手机默认。"
+        case .all:
+            return "官方默认：所有助手回复保持可见，只收起思考、工具、重试与过程组。"
         }
     }
 

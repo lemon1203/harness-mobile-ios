@@ -322,6 +322,8 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
     @State private var jumpScrollToken = 0
     @State private var copiedMessageID: UUID?
     @State private var copyResetToken = 0
+    /// 官方轮次总折叠（L1）手动选择：key = session|turn；nil 跟随官方默认。
+    @State private var officialTurnChoices: [String: Bool] = [:]
     @State private var commandNotice: HMChatCommandNotice?
     @State private var commandNoticeToken = 0
     @State private var isRunningCommand = false
@@ -760,7 +762,245 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
 
     @ViewBuilder
     private func timelineMessageItem(_ message: ChatMessage) -> some View {
-        if let richRow = store.conversationRow(for: message) {
+        officialTimelineMessageItem(message)
+    }
+
+    private struct OfficialMessageContext {
+        let turn: Int
+        let flow: OfficialTurnFlow
+        let header: OfficialTurnHeaderState?
+        let showHeader: Bool
+        let showCore: Bool
+        let showPrefix: Bool
+        let prefixItems: [OfficialFlowItem]
+        let showSuffix: Bool
+        let suffixItems: [OfficialFlowItem]
+        let showRunningStatus: Bool
+        let showDegradation: Bool
+        let showOlderControl: Bool
+        let isUserAnchor: Bool
+    }
+
+    private func rowWithoutActivity(_ row: ConversationRow) -> ConversationRow {
+        guard case .message(var message) = row else { return row }
+        message.activity = nil
+        return .message(message)
+    }
+
+    private func officialChoiceBinding(for turn: Int) -> Binding<Bool?> {
+        let key = "\(sessionKey)|\(turn)"
+        return Binding(
+            get: { officialTurnChoices[key] },
+            set: { newValue in
+                if let newValue { officialTurnChoices[key] = newValue }
+                else { officialTurnChoices.removeValue(forKey: key) }
+            }
+        )
+    }
+
+    private func officialContext(for message: ChatMessage) -> OfficialMessageContext? {
+        let backend = store.activityDisplayBackend
+        var resolvedTurn = message.turn
+        var flow: OfficialTurnFlow?
+        if let turn = resolvedTurn {
+            flow = store.officialTurnFlow(forTurn: turn)
+        }
+        if flow == nil, message.role == .user, resolvedTurn == nil,
+           store.messages.last?.id == message.id, let live = store.officialLiveTurnFlow {
+            flow = live
+            resolvedTurn = live.timeline.turn
+        }
+        guard let flow, let turn = resolvedTurn ?? flow.timeline.turn else { return nil }
+        let timeline = flow.timeline
+        let switchOn = settings.showsWorkProcess(for: backend)
+        let folded = settings.foldedReplies(for: backend)
+        let mode = settings.workStepsMode(for: backend)
+        let rawHeader = OfficialTurnHeaderPresentation.state(for: flow)
+        let header: OfficialTurnHeaderState? = rawHeader.map { state in
+            guard mode == .verbose else { return state }
+            return OfficialTurnHeaderState(title: state.title,
+                                           canCollapse: false,
+                                           defaultOpen: true,
+                                           isFailed: state.isFailed,
+                                           isStopped: state.isStopped)
+        }
+        let choiceKey = "\(sessionKey)|\(turn)"
+        let processOpen: Bool = {
+            guard switchOn else { return false }
+            if mode == .verbose { return true }
+            guard let header else { return true }
+            if header.canCollapse { return officialTurnChoices[choiceKey] ?? header.defaultOpen }
+            return header.defaultOpen
+        }()
+
+        let assistantMessages = store.messages.filter {
+            $0.role == .assistant && $0.turn == turn && !$0.text.isEmpty
+        }
+        let assistantIDs = assistantMessages.map { $0.id.uuidString }
+        let segments = flow.processSegments(forReplyMessageIDs: assistantIDs)
+        let finalReplyID = flow.finalReplyMessageID() ?? assistantIDs.last
+        let collapsedCompleted = header != nil && timeline.terminalKind != nil && !processOpen
+        let hideNonFinalReplies = collapsedCompleted && (!switchOn || folded == .final)
+        let visibleAssistantIDs = assistantIDs.filter {
+            hideNonFinalReplies ? $0 == finalReplyID : true
+        }
+
+        if message.role == .assistant, let index = assistantIDs.firstIndex(of: message.id.uuidString) {
+            let isVisible = visibleAssistantIDs.contains(message.id.uuidString)
+            guard isVisible else {
+                return OfficialMessageContext(turn: turn, flow: flow, header: header,
+                                              showHeader: false, showCore: false,
+                                              showPrefix: false, prefixItems: [],
+                                              showSuffix: false, suffixItems: [],
+                                              showRunningStatus: false,
+                                              showDegradation: false,
+                                              showOlderControl: false,
+                                              isUserAnchor: false)
+            }
+            let isFirstVisible = visibleAssistantIDs.first == message.id.uuidString
+            let isLastVisible = visibleAssistantIDs.last == message.id.uuidString
+            let prefix = segments.indices.contains(index) ? segments[index] : []
+            let suffix = isLastVisible && segments.indices.contains(assistantIDs.count)
+                ? segments[assistantIDs.count] : []
+            let showProcess = switchOn && processOpen
+            return OfficialMessageContext(
+                turn: turn, flow: flow, header: header,
+                showHeader: switchOn && header != nil && isFirstVisible,
+                showCore: true,
+                showPrefix: showProcess && !prefix.isEmpty,
+                prefixItems: showProcess ? prefix : [],
+                showSuffix: showProcess && !suffix.isEmpty,
+                suffixItems: showProcess ? suffix : [],
+                showRunningStatus: timeline.isOpen && isLastVisible,
+                showDegradation: showProcess && isFirstVisible && header != nil
+                    && !timeline.degradationNotes.isEmpty,
+                showOlderControl: showProcess && isFirstVisible
+                    && (flow.olderStepsHasMore || flow.olderStepsLoading || flow.olderStepsError != nil),
+                isUserAnchor: false
+            )
+        }
+
+        if message.role == .user, assistantMessages.isEmpty {
+            let lastUser = store.messages.last { $0.role == .user && ($0.turn == turn || $0.turn == nil) }
+            guard lastUser?.id == message.id else { return nil }
+            guard header != nil || timeline.isOpen || flow.hasProcessContent else { return nil }
+            let items = segments.first ?? []
+            let shouldShowProcess = switchOn && processOpen
+            return OfficialMessageContext(
+                turn: turn, flow: flow, header: header,
+                showHeader: switchOn && header != nil,
+                showCore: true,
+                showPrefix: shouldShowProcess && !items.isEmpty,
+                prefixItems: shouldShowProcess ? items : [],
+                showSuffix: false, suffixItems: [],
+                showRunningStatus: switchOn && timeline.isOpen,
+                showDegradation: shouldShowProcess && header != nil
+                    && !timeline.degradationNotes.isEmpty,
+                showOlderControl: shouldShowProcess
+                    && (flow.olderStepsHasMore || flow.olderStepsLoading || flow.olderStepsError != nil),
+                isUserAnchor: true
+            )
+        }
+        return nil
+    }
+
+    @ViewBuilder
+    private func officialTimelineMessageItem(_ message: ChatMessage) -> some View {
+        if let context = officialContext(for: message) {
+            if !context.showCore && !context.showHeader && !context.showPrefix
+                && !context.showSuffix && !context.showRunningStatus {
+                EmptyView()
+            } else {
+            VStack(alignment: .leading, spacing: 4) {
+                if context.isUserAnchor {
+                    if context.showCore { legacyTimelineMessageItem(message, suppressLegacyActivity: true) }
+                    if context.showHeader, let header = context.header {
+                        OfficialTurnHeaderView(state: header,
+                                               choice: officialChoiceBinding(for: context.turn))
+                    }
+                    officialFlowSection(context, message: message)
+                } else {
+                    if context.showHeader, let header = context.header {
+                        OfficialTurnHeaderView(state: header,
+                                               choice: officialChoiceBinding(for: context.turn))
+                    }
+                    officialFlowSection(context, message: message)
+                    if context.showCore {
+                        legacyTimelineMessageItem(message, suppressLegacyActivity: true)
+                    }
+                    if context.showSuffix {
+                        OfficialFlowItemsView(items: context.suffixItems,
+                                              timeline: context.flow.timeline,
+                                              backend: store.activityDisplayBackend) { step, turn in
+                            Task { await store.loadActivityStepDetail(step, turn: turn) }
+                        }
+                    }
+                    if context.showRunningStatus {
+                        OfficialRunningStatusView(startedAt: context.flow.timeline.startedAt ?? store.turnStartedAt)
+                    }
+                }
+            }
+            }
+        } else {
+            let officialExists: Bool = {
+                if let turn = message.turn, store.officialTurnFlow(forTurn: turn) != nil { return true }
+                return message.role == .user && store.officialLiveTurnFlow != nil
+            }()
+            legacyTimelineMessageItem(message, suppressLegacyActivity: officialExists)
+        }
+    }
+
+    @ViewBuilder
+    private func officialFlowSection(_ context: OfficialMessageContext, message: ChatMessage) -> some View {
+        if context.showPrefix {
+            OfficialFlowItemsView(items: context.prefixItems,
+                                  timeline: context.flow.timeline,
+                                  backend: store.activityDisplayBackend,
+                                  olderControl: context.showOlderControl
+                                    ? OfficialOlderStepsControl(hasMore: context.flow.olderStepsHasMore,
+                                                                loading: context.flow.olderStepsLoading,
+                                                                error: context.flow.olderStepsError)
+                                    : nil,
+                                  onLoadOlder: context.showOlderControl
+                                    ? { loadOfficialOlderSteps(turn: context.turn, flow: context.flow) }
+                                    : nil,
+                                  onLoadDetail: { step, turn in
+                                      Task { await store.loadActivityStepDetail(step, turn: turn) }
+                                  })
+        }
+        if context.showDegradation {
+            Text(context.flow.timeline.degradationNotes.joined(separator: "；"))
+                .font(.system(size: 11.5 * settings.chatFontScale))
+                .foregroundStyle(HMColor.textTertiary)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityLabel("过程顺序说明：\(context.flow.timeline.degradationNotes.joined(separator: "；"))")
+        }
+        if context.isUserAnchor && context.showRunningStatus {
+            OfficialRunningStatusView(startedAt: context.flow.timeline.startedAt ?? store.turnStartedAt)
+        }
+    }
+
+    private func loadOfficialOlderSteps(turn: Int, flow: OfficialTurnFlow) {
+        let steps: [ConversationActivityStep] = flow.timeline.entries.compactMap { entry in
+            switch entry {
+            case .reasoning(let step): return step
+            case .tool(let record): return record.step
+            default: return nil
+            }
+        }
+        guard !steps.isEmpty else { return }
+        let group = ConversationActivityGroup(steps: steps,
+                                              stepCount: steps.count,
+                                              stepsTruncated: true,
+                                              turn: turn)
+        Task { await store.loadMoreActivitySteps(for: group) }
+    }
+
+    @ViewBuilder
+    private func legacyTimelineMessageItem(_ message: ChatMessage,
+                                           suppressLegacyActivity: Bool = false) -> some View {
+        if let rawRichRow = store.conversationRow(for: message) {
+            let richRow = suppressLegacyActivity ? rowWithoutActivity(rawRichRow) : rawRichRow
             // 远程富行（工具/思考活动、只读图片、元数据、结构化系统/未知占位）统一复用共享行组件；
             // 按稳定消息 id 保持每行 activityChoice，AppSettings 决定显示与默认折叠。
             let richActivity = richRow.messageActivity
@@ -772,7 +1012,8 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
                     Task { await store.loadActivityStepDetail(step, turn: group.turn) }
                 }
             }
-            if store.showsLiveActivityBlock,
+            if !suppressLegacyActivity,
+               store.showsLiveActivityBlock,
                store.turnStartedAt != nil,
                message.id == store.messages.last?.id,
                message.role == .assistant,
@@ -798,8 +1039,9 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
             let isLastAssistant = message.role == .assistant && message.id == lastAssistantID
             let isStreamingMessage = store.isSending && isLastAssistant && store.messages.last?.id == message.id
             let showActions = message.role == .assistant && !isStreamingMessage && !message.text.isEmpty
-            let historyActivity = store.activityGroup(for: message)
-            if store.showsLiveActivityBlock,
+            let historyActivity = suppressLegacyActivity ? nil : store.activityGroup(for: message)
+            if !suppressLegacyActivity,
+               store.showsLiveActivityBlock,
                message.role == .assistant,
                message.id == lastAssistantID,
                store.messages.last?.id == message.id,

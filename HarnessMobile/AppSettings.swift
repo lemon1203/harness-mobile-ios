@@ -149,8 +149,8 @@ enum ActivityDisplayScope: String, CaseIterable, Identifiable, Hashable {
 
     var detail: String {
         switch self {
-        case .unified: return "本机手机与远程电脑共用同一套工作步骤、展开方式与用量显示口径。"
-        case .separate: return "本机手机与远程电脑各存一套工作步骤、展开方式与用量显示口径，只影响对应端，互不影响。"
+        case .unified: return "本机手机与远程电脑共用同一套工作过程显示/四档步骤展示、折叠后回复与用量显示口径。"
+        case .separate: return "本机手机与远程电脑各存一套工作过程显示/四档步骤展示、折叠后回复与用量显示口径，只影响对应端，互不影响。"
         }
     }
 }
@@ -256,6 +256,15 @@ final class AppSettings: ObservableObject {
     static let localUsageDetailKey = "harness-mobile.settings.usage-detail-local.v1"
     static let remoteUsageDetailKey = "harness-mobile.settings.usage-detail-remote.v1"
     static let imageQualityKey = "harness-mobile.settings.image-quality.v1"
+    static let showWorkProcessKey = "harness-mobile.settings.show-work-process.v1"
+    static let workStepsModeKey = "harness-mobile.settings.work-steps-mode.v1"
+    static let localShowWorkProcessKey = "harness-mobile.settings.show-work-process-local.v1"
+    static let remoteShowWorkProcessKey = "harness-mobile.settings.show-work-process-remote.v1"
+    static let localWorkStepsModeKey = "harness-mobile.settings.work-steps-mode-local.v1"
+    static let remoteWorkStepsModeKey = "harness-mobile.settings.work-steps-mode-remote.v1"
+    static let foldedRepliesKey = "harness-mobile.settings.folded-replies.v1"
+    static let localFoldedRepliesKey = "harness-mobile.settings.folded-replies-local.v1"
+    static let remoteFoldedRepliesKey = "harness-mobile.settings.folded-replies-remote.v1"
 
     private let defaults: UserDefaults
 
@@ -314,21 +323,129 @@ final class AppSettings: ObservableObject {
         didSet { defaults.set(imageSendQuality.rawValue, forKey: Self.imageQualityKey) }
     }
 
+    /// 官方四档工作步骤展示 + 独立“显示工作过程”开关（承接旧 hidden）；统一配置基准值。
+    @Published var showWorkProcess: Bool {
+        didSet { defaults.set(showWorkProcess, forKey: Self.showWorkProcessKey) }
+    }
+
+    @Published var workStepsMode: OfficialWorkStepsMode {
+        didSet { defaults.set(workStepsMode.rawValue, forKey: Self.workStepsModeKey) }
+    }
+
+    @Published private var localShowWorkProcessOverride: Bool? {
+        didSet {
+            if let value = localShowWorkProcessOverride { defaults.set(value, forKey: Self.localShowWorkProcessKey) }
+            else { defaults.removeObject(forKey: Self.localShowWorkProcessKey) }
+        }
+    }
+
+    @Published private var remoteShowWorkProcessOverride: Bool? {
+        didSet {
+            if let value = remoteShowWorkProcessOverride { defaults.set(value, forKey: Self.remoteShowWorkProcessKey) }
+            else { defaults.removeObject(forKey: Self.remoteShowWorkProcessKey) }
+        }
+    }
+
+    @Published private var localWorkStepsModeOverride: OfficialWorkStepsMode? {
+        didSet { persistOptional(localWorkStepsModeOverride?.rawValue, key: Self.localWorkStepsModeKey) }
+    }
+
+    @Published private var remoteWorkStepsModeOverride: OfficialWorkStepsMode? {
+        didSet { persistOptional(remoteWorkStepsModeOverride?.rawValue, key: Self.remoteWorkStepsModeKey) }
+    }
+
+    /// 手机默认仅保留最终回答；可切回官方默认“全部回复”。
+    @Published var foldedReplies: OfficialFoldedReplies {
+        didSet { defaults.set(foldedReplies.rawValue, forKey: Self.foldedRepliesKey) }
+    }
+
+    @Published private var localFoldedRepliesOverride: OfficialFoldedReplies? {
+        didSet { persistOptional(localFoldedRepliesOverride?.rawValue, key: Self.localFoldedRepliesKey) }
+    }
+
+    @Published private var remoteFoldedRepliesOverride: OfficialFoldedReplies? {
+        didSet { persistOptional(remoteFoldedRepliesOverride?.rawValue, key: Self.remoteFoldedRepliesKey) }
+    }
+
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         self.appearance = AppAppearance(rawValue: defaults.string(forKey: Self.appearanceKey) ?? "") ?? .system
         self.chatTextSize = ChatTextSize(rawValue: defaults.string(forKey: Self.chatTextSizeKey) ?? "") ?? .standard
-        self.activityVisibility = ActivityVisibility(rawValue: defaults.string(forKey: Self.activityVisibilityKey) ?? "") ?? .full
-        self.activityExpansion = ActivityExpansion(rawValue: defaults.string(forKey: Self.activityExpansionKey) ?? "") ?? .collapsed
+        let legacyVisibility = ActivityVisibility(rawValue: defaults.string(forKey: Self.activityVisibilityKey) ?? "") ?? .full
+        let legacyExpansion = ActivityExpansion(rawValue: defaults.string(forKey: Self.activityExpansionKey) ?? "") ?? .collapsed
+        self.activityVisibility = legacyVisibility
+        self.activityExpansion = legacyExpansion
         self.activityDisplayScope = ActivityDisplayScope(rawValue: defaults.string(forKey: Self.activityDisplayScopeKey) ?? "") ?? .unified
-        self.localActivityVisibilityOverride = defaults.string(forKey: Self.localActivityVisibilityKey).flatMap { ActivityVisibility(rawValue: $0) }
-        self.localActivityExpansionOverride = defaults.string(forKey: Self.localActivityExpansionKey).flatMap { ActivityExpansion(rawValue: $0) }
-        self.remoteActivityVisibilityOverride = defaults.string(forKey: Self.remoteActivityVisibilityKey).flatMap { ActivityVisibility(rawValue: $0) }
-        self.remoteActivityExpansionOverride = defaults.string(forKey: Self.remoteActivityExpansionKey).flatMap { ActivityExpansion(rawValue: $0) }
+        let oldLocalVisibility = defaults.string(forKey: Self.localActivityVisibilityKey).flatMap { ActivityVisibility(rawValue: $0) }
+        let oldLocalExpansion = defaults.string(forKey: Self.localActivityExpansionKey).flatMap { ActivityExpansion(rawValue: $0) }
+        let oldRemoteVisibility = defaults.string(forKey: Self.remoteActivityVisibilityKey).flatMap { ActivityVisibility(rawValue: $0) }
+        let oldRemoteExpansion = defaults.string(forKey: Self.remoteActivityExpansionKey).flatMap { ActivityExpansion(rawValue: $0) }
+        self.localActivityVisibilityOverride = oldLocalVisibility
+        self.localActivityExpansionOverride = oldLocalExpansion
+        self.remoteActivityVisibilityOverride = oldRemoteVisibility
+        self.remoteActivityExpansionOverride = oldRemoteExpansion
         self.usageDetail = UsageDetail(rawValue: defaults.string(forKey: Self.usageDetailKey) ?? "") ?? .detailed
         self.localUsageDetailOverride = defaults.string(forKey: Self.localUsageDetailKey).flatMap { UsageDetail(rawValue: $0) }
         self.remoteUsageDetailOverride = defaults.string(forKey: Self.remoteUsageDetailKey).flatMap { UsageDetail(rawValue: $0) }
         self.imageSendQuality = ImageSendQuality(rawValue: defaults.string(forKey: Self.imageQualityKey) ?? "") ?? .high
+
+        // 旧三档/展开方式只用于一次性迁移；新键存在后一律以新模型为准。
+        let migratedBase = Self.migrate(visibility: legacyVisibility, expansion: legacyExpansion)
+        let storedShow = defaults.object(forKey: Self.showWorkProcessKey) as? Bool
+        let storedMode = defaults.string(forKey: Self.workStepsModeKey).flatMap { OfficialWorkStepsMode(rawValue: $0) }
+        self.showWorkProcess = storedShow ?? migratedBase.show
+        self.workStepsMode = storedMode ?? migratedBase.mode
+
+        let storedLocalShow = defaults.object(forKey: Self.localShowWorkProcessKey) as? Bool
+        let storedLocalMode = defaults.string(forKey: Self.localWorkStepsModeKey).flatMap { OfficialWorkStepsMode(rawValue: $0) }
+        if storedLocalShow != nil || storedLocalMode != nil {
+            self.localShowWorkProcessOverride = storedLocalShow
+            self.localWorkStepsModeOverride = storedLocalMode
+        } else if oldLocalVisibility != nil || oldLocalExpansion != nil {
+            let migrated = Self.migrate(visibility: oldLocalVisibility ?? legacyVisibility,
+                                        expansion: oldLocalExpansion ?? legacyExpansion)
+            self.localShowWorkProcessOverride = migrated.show
+            self.localWorkStepsModeOverride = migrated.mode
+        } else {
+            self.localShowWorkProcessOverride = nil
+            self.localWorkStepsModeOverride = nil
+        }
+
+        let storedRemoteShow = defaults.object(forKey: Self.remoteShowWorkProcessKey) as? Bool
+        let storedRemoteMode = defaults.string(forKey: Self.remoteWorkStepsModeKey).flatMap { OfficialWorkStepsMode(rawValue: $0) }
+        if storedRemoteShow != nil || storedRemoteMode != nil {
+            self.remoteShowWorkProcessOverride = storedRemoteShow
+            self.remoteWorkStepsModeOverride = storedRemoteMode
+        } else if oldRemoteVisibility != nil || oldRemoteExpansion != nil {
+            let migrated = Self.migrate(visibility: oldRemoteVisibility ?? legacyVisibility,
+                                        expansion: oldRemoteExpansion ?? legacyExpansion)
+            self.remoteShowWorkProcessOverride = migrated.show
+            self.remoteWorkStepsModeOverride = migrated.mode
+        } else {
+            self.remoteShowWorkProcessOverride = nil
+            self.remoteWorkStepsModeOverride = nil
+        }
+
+        self.foldedReplies = defaults.string(forKey: Self.foldedRepliesKey)
+            .flatMap { OfficialFoldedReplies(rawValue: $0) } ?? .final
+        self.localFoldedRepliesOverride = defaults.string(forKey: Self.localFoldedRepliesKey)
+            .flatMap { OfficialFoldedReplies(rawValue: $0) }
+        self.remoteFoldedRepliesOverride = defaults.string(forKey: Self.remoteFoldedRepliesKey)
+            .flatMap { OfficialFoldedReplies(rawValue: $0) }
+    }
+
+    private static func migrate(visibility: ActivityVisibility,
+                                expansion: ActivityExpansion) -> (show: Bool, mode: OfficialWorkStepsMode) {
+        switch visibility {
+        case .hidden: return (false, .standard)
+        case .compact: return (true, .compact)
+        case .full:
+            switch expansion {
+            case .collapsed: return (true, .standard)
+            case .auto: return (true, .detailed)
+            case .expanded: return (true, .verbose)
+            }
+        }
     }
 
     private func persistOptional(_ rawValue: String?, key: String) {
@@ -345,8 +462,8 @@ final class AppSettings: ObservableObject {
     /// 会话正文字号缩放系数（标准 = 1.0）。
     var chatFontScale: CGFloat { chatTextSize.scale }
 
-    /// 统一配置：是否渲染工作过程块（旧消费方/统一模式）。
-    var showsActivityBlock: Bool { activityVisibility != .hidden }
+    /// 统一配置：是否渲染工作过程（旧消费方读取新总开关）。
+    var showsActivityBlock: Bool { showWorkProcess }
 
     /// 统一配置：是否允许展开/收起过程详情（仅“完整”模式）。
     var allowsActivityExpansion: Bool { activityVisibility == .full }
@@ -354,42 +471,84 @@ final class AppSettings: ObservableObject {
     // MARK: - 按本机/远程读取的有效配置（Phase B 起聊天渲染按 backend 取用）
 
     /// 统一范围下两端都用统一配置；分开范围下优先各自已保存值，缺失（nil）继承当前统一配置。
+    /// 旧读取方（过渡兼容）从新模型反推，不再作为存储或设置项。
     func activityVisibility(for backend: ActivityDisplayBackend) -> ActivityVisibility {
-        guard activityDisplayScope == .separate else { return activityVisibility }
-        switch backend {
-        case .local: return localActivityVisibilityOverride ?? activityVisibility
-        case .remote: return remoteActivityVisibilityOverride ?? activityVisibility
-        }
+        guard showsWorkProcess(for: backend) else { return .hidden }
+        return workStepsMode(for: backend) == .compact ? .compact : .full
     }
 
     func activityExpansion(for backend: ActivityDisplayBackend) -> ActivityExpansion {
-        guard activityDisplayScope == .separate else { return activityExpansion }
-        switch backend {
-        case .local: return localActivityExpansionOverride ?? activityExpansion
-        case .remote: return remoteActivityExpansionOverride ?? activityExpansion
+        switch workStepsMode(for: backend) {
+        case .detailed: return .auto
+        case .verbose: return .expanded
+        default: return .collapsed
         }
     }
 
-    func showsActivityBlock(for backend: ActivityDisplayBackend) -> Bool {
-        activityVisibility(for: backend) != .hidden
-    }
+    func showsActivityBlock(for backend: ActivityDisplayBackend) -> Bool { showsWorkProcess(for: backend) }
 
     func allowsActivityExpansion(for backend: ActivityDisplayBackend) -> Bool {
-        activityVisibility(for: backend) == .full
+        showsWorkProcess(for: backend)
     }
 
-    /// 分开设置时只写对应端的覆盖值；统一配置与另一端不受影响。
     func setActivityVisibility(_ value: ActivityVisibility, for backend: ActivityDisplayBackend) {
-        switch backend {
-        case .local: localActivityVisibilityOverride = value
-        case .remote: remoteActivityVisibilityOverride = value
-        }
+        setShowWorkProcess(value != .hidden, for: backend)
+        if value == .compact { setWorkStepsMode(.compact, for: backend) }
     }
 
     func setActivityExpansion(_ value: ActivityExpansion, for backend: ActivityDisplayBackend) {
+        switch value {
+        case .collapsed: setWorkStepsMode(.standard, for: backend)
+        case .auto: setWorkStepsMode(.detailed, for: backend)
+        case .expanded: setWorkStepsMode(.verbose, for: backend)
+        }
+    }
+
+    func showsWorkProcess(for backend: ActivityDisplayBackend) -> Bool {
+        guard activityDisplayScope == .separate else { return showWorkProcess }
         switch backend {
-        case .local: localActivityExpansionOverride = value
-        case .remote: remoteActivityExpansionOverride = value
+        case .local: return localShowWorkProcessOverride ?? showWorkProcess
+        case .remote: return remoteShowWorkProcessOverride ?? showWorkProcess
+        }
+    }
+
+    func workStepsMode(for backend: ActivityDisplayBackend) -> OfficialWorkStepsMode {
+        guard activityDisplayScope == .separate else { return workStepsMode }
+        switch backend {
+        case .local: return localWorkStepsModeOverride ?? workStepsMode
+        case .remote: return remoteWorkStepsModeOverride ?? workStepsMode
+        }
+    }
+
+    func foldedReplies(for backend: ActivityDisplayBackend) -> OfficialFoldedReplies {
+        guard activityDisplayScope == .separate else { return foldedReplies }
+        switch backend {
+        case .local: return localFoldedRepliesOverride ?? foldedReplies
+        case .remote: return remoteFoldedRepliesOverride ?? foldedReplies
+        }
+    }
+
+    func setShowWorkProcess(_ value: Bool, for backend: ActivityDisplayBackend) {
+        guard activityDisplayScope == .separate else { showWorkProcess = value; return }
+        switch backend {
+        case .local: localShowWorkProcessOverride = value
+        case .remote: remoteShowWorkProcessOverride = value
+        }
+    }
+
+    func setWorkStepsMode(_ value: OfficialWorkStepsMode, for backend: ActivityDisplayBackend) {
+        guard activityDisplayScope == .separate else { workStepsMode = value; return }
+        switch backend {
+        case .local: localWorkStepsModeOverride = value
+        case .remote: remoteWorkStepsModeOverride = value
+        }
+    }
+
+    func setFoldedReplies(_ value: OfficialFoldedReplies, for backend: ActivityDisplayBackend) {
+        guard activityDisplayScope == .separate else { foldedReplies = value; return }
+        switch backend {
+        case .local: localFoldedRepliesOverride = value
+        case .remote: remoteFoldedRepliesOverride = value
         }
     }
 

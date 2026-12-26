@@ -10,25 +10,8 @@ struct ActivityBlock<Store: ConversationStoreProtocol>: View {
     @State private var userExpanded: Bool? = nil
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { context in
-            if let group = store.liveActivityGroup {
-                ConversationActivityGroupView(activity: group,
-                                              choice: $userExpanded,
-                                              backend: backend,
-                                              waitingApproval: store.pendingApproval != nil,
-                                              timingText: timingText(at: context.date),
-                                              onLoadOlderSteps: {
-                                                  await store.loadMoreActivitySteps(for: group)
-                                              },
-                                              onLoadStepDetail: { step in
-                                                  Task { await store.loadActivityStepDetail(step, turn: group.turn) }
-                                              })
-            }
-        }
-        .onChange(of: store.turnStartedAt) { _, _ in userExpanded = nil }
-        .onChange(of: store.currentSessionID) { _, _ in userExpanded = nil }
-        .onChange(of: settings.activityExpansion(for: backend)) { _, _ in userExpanded = nil }
-        .onChange(of: settings.activityVisibility(for: backend)) { _, _ in userExpanded = nil }
+        // 官方四级展示统一由轮次 DTO + ChatView 锚点渲染；旧“最终回复下方汇总卡 + 最多 6 步”宿主已移除。
+        EmptyView()
     }
 
     private func timingText(at now: Date) -> String? {

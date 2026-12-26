@@ -179,7 +179,7 @@ enum ConversationActivitySupport {
         case "running", "started", "scheduled", "in_progress": return "running"
         case "ok", "done", "completed", "success", "succeeded": return "ok"
         case "error", "failed", "failure": return "error"
-        case "stopped", "aborted", "interrupted", "cancelled", "canceled": return "stopped"
+        case "stopped", "aborted", "interrupted", "forked", "cancelled", "canceled": return "stopped"
         case "max-tokens": return "max-tokens"
         default: return value
         }

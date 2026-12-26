@@ -370,6 +370,12 @@ struct RemoteHistoryItem: Identifiable, Equatable {
     let shadowedItemCount: Int?
     let shadowedTokenCount: Int?
     let turnLifecycleState: String?
+    let turnLifecycleStartedAt: Double?
+    let turnLifecycleEndedAt: Double?
+    let step: Int?
+    let retryFailureCode: String?
+    let retryFailureMessage: String?
+    let errorCode: String?
     let actualModel: RemoteModelRef?
     let questionReply: RemoteQuestionReply?
 
@@ -486,6 +492,12 @@ struct RemoteHistoryItem: Identifiable, Equatable {
             shadowedItemCount: RemoteHistoryJSON.int(raw["shadowedItemCount"]),
             shadowedTokenCount: RemoteHistoryJSON.int(raw["shadowedTokenCount"]),
             turnLifecycleState: RemoteHistoryJSON.string(lifecycle?["state"]),
+            turnLifecycleStartedAt: RemoteHistoryJSON.double(lifecycle?["startedAt"]),
+            turnLifecycleEndedAt: RemoteHistoryJSON.double(lifecycle?["endedAt"]),
+            step: RemoteHistoryJSON.int(raw["step"]),
+            retryFailureCode: RemoteHistoryJSON.string(failure?["code"]),
+            retryFailureMessage: RemoteHistoryJSON.string(failure?["message"]),
+            errorCode: RemoteHistoryJSON.string(raw["code"]) ?? RemoteHistoryJSON.string(failure?["code"]),
             actualModel: actualModel,
             questionReply: RemoteQuestionReply.parse(RemoteHistoryJSON.dict(raw["questionReply"]))
         )

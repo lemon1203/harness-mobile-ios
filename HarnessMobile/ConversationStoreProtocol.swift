@@ -80,6 +80,9 @@ protocol ConversationStoreProtocol: ObservableObject {
     var activityDisplayBackend: ActivityDisplayBackend { get }
     /// 当前实时/最新轮的过程组（运行中 ActivityBlock 专用；历史行由消息/映射携带）。
     var liveActivityGroup: ConversationActivityGroup? { get }
+    /// 官方四级过程展示（时间线 DTO）：历史轮按 turn 读取，实时轮单独读取。
+    var officialLiveTurnFlow: OfficialTurnFlow? { get }
+    func officialTurnFlow(forTurn turn: Int) -> OfficialTurnFlow?
     /// 可选富行映射：非 nil 时 ChatView 直接用共享 `ConversationRowView` 渲染该行（本机默认 nil）。
     func conversationRow(for message: ChatMessage) -> ConversationRow?
     /// 历史最终助手行要挂载的该 turn 过程组（已显示/运行中的实时块不重复挂；本机按 turn 实现）。
