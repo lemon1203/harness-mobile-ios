@@ -259,6 +259,8 @@ final class AIHubDirectClient {
         request.httpMethod = "POST"
         request.httpBody = bodyData
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        // 经自建中转配对时按 instanceId 路由到指定电脑；直连时该头无害。
+        request.setValue(instance, forHTTPHeaderField: "X-Dsh-Instance")
 
         let (data, response) = try await perform(request, session: session)
         let retryAfter = retryAfterSeconds(response.value(forHTTPHeaderField: "Retry-After"))
@@ -529,6 +531,11 @@ final class AIHubDirectClient {
         return try await send(method: "GET", path: "workspaces", query: Self.queryString(pairs))
     }
 
+    /// GET `/api/mobile/v1/connection-info`：BASE 权限 proto2 整包信封，解密后扁平字段含最新地址。
+    func getConnectionInfo() async throws -> JSONObject {
+        return try await send(method: "GET", path: "connection-info")
+    }
+
     /// GET `/api/mobile/v1/session`：读取单个远程会话的只读元数据（标题/cwd/blank/lastSeq）。
     func getSession(sessionId: String) async throws -> JSONObject {
         let trimmed = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -612,14 +619,19 @@ final class AIHubDirectClient {
         return raw
     }
 
-    /// 对任意候选直连地址做公开 `/health` 延迟探测；无需凭据，失败仅返回可读错误，不打印敏感信息。
-    static func probeHealth(baseURL: URL, timeout: TimeInterval = 3.5) async -> Result<Int, AIHubDirectError> {
+    /// 对任意候选地址做公开 `/health` 延迟探测；带 instanceId 时附 X-Dsh-Instance 供自建中转路由。
+    static func probeHealth(baseURL: URL,
+                            instanceId: String? = nil,
+                            timeout: TimeInterval = 3.5) async -> Result<Int, AIHubDirectError> {
         guard let normalized = try? normalizedBaseURL(baseURL),
               let url = URL(string: normalized.absoluteString + apiBasePath + "health") else {
             return .failure(.invalidBaseURL)
         }
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         request.httpMethod = "GET"
+        if let instanceId = instanceId?.trimmingCharacters(in: .whitespacesAndNewlines), !instanceId.isEmpty {
+            request.setValue(instanceId, forHTTPHeaderField: "X-Dsh-Instance")
+        }
         let started = Date()
         do {
             let (data, response) = try await probeSession.data(for: request)

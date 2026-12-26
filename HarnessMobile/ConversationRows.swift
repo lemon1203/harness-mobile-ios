@@ -3,11 +3,11 @@ import SwiftUI
 
 /// 统一聊天行展示组件：本机 MessageBubble 与远程只读历史共用同一套视觉与折叠规则。
 /// 样式严格遵循本机 ChatView.swift：48pt 左侧留白、UnevenRoundedRectangle(22/22/6/22)、
-/// HMAssistantAvatar + HMMarkdownText、进行中/出错默认展开、已完成正常轮次默认折叠。
+/// HMAssistantAvatar + HMMarkdownText；活动展开策略由 AppSettings 统一控制。
 
 struct ConversationRowView: View {
     let row: ConversationRow
-    /// 用户按 row.id 持有的手动展开/折叠选择；nil 时跟随 activity.stayOpen。
+    /// 用户按 row.id 持有的手动展开/折叠选择；nil 时跟随 AppSettings.activityExpansion。
     @Binding var activityChoice: Bool?
     @EnvironmentObject private var settings: AppSettings
 
@@ -66,7 +66,7 @@ private struct ConversationMessageRowView: View {
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
 
-            if let activity = message.activity, !activity.isEmpty {
+            if settings.showsActivityBlock, let activity = message.activity, !activity.isEmpty {
                 ConversationActivityGroupView(activity: activity, choice: $activityChoice)
             }
         }
@@ -256,7 +256,7 @@ private struct ConversationMessageRowView: View {
                         }
                     }
                 }
-                if let activity = message.activity, !activity.isEmpty {
+                if settings.showsActivityBlock, let activity = message.activity, !activity.isEmpty {
                     ConversationActivityGroupView(activity: activity, choice: $activityChoice)
                 }
                 if let metadata = message.metadata, !metadata.isEmpty {
@@ -311,17 +311,34 @@ struct ConversationImagePlaceholderView: View {
     }
 }
 
-/// 折叠活动组：默认展开由 stayOpen（进行中/出错）决定，用户手动选择优先。
+/// 折叠活动组：完整遵循本机 ActivityBlock 的 AppSettings 策略；
+/// hidden 不显示，compact 只留不可点摘要，full 按 activityExpansion 与 choice 决定展开。
 private struct ConversationActivityGroupView: View {
     let activity: ConversationActivityGroup
     @Binding var choice: Bool?
     @EnvironmentObject private var settings: AppSettings
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private var showWork: Bool { choice ?? activity.stayOpen }
+    private var canExpand: Bool { settings.allowsActivityExpansion }
+
+    private var defaultExpanded: Bool {
+        switch settings.activityExpansion {
+        case .collapsed: return false
+        case .auto: return activity.stayOpen
+        case .expanded: return true
+        }
+    }
+
+    private var showWork: Bool {
+        guard settings.showsActivityBlock, canExpand else { return false }
+        return choice ?? defaultExpanded
+    }
+
+    /// 自动展开最近 6 步仅用于 .auto 且未手动选择；.expanded / 手动展开显示所有步骤。
     private var visibleSteps: [ConversationActivityStep] {
         let steps = activity.steps
-        if choice == nil && activity.stayOpen && steps.count > 6 { return Array(steps.suffix(6)) }
+        let autoLive = settings.activityExpansion == .auto && choice == nil && activity.stayOpen
+        if autoLive && steps.count > 6 { return Array(steps.suffix(6)) }
         return steps
     }
 
@@ -340,7 +357,53 @@ private struct ConversationActivityGroupView: View {
         return HMColor.success
     }
 
+    @ViewBuilder
     var body: some View {
+        if !settings.showsActivityBlock {
+            EmptyView()
+        } else if !canExpand {
+            compactSummary
+        } else {
+            expandableContent
+        }
+    }
+
+    private var compactSummary: some View {
+        HStack(spacing: 7) {
+            Circle().fill(statusTint).frame(width: 6, height: 6)
+            Text(headline)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(HMColor.textSecondary)
+                .lineLimit(1)
+            if !activity.tools.isEmpty {
+                Text(Self.toolSummary(activity.tools))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(HMColor.textTertiary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            Text(Self.statusText(aggregateState))
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(statusTint)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(HMColor.surface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(headline)，简洁显示")
+    }
+
+    private var aggregateState: String? {
+        let lowered = (activity.tools.map(\.state) + activity.steps.map(\.state)).compactMap { $0?.lowercased() }
+        if lowered.contains(where: { ["error", "failed", "aborted", "interrupted", "max-tokens"].contains($0) }) {
+            return "error"
+        }
+        if lowered.contains("running") { return "running" }
+        return "ok"
+    }
+
+    private var expandableContent: some View {
         VStack(alignment: .leading, spacing: showWork ? 7 : 0) {
             Button {
                 HMHaptics.tap()

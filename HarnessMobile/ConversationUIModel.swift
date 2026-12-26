@@ -2,7 +2,7 @@ import Foundation
 import UIKit
 import SwiftUI
 
-/// 协议无关的聊天展示模型（第 1 批只覆盖渲染，不触碰 ChatStore/ConversationStore 状态层）。
+/// 协议无关的聊天展示模型（第 1 批只覆盖渲染，不触碰 ConversationStore/ConversationStore 状态层）。
 /// 本机 `ChatMessage`/`ActivityItem` 与远程 `RemoteHistoryItem` 各自通过适配器映射到这些值类型。
 
 enum ConversationRole: Equatable {

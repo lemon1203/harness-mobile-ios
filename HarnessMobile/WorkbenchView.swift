@@ -4,7 +4,7 @@ import UIKit
 /// 按需打开的工作台 sheet。当前官方能力：文件列表（workspaceFiles/list）与上下文（session/projections）。
 /// 终端依赖 PTY，在 iOS 不可用时不显示；改动监控后续接官方 changes 流。
 struct WorkbenchView: View {
-    @ObservedObject var store: ChatStore
+    @ObservedObject var store: ConversationStore
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var tab = 0
@@ -272,7 +272,7 @@ struct WorkbenchView: View {
 
 /// 官方 workspaceFiles/read 文本预览（单次最多 500 行）。
 struct FilePreviewView: View {
-    @ObservedObject var store: ChatStore
+    @ObservedObject var store: ConversationStore
     let entry: WorkspaceFileEntry
     @Environment(\.dismiss) private var dismiss
     @State private var preview: WorkspaceFileText?

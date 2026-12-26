@@ -31,8 +31,8 @@ struct WebSearchSettingsView: View {
         return options.first(where: { $0.id == id })?.title ?? "自定义（\(id)）"
     }
 
-    @ObservedObject var chat: ChatStore
-    @State private var settings = ChatStore.WebSearchSettings()
+    @ObservedObject var chat: ConversationStore
+    @State private var settings = ConversationStore.WebSearchSettings()
     @State private var loading = false
     @State private var loadError: String?
     @State private var selectedSearch: String?
@@ -54,7 +54,7 @@ struct WebSearchSettingsView: View {
 
     @State private var testingEngine: String?
     @State private var testError: String?
-    @State private var testReport: ChatStore.WebSearchKeyTestReport?
+    @State private var testReport: ConversationStore.WebSearchKeyTestReport?
 
     var body: some View {
         SettingsDetailScaffold(title: "网页搜索与获取") {
@@ -453,7 +453,7 @@ struct WebSearchSettingsView: View {
         .accessibilityLabel("测试 \(spec.title)")
     }
 
-    private func testReportView(_ report: ChatStore.WebSearchKeyTestReport) -> some View {
+    private func testReportView(_ report: ConversationStore.WebSearchKeyTestReport) -> some View {
         return VStack(alignment: .leading, spacing: 6) {
             Text(report.results.isEmpty ? "未返回测试明细" : "\(WebSearchEngineSpecs.title(for: report.engine)) 测试结果（\(report.results.count) 项）")
                 .font(.system(size: 12.5, weight: .semibold))
@@ -464,7 +464,7 @@ struct WebSearchSettingsView: View {
         }
     }
 
-    private func testResultRow(_ row: ChatStore.WebSearchKeyTestResult) -> some View {
+    private func testResultRow(_ row: ConversationStore.WebSearchKeyTestResult) -> some View {
         return VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 6) {
                 Image(systemName: row.ok ? "checkmark.circle.fill" : "xmark.circle.fill")

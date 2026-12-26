@@ -36,7 +36,7 @@ struct SettingsDetailScaffold<Content: View>: View {
 
 /// 模型与供应商：复用 ProvidersView 的真实内容（自带滚动与列表），外层用统一实底页头包裹。
 struct SettingsModelProvidersPage: View {
-    @ObservedObject var chat: ChatStore
+    @ObservedObject var chat: ConversationStore
 
     var body: some View {
         SettingsDetailScaffold(title: "模型与供应商", scrolls: false) {
@@ -48,7 +48,7 @@ struct SettingsModelProvidersPage: View {
 // MARK: - 外观（仅主题）
 
 struct SettingsAppearancePage: View {
-    @ObservedObject var chat: ChatStore
+    @ObservedObject var chat: ConversationStore
     @EnvironmentObject private var settings: AppSettings
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -112,7 +112,7 @@ struct SettingsAppearancePage: View {
 // MARK: - 阅读与字号
 
 struct SettingsReadingPage: View {
-    @ObservedObject var chat: ChatStore
+    @ObservedObject var chat: ConversationStore
     @EnvironmentObject private var settings: AppSettings
 
     var body: some View {
@@ -151,7 +151,7 @@ struct SettingsReadingPage: View {
 // MARK: - 会话显示（仅过程展示与用量显示）
 
 struct SettingsConversationDisplayPage: View {
-    @ObservedObject var chat: ChatStore
+    @ObservedObject var chat: ConversationStore
     @EnvironmentObject private var settings: AppSettings
 
     var body: some View {
@@ -198,7 +198,7 @@ struct SettingsConversationDisplayPage: View {
 // MARK: - 发送行为（仅繁忙时 queue / steer）
 
 struct SettingsSendingPage: View {
-    @ObservedObject var chat: ChatStore
+    @ObservedObject var chat: ConversationStore
     @EnvironmentObject private var settings: AppSettings
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var busyNotice: String?
@@ -322,7 +322,7 @@ struct SettingsSendingPage: View {
 // MARK: - 默认权限（仅新会话默认权限）
 
 struct SettingsPermissionPage: View {
-    @ObservedObject var chat: ChatStore
+    @ObservedObject var chat: ConversationStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var permissionNotice: String?
     @State private var permissionError: String?
@@ -472,7 +472,7 @@ struct SettingsPermissionPage: View {
 // MARK: - 图片与附件（仅发送图片质量）
 
 struct SettingsImageAttachmentsPage: View {
-    @ObservedObject var chat: ChatStore
+    @ObservedObject var chat: ConversationStore
     @EnvironmentObject private var settings: AppSettings
 
     var body: some View {
@@ -519,7 +519,7 @@ struct SettingsImageAttachmentsPage: View {
 // MARK: - 存储与会话（直接嵌入回收站与归档，不再弹抽屉）
 
 struct SettingsStoragePage: View {
-    @ObservedObject var chat: ChatStore
+    @ObservedObject var chat: ConversationStore
 
     var body: some View {
         SettingsDetailScaffold(title: "存储与会话", scrolls: false) {
@@ -531,7 +531,7 @@ struct SettingsStoragePage: View {
 // MARK: - 诊断与关于
 
 struct SettingsDiagnosticsPage: View {
-    @ObservedObject var chat: ChatStore
+    @ObservedObject var chat: ConversationStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var notice: String?
 

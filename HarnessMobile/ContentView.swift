@@ -24,7 +24,7 @@ private struct PendingSessionMenuAction {
 
 struct ContentView: View {
     @StateObject private var node = NodeHost.shared
-    @StateObject private var chat = ChatStore()
+    @StateObject private var chat = ConversationStore()
     @State private var tab = 0
     @Environment(\.scenePhase) private var scenePhase
 
@@ -62,7 +62,7 @@ struct ContentView: View {
 
 struct MainTabView: View {
     @ObservedObject var node: NodeHost
-    @ObservedObject var chat: ChatStore
+    @ObservedObject var chat: ConversationStore
     @Binding var tab: Int
     @State private var hidesSolidTabBar = false  // 兼容 LocalRootView 绑定；始终原生 Tab
 
@@ -88,7 +88,7 @@ struct MainTabView: View {
 /// 本机 Tab 的根就是整页侧边栏（工作区/会话/新建/搜索/回收站入口）；设置由底部原生 Tab 提供，选中会话后 push 到聊天详情。
 struct LocalRootView: View {
     @ObservedObject var node: NodeHost
-    @ObservedObject var chat: ChatStore
+    @ObservedObject var chat: ConversationStore
     @Binding var hidesSolidTabBar: Bool
     @State private var path: [ChatRoute] = []
 
@@ -105,7 +105,7 @@ struct LocalRootView: View {
 
 /// 聊天详情：顶部仅返回/标题/按需工作台入口；进入后立即隐藏底部 Tab，返回整页侧边栏恢复 Tab。
 struct ChatDetailView: View {
-    @ObservedObject var chat: ChatStore
+    @ObservedObject var chat: ConversationStore
     @Binding var hidesSolidTabBar: Bool
     @EnvironmentObject private var settings: AppSettings
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -306,7 +306,7 @@ struct ChatDetailView: View {
             .frame(maxWidth: 300)
             .frame(maxWidth: .infinity, alignment: .center)
 
-            if chat.isReady {
+            if chat.isReady && chat.capabilities.canOpenWorkbench {
                 HMGlassChromeButton(systemName: "rectangle.3.group", label: "控制台/工作台") {
                     HMHaptics.tap()
                     showWorkbench = true
@@ -365,7 +365,7 @@ struct ChatDetailView: View {
 // MARK: - 本机侧边栏（整页）
 
 struct LocalSidebarPage: View {
-    @ObservedObject var chat: ChatStore
+    @ObservedObject var chat: ConversationStore
     let onOpenChat: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var searchText = ""

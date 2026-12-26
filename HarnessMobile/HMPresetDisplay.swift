@@ -37,7 +37,7 @@ enum HMPresetDisplay {
 
 /// 共用单层玻璃模式 sheet：标题「模式」+ 圆玻璃 ×，平铺非聊天预设中文名/说明 + 当前 ✓，不叠白卡。
 struct HMPresetModeSheet: View {
-    @ObservedObject var store: ChatStore
+    @ObservedObject var store: ConversationStore
     @Environment(\.dismiss) private var dismiss
 
     private var presets: [AgentPresetOption] {

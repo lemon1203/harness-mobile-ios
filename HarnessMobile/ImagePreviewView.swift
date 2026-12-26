@@ -421,9 +421,9 @@ struct ChatImagePreviewView: View {
 // MARK: - 会话级图片画廊（左右翻页 + 1x 下滑关闭 + 底部页码 + 右上角操作）
 
 /// 按 `store.messages` 时间顺序与消息内图片顺序覆盖当前会话全部已发送/历史图片；
-/// 历史图片仍在加载或失败时显示占位页（ChatStore 会自动回填 data / failed），不错位不崩。
+/// 历史图片仍在加载或失败时显示占位页（ConversationStore 会自动回填 data / failed），不错位不崩。
 struct ChatImageGalleryView: View {
-    @ObservedObject var store: ChatStore
+    @ObservedObject var store: ConversationStore
     let initialIndex: Int
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -435,7 +435,7 @@ struct ChatImageGalleryView: View {
     @State private var feedbackIsError = false
     @State private var feedbackToken = 0
 
-    init(store: ChatStore, initialIndex: Int) {
+    init(store: ConversationStore, initialIndex: Int) {
         self.store = store
         self.initialIndex = initialIndex
         _currentIndex = State(initialValue: max(0, initialIndex))

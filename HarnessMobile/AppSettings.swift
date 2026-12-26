@@ -6,7 +6,7 @@ import UIKit
 // MARK: - 本机偏好设置（纯前端、UserDefaults 持久化）
 //
 // 外观、会话字号、工作步骤展示与用量详细度保存在本机，不写入 DSH 设置、不上传。
-// 默认值保持与 build 19 一致的观感；唯一影响引擎设置的“新会话默认权限”由 ChatStore
+// 默认值保持与 build 19 一致的观感；唯一影响引擎设置的“新会话默认权限”由 ConversationStore
 // 走官方 settings/update（permission.defaultPreset）持久化，不在此类中。
 
 enum AppAppearance: String, CaseIterable, Identifiable, Hashable {

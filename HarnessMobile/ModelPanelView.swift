@@ -3,7 +3,7 @@ import SwiftUI
 /// 聊天页底栏的小型悬浮模型面板（不占整页）：
 /// 模型行（点开切换供应商/模型）、思考档位滑条（松手才提交）、智能体团队协作开关。
 struct ModelPanelView: View {
-    @ObservedObject var store: ChatStore
+    @ObservedObject var store: ConversationStore
     let onClose: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showModelList = false

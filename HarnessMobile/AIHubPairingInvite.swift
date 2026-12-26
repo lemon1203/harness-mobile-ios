@@ -35,6 +35,7 @@ struct AIHubPairingCandidate: Identifiable, Equatable {
     let url: URL
     let urlString: String
     let label: String
+    var kind: RemoteNetworkLineKind = .unknown
 
     var id: String { urlString }
     var displayAddress: String { AIHubDirectAddress.hostPortDisplay(for: url) }
@@ -67,7 +68,7 @@ enum AIHubPairingInviteError: Error, LocalizedError, Equatable {
         case .invalidTicket:
             return "配对二维码票据无效，请重新出码。"
         case .noDirectCandidates:
-            return "这张二维码只有中转/非直连线路；当前版本只支持局域网/VPN/手填直连，请在电脑面板开启局域网直连或手填直连地址后重新出码"
+            return "这张二维码没有可用的直连或自建中转地址；当前版本只支持局域网/VPN/手填直连、自建中转与 Cloudflare 兜底，请在电脑面板开启直连或自建中转后重新出码。"
         }
     }
 }
@@ -160,27 +161,38 @@ struct AIHubPairingInvite: Equatable, CustomStringConvertible, CustomDebugString
 
         var candidates: [AIHubPairingCandidate] = []
         var seen = Set<String>()
-        func appendCandidate(_ rawURL: String, label: String) {
+        func appendCandidate(_ rawURL: String, label: String, kind: RemoteNetworkLineKind = .unknown) {
             guard let url = AIHubDirectAddress.normalizedBaseURL(from: rawURL) else { return }
             let normalized = url.absoluteString
             guard seen.insert(normalized).inserted else { return }
-            candidates.append(AIHubPairingCandidate(url: url, urlString: normalized, label: label))
+            candidates.append(AIHubPairingCandidate(url: url, urlString: normalized, label: label, kind: kind))
         }
 
-        // 优先级：局域网/手填直连 → directUrl → IPv6 直连 → routes 中声明为 HTTP 的线路。
-        // relayUrl/relayUrls、public 路由与 tcp 路由一律不作为本版本的直连候选。
+        // 优先级：局域网/手填直连 → directUrl → IPv6 直连 → 自建中转 → Cloudflare routes。
+        // 第三方服务商 HTTP、厂家 public 路由与 tcp 路由均不作为本版本候选。
         for rawURL in lanUrls {
             guard let url = AIHubDirectAddress.normalizedBaseURL(from: rawURL) else { continue }
-            appendCandidate(rawURL, label: lanCandidateLabel(for: url))
+            appendCandidate(rawURL, label: lanCandidateLabel(for: url), kind: .lan)
         }
         if let directUrl {
-            appendCandidate(directUrl, label: "手填直连地址")
+            appendCandidate(directUrl, label: "手填直连地址", kind: .direct)
         }
         for url in ipv6Candidates {
-            appendCandidate(url, label: "IPv6 直连候选")
+            appendCandidate(url, label: "IPv6 直连候选", kind: .ipv6)
         }
+        let relayUrls = ((payload["relayUrls"] as? [Any]) ?? []).compactMap { $0 as? String }
+        var relays = relayUrls
+        if let relayURL = payload["relayUrl"] as? String, !relayURL.isEmpty {
+            relays.insert(relayURL, at: 0)
+        }
+        for rawURL in relays {
+            appendCandidate(rawURL, label: "自建中转", kind: .relay)
+        }
+        // 第三方/服务商 HTTP 线路（ZeroNews、节点小宝、FRP、自定义 http 等）不在本版本支持范围；
+        // 仅保留 Cloudflare 兜底隧道条目。
         for route in routes where route.transport == "http" {
-            appendCandidate(route.url, label: route.name.map { "HTTP 线路 · \($0)" } ?? "HTTP 直连线路")
+            guard let routeName = route.name, routeName.localizedCaseInsensitiveContains("cloudflare") else { continue }
+            appendCandidate(route.url, label: "Cloudflare 兜底隧道", kind: .cloudflare)
         }
         guard !candidates.isEmpty else { throw AIHubPairingInviteError.noDirectCandidates }
 

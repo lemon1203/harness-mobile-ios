@@ -134,7 +134,7 @@ struct SlashCommandPanel: View {
 // MARK: - Agent 预设底部选择面板（官方 agentPresets/list）
 
 struct PresetPickerSheet: View {
-    @ObservedObject var store: ChatStore
+    @ObservedObject var store: ConversationStore
     @Environment(\.dismiss) private var dismiss
     @State private var busyPresetID: String?
     @State private var loading = false
@@ -328,7 +328,7 @@ struct PresetPickerSheet: View {
 // MARK: - 目标操作底部面板（暂停 / 恢复 / 编辑 / 清除）
 
 struct GoalActionSheet: View {
-    @ObservedObject var store: ChatStore
+    @ObservedObject var store: ConversationStore
     @Environment(\.dismiss) private var dismiss
     @State private var editing = false
     @State private var draftObjective = ""

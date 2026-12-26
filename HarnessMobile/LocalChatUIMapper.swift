@@ -2,7 +2,7 @@ import Foundation
 import SwiftUI
 
 /// 本机 `ChatMessage` / `ActivityItem` → 协议无关统一展示行的薄适配器。
-/// 只做字段映射，不触碰 ChatStore 的 DSH RPC 与状态逻辑；渲染统一交给 `ConversationRowView`。
+/// 只做字段映射，不触碰 ConversationStore 的 DSH RPC 与状态逻辑；渲染统一交给 `ConversationRowView`。
 
 enum LocalChatUIMapper {
     static func messageRow(_ message: ChatMessage,

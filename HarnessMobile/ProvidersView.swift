@@ -13,7 +13,7 @@ private struct ProviderEditorRoute: Identifiable {
 }
 
 struct ProvidersView: View {
-    @ObservedObject var chat: ChatStore
+    @ObservedObject var chat: ConversationStore
     var embedded: Bool = false
     @State private var providers: [ProviderConfigDraft] = []
     @State private var loading = false
@@ -266,14 +266,14 @@ struct ProvidersView: View {
 // MARK: - DSH 官方内置 DeepSeek（只填官方 API Key）
 
 private struct OfficialDeepSeekEditorView: View {
-    @ObservedObject var chat: ChatStore
+    @ObservedObject var chat: ConversationStore
     @Environment(\.dismiss) private var dismiss
     @State private var apiKey = ""
     @State private var revealKey = false
     @State private var saving = false
     @State private var errorText: String?
 
-    init(chat: ChatStore) {
+    init(chat: ConversationStore) {
         self.chat = chat
         let saved = KeychainStore.readProviderKey(ref: OfficialDeepSeekProvider.keyRef) ?? ""
         _apiKey = State(initialValue: saved)
@@ -416,7 +416,7 @@ private struct OfficialDeepSeekEditorView: View {
 // MARK: - 供应商编辑（名称/地址/Key → 获取模型 → 勾选 → 单独配置模型 → 保存）
 
 struct ProviderEditorView: View {
-    @ObservedObject var chat: ChatStore
+    @ObservedObject var chat: ConversationStore
     let existing: ProviderConfigDraft?
     @Environment(\.dismiss) private var dismiss
     @State private var displayName = ""
@@ -433,7 +433,7 @@ struct ProviderEditorView: View {
     @State private var providerID = ""
     @State private var keyRef = ""
 
-    init(chat: ChatStore, existing: ProviderConfigDraft?) {
+    init(chat: ConversationStore, existing: ProviderConfigDraft?) {
         self.chat = chat
         self.existing = existing
         if let existing {
@@ -445,7 +445,7 @@ struct ProviderEditorView: View {
                 ? "未在本机保存 API Key：重新输入一次后以后自动记住；留空保存则保持服务端原 Key 不变。"
                 : "已自动填入本机保存的 API Key（默认遮挡，可点眼睛临时查看）。")
         } else {
-            let identity = ChatStore.newProviderIdentity()
+            let identity = ConversationStore.newProviderIdentity()
             _providerID = State(initialValue: identity.id)
             _keyRef = State(initialValue: identity.keyRef)
             _apiKey = State(initialValue: "")

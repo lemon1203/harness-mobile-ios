@@ -23,7 +23,7 @@ private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
 }
 
 /// Minimal transport contract shared by the local in-app DSH engine and future
-/// remote DSH web hosts. `ChatStore` depends on this protocol instead of the
+/// remote DSH web hosts. `ConversationStore` depends on this protocol instead of the
 /// concrete `WebEngineClient`, so local and remote sessions can reuse the same
 /// JSON-RPC / `/api/remote.mux` event layer with zero protocol changes.
 @MainActor
@@ -47,7 +47,7 @@ extension ChatTransport {
     var supportsLocalFileUpload: Bool { false }
 
     // Swift forbids default argument values in protocol requirements, so
-    // ChatStore's shorter call forms are provided here as distinct overloads
+    // ConversationStore's shorter call forms are provided here as distinct overloads
     // that forward to the full witness. Concrete WebEngineClient keeps its
     // original defaults for direct callers.
     func call(_ method: String) async throws -> Any {

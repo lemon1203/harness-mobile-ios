@@ -2,8 +2,8 @@ import SwiftUI
 
 /// 第 4 个底部 Tab：手机本机 Agent 的扩展入口（搜索/连接器/技能）。
 struct ExtensionsView: View {
-    @ObservedObject var chat: ChatStore
-    @State private var summary = ChatStore.WebSearchSettings()
+    @ObservedObject var chat: ConversationStore
+    @State private var summary = ConversationStore.WebSearchSettings()
     @State private var summaryLoaded = false
 
     var body: some View {
@@ -70,7 +70,7 @@ struct ExtensionsView: View {
         guard summaryLoaded else { return "读取中 / 暂不可用" }
         let search = WebSearchSettingsView.providerLabel(for: summary.searchProvider, kind: .search)
         let fetch = summary.enableFetch ? "开启" : "关闭"
-        return "\(search) · 自建引擎 \(summary.configuredEngineCount)/\(ChatStore.WebSearchSettings.supportedEngineIDs.count) 已配置 · 网页抓取\(fetch)"
+        return "\(search) · 自建引擎 \(summary.configuredEngineCount)/\(ConversationStore.WebSearchSettings.supportedEngineIDs.count) 已配置 · 网页抓取\(fetch)"
     }
 
     private func refreshSummary() async {

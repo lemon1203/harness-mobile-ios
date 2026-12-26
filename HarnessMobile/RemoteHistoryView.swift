@@ -1,16 +1,26 @@
 import SwiftUI
 
-/// 远程会话只读历史首版：权威薄窗口 + 向前翻页 + 手动刷新，不提供任何写操作入口。
+/// 远程会话只读历史首版：权威薄窗口 + 手动向前翻页 + 手动刷新/2.8s 增量轮询，不提供任何写操作入口。
 struct RemoteHistoryView: View {
     @StateObject private var store: RemoteHistoryStore
     @Environment(\.scenePhase) private var scenePhase
     @State private var followBottom = true
     @State private var hasNewContentWhileReading = false
     @State private var didInitialScroll = false
+    @State private var viewportHeight: CGFloat = 0
+    @State private var bottomMetrics = RemoteHistoryBottomMetrics.zero
+    @State private var lastContentHeight: CGFloat = 0
     /// 活动过程展开/折叠的用户选择，按 item.id 持有，避免 2.8s 轮询替换 items 时重置。
     @State private var activityChoiceByID: [String: Bool] = [:]
 
     private static let bottomID = "remote-history-bottom"
+    private static let scrollCoordinateSpace = "remote-history-scroll"
+    private static let bottomThreshold: CGFloat = 24
+
+    private var isNearBottom: Bool {
+        guard viewportHeight > 0, bottomMetrics.bottomY > 0 else { return true }
+        return bottomMetrics.bottomY <= viewportHeight + Self.bottomThreshold
+    }
 
     init(profile: ConnectionProfile, session: RemoteSessionRow) {
         _store = StateObject(wrappedValue: RemoteHistoryStore(profile: profile, session: session))
@@ -43,6 +53,9 @@ struct RemoteHistoryView: View {
             didInitialScroll = false
             followBottom = true
             hasNewContentWhileReading = false
+            viewportHeight = 0
+            bottomMetrics = .zero
+            lastContentHeight = 0
             await store.load()
         }
         .task(id: scenePhase == .active) {
@@ -149,11 +162,6 @@ struct RemoteHistoryView: View {
             ZStack(alignment: .bottomTrailing) {
                 ScrollView {
                     VStack(alignment: .leading, spacing: ChatTimelineWindow.rowSpacing) {
-                        RemoteHistoryTopSentinel(canLoad: store.canLoadOlder) {
-                            Task { await store.loadOlder() }
-                        }
-                        .id(store.items.first?.id ?? "top")
-
                         if let error = store.errorMessage {
                             inlineError(error)
                         }
@@ -165,14 +173,40 @@ struct RemoteHistoryView: View {
                                                  choice: $activityChoiceByID[item.id])
                                 .id(item.id)
                         }
+
+                        bottomSentinel
+                        readOnlyFooter
                     }
                     .padding(.horizontal, HMMetrics.pagePadding)
                     .padding(.top, 12)
                     .frame(maxWidth: HMMetrics.readableWidth)
                     .frame(maxWidth: .infinity)
-
-                    bottomSentinel
-                    readOnlyFooter
+                    .background(
+                        GeometryReader { contentGeometry in
+                            Color.clear.preference(
+                                key: RemoteHistoryBottomMetricsKey.self,
+                                value: RemoteHistoryBottomMetrics(
+                                    contentHeight: contentGeometry.size.height,
+                                    bottomY: contentGeometry.frame(in: .named(Self.scrollCoordinateSpace)).maxY
+                                )
+                            )
+                        }
+                    )
+                }
+                .coordinateSpace(name: Self.scrollCoordinateSpace)
+                .onPreferenceChange(RemoteHistoryBottomMetricsKey.self) { metrics in
+                    applyBottomMetrics(metrics)
+                }
+                .overlay(
+                    GeometryReader { viewportGeometry in
+                        Color.clear
+                            .preference(key: RemoteHistoryViewportHeightKey.self,
+                                        value: viewportGeometry.size.height)
+                    }
+                    .allowsHitTesting(false)
+                )
+                .onPreferenceChange(RemoteHistoryViewportHeightKey.self) { height in
+                    applyViewportGeometry(height: height)
                 }
                 .scrollDismissesKeyboard(.interactively)
                 .defaultScrollAnchor(.bottom)
@@ -180,10 +214,15 @@ struct RemoteHistoryView: View {
                 .onAppear {
                     if !didInitialScroll, !store.items.isEmpty {
                         didInitialScroll = true
+                        viewportHeight = 0
+                        bottomMetrics = .zero
+                        lastContentHeight = 0
                         scrollToBottomAfterLayout(proxy: proxy, animated: false, force: true)
                     }
                 }
                 .onChange(of: store.prependRequestID) { _, _ in
+                    followBottom = false
+                    hasNewContentWhileReading = false
                     guard let anchor = store.prependAnchorID else { return }
                     withTransaction(Transaction(animation: nil)) {
                         proxy.scrollTo(anchor, anchor: .top)
@@ -216,29 +255,54 @@ struct RemoteHistoryView: View {
         }
     }
 
+    /// 仅提供 scrollTo 锚点，不在 onAppear/onDisappear 改 followBottom；几何由 PreferenceKey 报告。
     private var bottomSentinel: some View {
         Color.clear
             .frame(height: 1)
             .id(Self.bottomID)
-            .onAppear {
-                followBottom = true
-                hasNewContentWhileReading = false
-            }
-            .onDisappear { followBottom = false }
     }
 
     private var metadataRowIDs: Set<String> {
         RemoteHistoryPresentation.metadataRowIDs(in: store.items)
     }
 
+    private func applyBottomMetrics(_ metrics: RemoteHistoryBottomMetrics) {
+        guard didInitialScroll else { return }
+        let previousContentHeight = lastContentHeight
+        let previousDistance = viewportHeight > 0 ? max(0, bottomMetrics.bottomY - viewportHeight) : 0
+        bottomMetrics = metrics
+        lastContentHeight = metrics.contentHeight
+
+        // 参考 ChatBottomFollow：追加前在底部且内容高度增长时保持跟随，避免几何回调抢在延迟 scrollTo 前翻转。
+        if metrics.contentHeight > previousContentHeight, previousDistance <= Self.bottomThreshold {
+            followBottom = true
+            if hasNewContentWhileReading { hasNewContentWhileReading = false }
+            return
+        }
+        let near = isNearBottom
+        if near != followBottom { followBottom = near }
+        if near && hasNewContentWhileReading { hasNewContentWhileReading = false }
+    }
+
+    private func applyViewportGeometry(height: CGFloat) {
+        guard didInitialScroll, height > 0 else { return }
+        if viewportHeight != height { viewportHeight = height }
+        let near = isNearBottom
+        if near != followBottom { followBottom = near }
+        if near && hasNewContentWhileReading { hasNewContentWhileReading = false }
+    }
+
     private func handleContentAppend(proxy: ScrollViewProxy) {
         if !didInitialScroll {
             didInitialScroll = true
+            viewportHeight = 0
+            bottomMetrics = .zero
+            lastContentHeight = 0
             scrollToBottomAfterLayout(proxy: proxy, animated: false, force: true)
             return
         }
         if followBottom {
-            scrollToBottomAfterLayout(proxy: proxy, animated: false, force: false)
+            scrollToBottomAfterLayout(proxy: proxy, animated: false, force: true)
         } else {
             hasNewContentWhileReading = true
         }
@@ -248,6 +312,8 @@ struct RemoteHistoryView: View {
         HMHaptics.tap()
         followBottom = true
         hasNewContentWhileReading = false
+        bottomMetrics = .zero
+        lastContentHeight = 0
         scrollToBottomAfterLayout(proxy: proxy, animated: true, force: true)
     }
 
@@ -347,16 +413,25 @@ struct RemoteHistoryView: View {
     }
 }
 
-/// 滚到顶部（或初始薄窗口未铺满屏幕）时触发加载更早一页；错误态下不自动重试。
-private struct RemoteHistoryTopSentinel: View {
-    let canLoad: Bool
-    let onReachTop: () -> Void
+/// 单个 PreferenceKey 同时上报内容高度与底边滚动位置，不包裹 ScrollView 内容、不触发加载副作用。
+struct RemoteHistoryBottomMetrics: Equatable {
+    var contentHeight: CGFloat = 0
+    var bottomY: CGFloat = 0
+    static let zero = RemoteHistoryBottomMetrics()
+}
 
-    var body: some View {
-        Color.clear
-            .frame(height: 1)
-            .onAppear {
-                if canLoad { onReachTop() }
-            }
+struct RemoteHistoryBottomMetricsKey: PreferenceKey {
+    static var defaultValue: RemoteHistoryBottomMetrics = .zero
+    static func reduce(value: inout RemoteHistoryBottomMetrics, nextValue: () -> RemoteHistoryBottomMetrics) {
+        let next = nextValue()
+        value = RemoteHistoryBottomMetrics(contentHeight: max(value.contentHeight, next.contentHeight),
+                                           bottomY: max(value.bottomY, next.bottomY))
+    }
+}
+
+struct RemoteHistoryViewportHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
     }
 }

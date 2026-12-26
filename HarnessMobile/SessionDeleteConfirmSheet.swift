@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// 彻底删除会话的底部二次确认面板（在长按菜单选择「彻底删除…」后出现）。
-/// 只有用户在这里再次点「永久删除（无法恢复）」才会调用 ChatStore.deleteSessionPermanently（先移入回收站拿 id，再 purge）。
+/// 只有用户在这里再次点「永久删除（无法恢复）」才会调用 ConversationStore.deleteSessionPermanently（先移入回收站拿 id，再 purge）。
 struct SessionDeleteConfirmSheet: View {
     let title: String
     let isCurrent: Bool

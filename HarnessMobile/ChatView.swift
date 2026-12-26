@@ -286,7 +286,7 @@ private struct ChatLoadOlderTrigger: View {
 }
 
 struct ChatView: View {
-    @ObservedObject var store: ChatStore
+    @ObservedObject var store: ConversationStore
     /// 会话页由标题胶囊统一承接模式/权限浮层；为 nil 时（独立使用 ChatView）保留原底部 sheet 回退。
     var onOpenModePanel: (() -> Void)? = nil
     var onOpenPermissionPanel: (() -> Void)? = nil
@@ -347,7 +347,7 @@ struct ChatView: View {
     }
     private var hiddenEarlierCount: Int { timelineStart }
 
-    // 草稿提升到 ChatStore（按会话 id 隔离；视图销毁/切 Tab/切侧栏后仍保留）。
+    // 草稿提升到 ConversationStore（按会话 id 隔离；视图销毁/切 Tab/切侧栏后仍保留）。
     private var draftKey: String { store.currentDraftKey }
     private var draft: String { store.draftText(for: draftKey) }
     private var pendingImages: [PendingImageAttachment] { store.draftImages(for: draftKey) }
@@ -1678,7 +1678,7 @@ struct ChatView: View {
             .appendingPathComponent("harness-mobile/workspace", isDirectory: true)
         guard let sid = store.currentSessionID,
               let cwd = store.sessions.first(where: { $0.id == sid })?.cwd else { return fallback }
-        let normalized = ChatStore.normalizedSessionPath(cwd)
+        let normalized = ConversationStore.normalizedSessionPath(cwd)
         guard !normalized.isEmpty else { return fallback }
         return URL(fileURLWithPath: normalized, isDirectory: true).resolvingSymlinksInPath()
     }
@@ -1815,7 +1815,7 @@ struct ChatView: View {
         followBottom = true
         scrollRequest &+= 1
         commandNotice = nil
-        // 草稿由 ChatStore.send 在确认接受后清空；session/prompt 失败时自动还原到原会话草稿。
+        // 草稿由 ConversationStore.send 在确认接受后清空；session/prompt 失败时自动还原到原会话草稿。
         store.send(text, images: images)
     }
 
@@ -2402,7 +2402,7 @@ struct SessionStatsBar: View {
 // MARK: - 可折叠思考 / 工具过程块
 
 struct ActivityBlock: View {
-    @ObservedObject var store: ChatStore
+    @ObservedObject var store: ConversationStore
     @EnvironmentObject private var settings: AppSettings
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// nil = 遵循设置里的展开方式；非 nil = 用户在本轮内手动展开 / 收起过。

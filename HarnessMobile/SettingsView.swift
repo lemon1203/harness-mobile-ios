@@ -2,7 +2,7 @@ import SwiftUI
 
 /// 设置中心：iOS 原生 Large Title + inset grouped 列表，全部语义单一入口保持可达。
 struct SettingsView: View {
-    @ObservedObject var chat: ChatStore
+    @ObservedObject var chat: ConversationStore
     @EnvironmentObject private var settings: AppSettings
     @State private var teaRoomEnabled = UserDefaults.standard.bool(forKey: "harness-mobile.tea-room.enabled.v1")
 
@@ -17,7 +17,7 @@ struct SettingsView: View {
         let value = chat.defaultPermission
         if let hit = chat.defaultPermissionOptions.first(where: { $0.value == value }) { return hit.name }
         if let hit = chat.permissionOptions.first(where: { $0.value == value }) { return hit.name }
-        return ChatStore.permissionDisplayName(value: value, fallback: value)
+        return ConversationStore.permissionDisplayName(value: value, fallback: value)
     }
 
     private var modelValue: String {

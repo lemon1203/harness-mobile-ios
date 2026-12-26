@@ -72,29 +72,41 @@ struct ConnectionProfile: Identifiable, Codable, Equatable {
     }
 
     /// 持久化候选 + Keychain 凭据中的 lanUrls/ipv6Candidates + 当前线路；去重且当前线路排首位。
-    /// 仅返回 http/https 直连地址，relay/public/TCP 已在配对解析时排除。
+    /// 旧档案缺 kind 时按标签推断直连/中转/Cloudflare，确保自动选线仍能直连优先。
     func resolvedCandidateLines() -> [RemoteNetworkLine] {
         var lines: [RemoteNetworkLine] = []
         var seen = Set<String>()
-        func append(_ raw: String, label: String) {
+        func append(_ raw: String, label: String, kind: RemoteNetworkLineKind? = nil) {
             guard let url = AIHubDirectAddress.normalizedBaseURL(from: raw),
                   seen.insert(url.absoluteString).inserted else { return }
-            lines.append(RemoteNetworkLine(urlString: url.absoluteString, label: label))
+            lines.append(RemoteNetworkLine(urlString: url.absoluteString, label: label, kind: kind))
         }
-        for line in candidateLines { append(line.urlString, label: line.label) }
+        for line in candidateLines {
+            append(line.urlString, label: line.label, kind: line.kind ?? Self.inferKind(from: line.label))
+        }
         if let credentials = AIHubPairedCredentials.load(profileID: id.uuidString) {
-            for raw in credentials.lanUrls ?? [] { append(raw, label: "局域网直连") }
-            for raw in credentials.ipv6Candidates ?? [] { append(raw, label: "IPv6 直连") }
+            for raw in credentials.lanUrls ?? [] { append(raw, label: "局域网直连", kind: .lan) }
+            for raw in credentials.ipv6Candidates ?? [] { append(raw, label: "IPv6 直连", kind: .ipv6) }
         }
         if let current = resolvedBaseURL {
             let currentURL = current.absoluteString
-            append(currentURL, label: "当前线路")
+            let existing = lines.first(where: { $0.urlString == currentURL })
+            let currentKind = existing?.kind
+            let currentLabel = existing?.label ?? "当前线路"
             if let index = lines.firstIndex(where: { $0.urlString == currentURL }) {
                 lines.remove(at: index)
             }
-            lines.insert(RemoteNetworkLine(urlString: currentURL, label: "当前线路"), at: 0)
+            lines.insert(RemoteNetworkLine(urlString: currentURL, label: currentLabel, kind: currentKind), at: 0)
         }
         return lines
+    }
+
+    static func inferKind(from label: String) -> RemoteNetworkLineKind {
+        if label.localizedCaseInsensitiveContains("cloudflare") { return .cloudflare }
+        if label.localizedCaseInsensitiveContains("中转") || label.localizedCaseInsensitiveContains("relay") { return .relay }
+        if label.localizedCaseInsensitiveContains("ipv6") { return .ipv6 }
+        if label.localizedCaseInsensitiveContains("局域网") || label.localizedCaseInsensitiveContains("lan") { return .lan }
+        return .unknown
     }
 }
 
@@ -325,7 +337,8 @@ final class RemoteConnectionState: ObservableObject {
             return
         }
         currentLineProbe = .measuring
-        switch await AIHubDirectClient.probeHealth(baseURL: url) {
+        let instanceId = profile.instanceId ?? AIHubPairedCredentials.load(profileID: profile.id.uuidString)?.instanceId
+        switch await AIHubDirectClient.probeHealth(baseURL: url, instanceId: instanceId) {
         case .success(let ms):
             currentLineProbe = .ok(ms)
         case .failure(let error):
@@ -337,15 +350,15 @@ final class RemoteConnectionState: ObservableObject {
         currentLineProbe = probe
     }
 
-    /// 并发探测全部直连候选，失败隔离；结果按候选 urlString 索引。
-    static func probeLines(_ lines: [RemoteNetworkLine]) async -> [String: RemoteLineProbeState] {
+    /// 并发探测全部候选，失败隔离；结果按候选 urlString 索引。中转探测需带 instanceId 路由。
+    static func probeLines(_ lines: [RemoteNetworkLine], instanceId: String?) async -> [String: RemoteLineProbeState] {
         return await withTaskGroup(of: (String, RemoteLineProbeState).self) { group in
             for line in lines {
                 group.addTask {
                     guard let url = line.url else {
                         return (line.id, RemoteLineProbeState.failed("地址无效"))
                     }
-                    switch await AIHubDirectClient.probeHealth(baseURL: url) {
+                    switch await AIHubDirectClient.probeHealth(baseURL: url, instanceId: instanceId) {
                     case .success(let ms): return (line.id, RemoteLineProbeState.ok(ms))
                     case .failure(let error):
                         return (line.id, RemoteLineProbeState.failed(shortProbeFailure(error)))
@@ -358,7 +371,8 @@ final class RemoteConnectionState: ObservableObject {
         }
     }
 
-    /// 自动模式：并发测速后选最低延迟可达候选；当前可达且不比最佳慢超过阈值时不切换，避免抖动。
+    /// 自动模式：直连类（lan/direct/ipv6/nil）优先，直连全不可达才回落到中转/Cloudflare/provider；
+    /// 直连恢复时即便当前在中转/Cloudflare 且更快，也会切回直连；25ms 防抖避免同类线路来回切。
     func autoSelectBestLine(profile: ConnectionProfile, registry: ConnectionRegistry) async {
         guard !isAutoSelecting, !isLoading, profile.lineMode == .automatic else { return }
         let token = UUID()
@@ -374,15 +388,27 @@ final class RemoteConnectionState: ObservableObject {
             return
         }
         bestAutoProbe = .measuring
-        let probes = await Self.probeLines(lines)
+        let instanceId = profile.instanceId ?? AIHubPairedCredentials.load(profileID: profile.id.uuidString)?.instanceId
+        let probes = await Self.probeLines(lines, instanceId: instanceId)
         guard autoSelectGeneration == token, !Task.isCancelled else { return }
 
-        let reachable = lines.compactMap { line -> (line: RemoteNetworkLine, ms: Int)? in
+        func reachable(_ pool: [RemoteNetworkLine]) -> [(line: RemoteNetworkLine, ms: Int)] {
+            return pool.compactMap { line -> (line: RemoteNetworkLine, ms: Int)? in
             guard case .ok(let ms) = probes[line.id] else { return nil }
             return (line, ms)
-        }.sorted { $0.ms < $1.ms }
+            }.sorted { $0.ms < $1.ms }
+        }
 
-        guard let best = reachable.first else {
+        let directLines = lines.filter { $0.kind == nil || $0.kind == .unknown || $0.kind?.isDirectish == true }
+        let fallbackLines = lines.filter {
+            guard let kind = $0.kind else { return false }
+            return kind == .relay || kind == .cloudflare
+        }
+        let directReachable = reachable(directLines)
+        let fallbackReachable = directReachable.isEmpty ? reachable(fallbackLines) : []
+        let candidates = directReachable.isEmpty ? fallbackReachable : directReachable
+
+        guard let best = candidates.first else {
             bestAutoProbe = .failed("无可达线路")
             currentLineProbe = .failed("当前线路不可用")
             return
@@ -392,9 +418,11 @@ final class RemoteConnectionState: ObservableObject {
         let currentURL = profile.resolvedBaseURL?.absoluteString
         var currentMS: Int?
         if let currentURL, case .ok(let ms) = probes[currentURL] { currentMS = ms }
-        // 25ms 防抖阈值：当前线路可达且差距不大时保持现状，避免相邻 Wi-Fi 抖动来回切。
+        // 25ms 防抖只在同类最优池内生效；当前若在中转/Cloudflare 而直连已恢复，必须切回直连。
         let hysteresis = 25
-        if currentURL == best.line.urlString || (currentMS != nil && currentMS! - best.ms <= hysteresis) {
+        let currentIsInBestPool = candidates.contains { $0.line.urlString == currentURL }
+        if currentURL == best.line.urlString
+            || (currentIsInBestPool && currentMS.map { $0 - best.ms <= hysteresis } == true) {
             if let currentMS { currentLineProbe = .ok(currentMS) }
             return
         }
@@ -419,6 +447,19 @@ final class RemoteConnectionState: ObservableObject {
             return "HTTP \(status)"
         default:
             return "探测失败"
+        }
+    }
+
+    /// 连接成功后拉取电脑最新地址快照并替换候选；失败静默保留旧候选，不阻塞会话加载。
+    func refreshConnectionInfo(profile: ConnectionProfile, registry: ConnectionRegistry) async -> ConnectionProfile {
+        guard status == .online, let client else { return profile }
+        do {
+            let reply = try await client.getConnectionInfo()
+            guard !Task.isCancelled else { return profile }
+            let info = RemoteConnectionInfo.parse(reply)
+            return registry.replaceCandidateLines(profileID: profile.id, lines: info.candidateLines()) ?? profile
+        } catch {
+            return profile
         }
     }
 
@@ -676,6 +717,46 @@ final class ConnectionRegistry: ObservableObject {
     func setLineMode(profileID: UUID, mode: RemoteNetworkSelectionMode) -> ConnectionProfile? {
         guard let index = profiles.firstIndex(where: { $0.id == profileID }) else { return nil }
         profiles[index].lineMode = mode
+        save()
+        return profiles[index]
+    }
+
+    /// 用 /connection-info 的最新地址替换候选（并保留当前 baseURL），不动 baseURL/lineMode/凭据。
+    func replaceCandidateLines(profileID: UUID, lines: [RemoteNetworkLine]) -> ConnectionProfile? {
+        guard let index = profiles.firstIndex(where: { $0.id == profileID }) else { return nil }
+        var merged: [RemoteNetworkLine] = []
+        var seen = Set<String>()
+        func append(_ line: RemoteNetworkLine) {
+            guard let url = AIHubDirectAddress.normalizedBaseURL(from: line.urlString),
+                  seen.insert(url.absoluteString).inserted else { return }
+            merged.append(RemoteNetworkLine(urlString: url.absoluteString,
+                                            label: line.label,
+                                            kind: line.kind))
+        }
+        for line in lines { append(line) }
+        if let current = profiles[index].resolvedBaseURL {
+            let currentURL = current.absoluteString
+            let existing = lines.first(where: { $0.urlString == currentURL })
+            append(RemoteNetworkLine(urlString: currentURL,
+                                     label: existing?.label ?? "当前线路",
+                                     kind: existing?.kind ?? ConnectionProfile.inferKind(from: existing?.label ?? "")))
+        }
+        profiles[index].candidateLines = merged
+        save()
+        return profiles[index]
+    }
+
+    /// 手动添加自建中转/Cloudflare 备用地址；不改模式、不自动切换。
+    func addManualCandidateLine(profileID: UUID,
+                                urlString: String,
+                                label: String,
+                                kind: RemoteNetworkLineKind) -> ConnectionProfile? {
+        guard let index = profiles.firstIndex(where: { $0.id == profileID }),
+              let url = AIHubDirectAddress.normalizedBaseURL(from: urlString) else { return nil }
+        let line = RemoteNetworkLine(urlString: url.absoluteString, label: label, kind: kind)
+        var lines = profiles[index].candidateLines.filter { $0.urlString != line.urlString }
+        lines.append(line)
+        profiles[index].candidateLines = lines
         save()
         return profiles[index]
     }
@@ -1471,10 +1552,12 @@ private struct RemoteConnectionDetailView: View {
     /// 统一详情刷新：先拉会话，再按当前模式自动选最快或只探测当前线路延迟。
     private func refreshDetail() async {
         await state.load(profile: currentProfile)
+        guard state.status == .online else { return }
+        let updated = await state.refreshConnectionInfo(profile: currentProfile, registry: registry)
         if currentProfile.lineMode == .automatic {
-            await state.autoSelectBestLine(profile: currentProfile, registry: registry)
+            await state.autoSelectBestLine(profile: updated, registry: registry)
         } else {
-            await state.probeCurrentLine(profile: currentProfile)
+            await state.probeCurrentLine(profile: updated)
         }
     }
 
@@ -1838,7 +1921,7 @@ private struct RemoteSessionRowView: View {
     }
 }
 
-/// 同一台电脑的直连候选线路测速与手动切换；仅 /health 匿名探测与本机地址切换，不做自动故障转移。
+/// 同一台电脑的直连/自建中转/Cloudflare 候选线路测速与手动切换；仅 /health 匿名探测与本机地址切换。
 private struct RemoteNetworkLinesSheet: View {
     let profile: ConnectionProfile
     let registry: ConnectionRegistry
@@ -1848,12 +1931,17 @@ private struct RemoteNetworkLinesSheet: View {
     @State private var isMeasuring = false
     @State private var switchError: String?
     @State private var measureTask: Task<Void, Never>?
+    @State private var manualAddress = ""
+    @State private var manualAddError: String?
 
-    private var lines: [RemoteNetworkLine] { profile.resolvedCandidateLines() }
-    private var currentURLString: String? { profile.resolvedBaseURL?.absoluteString }
+    private var currentProfile: ConnectionProfile {
+        registry.profiles.first(where: { $0.id == profile.id }) ?? profile
+    }
+    private var lines: [RemoteNetworkLine] { currentProfile.resolvedCandidateLines() }
+    private var currentURLString: String? { currentProfile.resolvedBaseURL?.absoluteString }
     private var autoRowProbe: RemoteLineProbeState {
         if state.isAutoSelecting { return .measuring }
-        if profile.lineMode == .automatic { return state.bestAutoProbe }
+        if currentProfile.lineMode == .automatic { return state.bestAutoProbe }
         if isMeasuring { return .measuring }
         let best = lines.compactMap { line -> Int? in
             guard case .ok(let ms) = probes[line.id] else { return nil }
@@ -1873,7 +1961,32 @@ private struct RemoteNetworkLinesSheet: View {
                 } header: {
                     Text("线路选择")
                 } footer: {
-                    Text("自动模式优先使用可达的最快直连线路；手动模式固定指定线路。仅同一台电脑的局域网/VPN/IPv6/HTTP 直连候选，不经过 relay 或 TCP 中转，不动设备密钥与凭据。")
+                    Text("自动模式优先直连，直连不可达时经自建中转/Cloudflare 兜底；手动模式固定指定线路。只支持同一台电脑的局域网/IPv6/手填直连/自建中转/Cloudflare，不支持裸 TCP 或厂家云中转。")
+                }
+                Section {
+                    TextField("https://your-relay.example.com", text: $manualAddress)
+                        .font(.system(size: 13, design: .monospaced))
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    Button {
+                        addManualAddress()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "plus.circle")
+                            Text("添加中转地址")
+                        }
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(HMColor.accent)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(manualAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    if let manualAddError {
+                        HMNotice(text: manualAddError, tone: .error, icon: "exclamationmark.triangle.fill")
+                    }
+                } header: {
+                    Text("手动添加兜底地址")
+                } footer: {
+                    Text("只填自建中转公网地址（https://...）；注册密钥只保存在电脑端、手机不需要填。手动添加不改变自动/手动模式，也不会自动切换。")
                 }
                 if let switchError {
                     Section {
@@ -1904,7 +2017,7 @@ private struct RemoteNetworkLinesSheet: View {
     }
 
     private var autoRow: some View {
-        let selected = profile.lineMode == .automatic
+        let selected = currentProfile.lineMode == .automatic
         return HStack(spacing: 10) {
             HMIconTile(systemName: selected ? "checkmark.circle.fill" : "wand.and.stars",
                        tint: selected ? HMColor.accent : HMColor.textTertiary,
@@ -1916,7 +2029,7 @@ private struct RemoteNetworkLinesSheet: View {
                         .foregroundStyle(HMColor.textPrimary)
                     if state.isAutoSelecting { HMBadge(text: "选择中", tint: HMColor.warning) }
                 }
-                Text("优先用可达的线路，自动选择最快直连")
+                Text("优先直连，直连不可达时经自建中转/Cloudflare 兜底")
                     .font(.system(size: 11.5))
                     .foregroundStyle(HMColor.textSecondary)
             }
@@ -1928,7 +2041,7 @@ private struct RemoteNetworkLinesSheet: View {
         .padding(.vertical, 6)
         .contentShape(Rectangle())
         .onTapGesture { chooseAutomatic() }
-        .accessibilityLabel("自动，优先用可达的线路，自动选择最快直连\(selected ? "，已选中" : "")")
+        .accessibilityLabel("自动，优先直连，直连不可达时经自建中转/Cloudflare 兜底\(selected ? "，已选中" : "")")
     }
 
     @ViewBuilder
@@ -1952,6 +2065,11 @@ private struct RemoteNetworkLinesSheet: View {
                     .font(.system(size: 12, weight: .medium, design: .monospaced))
                     .foregroundStyle(HMColor.textSecondary)
                     .lineLimit(1)
+                if let helper = line.kind?.helperText {
+                    Text(helper)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(HMColor.textTertiary)
+                }
                 if !isCurrent && !probe.isReachable {
                     Text(Self.unavailableReason(probe))
                         .font(.system(size: 11))
@@ -1963,7 +2081,7 @@ private struct RemoteNetworkLinesSheet: View {
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(probe.tint)
             if isCurrent {
-                if profile.lineMode == .automatic {
+                if currentProfile.lineMode == .automatic {
                     Button {
                         lockCurrent()
                     } label: {
@@ -2017,7 +2135,9 @@ private struct RemoteNetworkLinesSheet: View {
         isMeasuring = true
         let task = Task { @MainActor in
             defer { isMeasuring = false }
-            let result = await RemoteConnectionState.probeLines(snapshot)
+            let instanceId = currentProfile.instanceId
+                ?? AIHubPairedCredentials.load(profileID: currentProfile.id.uuidString)?.instanceId
+            let result = await RemoteConnectionState.probeLines(snapshot, instanceId: instanceId)
             if !Task.isCancelled { probes = result }
         }
         measureTask = task
@@ -2026,7 +2146,7 @@ private struct RemoteNetworkLinesSheet: View {
 
     private func select(_ line: RemoteNetworkLine, probe: RemoteLineProbeState) {
         guard probe.isReachable, line.urlString != currentURLString else { return }
-        guard let updated = registry.selectLine(profileID: profile.id,
+        guard let updated = registry.selectLine(profileID: currentProfile.id,
                                                 urlString: line.urlString,
                                                 mode: .manual) else {
             switchError = "切换失败：线路地址无效。"
@@ -2038,15 +2158,34 @@ private struct RemoteNetworkLinesSheet: View {
     }
 
     private func lockCurrent() {
-        _ = registry.setLineMode(profileID: profile.id, mode: .manual)
+        _ = registry.setLineMode(profileID: currentProfile.id, mode: .manual)
         HMHaptics.select()
         dismiss()
     }
 
     private func chooseAutomatic() {
-        guard let updated = registry.setLineMode(profileID: profile.id, mode: .automatic) else { return }
+        guard let updated = registry.setLineMode(profileID: currentProfile.id, mode: .automatic) else { return }
         HMHaptics.select()
         dismiss()
         Task { await state.autoSelectBestLine(profile: updated, registry: registry) }
+    }
+
+    private func addManualAddress() {
+        manualAddError = nil
+        let trimmed = manualAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = AIHubDirectAddress.normalizedBaseURL(from: trimmed) else {
+            manualAddError = "请输入有效的 http/https 中转地址（例如 https://...）。"
+            return
+        }
+        guard registry.addManualCandidateLine(profileID: currentProfile.id,
+                                              urlString: url.absoluteString,
+                                              label: "自建中转",
+                                              kind: .relay) != nil else {
+            manualAddError = "添加失败：找不到该远程电脑档案。"
+            return
+        }
+        manualAddress = ""
+        HMHaptics.success()
+        Task { await measureAll() }
     }
 }

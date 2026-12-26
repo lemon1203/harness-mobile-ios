@@ -285,7 +285,7 @@ struct SessionUnarchiveOutcome: Equatable {
 }
 
 /// 每个会话独立的输入草稿（文字 + 待发送图片 + 已复制进工作区 uploads/ 的待发送文件）。
-/// 保存在 ChatStore，ChatView 销毁重建后仍可恢复。
+/// 保存在 ConversationStore，ChatView 销毁重建后仍可恢复。
 struct ChatDraft: Equatable {
     var text: String = ""
     var images: [PendingImageAttachment] = []
@@ -463,7 +463,12 @@ enum OfficialDeepSeekProvider {
 }
 
 @MainActor
-final class ChatStore: ObservableObject {
+final class ConversationStore: ObservableObject {
+    /// 统一后端入口的身份与能力；本批本机路径固定为 localDSH，命令面保持原有 DSH 逻辑不变。
+    let backend: any AgentBackend = LocalDSHBackend()
+    var backendKind: BackendKind { backend.kind }
+    var capabilities: AgentCapabilities { backend.capabilities }
+
     @Published private(set) var messages: [ChatMessage] = []
     @Published private(set) var isSending = false
     @Published private(set) var errorText: String?
@@ -585,7 +590,7 @@ final class ChatStore: ObservableObject {
         var complete = false
     }
 
-    init() { hasOfficialDeepSeekKey = ChatStore.storedOfficialDeepSeekKeyExists() }
+    init() { hasOfficialDeepSeekKey = ConversationStore.storedOfficialDeepSeekKeyExists() }
 
     var currentSessionID: String? { sessionId }
     var workspaceForNewSession: String? { defaultWorkspaceId ?? workspaces.first?.id }
@@ -594,11 +599,11 @@ final class ChatStore: ObservableObject {
     }
     var currentPermissionDisplayName: String {
         if let match = permissionOptions.first(where: { $0.value == currentPermission }) { return match.name }
-        return ChatStore.permissionDisplayName(value: currentPermission, fallback: currentPermission)
+        return ConversationStore.permissionDisplayName(value: currentPermission, fallback: currentPermission)
     }
 
     func refreshOfficialDeepSeekKeyState() {
-        hasOfficialDeepSeekKey = ChatStore.storedOfficialDeepSeekKeyExists()
+        hasOfficialDeepSeekKey = ConversationStore.storedOfficialDeepSeekKeyExists()
     }
 
     // MARK: - 会话草稿（按 sessionId 隔离；未创建 id 时用 pendingDraftKey）
@@ -992,9 +997,9 @@ final class ChatStore: ObservableObject {
                 if let preset = values["agentPreset"] as? String, !preset.isEmpty {
                     selectedPreset = preset
                 }
-                sessionStats = ChatStore.parseSessionStats(values)
-                todos = ChatStore.parseTodos(values)
-                goal = ChatStore.parseGoal(values)
+                sessionStats = ConversationStore.parseSessionStats(values)
+                todos = ConversationStore.parseTodos(values)
+                goal = ConversationStore.parseGoal(values)
             }
             for event in historyEvents { applyEvent(event, fromSnapshot: true) }
             if let sid = sessionId {
@@ -1732,9 +1737,9 @@ final class ChatStore: ObservableObject {
                 let value = try await client.call("session/projections", args: ["request": ["sessionId": sid]]) as? JSONObject
                 guard !Task.isCancelled, let self, self.sessionId == sid else { return }
                 if let values = value?["values"] as? JSONObject {
-                    self.sessionStats = ChatStore.parseSessionStats(values)
-                    self.todos = ChatStore.parseTodos(values)
-                    self.goal = ChatStore.parseGoal(values)
+                    self.sessionStats = ConversationStore.parseSessionStats(values)
+                    self.todos = ConversationStore.parseTodos(values)
+                    self.goal = ConversationStore.parseGoal(values)
                 }
             } catch is CancellationError {
             } catch {
@@ -1763,7 +1768,7 @@ final class ChatStore: ObservableObject {
                 guard let rawValue = item["value"] as? String else { return nil }
                 let fallback = item["name"] as? String ?? rawValue
                 return PermissionOption(value: rawValue,
-                                        name: ChatStore.permissionDisplayName(value: rawValue, fallback: fallback),
+                                        name: ConversationStore.permissionDisplayName(value: rawValue, fallback: fallback),
                                         description: item["description"] as? String)
             }
             if !options.isEmpty { permissionOptions = options }
@@ -1776,7 +1781,7 @@ final class ChatStore: ObservableObject {
                 guard let rawValue = item["value"] as? String else { return nil }
                 let fallback = item["name"] as? String ?? rawValue
                 return PermissionOption(value: rawValue,
-                                        name: ChatStore.permissionDisplayName(value: rawValue, fallback: fallback),
+                                        name: ConversationStore.permissionDisplayName(value: rawValue, fallback: fallback),
                                         description: item["description"] as? String)
             }
             if !defaultOptions.isEmpty { defaultPermissionOptions = defaultOptions }
@@ -1992,7 +1997,7 @@ final class ChatStore: ObservableObject {
             scheduleStatsRefresh()
         } catch {
             scheduleStatsRefresh()
-            throw WebEngineError(message: "\(verb)失败：\(ChatStore.goalErrorText(error))")
+            throw WebEngineError(message: "\(verb)失败：\(ConversationStore.goalErrorText(error))")
         }
     }
 
@@ -2210,7 +2215,7 @@ final class ChatStore: ObservableObject {
 
     private static func providerKeyRef(of provider: JSONObject, id: String) -> String {
         if let raw = provider["apiKeyEnv"] as? String, !raw.isEmpty { return raw }
-        return ChatStore.providerIdentity(from: id).keyRef
+        return ConversationStore.providerIdentity(from: id).keyRef
     }
 
     nonisolated private static func storedOfficialDeepSeekKeyExists() -> Bool {
@@ -2279,7 +2284,7 @@ final class ChatStore: ObservableObject {
                 let display = p["displayName"] as? String ?? id
                 let api = p["api"] as? String ?? "openai-completions"
                 let baseURL = p["baseURL"] as? String ?? ""
-                let keyRef = ChatStore.providerKeyRef(of: p, id: id)
+                let keyRef = ConversationStore.providerKeyRef(of: p, id: id)
                 var models: [ModelConfigDraft] = []
                 for m in p["models"] as? [JSONObject] ?? [] {
                     guard let mid = m["id"] as? String else { continue }
@@ -2288,8 +2293,8 @@ final class ChatStore: ObservableObject {
                     var efforts: [String] = []
                     if let map = m["reasoningEfforts"] as? JSONObject {
                         efforts = map.keys.sorted { a, b in
-                            let ia = ChatStore.effortOrder.firstIndex(of: a) ?? Int.max
-                            let ib = ChatStore.effortOrder.firstIndex(of: b) ?? Int.max
+                            let ia = ConversationStore.effortOrder.firstIndex(of: a) ?? Int.max
+                            let ib = ConversationStore.effortOrder.firstIndex(of: b) ?? Int.max
                             return ia == ib ? a < b : ia < ib
                         }
                     }
@@ -2338,7 +2343,7 @@ final class ChatStore: ObservableObject {
             var keyRefInUse = false
             for (otherID, raw) in before.providers where otherID != id {
                 guard let other = raw as? JSONObject else { continue }
-                if ChatStore.providerKeyRef(of: other, id: otherID) == keyRef {
+                if ConversationStore.providerKeyRef(of: other, id: otherID) == keyRef {
                     keyRefInUse = true
                     break
                 }
@@ -2351,7 +2356,7 @@ final class ChatStore: ObservableObject {
             guard let stored = before.providers[id] as? JSONObject else {
                 throw WebEngineError(message: "保存失败：要编辑的供应商已不存在，未写入任何更改。请关闭并刷新列表后重试。")
             }
-            guard ChatStore.providerKeyRef(of: stored, id: id) == keyRef else {
+            guard ConversationStore.providerKeyRef(of: stored, id: id) == keyRef else {
                 throw WebEngineError(message: "保存失败：该供应商的 API Key 标识已被其他操作修改，未覆盖服务端配置。请关闭并刷新列表后重试。")
             }
             oldProvider = stored
@@ -2421,7 +2426,7 @@ final class ChatStore: ObservableObject {
             throw WebEngineError(message: "保存请求已发送，但回读验证失败：\(error.localizedDescription)。请关闭并刷新列表确认后再操作，避免重复添加。")
         }
         guard let saved = after.providers[id] as? JSONObject,
-              ChatStore.providerKeyRef(of: saved, id: id) == keyRef,
+              ConversationStore.providerKeyRef(of: saved, id: id) == keyRef,
               (saved["displayName"] as? String) == displayName,
               (saved["baseURL"] as? String) == baseURL else {
             throw WebEngineError(message: "保存后回读验证失败：服务端未返回与本次提交一致的供应商配置。请刷新列表核对后再重试。")
@@ -2453,7 +2458,7 @@ final class ChatStore: ObservableObject {
         guard let stored = before.providers[id] as? JSONObject else {
             throw WebEngineError(message: "要删除的供应商已不存在，请刷新后重试。")
         }
-        guard ChatStore.providerKeyRef(of: stored, id: id) == keyRef else {
+        guard ConversationStore.providerKeyRef(of: stored, id: id) == keyRef else {
             throw WebEngineError(message: "要删除的供应商标识已变化，请刷新后重试。")
         }
 
@@ -2493,7 +2498,7 @@ final class ChatStore: ObservableObject {
         var keyRefStillUsed = false
         for (otherID, raw) in after.providers where otherID != id {
             guard let other = raw as? JSONObject else { continue }
-            if ChatStore.providerKeyRef(of: other, id: otherID) == keyRef {
+            if ConversationStore.providerKeyRef(of: other, id: otherID) == keyRef {
                 keyRefStillUsed = true
                 break
             }
@@ -2854,9 +2859,9 @@ final class ChatStore: ObservableObject {
     /// 会话是否属于目标工作区：优先官方 workspace.sessionIds，其次会话 cwd 与工作区路径一致。
     private func sessionBelongsToWorkspace(_ row: SessionRow, workspace: WorkspaceRow) -> Bool {
         if workspace.sessionIds.contains(row.id) { return true }
-        let target = ChatStore.normalizedSessionPath(workspace.path)
+        let target = ConversationStore.normalizedSessionPath(workspace.path)
         guard !target.isEmpty, let cwd = row.cwd else { return false }
-        return ChatStore.normalizedSessionPath(cwd) == target
+        return ConversationStore.normalizedSessionPath(cwd) == target
     }
 
     /// 新鲜读取官方 session/list 并同步到 sessions（创建前拿最新 blank 标记 / 清理前核对）。
@@ -2904,9 +2909,9 @@ final class ChatStore: ObservableObject {
         let currentBlankWorkspace: WorkspaceRow? = {
             guard let currentRow, currentRow.blank else { return nil }
             if let byMember = workspaces.first(where: { $0.sessionIds.contains(currentRow.id) }) { return byMember }
-            let cwd = ChatStore.normalizedSessionPath(currentRow.cwd ?? "")
+            let cwd = ConversationStore.normalizedSessionPath(currentRow.cwd ?? "")
             guard !cwd.isEmpty else { return nil }
-            return workspaces.first(where: { ChatStore.normalizedSessionPath($0.path) == cwd })
+            return workspaces.first(where: { ConversationStore.normalizedSessionPath($0.path) == cwd })
         }()
         let defaultWorkspace = workspaces.first(where: { $0.id == defaultWorkspaceId }) ?? workspaces.first
         var targetWorkspace = requestedWorkspace ?? currentBlankWorkspace ?? defaultWorkspace
@@ -2925,7 +2930,7 @@ final class ChatStore: ObservableObject {
                 // 没有任何工作区记录（cwd fallback）：只复用 cwd 与本次 workdir 一致的空白。
                 // 远程 transport 没有本地默认 workdir 时为空，避免误匹配空路径。
                 guard !workdir.isEmpty, let cwd = row.cwd else { return false }
-                return ChatStore.normalizedSessionPath(cwd) == ChatStore.normalizedSessionPath(workdir)
+                return ConversationStore.normalizedSessionPath(cwd) == ConversationStore.normalizedSessionPath(workdir)
             }
             reusableID = candidates.sorted { a, b in
                 let aMember = members.contains(a.id)
@@ -3548,9 +3553,9 @@ final class ChatStore: ObservableObject {
         guard let client else { return }
         _ = await fetchFreshSessionRows(client)
         guard let sid = sessionID, let row = sessions.first(where: { $0.id == sid }) else { return }
-        let cwd = ChatStore.normalizedSessionPath(row.cwd ?? "")
+        let cwd = ConversationStore.normalizedSessionPath(row.cwd ?? "")
         guard !cwd.isEmpty,
-              let workspace = workspaces.first(where: { ChatStore.normalizedSessionPath($0.path) == cwd }) else { return }
+              let workspace = workspaces.first(where: { ConversationStore.normalizedSessionPath($0.path) == cwd }) else { return }
         _ = await refreshWorkspaceView(client, path: workspace.path)
     }
 
@@ -3759,3 +3764,6 @@ final class ChatStore: ObservableObject {
         } catch { errorText = error.localizedDescription; return [] }
     }
 }
+
+/// 兼容旧引用；新代码统一使用 `ConversationStore`。
+typealias ChatStore = ConversationStore
