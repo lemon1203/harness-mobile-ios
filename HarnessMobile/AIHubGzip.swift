@@ -120,20 +120,20 @@ enum AIHubGzip {
                 allLengths.append(UInt8(symbol))
             case 16:
                 guard let previous = allLengths.last else { throw GzipError.invalidStream }
-                let repeat = 3 + Int(try reader.readBits(2))
-                for _ in 0..<repeat {
+                let repeatCount = 3 + Int(try reader.readBits(2))
+                for _ in 0..<repeatCount {
                     guard allLengths.count < literalCount + distanceCount else { throw GzipError.invalidStream }
                     allLengths.append(previous)
                 }
             case 17:
-                let repeat = 3 + Int(try reader.readBits(3))
-                for _ in 0..<repeat {
+                let repeatCount = 3 + Int(try reader.readBits(3))
+                for _ in 0..<repeatCount {
                     guard allLengths.count < literalCount + distanceCount else { throw GzipError.invalidStream }
                     allLengths.append(0)
                 }
             case 18:
-                let repeat = 11 + Int(try reader.readBits(7))
-                for _ in 0..<repeat {
+                let repeatCount = 11 + Int(try reader.readBits(7))
+                for _ in 0..<repeatCount {
                     guard allLengths.count < literalCount + distanceCount else { throw GzipError.invalidStream }
                     allLengths.append(0)
                 }
