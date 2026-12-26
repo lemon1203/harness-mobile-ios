@@ -723,6 +723,14 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         return text
     }
 
+    private func officialToolResultText(_ raw: Any?) -> String? {
+        if let text = raw as? String { return text.isEmpty ? nil : text }
+        guard let blocks = raw as? [JSONObject] else { return nil }
+        let text = blocks.filter { ($0["type"] as? String) == "text" }
+            .compactMap { $0["text"] as? String }.joined(separator: "\n")
+        return text.isEmpty ? nil : text
+    }
+
     private func officialRemoteStep(for raw: RemoteTurnStep,
                                     turn: Int,
                                     open: Bool,

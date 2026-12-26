@@ -381,10 +381,9 @@ struct OfficialReasoningRowView: View {
 
             if expanded {
                 if let bodyText, !bodyText.isEmpty {
-                    MarkdownView(text: bodyText, isStreaming: running)
-                        .font(.system(size: 14 * settings.chatFontScale))
+                    // HMMarkdownText 内部按 settings.chatFontScale 统一排版（含标题/代码），外层 font 不会覆盖其块级字号。
+                    HMMarkdownText(text: bodyText, isStreaming: running)
                         .padding(.leading, 24)
-                        .textSelection(.enabled)
                 } else if step.detailLoading {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.mini)

@@ -722,12 +722,20 @@ struct OfficialProcessGroup: Equatable, Identifiable {
         if nonContextCount == 0 && contextCount > 0 {
             ranked = [(.context, contextCount)]
         } else {
-            ranked = firstSeen.enumerated().compactMap { index, category in
-                guard let count = counts[category] else { return nil }
-                return (index: index, category: category, count: count)
-            }.sorted { lhs, rhs in
-                lhs.count == rhs.count ? lhs.index < rhs.index : lhs.count > rhs.count
-            }.map { ($0.category, $0.count) }
+            var candidates: [(index: Int, category: OfficialProcessCategory, count: Int)] = []
+            for (index, category) in firstSeen.enumerated() {
+                guard let count = counts[category] else { continue }
+                candidates.append((index: index, category: category, count: count))
+            }
+            candidates.sort { lhs, rhs in
+                if lhs.count == rhs.count { return lhs.index < rhs.index }
+                return lhs.count > rhs.count
+            }
+            var rankedCounts: [(category: OfficialProcessCategory, count: Int)] = []
+            for candidate in candidates {
+                rankedCounts.append((category: candidate.category, count: candidate.count))
+            }
+            ranked = rankedCounts
         }
 
         if runningCategory == nil, let reasoning = latestRunningReasoning {
