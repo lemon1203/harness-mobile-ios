@@ -332,7 +332,7 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
     /// 与官方 dsh-attachment-local 的 maxImagesPerMessage=20 对齐；前端不再写死 4 张。
     private let maxDraftImages = 20
     /// 时间线末尾的稳定滚动哨兵；不随最后一条消息的高度、可见性或流式状态变化。
-    private static let chatBottomAnchorID = "hm-chat-bottom-anchor"
+    private var chatBottomAnchorID: String { "hm-chat-bottom-anchor" }
 
     private var sessionKey: String { store.currentSessionID ?? "" }
     private var messageIDs: [String] { store.messages.map(\.id.uuidString) }
@@ -693,7 +693,7 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
             Color.clear
                 .frame(height: 1)
                 .modifier(ChatLegacyBottomFollow(atBottom: $followBottom))
-                .id(Self.chatBottomAnchorID)
+                .id(chatBottomAnchorID)
                 .accessibilityHidden(true)
         }
         .padding(.horizontal, HMMetrics.pagePadding)
@@ -2042,10 +2042,10 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
         Task { @MainActor in
             if animated, !reduceMotion {
                 withAnimation(.easeOut(duration: 0.2)) {
-                    proxy.scrollTo(Self.chatBottomAnchorID, anchor: .bottom)
+                    proxy.scrollTo(chatBottomAnchorID, anchor: .bottom)
                 }
             } else {
-                proxy.scrollTo(Self.chatBottomAnchorID, anchor: .bottom)
+                proxy.scrollTo(chatBottomAnchorID, anchor: .bottom)
             }
         }
     }
