@@ -6,7 +6,8 @@
 
 ## 当前状态（2026-12-26 夜）
 
-- **最新版本：build 59（本次提交，SHA 以 `git log -1` 为准）**。**Windows 未本地编译、未真机，静态检查通过，待 CI/真机验收。**
+- **最新版本：build 60（本次提交，SHA 以 `git log -1` 为准）**。**Windows 未本地编译、未真机，静态检查通过，待 CI/真机验收。**
+- build 60 = 修 build 59 CI 编译错：`ArtifactFiles.swift` 补 `import QuickLook` 使 `.quickLookPreview` 可用；`resolveLocalFileURL` 调用补 `path:` 标签；静态检查工具白名单加入 iOS 系统框架 `QuickLook`。功能与 59 相同。
 - build 59 = 完整批次：模型供应商配置补齐（显示名称、上下文窗口/最大输出、官方 `llm/discoverModels`、schema 思考档位与 API 参数值、保存顺序）；标题胶囊内纯 Tab 切换手机/电脑、远程 `…` 菜单；会话显示支持统一/本机与远程分开；本机＋远程轮次导航（搜索、连续补页、滚动定位）；本机/远程统一过程摘要、步骤列表与步骤详情（历史+实时、远程按需详情）；产物文件卡（本机预览/分享/复制路径，远程按需查询状态、直连分片下载并 E2EE 解密到手机后预览/分享）。**无本地 Swift 编译，CI 与真机表现待验收。**
 - build 58 = build 57 的编译修复：`ChatView.timelineStart` 增加 `guard` 后补显式 `return`，修复 CI 报错 `missing return in getter expected to return 'Int'`。
 - build 57 = 远程体验与统一历史补齐：远程草稿提升到 App 根级内存存储（返回/切 Tab 恢复）；远程聊天隐藏底部 Tab，本机/远程顶栏加纯 Tab 快捷切换（不改变两边导航栈，切回远程聊天增量刷新保留老页与位置）；本机键盘拉起后左缘右滑返回恢复；远程历史改为 Anywhere 式顶部下拉松手一次一页（独立翻页游标、空页不误判到头、server `hasMore=false` 才显示已到最早、锚回原首条；iOS17 按钮回退）；远程侧栏改为「工作区 / 已归档」两枚互斥胶囊；统一时间线补回工具调用/思考步骤、只读图片、结构化系统行与未知块兜底；`resync-required final:true` 只重连不重建。
@@ -20,7 +21,8 @@
 
 | build | 提交 | 内容 | 状态 |
 |---|---|---|---|
-| 59 | 本次提交 | 模型配置补齐、胶囊/菜单与设置作用域、两端轮次导航、统一过程摘要/步骤/详情、本机与远程直连文件卡；只借 LobsterAI 交互原则不搬其协议 | 已推送，待 CI/真机 |
+| 60 | 本次提交 | 修 build 59 CI 编译错：补 `QuickLook` import、补 `path:` 标签，检查器白名单加入 QuickLook | 已推送，待 CI/真机 |
+| 59 | `b7eca61` | 模型配置补齐、胶囊/菜单与设置作用域、两端轮次导航、统一过程摘要/步骤/详情、本机与远程直连文件卡；只借 LobsterAI 交互原则不搬其协议 | 已推送，CI 编译失败由 60 修 |
 | 58 | `7c3687a` | 修 build 57 CI 编译错：`ChatView.timelineStart` 的 `guard` 后补显式 `return` | 已推送 |
 | 57 | `f50f3a7` | 草稿跨页保留、隐藏 Tab + 快捷纯切换、键盘左滑返回、Anywhere 式显式单页翻页与锚点、历史工具/结构化富行、远程侧栏两胶囊、resync final 只重连 | 已推送，CI 编译失败由 58 修 |
 | 56 | `61afcac` | M2a：远程文本发送/停止/SSE 实时流接入统一 ChatView；补回 `loadOlderHistory` 连续翻页；turn/end 错误改持久横幅 | 已推送，待 CI/真机 |

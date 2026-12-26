@@ -1,4 +1,5 @@
 import Foundation
+import QuickLook
 import SwiftUI
 import UIKit
 
@@ -45,7 +46,7 @@ struct ArtifactFileEntry: Identifiable, Equatable {
         return ArtifactFileEntry(id: id,
                                  path: path,
                                  isRemote: false,
-                                 localURL: resolveLocalFileURL(path),
+                                 localURL: resolveLocalFileURL(path: path),
                                  badge: trimmed.isEmpty ? nil : trimmed,
                                  added: added,
                                  removed: removed)
