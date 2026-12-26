@@ -343,7 +343,7 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
     private var timelineStart: Int {
         // 远程走显式单页翻页：始终完整展示已加载历史，不启用本机 16 行窗口/自动预取。
         guard !store.usesExplicitOlderHistoryLoading else { return 0 }
-        timeline.window.start(in: messageIDs, session: sessionKey)
+        return timeline.window.start(in: messageIDs, session: sessionKey)
     }
     private var visibleMessages: [ChatMessage] {
         let all = store.messages

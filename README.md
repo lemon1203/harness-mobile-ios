@@ -6,7 +6,8 @@
 
 ## 当前状态（2026-12-26 晚）
 
-- **最新版本：build 57（本次提交，SHA 以 `git log -1` 为准）**。**Windows 未本地编译、未真机，待 CI/真机验收。**
+- **最新版本：build 58（本次提交，SHA 以 `git log -1` 为准）**。**Windows 未本地编译、未真机，待 CI/真机验收。**
+- build 58 = build 57 的编译修复：`ChatView.timelineStart` 增加 `guard` 后补显式 `return`，修复 CI 报错 `missing return in getter expected to return 'Int'`；功能与 57 相同，无行为变更。
 - build 57 = 远程体验与统一历史补齐：远程草稿提升到 App 根级内存存储（返回/切 Tab 恢复）；远程聊天隐藏底部 Tab，本机/远程顶栏加纯 Tab 快捷切换（不改变两边导航栈，切回远程聊天增量刷新保留老页与位置）；本机键盘拉起后左缘右滑返回恢复；远程历史改为 Anywhere 式顶部下拉松手一次一页（独立翻页游标、空页不误判到头、server `hasMore=false` 才显示已到最早、锚回原首条；iOS17 按钮回退）；远程侧栏改为「工作区 / 已归档」两枚互斥胶囊；统一时间线补回工具调用/思考步骤、只读图片、结构化系统行与未知块兜底；`resync-required final:true` 只重连不重建。
 - build 56 = **M2a 远程可对话首版**：统一 `ChatView` 里的远程会话支持发送文本、停止生成、SSE v2 实时流（`/session/stream`）、重连退避、`resync-required` 回退权威快照、乐观消息 + `clientMessageId` 幂等 + `/session/delivery` 不确定结果核对 + 失败恢复草稿 + 403 降级只读。
 - 之前关键节点：build 49 修完 5 条真机 UI/行为反馈（用户确认没问题）；build 52/53 抽取 `ConversationStoreProtocol` 并把 `ChatView` 等泛型化（CI 编译错由 53 修，用户真机确认本机回归正常）；build 54 远程只读接入统一 `ChatView`（`RemoteConversationStore` 只读版，真机可用，但暴露“更早消息加载卡住”）；build 55 修为连续翻页 drain；build 56 重写 `RemoteConversationStore` 加入发送/停止/SSE，并保留 55 的修复；build 57 以独立游标显式单页替代 55 的 drain。
@@ -18,7 +19,8 @@
 
 | build | 提交 | 内容 | 状态 |
 |---|---|---|---|
-| 57 | 本次提交 | 草稿跨页保留、隐藏 Tab + 快捷纯切换、键盘左滑返回、Anywhere 式显式单页翻页与锚点、历史工具/结构化富行、远程侧栏两胶囊、resync final 只重连 | 已推送，待 CI/真机 |
+| 58 | 本次提交 | 修 build 57 CI 编译错：`ChatView.timelineStart` 的 `guard` 后补显式 `return` | 已推送，待 CI/真机 |
+| 57 | `f50f3a7` | 草稿跨页保留、隐藏 Tab + 快捷纯切换、键盘左滑返回、Anywhere 式显式单页翻页与锚点、历史工具/结构化富行、远程侧栏两胶囊、resync final 只重连 | 已推送，CI 编译失败由 58 修 |
 | 56 | `61afcac` | M2a：远程文本发送/停止/SSE 实时流接入统一 ChatView；补回 `loadOlderHistory` 连续翻页；turn/end 错误改持久横幅 | 已推送，待 CI/真机 |
 | 55 | `f506ecd` | 修远程统一视图“正在加载更早的消息…”永久卡住（远端历史页 drain） | 已推送 |
 | 54 | `70089d5` | 远程只读接入统一 ChatView（`RemoteConversationStore` 只读版 + `RemoteChatView` 路由） | 已推送，真机测过（发现 55 的问题） |
@@ -109,7 +111,7 @@ Remove-Item "$repo\tools\dev_checks\__pycache__" -Recurse -Force -ErrorAction Si
 | Target / Scheme | HarnessMobile |
 | Bundle ID | com.lemon1203.harnessmobile |
 | URL Scheme | harnessmobile |
-| 版本 | MARKETING_VERSION `1.0.0`；CURRENT_PROJECT_VERSION 以 `project.yml` 为准（当前 build 57，待 CI/真机验收；远程草稿/隐藏 Tab/快捷切换/显式单页历史与工具结构化富行已接入，实时审批/附件/模型等未接） |
+| 版本 | MARKETING_VERSION `1.0.0`；CURRENT_PROJECT_VERSION 以 `project.yml` 为准（当前 build 58，待 CI/真机验收；功能同 57，远程草稿/隐藏 Tab/快捷切换/显式单页历史与工具结构化富行已接入，实时审批/附件/模型等未接） |
 
 ## 产品定位与固定分工（长期约束）
 
