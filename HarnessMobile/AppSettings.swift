@@ -119,7 +119,7 @@ enum ActivityExpansion: String, CaseIterable, Identifiable, Hashable {
     var title: String {
         switch self {
         case .collapsed: return "默认折叠"
-        case .auto: return "自动收起"
+        case .auto: return "自动开合"
         case .expanded: return "始终展开"
         }
     }
@@ -127,8 +127,45 @@ enum ActivityExpansion: String, CaseIterable, Identifiable, Hashable {
     var detail: String {
         switch self {
         case .collapsed: return "过程块默认收起，轻点标题行展开或收起"
-        case .auto: return "生成中自动展开，完成后自动收起；仍可轻点手动覆盖"
+        case .auto: return "运行中自动展开，结束后自动收起（运行中最多先显示最近 6 步）；仍可轻点标题行手动覆盖"
         case .expanded: return "默认展开思考过程与工具步骤，轻点可收起"
+        }
+    }
+}
+
+/// 会话显示设置的作用范围：统一（本机/远程共用）或分开（各存一套）。
+enum ActivityDisplayScope: String, CaseIterable, Identifiable, Hashable {
+    case unified
+    case separate
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .unified: return "统一设置"
+        case .separate: return "本机、远程分开"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .unified: return "本机手机与远程电脑共用同一套工作步骤与展开方式。"
+        case .separate: return "本机手机与远程电脑各存一套，只影响对应端，互不影响。"
+        }
+    }
+}
+
+/// 会话显示设置的消费端：本机手机 / 远程电脑。
+enum ActivityDisplayBackend: String, CaseIterable, Identifiable, Hashable {
+    case local
+    case remote
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .local: return "本机手机"
+        case .remote: return "远程电脑"
         }
     }
 }
@@ -210,6 +247,11 @@ final class AppSettings: ObservableObject {
     static let chatTextSizeKey = "harness-mobile.settings.chat-text-size.v1"
     static let activityVisibilityKey = "harness-mobile.settings.activity-visibility.v1"
     static let activityExpansionKey = "harness-mobile.settings.activity-expansion.v1"
+    static let activityDisplayScopeKey = "harness-mobile.settings.activity-display-scope.v1"
+    static let localActivityVisibilityKey = "harness-mobile.settings.activity-local-visibility.v1"
+    static let localActivityExpansionKey = "harness-mobile.settings.activity-local-expansion.v1"
+    static let remoteActivityVisibilityKey = "harness-mobile.settings.activity-remote-visibility.v1"
+    static let remoteActivityExpansionKey = "harness-mobile.settings.activity-remote-expansion.v1"
     static let usageDetailKey = "harness-mobile.settings.usage-detail.v1"
     static let imageQualityKey = "harness-mobile.settings.image-quality.v1"
 
@@ -231,6 +273,28 @@ final class AppSettings: ObservableObject {
         didSet { defaults.set(activityExpansion.rawValue, forKey: Self.activityExpansionKey) }
     }
 
+    /// 作用范围：默认统一；切换只写 scope key，不清除已保存的本机/远程独立配置。
+    @Published var activityDisplayScope: ActivityDisplayScope {
+        didSet { defaults.set(activityDisplayScope.rawValue, forKey: Self.activityDisplayScopeKey) }
+    }
+
+    /// 分开设置的本机/远程覆盖值：nil = 首次或键缺失，继承当前统一配置（且不写回独立 key）。
+    @Published private var localActivityVisibilityOverride: ActivityVisibility? {
+        didSet { persistOptional(localActivityVisibilityOverride?.rawValue, key: Self.localActivityVisibilityKey) }
+    }
+
+    @Published private var localActivityExpansionOverride: ActivityExpansion? {
+        didSet { persistOptional(localActivityExpansionOverride?.rawValue, key: Self.localActivityExpansionKey) }
+    }
+
+    @Published private var remoteActivityVisibilityOverride: ActivityVisibility? {
+        didSet { persistOptional(remoteActivityVisibilityOverride?.rawValue, key: Self.remoteActivityVisibilityKey) }
+    }
+
+    @Published private var remoteActivityExpansionOverride: ActivityExpansion? {
+        didSet { persistOptional(remoteActivityExpansionOverride?.rawValue, key: Self.remoteActivityExpansionKey) }
+    }
+
     @Published var usageDetail: UsageDetail {
         didSet { defaults.set(usageDetail.rawValue, forKey: Self.usageDetailKey) }
     }
@@ -245,8 +309,21 @@ final class AppSettings: ObservableObject {
         self.chatTextSize = ChatTextSize(rawValue: defaults.string(forKey: Self.chatTextSizeKey) ?? "") ?? .standard
         self.activityVisibility = ActivityVisibility(rawValue: defaults.string(forKey: Self.activityVisibilityKey) ?? "") ?? .full
         self.activityExpansion = ActivityExpansion(rawValue: defaults.string(forKey: Self.activityExpansionKey) ?? "") ?? .collapsed
+        self.activityDisplayScope = ActivityDisplayScope(rawValue: defaults.string(forKey: Self.activityDisplayScopeKey) ?? "") ?? .unified
+        self.localActivityVisibilityOverride = defaults.string(forKey: Self.localActivityVisibilityKey).flatMap { ActivityVisibility(rawValue: $0) }
+        self.localActivityExpansionOverride = defaults.string(forKey: Self.localActivityExpansionKey).flatMap { ActivityExpansion(rawValue: $0) }
+        self.remoteActivityVisibilityOverride = defaults.string(forKey: Self.remoteActivityVisibilityKey).flatMap { ActivityVisibility(rawValue: $0) }
+        self.remoteActivityExpansionOverride = defaults.string(forKey: Self.remoteActivityExpansionKey).flatMap { ActivityExpansion(rawValue: $0) }
         self.usageDetail = UsageDetail(rawValue: defaults.string(forKey: Self.usageDetailKey) ?? "") ?? .detailed
         self.imageSendQuality = ImageSendQuality(rawValue: defaults.string(forKey: Self.imageQualityKey) ?? "") ?? .high
+    }
+
+    private func persistOptional(_ rawValue: String?, key: String) {
+        if let rawValue {
+            defaults.set(rawValue, forKey: key)
+        } else {
+            defaults.removeObject(forKey: key)
+        }
     }
 
     /// 应用到根视图的 `preferredColorScheme`；nil 表示跟随系统。
@@ -255,9 +332,51 @@ final class AppSettings: ObservableObject {
     /// 会话正文字号缩放系数（标准 = 1.0）。
     var chatFontScale: CGFloat { chatTextSize.scale }
 
-    /// 是否渲染工作过程块（ActivityBlock）。
+    /// 统一配置：是否渲染工作过程块（旧消费方/统一模式）。
     var showsActivityBlock: Bool { activityVisibility != .hidden }
 
-    /// 是否允许展开/收起过程详情（仅“完整”模式）。
+    /// 统一配置：是否允许展开/收起过程详情（仅“完整”模式）。
     var allowsActivityExpansion: Bool { activityVisibility == .full }
+
+    // MARK: - 按本机/远程读取的有效配置（Phase B 起聊天渲染按 backend 取用）
+
+    /// 统一范围下两端都用统一配置；分开范围下优先各自已保存值，缺失（nil）继承当前统一配置。
+    func activityVisibility(for backend: ActivityDisplayBackend) -> ActivityVisibility {
+        guard activityDisplayScope == .separate else { return activityVisibility }
+        switch backend {
+        case .local: return localActivityVisibilityOverride ?? activityVisibility
+        case .remote: return remoteActivityVisibilityOverride ?? activityVisibility
+        }
+    }
+
+    func activityExpansion(for backend: ActivityDisplayBackend) -> ActivityExpansion {
+        guard activityDisplayScope == .separate else { return activityExpansion }
+        switch backend {
+        case .local: return localActivityExpansionOverride ?? activityExpansion
+        case .remote: return remoteActivityExpansionOverride ?? activityExpansion
+        }
+    }
+
+    func showsActivityBlock(for backend: ActivityDisplayBackend) -> Bool {
+        activityVisibility(for: backend) != .hidden
+    }
+
+    func allowsActivityExpansion(for backend: ActivityDisplayBackend) -> Bool {
+        activityVisibility(for: backend) == .full
+    }
+
+    /// 分开设置时只写对应端的覆盖值；统一配置与另一端不受影响。
+    func setActivityVisibility(_ value: ActivityVisibility, for backend: ActivityDisplayBackend) {
+        switch backend {
+        case .local: localActivityVisibilityOverride = value
+        case .remote: remoteActivityVisibilityOverride = value
+        }
+    }
+
+    func setActivityExpansion(_ value: ActivityExpansion, for backend: ActivityDisplayBackend) {
+        switch backend {
+        case .local: localActivityExpansionOverride = value
+        case .remote: remoteActivityExpansionOverride = value
+        }
+    }
 }

@@ -13,7 +13,7 @@ struct RemoteHistoryItemRow: View {
 
     var body: some View {
         let row = RemoteHistoryUIMapper.row(for: item, showMetadata: showMetadata)
-        ConversationRowView(row: row, activityChoice: $choice)
+        ConversationRowView(row: row, activityChoice: $choice, activityBackend: .remote)
             .environmentObject(settings)
     }
 }

@@ -13,6 +13,13 @@ struct TurnChangedFile: Identifiable, Equatable {
     var id: String { path }
 }
 
+/// 本机 `deliverables/presented` 声明的交付文件（与「本轮改过哪些文件」分开）。
+struct TurnPresentedFile: Identifiable, Equatable {
+    let path: String
+    let description: String?
+    var id: String { path }
+}
+
 /// 一条已发送（或历史恢复）的图片：本地乐观消息直接带 data；历史消息通过 attachmentId 调官方
 /// `session/attachment` 按 Gateway 权限范围读取，读取中/失败都保留占位，不串位到 Agent 侧。
 struct ChatImageAttachment: Identifiable, Equatable {
@@ -67,25 +74,30 @@ struct ChatMessage: Identifiable, Equatable {
     var images: [ChatImageAttachment]
     var footer: TurnUsageFooter?
     var changedFiles: [TurnChangedFile]
+    var presentedFiles: [TurnPresentedFile] = []
     /// 冻结历史事件对应的稳定来源 seq（本地乐观消息在官方回显后回填），用于重建时复用同一 UUID 锚点。
     var sourceSeq: Int? = nil
+    /// 所属 wire 轮号（用于历史过程块挂载与远程 live-only 轮次定位；未知为 nil）。
+    var turn: Int? = nil
 
-    init(role: Role, text: String, images: [Data] = [], id: UUID = UUID(), sourceSeq: Int? = nil) {
+    init(role: Role, text: String, images: [Data] = [], id: UUID = UUID(), sourceSeq: Int? = nil, turn: Int? = nil) {
         self.id = id; self.role = role; self.text = text
         self.toolName = nil; self.toolDetail = nil; self.toolStatus = nil; self.toolCallId = nil
         self.images = images.map { ChatImageAttachment.local(data: $0) }
         self.footer = nil
         self.changedFiles = []
         self.sourceSeq = sourceSeq
+        self.turn = turn
     }
 
-    init(role: Role, text: String, imageAttachments: [ChatImageAttachment], id: UUID = UUID(), sourceSeq: Int? = nil) {
+    init(role: Role, text: String, imageAttachments: [ChatImageAttachment], id: UUID = UUID(), sourceSeq: Int? = nil, turn: Int? = nil) {
         self.id = id; self.role = role; self.text = text
         self.toolName = nil; self.toolDetail = nil; self.toolStatus = nil; self.toolCallId = nil
         self.images = imageAttachments
         self.footer = nil
         self.changedFiles = []
         self.sourceSeq = sourceSeq
+        self.turn = turn
     }
 
     init(toolName: String, detail: String?, callId: String) {
@@ -428,15 +440,20 @@ struct ModelConfigDraft: Identifiable, Equatable {
     var name: String
     var includeText: Bool
     var includeImage: Bool
+    var contextWindow: Int?
+    var maxTokens: Int?
     var reasoningEnabled: Bool
-    var efforts: [String]
+    var efforts: [ReasoningEffortDraft]
 
     init(id: String, name: String? = nil, includeText: Bool = true, includeImage: Bool = false,
-         reasoningEnabled: Bool = false, efforts: [String] = []) {
+         contextWindow: Int? = nil, maxTokens: Int? = nil,
+         reasoningEnabled: Bool = false, efforts: [ReasoningEffortDraft] = []) {
         self.id = id
         self.name = name ?? id
         self.includeText = includeText
         self.includeImage = includeImage
+        self.contextWindow = contextWindow
+        self.maxTokens = maxTokens
         self.reasoningEnabled = reasoningEnabled
         self.efforts = efforts
     }
@@ -454,6 +471,7 @@ struct ProviderConfigDraft: Identifiable, Equatable {
 private struct ProviderSettingsSnapshot {
     let providers: JSONObject
     let revision: Int?
+    let schema: Any?
 }
 
 enum OfficialDeepSeekProvider {
@@ -473,6 +491,8 @@ final class ConversationStore: ObservableObject {
     @Published private(set) var isSending = false
     @Published private(set) var errorText: String?
     @Published private(set) var hasOfficialDeepSeekKey: Bool
+    /// 官方 `settings/describe` → `llm-pi-ai` schema 解析出的推理档位枚举；schema 不可得时为完整 canonical 兜底。
+    @Published private(set) var providerReasoningLevels: [String] = ProviderModelSchema.fallbackReasoningLevels
     @Published private(set) var pendingApproval: ApprovalInfo?
     @Published private(set) var isRespondingApproval = false
     @Published private(set) var isReady = false
@@ -495,6 +515,8 @@ final class ConversationStore: ObservableObject {
     // Agent（含文件工具等）由空白页胶囊显式切换，避免默认多工具集与多步工具调用放大上游请求。
     @Published private(set) var selectedPreset = "chat"
     @Published private(set) var activityItems: [ActivityItem] = []
+    /// 按 wire turn 汇总的过程步骤组（历史重建/实时增量共用；旧 `activityItems` 仅保留兼容，不再直接显示）。
+    @Published private(set) var processGroupsByTurn: [Int: ConversationActivityGroup] = [:]
     @Published private(set) var turnStartedAt: Date?
     @Published private(set) var turnEndedAt: Date?
     @Published private(set) var lastTurnFailed = false
@@ -507,6 +529,8 @@ final class ConversationStore: ObservableObject {
     @Published private(set) var sessionStats = SessionStatsSummary()
     @Published private(set) var todos: [SessionTodoItem] = []
     @Published private(set) var goal: SessionGoal?
+    /// 当前会话的轮次大纲（来自官方 `session/projections` 的 values.turnOutline；切会话时清空）。
+    @Published private(set) var turnOutline: [TurnOutlineEntry] = []
     @Published private(set) var agentPresets: [AgentPresetOption] = []
     @Published private(set) var agentPresetError: String?
     @Published private(set) var slashCommands: [SlashCommandOption] = []
@@ -532,6 +556,11 @@ final class ConversationStore: ObservableObject {
     private var isReconnecting = false
     private var eventsClientId: String?
     private var liveAssistantId: UUID?
+    private var activeProcessTurn: Int?
+    private var liveThinkStepIDsByBlockIndex: [Int: String] = [:]
+    private var liveThinkRawByID: [String: String] = [:]
+    private var liveChunkToolCallIDByIndex: [Int: String] = [:]
+    private var liveChunkActiveToolCallID: String?
     private var toolCalls: [String: (name: String, detail: String)] = [:]
     private var activityIndexByCallId: [String: Int] = [:]
     private var reasoningIndex: Int?
@@ -548,6 +577,7 @@ final class ConversationStore: ObservableObject {
     private var historyMessageIDs: [Int: UUID] = [:]
     private var pendingFileCalls: [String: PendingFileCall] = [:]
     private var turnFiles: [Int: TurnFileAccumulator] = [:]
+    private var turnPresentedFiles: [Int: [TurnPresentedFile]] = [:]
     private var didConfigure = false
     private var defaultWorkspaceId: String?
     private var didRunBlankCleanup = false
@@ -989,7 +1019,7 @@ final class ConversationStore: ObservableObject {
             resetMessageDerivedStateForHistory()
             // 新的权威快照到达：清掉上一次会话/实时请求留下的 transient 错误，历史失败轮只保留 lastTurnFailed/footer。
             errorText = nil
-            todos = []; goal = nil
+            todos = []; goal = nil; turnOutline = []
             if let projections = frame["projections"] as? JSONObject,
                let values = projections["values"] as? JSONObject {
                 if let team = values["agentTeam"] as? JSONObject {
@@ -1005,6 +1035,7 @@ final class ConversationStore: ObservableObject {
                 sessionStats = ConversationStore.parseSessionStats(values)
                 todos = ConversationStore.parseTodos(values)
                 goal = ConversationStore.parseGoal(values)
+                turnOutline = ConversationStore.parseTurnOutline(values)
             }
             for event in historyEvents { applyEvent(event, fromSnapshot: true) }
             if let sid = sessionId {
@@ -1038,6 +1069,7 @@ final class ConversationStore: ObservableObject {
     private func resetMessageDerivedStateForHistory() {
         messages = []
         liveAssistantId = nil
+        resetProcessEventState()
         toolCalls = [:]
         activityItems = []
         activityIndexByCallId = [:]
@@ -1049,6 +1081,7 @@ final class ConversationStore: ObservableObject {
         lastAssistantByTurn.removeAll()
         pendingFileCalls.removeAll()
         turnFiles.removeAll()
+        turnPresentedFiles.removeAll()
     }
 
     /// 完整清理当前会话的历史缓存与在途翻页归属（切换/新建/清空时调用，下一次 snapshot 再填充）。
@@ -1056,12 +1089,23 @@ final class ConversationStore: ObservableObject {
         historyGeneration &+= 1
         historyLoadToken = nil
         isLoadingOlderHistory = false
+        resetProcessEventState()
         historyEvents = []
         historyCursor = nil
         hasMoreHistory = false
         olderHistoryError = nil
         historyMessageIDs.removeAll()
         historySnapshotVersion &+= 1
+        turnPresentedFiles.removeAll()
+    }
+
+    private func resetProcessEventState() {
+        processGroupsByTurn = [:]
+        activeProcessTurn = nil
+        liveThinkStepIDsByBlockIndex.removeAll()
+        liveThinkRawByID.removeAll()
+        liveChunkToolCallIDByIndex.removeAll()
+        liveChunkActiveToolCallID = nil
     }
 
     /// live event 也进入原始历史，之后向前翻页重建时不会丢失已发生的消息、工具与 turn/end 用量/文件改动。
@@ -1093,6 +1137,519 @@ final class ConversationStore: ObservableObject {
         }
         errorText = savedErrorText
         pendingApproval = savedPendingApproval
+    }
+
+    // MARK: - 统一过程块（本机历史/实时折出，按 turn 保留）
+
+    var activityDisplayBackend: ActivityDisplayBackend { .local }
+
+    var liveActivityGroup: ConversationActivityGroup? {
+        if let active = activeProcessTurn, let group = processGroupsByTurn[active], !group.isEmpty {
+            return group
+        }
+        if isSending || turnStartedAt != nil {
+            return ConversationActivityGroup(lifecycleState: lastTurnFailed ? "error" : (isSending ? "running" : "completed"),
+                                             stayOpen: isSending || lastTurnFailed,
+                                             turn: activeProcessTurn)
+        }
+        return nil
+    }
+
+    /// 完成/历史轮：优先只挂在 turn 的最后一条助手文字消息上（一次）；若该轮没有任何助手文字消息
+    /// （失败/仅工具调用），则挂到最后一条用户消息下，避免过程丢失。当前运行轮由实时 ActivityBlock 显示。
+    func activityGroup(for message: ChatMessage) -> ConversationActivityGroup? {
+        guard let turn = message.turn,
+              let group = processGroupsByTurn[turn],
+              !group.isEmpty else { return nil }
+        guard !(isSending && activeProcessTurn == turn) else { return nil }
+        if let lastAssistant = messages.last(where: { $0.role == .assistant && $0.turn == turn }) {
+            return lastAssistant.id == message.id ? group : nil
+        }
+        guard message.role == .user else { return nil }
+        let lastUser = messages.last(where: { $0.role == .user && $0.turn == turn })
+        return lastUser?.id == message.id ? group : nil
+    }
+
+    func loadMoreActivitySteps(for group: ConversationActivityGroup) async {
+        // 本机历史事件窗口已折出完整步骤与详情，无远程补页端点。
+    }
+
+    func loadActivityStepDetail(_ step: ConversationActivityStep, turn: Int?) async {
+        // 本机详情随事件内联，无需远程懒加载。
+    }
+
+    private func saveProcessGroup(_ group: ConversationActivityGroup, turn: Int) {
+        var updated = processGroupsByTurn
+        updated[turn] = group
+        processGroupsByTurn = updated
+    }
+
+    private func ingestProcessEvent(_ event: JSONObject) {
+        let type = event["type"] as? String ?? ""
+        let data = event["data"] as? JSONObject ?? [:]
+        switch type {
+        case "turn/start":
+            ingestProcessTurnStart(data)
+        case "assistant/message":
+            ingestProcessAssistantMessage(data, seq: Self.eventSeq(event))
+        case "tool/call":
+            ingestProcessToolCall(data, seq: Self.eventSeq(event))
+        case "tool/result":
+            ingestProcessToolResult(data, seq: Self.eventSeq(event))
+        case "turn/end":
+            ingestProcessTurnEnd(data)
+        default:
+            break
+        }
+    }
+
+    private func ingestProcessTurnStart(_ data: JSONObject) {
+        guard let turn = ConversationActivitySupport.intValue(data["turn"]) else { return }
+        activeProcessTurn = turn
+        liveThinkStepIDsByBlockIndex.removeAll()
+        liveThinkRawByID.removeAll()
+        liveChunkToolCallIDByIndex.removeAll()
+        liveChunkActiveToolCallID = nil
+        saveProcessGroup(ConversationActivityGroup(lifecycleState: "running", stayOpen: true, turn: turn),
+                         turn: turn)
+    }
+
+    private func ingestProcessAssistantMessage(_ data: JSONObject, seq: Int?) {
+        let turn = ConversationActivitySupport.intValue(data["turn"]) ?? activeProcessTurn
+        guard let turn else { return }
+        activeProcessTurn = turn
+        let message = data["message"] as? JSONObject ?? [:]
+        let rawBlocks = message["content"] as? [Any] ?? []
+        var group = processGroupsByTurn[turn]
+            ?? ConversationActivityGroup(lifecycleState: isSending ? "running" : nil,
+                                         stayOpen: isSending,
+                                         turn: turn)
+        group.turn = turn
+        var handledThinkIndices = Set<Int>()
+
+        for (blockOffset, rawBlock) in rawBlocks.enumerated() {
+            guard let block = rawBlock as? JSONObject else { continue }
+            let blockType = block["type"] as? String ?? ""
+            if blockType == "reasoning" || blockType == "thinking" {
+                let blockIndex = ConversationActivitySupport.intValue(block["index"]) ?? blockOffset
+                handledThinkIndices.insert(blockIndex)
+                let rawText = block["text"] as? String ?? ""
+                let cleaned = ConversationActivitySupport.reasoningText(rawText)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let liveID = liveThinkStepIDsByBlockIndex[blockIndex]
+                if cleaned.isEmpty {
+                    if let liveID, let index = group.steps.firstIndex(where: { $0.id == liveID }) {
+                        group.steps.remove(at: index)
+                    }
+                    if let liveID {
+                        liveThinkStepIDsByBlockIndex.removeValue(forKey: blockIndex)
+                        liveThinkRawByID.removeValue(forKey: liveID)
+                    }
+                    continue
+                }
+                let finalID = ConversationActivityStep.stableID(kind: "think",
+                                                                 callId: nil,
+                                                                 turn: turn,
+                                                                 seq: seq,
+                                                                 index: blockIndex)
+                let step = ConversationActivityStep(id: finalID,
+                                                    kind: "think",
+                                                    summary: ConversationActivitySupport.reasoningSummary(cleaned),
+                                                    state: "ok",
+                                                    turn: turn,
+                                                    index: blockIndex,
+                                                    seq: seq,
+                                                    detailAvailable: true,
+                                                    reasoningText: cleaned)
+                if let liveID, let index = group.steps.firstIndex(where: { $0.id == liveID }) {
+                    group.steps[index] = step
+                    liveThinkStepIDsByBlockIndex.removeValue(forKey: blockIndex)
+                    liveThinkRawByID.removeValue(forKey: liveID)
+                } else if let index = group.steps.firstIndex(where: { $0.id == finalID }) {
+                    group.steps[index] = step
+                } else {
+                    group.steps.append(step)
+                }
+            } else if blockType == "tool-call" {
+                let name = ConversationActivitySupport.stringValue(block["name"])
+                if name?.lowercased() == "ask_user_question" { continue }
+                let rawCallID = ConversationActivitySupport.stringValue(block["id"])
+                    ?? ConversationActivitySupport.stringValue(block["callId"])
+                    ?? ""
+                let rawArgs = ConversationActivitySupport.rawArgumentsString(block["arguments"]) ?? ""
+                upsertLocalToolStep(group: &group,
+                                    turn: turn,
+                                    seq: seq,
+                                    index: blockOffset,
+                                    callId: rawCallID,
+                                    name: name,
+                                    argsRaw: rawArgs,
+                                    stateHint: nil)
+            }
+        }
+
+        // 已流式收到但最终 content 未列出的思考块：用累积正文落定，避免孤儿占位。
+        let leftovers = liveThinkStepIDsByBlockIndex.filter { !handledThinkIndices.contains($0.key) }
+        for (blockIndex, liveID) in leftovers {
+            let raw = liveThinkRawByID[liveID] ?? ""
+            let cleaned = ConversationActivitySupport.reasoningText(raw)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if cleaned.isEmpty {
+                if let index = group.steps.firstIndex(where: { $0.id == liveID }) {
+                    group.steps.remove(at: index)
+                }
+            } else {
+                let finalID = ConversationActivityStep.stableID(kind: "think",
+                                                                 callId: nil,
+                                                                 turn: turn,
+                                                                 seq: seq,
+                                                                 index: blockIndex)
+                let step = ConversationActivityStep(id: finalID,
+                                                    kind: "think",
+                                                    summary: ConversationActivitySupport.reasoningSummary(cleaned),
+                                                    state: "ok",
+                                                    turn: turn,
+                                                    index: blockIndex,
+                                                    seq: seq,
+                                                    detailAvailable: true,
+                                                    reasoningText: cleaned)
+                if let index = group.steps.firstIndex(where: { $0.id == liveID }) {
+                    group.steps[index] = step
+                } else {
+                    group.steps.append(step)
+                }
+            }
+            liveThinkStepIDsByBlockIndex.removeValue(forKey: blockIndex)
+            liveThinkRawByID.removeValue(forKey: liveID)
+        }
+        liveChunkToolCallIDByIndex.removeAll()
+        liveChunkActiveToolCallID = nil
+        group.stepCount = group.steps.count
+        if isSending, activeProcessTurn == turn, group.lifecycleState == nil {
+            group.lifecycleState = "running"
+            group.stayOpen = true
+        }
+        saveProcessGroup(group, turn: turn)
+        applyPresentedFiles(turn: turn)
+    }
+
+    private func ingestProcessToolCall(_ data: JSONObject, seq: Int?) {
+        let turn = ConversationActivitySupport.intValue(data["turn"]) ?? activeProcessTurn
+        guard let turn else { return }
+        activeProcessTurn = turn
+        let callID = ConversationActivitySupport.stringValue(data["callId"]) ?? ""
+        let name = ConversationActivitySupport.stringValue(data["name"])
+        if name?.lowercased() == "ask_user_question" { return }
+        let rawArgs = ConversationActivitySupport.rawArgumentsString(data["arguments"])
+            ?? (data["arguments"] as? String)
+            ?? ""
+        let stepNumber = ConversationActivitySupport.intValue(data["step"])
+        var group = processGroupsByTurn[turn]
+            ?? ConversationActivityGroup(lifecycleState: isSending ? "running" : nil,
+                                         stayOpen: isSending,
+                                         turn: turn)
+        upsertLocalToolStep(group: &group,
+                            turn: turn,
+                            seq: seq,
+                            index: stepNumber,
+                            callId: callID,
+                            name: name,
+                            argsRaw: rawArgs,
+                            stateHint: nil)
+        group.stepCount = group.steps.count
+        saveProcessGroup(group, turn: turn)
+    }
+
+    private func ingestProcessToolResult(_ data: JSONObject, seq: Int?) {
+        let message = data["message"] as? JSONObject ?? [:]
+        let source = message["source"] as? JSONObject ?? data["source"] as? JSONObject
+        let rawCallID = ConversationActivitySupport.stringValue(data["callId"])
+            ?? ConversationActivitySupport.stringValue(data["toolCallId"])
+            ?? ConversationActivitySupport.stringValue(message["toolCallId"])
+            ?? ConversationActivitySupport.stringValue(source?["callId"])
+            ?? ""
+        guard !rawCallID.isEmpty else { return }
+        let turn = ConversationActivitySupport.intValue(data["turn"]) ?? activeProcessTurn
+        guard let turn else { return }
+        activeProcessTurn = turn
+        let knownName = toolCalls[rawCallID]?.name
+        if knownName?.lowercased() == "ask_user_question" { return }
+        let rawName = ConversationActivitySupport.stringValue(data["name"]) ?? knownName
+        if rawName?.lowercased() == "ask_user_question" { return }
+
+        var group = processGroupsByTurn[turn]
+            ?? ConversationActivityGroup(lifecycleState: isSending ? "running" : nil,
+                                         stayOpen: isSending,
+                                         turn: turn)
+        let id = "tool:\(rawCallID)"
+        let stepIndex = group.steps.firstIndex(where: { $0.id == id })
+            ?? group.steps.firstIndex(where: { $0.kind.lowercased() != "think" && $0.callID == rawCallID })
+        let errorRaw = data["error"]
+        let errorText = ConversationActivitySupport.errorText(errorRaw)
+        let errorCode = (errorRaw as? JSONObject)?["code"] as? String
+        let isError = (ConversationActivitySupport.boolValue(message["isError"]) ?? false)
+            || (errorRaw != nil && !(errorRaw is NSNull))
+        let state: String
+        if isError {
+            let normalizedCode = (errorCode ?? "").lowercased()
+            state = ["stopped", "aborted", "cancelled", "canceled"].contains(normalizedCode) ? "stopped" : "error"
+        } else {
+            state = "ok"
+        }
+        let outputRaw = toolResultOutput(message["content"])
+        let meta = data["meta"] as? JSONObject
+        let diffs = ConversationFileDiff.parseList(meta?["diffs"], idPrefix: "local-\(rawCallID)-")
+
+        if let stepIndex {
+            var step = group.steps[stepIndex]
+            if let rawName, !rawName.isEmpty {
+                step.name = rawName
+                let computed = ConversationActivitySupport.toolStepSummary(name: rawName, rawArgs: step.argsRaw)
+                if !computed.isEmpty { step.summary = computed }
+            }
+            step.state = state
+            step.resultSeq = seq
+            step.detailAvailable = true
+            step.canLoadDetail = false
+            if let outputRaw { step.output = outputRaw }
+            if let errorText { step.errorText = errorText }
+            if !diffs.isEmpty { step.diffs = diffs }
+            group.steps[stepIndex] = step
+        } else {
+            let summary = ConversationActivitySupport.toolStepSummary(name: rawName, rawArgs: nil)
+            let step = ConversationActivityStep(id: id,
+                                                kind: "tool",
+                                                name: rawName,
+                                                summary: summary.isEmpty ? nil : summary,
+                                                state: state,
+                                                callID: rawCallID,
+                                                turn: turn,
+                                                seq: nil,
+                                                resultSeq: seq,
+                                                detailAvailable: true,
+                                                output: outputRaw,
+                                                errorText: errorText,
+                                                diffs: diffs)
+            group.steps.append(step)
+        }
+        group.stepCount = group.steps.count
+        saveProcessGroup(group, turn: turn)
+    }
+
+    private func ingestProcessTurnEnd(_ data: JSONObject) {
+        let turn = ConversationActivitySupport.intValue(data["turn"]) ?? activeProcessTurn
+        guard let turn else { return }
+        activeProcessTurn = turn
+        guard var group = processGroupsByTurn[turn] else { return }
+        let reason = data["reason"] as? JSONObject
+        let kind = ConversationActivitySupport.stringValue(reason?["kind"]) ?? "completed"
+        let completed = kind == "completed"
+        for index in group.steps.indices {
+            let state = ConversationActivitySupport.normalizedState(group.steps[index].state)
+            if state == "running" || state == nil {
+                group.steps[index].state = completed ? "ok" : "stopped"
+            }
+        }
+        group.lifecycleState = completed ? "completed"
+            : (ConversationActivitySupport.isFailureState(kind) ? kind : "error")
+        group.stayOpen = !completed
+        group.stepCount = group.steps.count
+        liveThinkStepIDsByBlockIndex.removeAll()
+        liveThinkRawByID.removeAll()
+        liveChunkToolCallIDByIndex.removeAll()
+        liveChunkActiveToolCallID = nil
+        saveProcessGroup(group, turn: turn)
+        applyPresentedFiles(turn: turn)
+    }
+
+    private func upsertLocalToolStep(group: inout ConversationActivityGroup,
+                                     turn: Int,
+                                     seq: Int?,
+                                     index: Int?,
+                                     callId: String,
+                                     name: String?,
+                                     argsRaw: String?,
+                                     stateHint: String?) {
+        let normalizedCallID = callId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let id = ConversationActivityStep.stableID(kind: "tool",
+                                                    callId: normalizedCallID.isEmpty ? nil : normalizedCallID,
+                                                    turn: turn,
+                                                    seq: seq,
+                                                    index: index)
+        let existingIndex = group.steps.firstIndex(where: { $0.id == id })
+            ?? (normalizedCallID.isEmpty ? nil : group.steps.firstIndex(where: { $0.callID == normalizedCallID }))
+        if let existingIndex {
+            var step = group.steps[existingIndex]
+            var summaryNeedsUpdate = false
+            if let name, !name.isEmpty, step.name != name {
+                step.name = name
+                summaryNeedsUpdate = true
+            }
+            if let argsRaw, !argsRaw.isEmpty, step.argsRaw != argsRaw {
+                step.argsRaw = argsRaw
+                summaryNeedsUpdate = true
+            }
+            if step.summary?.isEmpty ?? true { summaryNeedsUpdate = true }
+            if summaryNeedsUpdate, let currentName = step.name, !currentName.isEmpty {
+                let computed = ConversationActivitySupport.toolStepSummary(name: currentName, rawArgs: step.argsRaw)
+                if !computed.isEmpty { step.summary = computed }
+            }
+            if step.callID == nil, !normalizedCallID.isEmpty { step.callID = normalizedCallID }
+            if step.index == nil, let index { step.index = index }
+            if step.seq == nil, let seq { step.seq = seq }
+            step.detailAvailable = true
+            step.canLoadDetail = false
+            let currentState = ConversationActivitySupport.normalizedState(step.state)
+            if let stateHint {
+                if currentState == nil || currentState == "running" { step.state = stateHint }
+            } else if step.state == nil {
+                step.state = "running"
+            }
+            group.steps[existingIndex] = step
+        } else {
+            let computed = ConversationActivitySupport.toolStepSummary(name: name, rawArgs: argsRaw)
+            let step = ConversationActivityStep(id: id,
+                                                kind: "tool",
+                                                name: name?.isEmpty == true ? nil : name,
+                                                summary: computed.isEmpty ? nil : computed,
+                                                state: stateHint ?? "running",
+                                                callID: normalizedCallID.isEmpty ? nil : normalizedCallID,
+                                                turn: turn,
+                                                index: index,
+                                                seq: seq,
+                                                detailAvailable: true,
+                                                argsRaw: argsRaw?.isEmpty == true ? nil : argsRaw)
+            group.steps.append(step)
+        }
+    }
+
+    private func toolResultOutput(_ value: Any?) -> String? {
+        guard let value, !(value is NSNull) else { return nil }
+        if let text = value as? String {
+            return text.isEmpty ? nil : text
+        }
+        guard let blocks = value as? [JSONObject] else { return nil }
+        var pieces: [String] = []
+        for block in blocks {
+            if let text = block["text"] as? String, !text.isEmpty {
+                pieces.append(text)
+            } else if let nested = block["content"] as? [JSONObject] {
+                let text = nested.compactMap { $0["text"] as? String }.joined()
+                if !text.isEmpty { pieces.append(text) }
+            }
+        }
+        return pieces.isEmpty ? nil : pieces.joined()
+    }
+
+    private func ingestLiveReasoningDelta(_ delta: String, blockIndex: Int) {
+        let turn = activeProcessTurn ?? processGroupsByTurn.keys.max() ?? 0
+        if activeProcessTurn == nil { activeProcessTurn = turn }
+        let id: String
+        if let existing = liveThinkStepIDsByBlockIndex[blockIndex] {
+            id = existing
+        } else {
+            id = ConversationActivityStep.stableID(kind: "think",
+                                                    callId: nil,
+                                                    turn: turn,
+                                                    seq: nil,
+                                                    index: blockIndex)
+            liveThinkStepIDsByBlockIndex[blockIndex] = id
+        }
+        let raw = (liveThinkRawByID[id] ?? "") + delta
+        liveThinkRawByID[id] = raw
+        let cleaned = ConversationActivitySupport.reasoningText(raw)
+        let summary = ConversationActivitySupport.reasoningSummary(raw)
+        var group = processGroupsByTurn[turn]
+            ?? ConversationActivityGroup(lifecycleState: "running", stayOpen: true, turn: turn)
+        if let index = group.steps.firstIndex(where: { $0.id == id }) {
+            group.steps[index].reasoningText = cleaned
+            group.steps[index].summary = summary.isEmpty ? nil : summary
+            group.steps[index].state = "running"
+            group.steps[index].detailAvailable = true
+            group.steps[index].index = blockIndex
+        } else {
+            group.steps.append(ConversationActivityStep(id: id,
+                                                        kind: "think",
+                                                        summary: summary.isEmpty ? nil : summary,
+                                                        state: "running",
+                                                        turn: turn,
+                                                        index: blockIndex,
+                                                        detailAvailable: true,
+                                                        reasoningText: cleaned,
+                                                        live: true))
+        }
+        group.stepCount = group.steps.count
+        group.lifecycleState = "running"
+        group.stayOpen = true
+        saveProcessGroup(group, turn: turn)
+    }
+
+    private func ingestLiveToolCallDelta(_ chunk: JSONObject) {
+        let chunkIndex = ConversationActivitySupport.intValue(chunk["index"])
+        let explicitID = ConversationActivitySupport.stringValue(chunk["id"])
+        if let explicitID, !explicitID.isEmpty {
+            liveChunkActiveToolCallID = explicitID
+            if let chunkIndex { liveChunkToolCallIDByIndex[chunkIndex] = explicitID }
+        }
+        let mappedID = chunkIndex.flatMap { liveChunkToolCallIDByIndex[$0] }
+        let callID: String?
+        if let explicitID, !explicitID.isEmpty {
+            callID = explicitID
+        } else if let mappedID, !mappedID.isEmpty {
+            callID = mappedID
+        } else if let active = liveChunkActiveToolCallID, !active.isEmpty {
+            callID = active
+        } else {
+            callID = nil
+        }
+        guard let callID else { return }
+        let turn = activeProcessTurn ?? processGroupsByTurn.keys.max() ?? 0
+        if activeProcessTurn == nil { activeProcessTurn = turn }
+        let name = ConversationActivitySupport.stringValue(chunk["name"])?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let argsDelta = ConversationActivitySupport.stringValue(chunk["argumentsDelta"])
+            ?? ConversationActivitySupport.stringValue(chunk["arguments"])
+        var group = processGroupsByTurn[turn]
+            ?? ConversationActivityGroup(lifecycleState: "running", stayOpen: true, turn: turn)
+        let id = "tool:\(callID)"
+        if let index = group.steps.firstIndex(where: { $0.id == id }) {
+            var step = group.steps[index]
+            var summaryNeedsUpdate = false
+            if let name, !name.isEmpty, step.name != name {
+                step.name = name
+                summaryNeedsUpdate = true
+            }
+            if let argsDelta, !argsDelta.isEmpty {
+                step.argsRaw = (step.argsRaw ?? "") + argsDelta
+                summaryNeedsUpdate = true
+            }
+            if summaryNeedsUpdate, let currentName = step.name, !currentName.isEmpty {
+                let computed = ConversationActivitySupport.toolStepSummary(name: currentName, rawArgs: step.argsRaw)
+                if !computed.isEmpty { step.summary = computed }
+            }
+            let currentState = ConversationActivitySupport.normalizedState(step.state)
+            if currentState != "ok", !ConversationActivitySupport.isFailureState(currentState) {
+                step.state = "running"
+            }
+            step.detailAvailable = true
+            step.canLoadDetail = false
+            group.steps[index] = step
+        } else {
+            let computed = ConversationActivitySupport.toolStepSummary(name: name, rawArgs: argsDelta)
+            group.steps.append(ConversationActivityStep(id: id,
+                                                        kind: "tool",
+                                                        name: name?.isEmpty == true ? nil : name,
+                                                        summary: computed.isEmpty ? nil : computed,
+                                                        state: "running",
+                                                        callID: callID,
+                                                        turn: turn,
+                                                        detailAvailable: true,
+                                                        argsRaw: argsDelta?.isEmpty == true ? nil : argsDelta))
+        }
+        group.stepCount = group.steps.count
+        group.lifecycleState = "running"
+        group.stayOpen = true
+        saveProcessGroup(group, turn: turn)
     }
 
     /// 向更早翻一页官方 `session/page`（冷读安全、消息对齐）；成功后按 seq 升序去重 prepend 并重建派生时间线。
@@ -1181,6 +1738,85 @@ final class ConversationStore: ObservableObject {
         }
     }
 
+    /// 在当前已加载的可见消息中定位该轮第一条用户/助手消息（按 `turnOutline` 的 seq 区间上界与稳定 sourceSeq/UUID）。
+    private func loadedMessageID(forTurn entry: TurnOutlineEntry) -> UUID? {
+        let upper = turnOutline.compactMap { $0.seq > entry.seq ? $0.seq : nil }.min() ?? Int.max
+        var best: (seq: Int, id: UUID)?
+        for message in messages {
+            guard message.role == .user || message.role == .assistant,
+                  let seq = message.sourceSeq,
+                  seq >= entry.seq, seq < upper else { continue }
+            if message.role == .assistant,
+               message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
+            if let current = best, seq >= current.seq { continue }
+            best = (seq, message.id)
+        }
+        return best?.id
+    }
+
+    /// 轮次导航跳转（本机）：目标已加载则直接返回稳定 UUID；否则用官方 `session/page` 逐页向前翻，
+    /// 直到当前事件窗口覆盖目标轮或没有更早历史。不重置草稿/发送状态、不改发送/流状态；忙碌/失败时抛明确错误。
+    func jumpToTurn(_ entry: TurnOutlineEntry) async throws -> UUID {
+        try Task.checkCancellation()
+        guard let sid = sessionId else {
+            throw WebEngineError(message: "当前没有可跳转的会话。")
+        }
+        let startedGeneration = historyGeneration
+        while true {
+            try Task.checkCancellation()
+            guard sessionId == sid, historyGeneration == startedGeneration else {
+                throw WebEngineError(message: "会话已切换或历史已刷新，已取消轮次跳转。")
+            }
+            if let id = loadedMessageID(forTurn: entry) { return id }
+            let seqs = historyEvents.compactMap(Self.eventSeq)
+            guard let minSeq = seqs.min() else {
+                throw WebEngineError(message: "该轮没有可定位的消息")
+            }
+            if minSeq <= entry.seq {
+                throw WebEngineError(message: "该轮没有可定位的消息")
+            }
+            guard hasMoreHistory else {
+                throw WebEngineError(message: "该轮没有可定位的消息")
+            }
+            if isSending || !pendingBusySends.isEmpty || busySendInFlight {
+                throw WebEngineError(message: "正在生成回复，请稍后跳转轮次")
+            }
+            if isLoadingOlderHistory {
+                throw WebEngineError(message: "正在加载更早的消息，请稍后重试跳转。")
+            }
+
+            let beforeCount = historyEvents.count
+            let beforeMin = minSeq
+            let loaded = await loadOlderHistory()
+            try Task.checkCancellation()
+            guard sessionId == sid, historyGeneration == startedGeneration else {
+                throw WebEngineError(message: "会话已切换或历史已刷新，已取消轮次跳转。")
+            }
+            if let id = loadedMessageID(forTurn: entry) { return id }
+
+            let afterSeqs = historyEvents.compactMap(Self.eventSeq)
+            let afterMin = afterSeqs.min()
+            let progressed = afterSeqs.count != beforeCount || afterMin != beforeMin
+            if loaded && progressed { continue }
+            if !progressed {
+                if !hasMoreHistory {
+                    throw WebEngineError(message: "该轮没有可定位的消息")
+                }
+                if let error = olderHistoryError, !error.isEmpty {
+                    throw WebEngineError(message: error)
+                }
+                if isSending || !pendingBusySends.isEmpty || busySendInFlight {
+                    throw WebEngineError(message: "正在生成回复，请稍后跳转轮次")
+                }
+                if isLoadingOlderHistory {
+                    throw WebEngineError(message: "正在加载更早的消息，请稍后重试跳转。")
+                }
+                throw WebEngineError(message: "加载更早的历史消息没有进展，无法定位该轮。")
+            }
+            // 极端情况下事件窗口有变化但 loaded 未返回 true：继续下一轮重新定位/校验，有进展上限由历史本身约束。
+        }
+    }
+
     private func applyStream(_ frame: JSONObject) {
         let type = frame["type"] as? String ?? ""
         if type == "start" { liveAssistantId = nil; return }
@@ -1188,14 +1824,26 @@ final class ConversationStore: ObservableObject {
         let chunk = frame["chunk"] as? JSONObject ?? [:]
         let chunkType = chunk["type"] as? String ?? ""
         if chunkType == "reasoning-delta" {
-            if let delta = chunk["text"] as? String { appendReasoning(delta) }
+            if let delta = chunk["text"] as? String, !delta.isEmpty {
+                appendReasoning(delta)
+                let blockIndex = ConversationActivitySupport.intValue(chunk["index"])
+                    ?? ConversationActivitySupport.intValue(chunk["blockIndex"])
+                    ?? 0
+                ingestLiveReasoningDelta(delta, blockIndex: blockIndex)
+            }
+            return
+        }
+        if chunkType == "tool-call-delta" {
+            ingestLiveToolCallDelta(chunk)
             return
         }
         guard chunkType == "text-delta", let delta = chunk["text"] as? String, !delta.isEmpty else { return }
+        let turn = ConversationActivitySupport.intValue(frame["turn"]) ?? activeProcessTurn
         if let live = liveAssistantId, let index = messages.firstIndex(where: { $0.id == live }) {
             messages[index].text += delta
+            if messages[index].turn == nil { messages[index].turn = turn }
         } else {
-            let message = ChatMessage(role: .assistant, text: delta)
+            let message = ChatMessage(role: .assistant, text: delta, turn: turn)
             liveAssistantId = message.id
             messages.append(message)
         }
@@ -1215,7 +1863,9 @@ final class ConversationStore: ObservableObject {
                 // 排队/插话被接受后，官方开始下一轮时恢复“生成中”并把最早一条待落位消息放进对话。
                 isSending = true
                 liveAssistantId = nil
-                let materialized = sessionId.map { materializePendingBusySend(for: $0) } ?? false
+                let materialized = sessionId.map {
+                    materializePendingBusySend(for: $0, turn: (data["turn"] as? NSNumber)?.intValue)
+                } ?? false
                 if turnStartedAt == nil || materialized { resetActivity() }
             }
         case "user/message":
@@ -1223,18 +1873,22 @@ final class ConversationStore: ObservableObject {
             if fromSnapshot {
                 let seq = Self.eventSeq(event)
                 let stableID = seq.map { stableHistoryMessageID(for: $0) } ?? UUID()
-                if let message = parseUserMessageEvent(data, messageID: stableID, sourceSeq: seq) {
+                let turn = (data["turn"] as? NSNumber)?.intValue
+                if let message = parseUserMessageEvent(data, messageID: stableID, sourceSeq: seq, turn: turn) {
                     messages.append(message)
                     if let seq { historyMessageIDs[seq] = message.id }
                 }
             } else if let sid = sessionId, pendingBusySends.contains(where: { $0.sessionID == sid }) {
                 // 繁忙发送已接受：用本地内容落位（保留本地图片数据），不依赖事件里的附件读取。
-                _ = materializePendingBusySend(for: sid, sourceSeq: Self.eventSeq(event))
+                _ = materializePendingBusySend(for: sid,
+                                               sourceSeq: Self.eventSeq(event),
+                                               turn: (data["turn"] as? NSNumber)?.intValue)
             } else if let seq = Self.eventSeq(event) {
                 // 普通发送的本地乐观气泡已在 messages 中：把官方回显的 seq 绑定到它，重建时复用该 UUID。
                 let echoedText = textBlocks(data["content"])
                 if let index = messages.lastIndex(where: { $0.role == .user && $0.sourceSeq == nil && $0.text == echoedText }) {
                     messages[index].sourceSeq = seq
+                    messages[index].turn = (data["turn"] as? NSNumber)?.intValue ?? activeProcessTurn
                     historyMessageIDs[seq] = messages[index].id
                 }
             }
@@ -1250,9 +1904,11 @@ final class ConversationStore: ObservableObject {
                 if !reasoning.isEmpty, reasoningIndex == nil { appendReasoning(reasoning) }
             }
             var assistantMessageID: UUID?
+            let assistantTurn = (data["turn"] as? NSNumber)?.intValue
             if !text.isEmpty {
                 if let live = liveAssistantId, let index = messages.firstIndex(where: { $0.id == live }) {
                     messages[index].text = text
+                    if messages[index].turn == nil { messages[index].turn = assistantTurn ?? activeProcessTurn }
                     if let seq = Self.eventSeq(event) {
                         messages[index].sourceSeq = seq
                         historyMessageIDs[seq] = live
@@ -1261,7 +1917,11 @@ final class ConversationStore: ObservableObject {
                 } else {
                     let seq = Self.eventSeq(event)
                     let stableID = seq.map { stableHistoryMessageID(for: $0) } ?? UUID()
-                    let appended = ChatMessage(role: .assistant, text: text, id: stableID, sourceSeq: seq)
+                    let appended = ChatMessage(role: .assistant,
+                                               text: text,
+                                               id: stableID,
+                                               sourceSeq: seq,
+                                               turn: assistantTurn ?? activeProcessTurn)
                     messages.append(appended)
                     if let seq { historyMessageIDs[seq] = appended.id }
                     assistantMessageID = appended.id
@@ -1334,6 +1994,8 @@ final class ConversationStore: ObservableObject {
             if let preset = data["preset"] as? String, !preset.isEmpty { currentPermission = preset }
         case "sandbox/mode", "approval/policy":
             break
+        case "deliverables/presented":
+            recordPresentedFiles(data)
         case "session/title":
             if let title = data["title"] as? String, !title.isEmpty {
                 currentTitle = title
@@ -1345,11 +2007,15 @@ final class ConversationStore: ObservableObject {
         default:
             break
         }
+        ingestProcessEvent(event)
     }
 
     /// 解析 user/message 事件正文中的文本与图片块：图片块是 `{type:"image", attachment:{attachmentId,...}}`，
     /// 历史图片按 attachmentId 调官方 `session/attachment` 读取；读取前/失败保持占位，不归到 Agent 侧。
-    private func parseUserMessageEvent(_ data: JSONObject, messageID: UUID = UUID(), sourceSeq: Int? = nil) -> ChatMessage? {
+    private func parseUserMessageEvent(_ data: JSONObject,
+                                       messageID: UUID = UUID(),
+                                       sourceSeq: Int? = nil,
+                                       turn: Int? = nil) -> ChatMessage? {
         let text = textBlocks(data["content"])
         let blocks = data["content"] as? [JSONObject] ?? []
         var images: [ChatImageAttachment] = []
@@ -1379,7 +2045,12 @@ final class ConversationStore: ObservableObject {
             }
         }
         guard !text.isEmpty || !images.isEmpty else { return nil }
-        return ChatMessage(role: .user, text: text, imageAttachments: images, id: messageID, sourceSeq: sourceSeq)
+        return ChatMessage(role: .user,
+                           text: text,
+                           imageAttachments: images,
+                           id: messageID,
+                           sourceSeq: sourceSeq,
+                           turn: turn)
     }
 
     /// 一轮结束后若仍有已接受的繁忙发送待落位，稍后读官方 `session/state`：
@@ -1590,6 +2261,42 @@ final class ConversationStore: ObservableObject {
         return result
     }
 
+    /// `deliverables/presented.data = {turn, files:[{path,description?}]}`：同一轮同路径后声明覆盖先声明。
+    private func recordPresentedFiles(_ data: JSONObject) {
+        guard let turn = ConversationActivitySupport.intValue(data["turn"]),
+              let rawFiles = data["files"] as? [JSONObject] else { return }
+        var bucket = turnPresentedFiles[turn] ?? []
+        for raw in rawFiles {
+            guard let rawPath = raw["path"] as? String else { continue }
+            let path = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !path.isEmpty else { continue }
+            let rawDescription = (raw["description"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let file = TurnPresentedFile(path: path, description: rawDescription.isEmpty ? nil : rawDescription)
+            if let index = bucket.firstIndex(where: { $0.path == path }) {
+                bucket[index] = file
+            } else {
+                bucket.append(file)
+            }
+        }
+        guard !bucket.isEmpty else { return }
+        turnPresentedFiles[turn] = bucket
+        applyPresentedFiles(turn: turn)
+    }
+
+    /// 交付文件挂在本轮最后一条助手消息（失败/无文字时回退到最后一条用户消息），同轮旧挂载清除避免重复。
+    private func applyPresentedFiles(turn: Int) {
+        guard let files = turnPresentedFiles[turn], !files.isEmpty else { return }
+        let targetIndex = messages.lastIndex(where: { $0.role == .assistant && $0.turn == turn })
+            ?? messages.lastIndex(where: { $0.role == .user && $0.turn == turn })
+        guard let targetIndex else { return }
+        for index in messages.indices where messages[index].turn == turn {
+            let next = index == targetIndex ? files : []
+            if messages[index].presentedFiles != next {
+                messages[index].presentedFiles = next
+            }
+        }
+    }
+
     /// 按行求最短增删数：去公共首尾，剩余部分做 LCS；过大文本返回 nil 只显示路径。
     private func lineDiffCounts(old: String, new: String) -> (added: Int, removed: Int)? {
         if old == new { return (0, 0) }
@@ -1721,6 +2428,19 @@ final class ConversationStore: ObservableObject {
         }
     }
 
+    /// 解析官方 `session/projections` → `values.turnOutline`（缺失/空数组/字段非法→空/跳过该条）。
+    nonisolated static func parseTurnOutline(_ values: JSONObject) -> [TurnOutlineEntry] {
+        guard let raw = values["turnOutline"] as? [JSONObject] else { return [] }
+        var unique: [Int: TurnOutlineEntry] = [:]
+        for item in raw {
+            guard let entry = TurnOutlineEntry(json: item) else { continue }
+            unique[entry.turn] = entry
+        }
+        return unique.values.sorted { lhs, rhs in
+            lhs.turn == rhs.turn ? lhs.seq < rhs.seq : lhs.turn < rhs.turn
+        }
+    }
+
     nonisolated static func parseGoal(_ values: JSONObject) -> SessionGoal? {
         guard var raw = values["goal"] as? JSONObject else { return nil }
         if let nested = raw["goal"] as? JSONObject { raw = nested }
@@ -1745,6 +2465,7 @@ final class ConversationStore: ObservableObject {
                     self.sessionStats = ConversationStore.parseSessionStats(values)
                     self.todos = ConversationStore.parseTodos(values)
                     self.goal = ConversationStore.parseGoal(values)
+                    self.turnOutline = ConversationStore.parseTurnOutline(values)
                 }
             } catch is CancellationError {
             } catch {
@@ -1759,10 +2480,12 @@ final class ConversationStore: ObservableObject {
         sessionStats = SessionStatsSummary()
         todos = []
         goal = nil
+        turnOutline = []
         turnUsage.removeAll()
         lastAssistantByTurn.removeAll()
         pendingFileCalls.removeAll()
         turnFiles.removeAll()
+        turnPresentedFiles.removeAll()
     }
 
     private func loadPermissionCatalog(_ client: ChatTransport) async {
@@ -2033,6 +2756,16 @@ final class ConversationStore: ObservableObject {
         lastTurnFailed = false
     }
 
+    /// 新发送等待 turn/start 期间：旧轮过程组保留为历史，但当前实时块先不指向旧轮；
+    /// turn/start 到达后 ingest 会按新 turn 建组，实时 delta/tool 事件持续累积。
+    private func prepareProcessForNewSend() {
+        activeProcessTurn = nil
+        liveThinkStepIDsByBlockIndex.removeAll()
+        liveThinkRawByID.removeAll()
+        liveChunkToolCallIDByIndex.removeAll()
+        liveChunkActiveToolCallID = nil
+    }
+
     private func appendReasoning(_ delta: String) {
         guard !delta.isEmpty else { return }
         if let index = reasoningIndex, index < activityItems.count {
@@ -2105,6 +2838,7 @@ final class ConversationStore: ObservableObject {
         let draftSnapshot = drafts[draftKey] ?? ChatDraft()
         if !draftSnapshot.isEmpty { clearDraft(for: draftKey) }
         messages.append(ChatMessage(role: .user, text: text, images: images))
+        prepareProcessForNewSend()
         resetActivity()
         isSending = true; errorText = nil; pendingApproval = nil; liveAssistantId = nil
         let requestId = UUID().uuidString.lowercased()
@@ -2193,10 +2927,14 @@ final class ConversationStore: ObservableObject {
 
     /// 下一轮开始时把最早一条已接受的繁忙发送落位为用户消息（带本地图片数据）。
     @discardableResult
-    private func materializePendingBusySend(for sid: String, sourceSeq: Int? = nil) -> Bool {
+    private func materializePendingBusySend(for sid: String, sourceSeq: Int? = nil, turn: Int? = nil) -> Bool {
         guard let index = pendingBusySends.firstIndex(where: { $0.sessionID == sid }) else { return false }
         let item = pendingBusySends.remove(at: index)
-        let message = ChatMessage(role: .user, text: item.text, imageAttachments: item.images, sourceSeq: sourceSeq)
+        let message = ChatMessage(role: .user,
+                                  text: item.text,
+                                  imageAttachments: item.images,
+                                  sourceSeq: sourceSeq,
+                                  turn: turn ?? activeProcessTurn)
         messages.append(message)
         if let sourceSeq { historyMessageIDs[sourceSeq] = message.id }
         return true
@@ -2274,15 +3012,15 @@ final class ConversationStore: ObservableObject {
         } else {
             providers = [:]
         }
-        return ProviderSettingsSnapshot(providers: providers, revision: ns["revision"] as? Int)
+        return ProviderSettingsSnapshot(providers: providers, revision: ns["revision"] as? Int, schema: ns["schema"])
     }
-
-    private static let effortOrder = ["minimal", "low", "medium", "high", "xhigh", "max"]
 
     func loadProviderConfigs() async -> [ProviderConfigDraft] {
         guard let client else { return [] }
         do {
-            let providers = try await providerSettingsSnapshot(client).providers
+            let snapshot = try await providerSettingsSnapshot(client)
+            providerReasoningLevels = ProviderModelSchema.reasoningLevels(from: snapshot.schema)
+            let providers = snapshot.providers
             var rows: [ProviderConfigDraft] = []
             for (id, raw) in providers {
                 guard let p = raw as? JSONObject else { continue }
@@ -2293,21 +3031,34 @@ final class ConversationStore: ObservableObject {
                 var models: [ModelConfigDraft] = []
                 for m in p["models"] as? [JSONObject] ?? [] {
                     guard let mid = m["id"] as? String else { continue }
-                    let name = m["name"] as? String ?? mid
+                    let rawName = (m["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    let name = rawName.isEmpty ? mid : rawName
                     let input = m["input"] as? [String] ?? ["text"]
-                    var efforts: [String] = []
+                    var reasoningEnabled = false
+                    var efforts: [ReasoningEffortDraft] = []
                     if let map = m["reasoningEfforts"] as? JSONObject {
-                        efforts = map.keys.sorted { a, b in
-                            let ia = ConversationStore.effortOrder.firstIndex(of: a) ?? Int.max
-                            let ib = ConversationStore.effortOrder.firstIndex(of: b) ?? Int.max
-                            return ia == ib ? a < b : ia < ib
+                        reasoningEnabled = true
+                        let orderedKeys = ProviderModelSchema.orderedEffortKeys(Array(map.keys))
+                        efforts = orderedKeys.map { level in
+                            let rawWire = map[level]
+                            let wire: String?
+                            if level == "off" || rawWire is NSNull {
+                                wire = nil
+                            } else if let text = rawWire as? String {
+                                wire = text
+                            } else {
+                                wire = nil
+                            }
+                            return ReasoningEffortDraft(level: level, apiValue: wire)
                         }
                     }
                     models.append(ModelConfigDraft(
                         id: mid, name: name,
                         includeText: input.contains("text"),
                         includeImage: input.contains("image"),
-                        reasoningEnabled: !efforts.isEmpty,
+                        contextWindow: ModelCapacity.positiveInt(from: m["contextWindow"]),
+                        maxTokens: ModelCapacity.positiveInt(from: m["maxTokens"]),
+                        reasoningEnabled: reasoningEnabled,
                         efforts: efforts
                     ))
                 }
@@ -2318,6 +3069,60 @@ final class ConversationStore: ObservableObject {
             errorText = error.localizedDescription
             return []
         }
+    }
+
+    /// 通过官方 RPC `llm/discoverModels` 用当前表单草稿探测可用模型（不再走裸 GET /models）。
+    /// `provider` 仅在编辑已有供应商时传入；新供应商用当前 baseURL/api/apiKey 探测。
+    func discoverModels(provider: String? = nil,
+                        baseURL: String,
+                        api: String,
+                        apiKey: String) async throws -> [DiscoveredModel] {
+        guard let client else { throw WebEngineError(message: "引擎未连接") }
+        let trimmedBaseURL = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedBaseURL.isEmpty else {
+            throw WebEngineError(message: "请先填写 API 地址，再获取。")
+        }
+        let trimmedAPI = api.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        var request: JSONObject = [
+            "baseURL": trimmedBaseURL,
+            "api": trimmedAPI.isEmpty ? "openai-completions" : trimmedAPI,
+        ]
+        // 留空时不发空串：编辑已有供应商时让引擎按 provider 回退到电脑/引擎已存 Key（pi-ai: apiKey ?? stored.resolveApiKey()）。
+        if !trimmedKey.isEmpty {
+            request["apiKey"] = trimmedKey
+        }
+        if let trimmedProvider = provider?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmedProvider.isEmpty {
+            request["provider"] = trimmedProvider
+        }
+        let raw = try await client.call("llm/discoverModels",
+                                        args: ["settingsNs": "llm-pi-ai", "request": request])
+        guard let rows = raw as? [JSONObject] else {
+            throw WebEngineError(message: "获取模型失败：服务端返回的模型列表格式异常。")
+        }
+        var seen = Set<String>()
+        var models: [DiscoveredModel] = []
+        for row in rows {
+            guard let id = (row["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !id.isEmpty, seen.insert(id).inserted else { continue }
+            let rawName = (row["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let name = (rawName?.isEmpty ?? true) ? nil : rawName
+            let modalities: [String]?
+            if let rawModalities = row["inputModalities"] as? [Any] {
+                modalities = rawModalities
+                    .compactMap { $0 as? String }
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                    .filter { !$0.isEmpty }
+            } else {
+                modalities = nil
+            }
+            models.append(DiscoveredModel(id: id,
+                                          name: name,
+                                          contextWindow: ModelCapacity.positiveInt(from: row["contextWindow"]),
+                                          maxTokens: ModelCapacity.positiveInt(from: row["maxTokens"]),
+                                          inputModalities: modalities))
+        }
+        return models
     }
 
     func saveProviderConfig(_ draft: ProviderConfigDraft, apiKey: String?, isNew: Bool) async throws {
@@ -2367,28 +3172,60 @@ final class ConversationStore: ObservableObject {
             oldProvider = stored
         }
 
+        providerReasoningLevels = ProviderModelSchema.reasoningLevels(from: before.schema)
+        let api = draft.api.trimmingCharacters(in: .whitespacesAndNewlines)
+        let providerAPI = api.isEmpty ? "openai-completions" : api
         var oldModels: [String: JSONObject] = [:]
         for rawModel in oldProvider["models"] as? [JSONObject] ?? [] {
             if let mid = rawModel["id"] as? String { oldModels[mid] = rawModel }
         }
         var modelRows: [JSONObject] = []
-        for model in draft.models {
+        for (modelIndex, model) in draft.models.enumerated() {
             let mid = model.id.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !mid.isEmpty else { continue }
+            let trimmedName = model.name.trimmingCharacters(in: .whitespacesAndNewlines)
             var input: [String] = []
             if model.includeText { input.append("text") }
             if model.includeImage { input.append("image") }
             if input.isEmpty { input = ["text"] }
             var row = oldModels[mid] ?? [:]
             row["id"] = mid
-            row["name"] = model.name.isEmpty ? mid : model.name
+            row["name"] = trimmedName.isEmpty ? mid : trimmedName
             row["input"] = input
-            let levels = model.efforts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-            if model.reasoningEnabled, !levels.isEmpty {
+            if let contextWindow = model.contextWindow {
+                guard contextWindow > 0 else {
+                    throw WebEngineError(message: "模型 \(modelIndex + 1)（\(mid)）：上下文窗口必须是正数，例如 131072、256K 或 1M。")
+                }
+                row["contextWindow"] = contextWindow
+            } else {
+                row.removeValue(forKey: "contextWindow")
+            }
+            if let maxTokens = model.maxTokens {
+                guard maxTokens > 0 else {
+                    throw WebEngineError(message: "模型 \(modelIndex + 1)（\(mid)）：最大输出 token 数必须是正数，例如 8192、64K 或 1M。")
+                }
+                row["maxTokens"] = maxTokens
+            } else {
+                row.removeValue(forKey: "maxTokens")
+            }
+            if model.reasoningEnabled {
+                if let validation = ModelProviderSupport.reasoningError(api: providerAPI,
+                                                                         efforts: model.efforts,
+                                                                         enabled: true) {
+                    throw WebEngineError(message: "模型 \(modelIndex + 1)（\(mid)）：\(validation)")
+                }
                 var map: JSONObject = [:]
-                for level in levels { map[level] = level }
+                for entry in model.efforts {
+                    let level = entry.level.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if level == "off" {
+                        map[level] = NSNull()
+                    } else {
+                        map[level] = (entry.apiValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                }
                 row["reasoningEfforts"] = map
             } else {
+                // 显式 false 才能对内置 catalog 模型强制关闭推理（缺省会继承 catalog），并覆盖旧 map。
                 row["reasoningEfforts"] = false
             }
             modelRows.append(row)
@@ -2397,18 +3234,9 @@ final class ConversationStore: ObservableObject {
         var provider = oldProvider
         provider["displayName"] = displayName
         provider["apiKeyEnv"] = keyRef
-        let api = draft.api.trimmingCharacters(in: .whitespacesAndNewlines)
-        provider["api"] = api.isEmpty ? "openai-completions" : api
+        provider["api"] = providerAPI
         provider["baseURL"] = baseURL
         provider["models"] = modelRows
-
-        if !submittedKey.isEmpty {
-            do {
-                _ = try await client.call("credentials/set", args: ["ref": keyRef, "value": submittedKey])
-            } catch {
-                throw WebEngineError(message: "保存 API Key 到引擎失败：\(error.localizedDescription)")
-            }
-        }
 
         var providersPatch: JSONObject = [:]
         providersPatch[id] = provider
@@ -2422,6 +3250,18 @@ final class ConversationStore: ObservableObject {
                 throw WebEngineError(message: "保存失败：模型供应商设置已被其他操作修改，未覆盖服务端配置。请关闭并刷新列表后重试。")
             }
             throw WebEngineError(message: "保存模型供应商失败：\(detail)")
+        }
+
+        // 官方顺序：settings 写入成功后再写凭据；settings 失败不触碰旧 Key。
+        if !submittedKey.isEmpty {
+            do {
+                _ = try await client.call("credentials/set", args: ["ref": keyRef, "value": submittedKey])
+            } catch {
+                let retryHint = isNew
+                    ? "请关闭本页，从列表重新打开该供应商并输入 API Key 保存（服务端配置已保留）。"
+                    : "请再次点保存重试写入 API Key。"
+                throw WebEngineError(message: "设置已保存但 API Key 写入失败：\(error.localizedDescription)。\(retryHint)")
+            }
         }
 
         let after: ProviderSettingsSnapshot
@@ -3744,6 +4584,7 @@ final class ConversationStore: ObservableObject {
         do {
             let value = try await client.call("session/projections", args: ["request": ["sessionId": sessionId]]) as? JSONObject
             let values = value?["values"] as? JSONObject ?? [:]
+            turnOutline = ConversationStore.parseTurnOutline(values)
             var rows: [WorkbenchContextRow] = []
             if let preset = values["agentPreset"] as? String { rows.append(WorkbenchContextRow(title: "智能体模式", value: preset)) }
             if let model = values["modelSelection"] as? JSONObject {

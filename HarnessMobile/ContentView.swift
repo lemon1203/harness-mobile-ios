@@ -123,7 +123,7 @@ struct LocalRootView: View {
 struct ChatDetailView: View {
     @ObservedObject var chat: ConversationStore
     @Binding var hidesSolidTabBar: Bool
-    /// 顶部紧凑快捷入口：只切到远程 Tab，保留本机/远程各自 NavigationStack 原有路径。
+    /// 标题菜单里的「切换到电脑」入口：只切到远程 Tab，保留本机/远程各自 NavigationStack 原有路径。
     var onSwitchToRemote: (() -> Void)? = nil
     @EnvironmentObject private var settings: AppSettings
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -133,6 +133,10 @@ struct ChatDetailView: View {
     @State private var pendingPermissionChoice: PermissionOption?
     @State private var permissionActionToken = 0
     @State private var pendingPermission: PermissionOption?
+    @State private var showTurnNavigation = false
+    @State private var pendingJumpMessageID: UUID?
+    @State private var localTurnJumpTask: Task<Void, Never>?
+    @State private var turnJumpError: String?
 
     private var presetTitle: String {
         HMPresetDisplay.name(for: chat.selectedPreset,
@@ -163,7 +167,8 @@ struct ChatDetailView: View {
                 ChatView(
                     store: chat,
                     onOpenModePanel: { openHeaderPanel(.mode) },
-                    onOpenPermissionPanel: { openHeaderPanel(.permission) }
+                    onOpenPermissionPanel: { openHeaderPanel(.permission) },
+                    jumpMessageID: $pendingJumpMessageID
                 )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -197,8 +202,22 @@ struct ChatDetailView: View {
         .onDisappear {
             hidesSolidTabBar = false
             headerPanel = nil
+            localTurnJumpTask?.cancel()
+            localTurnJumpTask = nil
+            pendingJumpMessageID = nil
+            turnJumpError = nil
         }
         .sheet(isPresented: $showWorkbench) { WorkbenchView(store: chat) }
+        .sheet(isPresented: $showTurnNavigation) {
+            TurnNavigationSheet(source: .local(chat.turnOutline)) { entry, _ in
+                beginLocalTurnJump(entry)
+            }
+        }
+        .alert("无法跳转到该轮", isPresented: Binding(get: { turnJumpError != nil }, set: { if !$0 { turnJumpError = nil } })) {
+            Button("好", role: .cancel) { turnJumpError = nil }
+        } message: {
+            Text(turnJumpError ?? "")
+        }
         .confirmationDialog("切换权限模式？", isPresented: Binding(get: { pendingPermission != nil }, set: { if !$0 { pendingPermission = nil } }), titleVisibility: .visible) {
             if let option = pendingPermission {
                 Button("确认切换到「\(option.name)」") {
@@ -286,7 +305,7 @@ struct ChatDetailView: View {
         }
     }
 
-    /// 左圆形返回 / 中真正居中玻璃胶囊 / 右紧凑快捷切远程 + 圆形工作台；点胶囊弹单层玻璃操作卡片。
+    /// 三列对称：左圆形返回 / 中真正居中玻璃胶囊 / 右圆形工作台；点胶囊弹单层玻璃操作卡片。
     private var chatHeader: some View {
         HStack(alignment: .center, spacing: 8) {
             HMGlassChromeButton(systemName: "chevron.left", label: "返回侧边栏") {
@@ -324,22 +343,15 @@ struct ChatDetailView: View {
             .frame(maxWidth: 300)
             .frame(maxWidth: .infinity, alignment: .center)
 
-            HStack(spacing: 2) {
-                if let onSwitchToRemote {
-                    HMChatTabQuickSwitchButton(title: "远程",
-                                               accessibilityLabel: "切换到远程聊天",
-                                               action: onSwitchToRemote)
+            if chat.isReady && chat.capabilities.canOpenWorkbench {
+                HMGlassChromeButton(systemName: "rectangle.3.group", label: "控制台/工作台") {
+                    HMHaptics.tap()
+                    showWorkbench = true
                 }
-                if chat.isReady && chat.capabilities.canOpenWorkbench {
-                    HMGlassChromeButton(systemName: "rectangle.3.group", label: "控制台/工作台") {
-                        HMHaptics.tap()
-                        showWorkbench = true
-                    }
-                } else {
-                    Color.clear
-                        .frame(width: 48, height: 48)
-                        .accessibilityHidden(true)
-                }
+            } else {
+                Color.clear
+                    .frame(width: 48, height: 48)
+                    .accessibilityHidden(true)
             }
         }
         .padding(.horizontal, 6)
@@ -349,68 +361,56 @@ struct ChatDetailView: View {
     }
 
     private var headerMenuCard: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            menuRow(icon: "cpu", title: "选择模型", value: chat.selectedModel?.name ?? "选择模型") {
+        HMChatMenuCard {
+            HMChatMenuRow(icon: "cpu", title: "选择模型", value: chat.selectedModel?.name ?? "选择模型") {
                 openHeaderPanel(.model)
             }
             if chat.selectedPreset != "chat" {
                 HMDivider(leadingInset: 14)
-                menuRow(icon: "checkmark.shield", title: "Agent 权限", value: chat.currentPermissionDisplayName) {
+                HMChatMenuRow(icon: "checkmark.shield", title: "Agent 权限", value: chat.currentPermissionDisplayName) {
                     openHeaderPanel(.permission)
                 }
             }
-        }
-        .padding(.vertical, 4)
-        .frame(width: 292, alignment: .leading)
-        .modifier(HMGlassContainerModifier(cornerRadius: 18))
-        .shadow(color: HMColor.shadow, radius: 10, x: 0, y: 6)
-    }
-
-    private func menuRow(icon: String, title: String, value: String?, action: @escaping () -> Void) -> some View {
-        Button {
-            action()
-        } label: {
-            HStack(spacing: 9) {
-                Image(systemName: icon).font(.system(size: 13, weight: .medium)).foregroundStyle(HMColor.textSecondary).frame(width: 18)
-                Text(title).font(.system(size: 14, weight: .regular)).foregroundStyle(HMColor.textPrimary)
-                Spacer(minLength: 6)
-                if let value {
-                    Text(value).font(.system(size: 12, weight: .regular)).foregroundStyle(HMColor.textSecondary).lineLimit(1)
+            if let onSwitchToRemote {
+                HMDivider(leadingInset: 14)
+                HMChatMenuRow(icon: "desktopcomputer",
+                              title: "切换到电脑",
+                              hint: "只切换底部标签，保留两边页面的当前位置") {
+                    HMHaptics.tap()
+                    closeHeaderPanel()
+                    onSwitchToRemote()
                 }
             }
-            .padding(.horizontal, 14)
-            .frame(minHeight: 40)
-            .contentShape(Rectangle())
+            HMDivider(leadingInset: 14)
+            HMChatMenuRow(icon: "list.bullet",
+                          title: "轮次导航",
+                          hint: "搜索并跳转到指定轮次") {
+                HMHaptics.tap()
+                closeHeaderPanel()
+                showTurnNavigation = true
+            }
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(title)
     }
-}
 
-/// 紧凑的「远程 / 本机」快捷切换胶囊：仅切换底部 Tab，不改变两侧页面栈。
-private struct HMChatTabQuickSwitchButton: View {
-    let title: String
-    let accessibilityLabel: String
-    let action: () -> Void
-
-    var body: some View {
-        Button {
-            HMHaptics.tap()
-            action()
-        } label: {
-            Text(title)
-                .font(.system(size: 12.5, weight: .semibold))
-                .foregroundStyle(HMColor.textPrimary)
-                .lineLimit(1)
-                .padding(.horizontal, 10)
-                .frame(height: 30)
-                .modifier(HMGlassCapsuleModifier())
-                .contentShape(Capsule())
-                .frame(minHeight: 44)
+    private func beginLocalTurnJump(_ entry: TurnOutlineEntry) {
+        localTurnJumpTask?.cancel()
+        pendingJumpMessageID = nil
+        turnJumpError = nil
+        localTurnJumpTask = Task { @MainActor in
+            do {
+                let id = try await chat.jumpToTurn(entry)
+                guard !Task.isCancelled else { return }
+                pendingJumpMessageID = id
+            } catch is CancellationError {
+                return
+            } catch let jumpError {
+                guard !Task.isCancelled else { return }
+                // 行点击先收起 sheet；等 dismiss 动画退出后再弹系统 alert，避免“presenting while dismissing”。
+                do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
+                guard !Task.isCancelled else { return }
+                turnJumpError = jumpError.localizedDescription
+            }
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(accessibilityLabel)
-        .accessibilityHint("只切换底部标签，保留两边页面的当前位置")
     }
 }
 

@@ -68,7 +68,9 @@ struct SettingsView: View {
 
                     HMSettingsGroup(header: "对话") {
                         hubLink(title: "会话显示",
-                                value: "\(settings.activityVisibility.title) · \(settings.usageDetail.title)",
+                                value: settings.activityDisplayScope == .separate
+                                    ? "分开设置 · \(settings.usageDetail.title)"
+                                    : "\(settings.activityVisibility.title) · \(settings.usageDetail.title)",
                                 icon: "list.bullet.rectangle") {
                             SettingsConversationDisplayPage(chat: chat).environmentObject(settings)
                         }

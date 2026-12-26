@@ -290,6 +290,8 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
     /// 会话页由标题胶囊统一承接模式/权限浮层；为 nil 时（独立使用 ChatView）保留原底部 sheet 回退。
     var onOpenModePanel: (() -> Void)? = nil
     var onOpenPermissionPanel: (() -> Void)? = nil
+    /// 轮次导航等外部跳转请求：目标消息稳定 UUID；本地窗口/滚动完成后清回 nil。
+    var jumpMessageID: Binding<UUID?>? = nil
     @EnvironmentObject private var settings: AppSettings
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
@@ -315,6 +317,9 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
     @State private var timelineTop: CGFloat = 0
     /// 发送/回到底部时请求一次直接贴底（不依赖多次延迟补滚）。
     @State private var scrollRequest = 0
+    /// 轮次跳转期间暂停贴底跟随，避免补页/窗口展开时与目标滚动打架。
+    @State private var isJumpScrolling = false
+    @State private var jumpScrollToken = 0
     @State private var copiedMessageID: UUID?
     @State private var copyResetToken = 0
     @State private var commandNotice: HMChatCommandNotice?
@@ -636,8 +641,10 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
 
     /// 按 Fish Pocket 的 TimelineAnchor / BottomFollow / LoadOlderTrigger 组合滚动与历史窗口。
     private func timelineScrollSurface(viewport: GeometryProxy, proxy: ScrollViewProxy) -> some View {
-        return timelineLateEvents(
-            timelineEarlyEvents(timelineScroll(viewport: viewport, proxy: proxy), proxy: proxy),
+        return timelineJumpEvents(
+            timelineLateEvents(
+                timelineEarlyEvents(timelineScroll(viewport: viewport, proxy: proxy), proxy: proxy),
+                proxy: proxy),
             proxy: proxy)
     }
 
@@ -648,7 +655,10 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
             }
             .id(sessionKey)
             .modifier(ChatTimelineAnchor(isEmpty: store.messages.isEmpty && !store.isSending))
-            .modifier(ChatBottomFollow(atBottom: $followBottom) { scrollToBottom(proxy, animated: $0) })
+            .modifier(ChatBottomFollow(atBottom: $followBottom) { animated in
+                guard !isJumpScrolling else { return }
+                scrollToBottom(proxy, animated: animated)
+            })
             .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { timelineTop = $0 }
             .scrollDismissesKeyboard(.interactively)
             .overlay(alignment: .bottomTrailing) {
@@ -711,8 +721,9 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
             if store.showsLiveActivityBlock,
                store.turnStartedAt != nil,
                store.messages.last?.role != .assistant,
-               settings.showsActivityBlock {
-                ActivityBlock(store: store)
+               store.messages.last.flatMap { store.activityGroup(for: $0) } == nil,
+               store.liveActivityGroup != nil {
+                ActivityBlock(store: store, backend: store.activityDisplayBackend)
                     .id("activity-live")
             }
             Color.clear
@@ -748,20 +759,59 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
         if let richRow = store.conversationRow(for: message) {
             // 远程富行（工具/思考活动、只读图片、元数据、结构化系统/未知占位）统一复用共享行组件；
             // 按稳定消息 id 保持每行 activityChoice，AppSettings 决定显示与默认折叠。
-            ConversationRowHost(row: richRow)
+            let richActivity = richRow.messageActivity
+            let loadOlderSteps: (() async -> Void)? = richActivity.map { group in
+                { await store.loadMoreActivitySteps(for: group) }
+            }
+            let loadStepDetail: ((ConversationActivityStep) -> Void)? = richActivity.map { group in
+                { step in
+                    Task { await store.loadActivityStepDetail(step, turn: group.turn) }
+                }
+            }
+            if store.showsLiveActivityBlock,
+               store.turnStartedAt != nil,
+               message.id == store.messages.last?.id,
+               message.role == .assistant,
+               richActivity == nil,
+               store.liveActivityGroup != nil {
+                ActivityBlock(store: store, backend: store.activityDisplayBackend)
+                    .id("activity-\(message.id.uuidString)")
+            }
+            ConversationRowHost(row: richRow,
+                                activityBackend: store.activityDisplayBackend,
+                                activityTimingText: nil,
+                                waitingApproval: store.pendingApproval != nil,
+                                onLoadOlderSteps: loadOlderSteps,
+                                onLoadStepDetail: loadStepDetail,
+                                artifactInfoLoader: { path in
+                                    try await store.fetchRemoteArtifactInfo(path: path)
+                                },
+                                artifactDownloader: { path in
+                                    try await store.downloadRemoteArtifact(path: path)
+                                })
                 .id(message.id)
         } else if message.role != .tool {
             let isLastAssistant = message.role == .assistant && message.id == lastAssistantID
             let isStreamingMessage = store.isSending && isLastAssistant && store.messages.last?.id == message.id
             let showActions = message.role == .assistant && !isStreamingMessage && !message.text.isEmpty
+            let historyActivity = store.activityGroup(for: message)
             if store.showsLiveActivityBlock,
                message.role == .assistant,
                message.id == lastAssistantID,
                store.messages.last?.id == message.id,
                store.turnStartedAt != nil,
-               settings.showsActivityBlock {
-                ActivityBlock(store: store)
+               historyActivity == nil,
+               store.liveActivityGroup != nil {
+                ActivityBlock(store: store, backend: store.activityDisplayBackend)
                     .id("activity-\(message.id.uuidString)")
+            }
+            let loadOlderSteps: (() async -> Void)? = historyActivity.map { group in
+                { await store.loadMoreActivitySteps(for: group) }
+            }
+            let loadStepDetail: ((ConversationActivityStep) -> Void)? = historyActivity.map { group in
+                { step in
+                    Task { await store.loadActivityStepDetail(step, turn: group.turn) }
+                }
             }
             Group {
                 if showActions {
@@ -771,10 +821,20 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
                         showsCopyAction: true,
                         copied: copiedMessageID == message.id,
                         onCopy: { copyMessageText(message) },
-                        onOpenImage: openSessionImage
+                        onOpenImage: openSessionImage,
+                        activityGroup: historyActivity,
+                        activityBackend: store.activityDisplayBackend,
+                        onLoadOlderSteps: loadOlderSteps,
+                        onLoadStepDetail: loadStepDetail
                     )
                 } else {
-                    MessageBubble(message: message, isStreaming: isStreamingMessage, onOpenImage: openSessionImage)
+                    MessageBubble(message: message,
+                                  isStreaming: isStreamingMessage,
+                                  onOpenImage: openSessionImage,
+                                  activityGroup: historyActivity,
+                                  activityBackend: store.activityDisplayBackend,
+                                  onLoadOlderSteps: loadOlderSteps,
+                                  onLoadStepDetail: loadStepDetail)
                 }
             }
             .id(message.id)
@@ -824,9 +884,11 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
             }
             .background {
                 ChatTimelineFollow(messages: store.messages, isSending: store.isSending) {
+                    guard !isJumpScrolling else { return }
                     followBottom = true
                     scrollToBottom(proxy, animated: false)
                 } turnStarted: {
+                    guard !isJumpScrolling else { return }
                     if followBottom { scrollToBottom(proxy, animated: false) }
                 }
             }
@@ -863,6 +925,7 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
                 guard !now else { return }
                 Task { @MainActor in
                     try? await Task.sleep(for: .milliseconds(250))
+                    guard !isJumpScrolling else { return }
                     if !followBottom, timeline.atEnd { followBottom = true }
                 }
             }
@@ -989,6 +1052,89 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
         withTransaction(transaction) {
             proxy.scrollTo(anchorID, anchor: .top)
         }
+    }
+
+    // MARK: - 轮次导航目标滚动（稳定消息 UUID → 本地窗口展开/补页后滚动）
+
+    private func timelineJumpEvents<Base: View>(_ base: Base, proxy: ScrollViewProxy) -> some View {
+        return base.task(id: jumpMessageID?.wrappedValue) {
+            guard let target = jumpMessageID?.wrappedValue else { return }
+            await performJumpScroll(to: target, proxy: proxy)
+        }
+    }
+
+    /// 只在主线程执行：必要时先让本机分段窗口包含目标行（远程本来就是完整已加载列表），
+    /// 等 SwiftUI 提交行与内容高度稳定后无动画滚到目标；远程补页/本机重建后的稳定 UUID 均复用。
+    @MainActor
+    private func performJumpScroll(to target: UUID, proxy: ScrollViewProxy) async {
+        jumpScrollToken &+= 1
+        let token = jumpScrollToken
+        isJumpScrolling = true
+        defer {
+            if token == jumpScrollToken {
+                isJumpScrolling = false
+                if !Task.isCancelled, let binding = jumpMessageID, binding.wrappedValue == target {
+                    binding.wrappedValue = nil
+                }
+            }
+        }
+
+        followBottom = false
+        await Task.yield()
+        guard !Task.isCancelled else { return }
+        var foundIndex = store.messages.firstIndex(where: { $0.id == target })
+        if foundIndex == nil {
+            // store 的 @Published 提交与 SwiftUI 体更新可能差一个 runloop，短暂等待稳定 UUID 出现。
+            for _ in 0..<6 {
+                do { try await Task.sleep(for: .milliseconds(40)) } catch { return }
+                guard !Task.isCancelled else { return }
+                foundIndex = store.messages.firstIndex(where: { $0.id == target })
+                if foundIndex != nil { break }
+            }
+        }
+        guard let targetIndex = foundIndex else { return }
+
+        if !store.usesExplicitOlderHistoryLoading {
+            let ids = messageIDs
+            if ids.indices.contains(targetIndex) {
+                timeline.hold(targetIndex, in: ids, session: sessionKey)
+            }
+        }
+
+        // 让 SwiftUI 提交新的可见窗口/消息行，并等底层内容高度稳定；随后多跑一拍再次锚定。
+        await Task.yield()
+        do { try await Task.sleep(for: .milliseconds(32)) } catch { return }
+        guard !Task.isCancelled, jumpScrollToken == token,
+              store.messages.contains(where: { $0.id == target }) else { return }
+        if let scroll = timeline.scrollView {
+            var lastHeight: CGFloat = -1
+            var stableSamples = 0
+            for _ in 0..<18 {
+                guard !Task.isCancelled, jumpScrollToken == token else { return }
+                let height = scroll.contentSize.height
+                if height > 0, abs(height - lastHeight) < 0.5 {
+                    stableSamples += 1
+                    if stableSamples >= 3 { break }
+                } else {
+                    stableSamples = 0
+                }
+                lastHeight = height
+                do { try await Task.sleep(for: .milliseconds(32)) } catch { return }
+            }
+        } else {
+            do { try await Task.sleep(for: .milliseconds(96)) } catch { return }
+        }
+        guard !Task.isCancelled, jumpScrollToken == token,
+              store.messages.contains(where: { $0.id == target }) else { return }
+        applyRemoteAnchorScroll(target, proxy: proxy)
+        do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
+        guard !Task.isCancelled, jumpScrollToken == token,
+              store.messages.contains(where: { $0.id == target }) else { return }
+        applyRemoteAnchorScroll(target, proxy: proxy)
+        do { try await Task.sleep(for: .milliseconds(220)) } catch { return }
+        guard !Task.isCancelled, jumpScrollToken == token,
+              store.messages.contains(where: { $0.id == target }) else { return }
+        applyRemoteAnchorScroll(target, proxy: proxy)
     }
 
     private var isChatMode: Bool { store.selectedPreset == "chat" }
@@ -2644,261 +2790,6 @@ struct SessionStatsBar: View {
 
 // MARK: - 可折叠思考 / 工具过程块
 
-struct ActivityBlock<Store: ConversationStoreProtocol>: View {
-    @ObservedObject var store: Store
-    @EnvironmentObject private var settings: AppSettings
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    /// nil = 遵循设置里的展开方式；非 nil = 用户在本轮内手动展开 / 收起过。
-    @State private var userExpanded: Bool?
-
-    /// 只有“完整”模式才展示并可展开详情；“简洁”只保留状态摘要。
-    private var canExpand: Bool { settings.allowsActivityExpansion }
-
-    private var effectiveExpanded: Bool {
-        guard canExpand else { return false }
-        if let userExpanded { return userExpanded }
-        switch settings.activityExpansion {
-        case .collapsed: return false
-        case .auto: return store.isSending
-        case .expanded: return true
-        }
-    }
-
-    private var runningTool: ActivityItem? {
-        store.activityItems.last(where: { $0.kind == .tool && $0.status == .running })
-    }
-
-    private var reasoningText: String {
-        store.activityItems.filter { $0.kind == .reasoning }.map(\.text).joined()
-    }
-
-    private var toolItems: [ActivityItem] {
-        store.activityItems.filter { $0.kind == .tool }
-    }
-
-    private var rankedProcessKeys: [(key: String, count: Int)] {
-        var counts: [String: Int] = [:]
-        for item in toolItems {
-            let key = processKey(for: item.name ?? "")
-            counts[key, default: 0] += 1
-        }
-        return counts.map { (key: $0.key, count: $0.value) }
-            .sorted { $0.count == $1.count ? $0.key < $1.key : $0.count > $1.count }
-    }
-
-    private func processKey(for name: String) -> String {
-        switch name {
-        case "read": return "read"
-        case "read_image": return "readImage"
-        case "glob", "grep": return "search"
-        case "write": return "write"
-        case "edit", "apply_patch": return "edit"
-        case "bash", "pwsh", "shell", "terminal": return "commands"
-        case "web_search": return "webSearch"
-        case "web_fetch": return "webFetch"
-        case "subagent", "subagent_fork": return "subagents"
-        case "todo_write", "todo_read": return "plan"
-        case "ask_user_question": return "questions"
-        default: return "tools"
-        }
-    }
-
-    private func doneLabel(for key: String) -> String {
-        switch key {
-        case "read": return "已读取文件"
-        case "readImage": return "已读取图片"
-        case "search": return "已搜索代码"
-        case "write": return "已写入文件"
-        case "edit": return "修改了文件"
-        case "commands": return "执行了命令"
-        case "webSearch": return "已搜索网页"
-        case "webFetch": return "已访问网页"
-        case "subagents": return "已协调子智能体"
-        case "plan": return "更新了计划"
-        case "questions": return "向用户提出了问题"
-        default: return "已调用工具"
-        }
-    }
-
-    private var headline: String {
-        ConversationActivityHeadline.text(isSending: store.isSending,
-                                          hasPendingApproval: store.pendingApproval != nil,
-                                          runningToolName: runningTool?.name,
-                                          toolNames: toolItems.map(\.name),
-                                          lastTurnFailed: store.lastTurnFailed)
-    }
-
-    private func elapsed(at now: Date) -> Double {
-        guard let start = store.turnStartedAt else { return 0 }
-        let end = store.turnEndedAt ?? (store.isSending ? now : start)
-        return max(0, end.timeIntervalSince(start))
-    }
-
-    private func durationText(_ seconds: Double) -> String {
-        let total = Int(seconds.rounded())
-        if total >= 60 { return "\(total / 60)分\(total % 60)秒" }
-        return "\(total)秒"
-    }
-
-    private func statusIcon(_ status: ChatMessage.ToolStatus) -> String {
-        switch status {
-        case .running: return "ellipsis.circle"
-        case .succeeded: return "checkmark.circle.fill"
-        case .failed: return "xmark.octagon.fill"
-        }
-    }
-
-    private func statusColor(_ status: ChatMessage.ToolStatus) -> Color {
-        switch status {
-        case .running: return HMColor.accent
-        case .succeeded: return HMColor.success
-        case .failed: return HMColor.warning
-        }
-    }
-
-    private func statusText(_ status: ChatMessage.ToolStatus) -> String {
-        switch status {
-        case .running: return "进行中"
-        case .succeeded: return "完成"
-        case .failed: return "未完成"
-        }
-    }
-
-    var body: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { context in
-            VStack(alignment: .leading, spacing: 0) {
-                Button {
-                    guard canExpand else { return }
-                    HMHaptics.tap()
-                    withAnimation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.88)) {
-                        userExpanded = !effectiveExpanded
-                    }
-                } label: {
-                    VStack(alignment: .leading, spacing: 7) {
-                        if store.isSending {
-                            HStack(spacing: 9) {
-                                Text(headline)
-                                    .font(.system(size: 14, weight: .regular))
-                                    .foregroundStyle(HMColor.textSecondary)
-                                    .lineLimit(1)
-                                Spacer(minLength: 6)
-                                if canExpand {
-                                    Image(systemName: "chevron.down")
-                                        .font(.system(size: 10, weight: .medium))
-                                        .foregroundStyle(HMColor.textTertiary)
-                                        .rotationEffect(.degrees(effectiveExpanded ? 180 : 0))
-                                }
-                            }
-                            HStack(spacing: 7) {
-                                HMPulsingDot()
-                                Text("深度求索中，用时 \(durationText(elapsed(at: context.date)))…")
-                                    .font(.system(size: 13, weight: .regular).monospacedDigit())
-                                    .foregroundStyle(HMColor.textSecondary)
-                            }
-                            .padding(.leading, 0)
-                        } else {
-                            HStack(spacing: 9) {
-                                Text("\(headline) · \(store.lastTurnFailed ? "未完成" : "已完成")，用时 \(durationText(elapsed(at: context.date)))")
-                                    .font(.system(size: 14, weight: .regular).monospacedDigit())
-                                    .foregroundStyle(HMColor.textSecondary)
-                                    .lineLimit(1)
-                                Spacer(minLength: 6)
-                                if canExpand {
-                                    Image(systemName: "chevron.down")
-                                        .font(.system(size: 9.5, weight: .bold))
-                                        .foregroundStyle(HMColor.textTertiary)
-                                        .rotationEffect(.degrees(effectiveExpanded ? 180 : 0))
-                                }
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 2)
-                    .padding(.vertical, 2)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(store.isSending ? headline : "\(headline)，用时 \(durationText(elapsed(at: context.date)))")
-                .accessibilityHint(canExpand ? (effectiveExpanded ? "轻点收起过程详情" : "轻点查看思考过程与工具步骤") : "当前为简洁显示，可在设置中调整工作步骤显示")
-
-                if effectiveExpanded {
-                    HMDivider(leadingInset: 12)
-                    VStack(alignment: .leading, spacing: 10) {
-                        if !reasoningText.isEmpty {
-                            VStack(alignment: .leading, spacing: 5) {
-                                HStack(spacing: 5) {
-                                    Image(systemName: "lightbulb")
-                                        .font(.system(size: 10, weight: .semibold))
-                                    Text("思考过程")
-                                        .font(.system(size: 11, weight: .semibold))
-                                }
-                                .foregroundStyle(HMColor.textSecondary)
-                                Text(reasoningText)
-                                    .font(.system(size: 13 * settings.chatFontScale))
-                                    .foregroundStyle(HMColor.textSecondary)
-                                    .lineSpacing(4)
-                                    .textSelection(.enabled)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                            .padding(11)
-                            .background(HMColor.fillSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        }
-                        if !toolItems.isEmpty {
-                            VStack(alignment: .leading, spacing: 0) {
-                                ForEach(toolItems.indices, id: \.self) { index in
-                                    let item = toolItems[index]
-                                    HStack(spacing: 8) {
-                                        Image(systemName: statusIcon(item.status))
-                                            .font(.system(size: 12, weight: .semibold))
-                                            .foregroundStyle(statusColor(item.status))
-                                            .frame(width: 18)
-                                        Text(toolDisplayName(item.name ?? "tool"))
-                                            .font(.system(size: 12.5 * settings.chatFontScale, weight: .medium))
-                                            .foregroundStyle(HMColor.textPrimary)
-                                            .lineLimit(1)
-                                        if let detail = item.detail, !detail.isEmpty {
-                                            Text(shortenToolPath(detail))
-                                                .font(.system(size: 11.5 * settings.chatFontScale, design: .monospaced))
-                                                .foregroundStyle(HMColor.textTertiary)
-                                                .lineLimit(1)
-                                                .truncationMode(.middle)
-                                        }
-                                        Spacer(minLength: 4)
-                                        Text(statusText(item.status))
-                                            .font(.system(size: max(10, 10.5 * settings.chatFontScale), weight: .semibold))
-                                            .foregroundStyle(statusColor(item.status))
-                                    }
-                                    .padding(.vertical, 7)
-                                    if index < toolItems.count - 1 {
-                                        HMDivider(leadingInset: 26)
-                                    }
-                                }
-                            }
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 3)
-                            .background(HMColor.fillSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        }
-                        if reasoningText.isEmpty && toolItems.isEmpty {
-                            Text("本轮没有额外工具或思考记录")
-                                .font(.system(size: 12.5 * settings.chatFontScale))
-                                .foregroundStyle(HMColor.textTertiary)
-                                .padding(.vertical, 2)
-                        }
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.top, 10)
-                    .padding(.bottom, 12)
-                    .transition(.opacity.combined(with: .move(edge: .top)))
-                }
-            }
-            // 轻量状态行：去掉大白色卡片与粗描边，仅保留可展开的细分隔与浅色详情区。
-            .padding(.vertical, 2)
-        }
-        .onChange(of: store.turnStartedAt) { _ in userExpanded = nil }
-        .onChange(of: settings.activityExpansion) { _ in userExpanded = nil }
-    }
-}
-
 // MARK: - 消息：用户气泡 / 助手无气泡正文
 
 struct MessageBubble: View {
@@ -2909,6 +2800,10 @@ struct MessageBubble: View {
     var copied: Bool = false
     var onCopy: (() -> Void)? = nil
     var onOpenImage: ((ChatImageAttachment) -> Void)? = nil
+    var activityGroup: ConversationActivityGroup? = nil
+    var activityBackend: ActivityDisplayBackend = .local
+    var onLoadOlderSteps: (() async -> Void)? = nil
+    var onLoadStepDetail: ((ConversationActivityStep) -> Void)? = nil
     @State private var activityChoice: Bool? = nil
 
     var body: some View {
@@ -2919,8 +2814,21 @@ struct MessageBubble: View {
                                                    copied: false,
                                                    onCopy: nil,
                                                    onOpenImage: onOpenImage)
-            ConversationRowView(row: .message(row), activityChoice: $activityChoice)
-                .environmentObject(settings)
+            VStack(alignment: .leading, spacing: 8) {
+                ConversationRowView(row: .message(row), activityChoice: $activityChoice)
+                if !message.presentedFiles.isEmpty {
+                    presentedFilesCard
+                }
+                if let activityGroup, !activityGroup.isEmpty {
+                    ConversationActivityGroupView(activity: activityGroup,
+                                                  choice: $activityChoice,
+                                                  backend: activityBackend,
+                                                  timingText: nil,
+                                                  onLoadOlderSteps: onLoadOlderSteps,
+                                                  onLoadStepDetail: onLoadStepDetail)
+                }
+            }
+            .environmentObject(settings)
         } else {
             assistantMessage
         }
@@ -2932,10 +2840,21 @@ struct MessageBubble: View {
         HStack(alignment: .top, spacing: 10) {
             HMAssistantAvatar()
             VStack(alignment: .leading, spacing: 10) {
+                if let activityGroup, !activityGroup.isEmpty {
+                    ConversationActivityGroupView(activity: activityGroup,
+                                                  choice: $activityChoice,
+                                                  backend: activityBackend,
+                                                  timingText: nil,
+                                                  onLoadOlderSteps: onLoadOlderSteps,
+                                                  onLoadStepDetail: onLoadStepDetail)
+                }
                 if !message.text.isEmpty {
                     HMMarkdownText(text: message.text, isStreaming: isStreaming)
                 } else if isStreaming {
                     HMTypingIndicator()
+                }
+                if !message.presentedFiles.isEmpty {
+                    presentedFilesCard
                 }
                 if !message.changedFiles.isEmpty {
                     ChangedFilesCard(files: message.changedFiles)
@@ -2950,6 +2869,19 @@ struct MessageBubble: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var presentedFilesCard: some View {
+        return ArtifactFileCard(title: "交付文件 · \(message.presentedFiles.count)",
+                                entries: message.presentedFiles.map { file in
+                                    ArtifactFileEntry.local(id: "presented-\(file.id)",
+                                                            path: file.path,
+                                                            description: file.description)
+                                },
+                                remoteInfoLoader: nil,
+                                remoteDownloader: nil,
+                                collapsedLimit: 4,
+                                dense: false)
     }
 
     private func usageFooter(_ footer: TurnUsageFooter) -> some View {
@@ -3017,96 +2949,23 @@ struct HMAssistantAvatar: View {
 
 struct ChangedFilesCard: View {
     let files: [TurnChangedFile]
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var expanded = false
-    private let collapsedLimit = 4
 
-    private var addedTotal: Int { files.compactMap(\.added).reduce(0, +) }
-    private var removedTotal: Int { files.compactMap(\.removed).reduce(0, +) }
-    private var hasCounts: Bool { files.contains { $0.added != nil || $0.removed != nil } }
-    private var visibleFiles: [TurnChangedFile] {
-        if expanded || files.count <= collapsedLimit { return files }
-        return Array(files.prefix(collapsedLimit))
+    private var entries: [ArtifactFileEntry] {
+        files.map { file in
+            ArtifactFileEntry.local(id: "changed-\(file.id)",
+                                    path: file.path,
+                                    added: file.added,
+                                    removed: file.removed)
+        }
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 10) {
-                Text("改动了 \(files.count) 个文件")
-                    .font(.system(size: 14, weight: .regular))
-                    .foregroundStyle(HMColor.textPrimary)
-                if hasCounts {
-                    HStack(spacing: 5) {
-                        Text("+\(addedTotal)").foregroundStyle(HMColor.success)
-                        Text("−\(removedTotal)").foregroundStyle(HMColor.danger)
-                    }
-                    .font(.system(size: 13, weight: .regular, design: .monospaced))
-                }
-                Spacer(minLength: 8)
-                if files.count > collapsedLimit {
-                    Button {
-                        HMHaptics.tap()
-                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) { expanded.toggle() }
-                    } label: {
-                        HStack(spacing: 3) {
-                            Text(expanded ? "收起" : "全部")
-                                .font(.system(size: 11, weight: .semibold))
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 8.5, weight: .bold))
-                                .rotationEffect(.degrees(expanded ? 180 : 0))
-                        }
-                        .foregroundStyle(HMColor.textSecondary)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .background(HMColor.fillSoft, in: Capsule())
-                        .contentShape(Capsule())
-                    }
-                    .buttonStyle(HMScaleButtonStyle())
-                    .accessibilityLabel(expanded ? "收起文件列表" : "展开全部 \(files.count) 个文件")
-                }
-            }
-            .padding(.horizontal, 16)
-            .frame(height: 44)
-
-            HMDivider()
-
-            VStack(alignment: .leading, spacing: 0) {
-                ForEach(visibleFiles.indices, id: \.self) { index in
-                    let file = visibleFiles[index]
-                    HStack(spacing: 8) {
-                        Image(systemName: "doc")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(HMColor.textTertiary)
-                            .frame(width: 16)
-                        Text(file.path)
-                            .font(.system(size: 12, weight: .medium, design: .monospaced))
-                            .foregroundStyle(HMColor.textSecondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        Spacer(minLength: 8)
-                        if let added = file.added, added > 0 {
-                            Text("+\(added)")
-                                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(HMColor.success)
-                        }
-                        if let removed = file.removed, removed > 0 {
-                            Text("-\(removed)")
-                                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(HMColor.danger)
-                        }
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    if index < visibleFiles.count - 1 {
-                        HMDivider(leadingInset: 36)
-                    }
-                }
-            }
-            .padding(.vertical, 3)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .hmCard(radius: 22, fill: HMColor.surface, shadow: false)
-        .accessibilityElement(children: .contain)
+        ArtifactFileCard(title: "改动了 \(files.count) 个文件",
+                         entries: entries,
+                         remoteInfoLoader: nil,
+                         remoteDownloader: nil,
+                         collapsedLimit: 4,
+                         dense: false)
     }
 }
 

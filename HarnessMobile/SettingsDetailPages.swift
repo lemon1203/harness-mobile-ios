@@ -157,39 +157,107 @@ struct SettingsConversationDisplayPage: View {
     var body: some View {
         SettingsDetailScaffold(title: "会话显示") {
             VStack(alignment: .leading, spacing: 22) {
-                HMSettingsGroup(header: "工作过程", footer: "过程块隐藏或收起时，最终回复、用时、用量与文件改动卡片仍会正常显示。") {
-                    HMSettingControlBlock(title: "工作步骤显示", subtitle: settings.activityVisibility.detail) {
-                        HMSegmentedPicker(
-                            options: ActivityVisibility.allCases,
-                            selection: $settings.activityVisibility,
-                            title: { $0.title }
-                        )
-                    }
-                    HMDivider(leadingInset: 14)
-                    HMSettingControlBlock(
-                        title: "过程展开方式",
-                        subtitle: settings.activityVisibility == .full
-                            ? settings.activityExpansion.detail
-                            : "仅在「工作步骤显示」为完整时可调整。"
-                    ) {
-                        HMSegmentedPicker(
-                            options: ActivityExpansion.allCases,
-                            selection: $settings.activityExpansion,
-                            title: { $0.title }
-                        )
-                        .opacity(settings.activityVisibility == .full ? 1 : 0.4)
-                        .disabled(settings.activityVisibility != .full)
-                    }
+                scopeGroup
+                if settings.activityDisplayScope == .unified {
+                    unifiedActivityGroup
+                } else {
+                    backendActivityGroup(
+                        .local,
+                        footer: "只影响本机手机上的 DSH 对话；远程电脑使用自己的设置。过程块隐藏或收起时，最终回复、用时、用量与文件改动卡片仍会正常显示。"
+                    )
+                    backendActivityGroup(
+                        .remote,
+                        footer: "只影响远程电脑会话的过程显示与展开方式；修改这里不会影响本机手机。"
+                    )
                 }
-                HMSettingsGroup(header: "用量与性能", footer: "详细显示轮次、步数、速度、总 token、缓存命中与上下文占用；简洁只显示速度、缓存命中与上下文占用（每轮详细显示用量、简洁只显示时间）。") {
-                    HMSettingControlBlock(title: "底部与每轮显示") {
-                        HMSegmentedPicker(
-                            options: UsageDetail.allCases,
-                            selection: $settings.usageDetail,
-                            title: { $0.title }
-                        )
-                    }
+                usageGroup
+            }
+        }
+    }
+
+    private var scopeGroup: some View {
+        HMSettingsGroup(
+            header: "作用范围",
+            footer: "统一设置：本机与远程共用同一套工作步骤显示与展开方式。分开设置：本机手机与远程电脑各存一套，只影响对应端，互不影响；未单独改过的一端跟随当前统一配置。"
+        ) {
+            HMSettingControlBlock(title: "会话显示作用域", subtitle: settings.activityDisplayScope.detail) {
+                HMSegmentedPicker(
+                    options: ActivityDisplayScope.allCases,
+                    selection: $settings.activityDisplayScope,
+                    title: { $0.title }
+                )
+            }
+        }
+    }
+
+    private var unifiedActivityGroup: some View {
+        activityGroup(
+            header: "工作过程",
+            footer: "统一设置：本机与远程会话共用这一套。过程块隐藏或收起时，最终回复、用时、用量与文件改动卡片仍会正常显示。",
+            visibility: $settings.activityVisibility,
+            expansion: $settings.activityExpansion
+        )
+    }
+
+    private func backendActivityGroup(_ backend: ActivityDisplayBackend, footer: String) -> some View {
+        return activityGroup(
+            header: backend.title,
+            footer: footer,
+            visibility: Binding(
+                get: { settings.activityVisibility(for: backend) },
+                set: { newValue in
+                    guard newValue != settings.activityVisibility(for: backend) else { return }
+                    settings.setActivityVisibility(newValue, for: backend)
                 }
+            ),
+            expansion: Binding(
+                get: { settings.activityExpansion(for: backend) },
+                set: { newValue in
+                    guard newValue != settings.activityExpansion(for: backend) else { return }
+                    settings.setActivityExpansion(newValue, for: backend)
+                }
+            )
+        )
+    }
+
+    private func activityGroup(header: String,
+                               footer: String,
+                               visibility: Binding<ActivityVisibility>,
+                               expansion: Binding<ActivityExpansion>) -> some View {
+        return HMSettingsGroup(header: header, footer: footer) {
+            HMSettingControlBlock(title: "工作步骤显示", subtitle: visibility.wrappedValue.detail) {
+                HMSegmentedPicker(
+                    options: ActivityVisibility.allCases,
+                    selection: visibility,
+                    title: { $0.title }
+                )
+            }
+            HMDivider(leadingInset: 14)
+            HMSettingControlBlock(
+                title: "过程展开方式",
+                subtitle: visibility.wrappedValue == .full
+                    ? expansion.wrappedValue.detail
+                    : "仅在「工作步骤显示」为完整时可调整。"
+            ) {
+                HMSegmentedPicker(
+                    options: ActivityExpansion.allCases,
+                    selection: expansion,
+                    title: { $0.title }
+                )
+                .opacity(visibility.wrappedValue == .full ? 1 : 0.4)
+                .disabled(visibility.wrappedValue != .full)
+            }
+        }
+    }
+
+    private var usageGroup: some View {
+        HMSettingsGroup(header: "用量与性能", footer: "详细显示轮次、步数、速度、总 token、缓存命中与上下文占用；简洁只显示速度、缓存命中与上下文占用（每轮详细显示用量、简洁只显示时间）。") {
+            HMSettingControlBlock(title: "底部与每轮显示") {
+                HMSegmentedPicker(
+                    options: UsageDetail.allCases,
+                    selection: $settings.usageDetail,
+                    title: { $0.title }
+                )
             }
         }
     }

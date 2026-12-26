@@ -23,6 +23,18 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         let clientMessageId: String
     }
 
+    private struct ActivityStepDetailOverlay {
+        var state: String?
+        var name: String?
+        var text: String?
+        var argsRaw: String?
+        var output: String?
+        var errorText: String?
+        var diffs: [ConversationFileDiff]
+        var truncated: Bool
+        var live: Bool
+    }
+
     private enum StreamApplyResult: Equatable {
         case applied
         /// `resync-required` 且 `final: true`：流正常收尾，只需按当前游标重连，不丢 live/草稿/历史。
@@ -70,6 +82,21 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     private var stopRequestInFlight = false
     /// 远程历史翻页请求在途（同一时间只允许一个历史请求；与 `history.isLoadingOlder` 一起驱动顶部“加载中”）。
     @Published private var olderLoadInFlight = false
+    /// 过程块详情/补页缓存变更信号（只用于驱动 SwiftUI 重算；数据在下方的私有字典/集合）。
+    @Published private(set) var activityRevision = 0
+    private var rawLiveActivityGroup: ConversationActivityGroup?
+    private var stepDetailCache: [String: ActivityStepDetailOverlay] = [:]
+    private var stepDetailLoadingKeys: Set<String> = []
+    private var stepDetailErrors: [String: String] = [:]
+    private var olderStepsByTurn: [Int: [ConversationActivityStep]] = [:]
+    private var olderStepsHasMoreByTurn: [Int: Bool] = [:]
+    private var olderStepsTotalCountByTurn: [Int: Int] = [:]
+    private var olderStepsLoadingTurns: Set<Int> = []
+    private var olderStepsErrorsByTurn: [Int: String] = [:]
+    private var activityRequestEpoch = UUID()
+    private var liveChunkToolCallIDByIndex: [Int: String] = [:]
+    private var liveChunkActiveToolCallID: String?
+    private var postTurnRefreshTask: Task<Void, Never>?
 
     private var streamTask: Task<Void, Never>?
     private var streamTaskToken = UUID()
@@ -142,8 +169,23 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     }
 
     func cancel() {
+        postTurnRefreshTask?.cancel()
+        postTurnRefreshTask = nil
         stopStreaming()
         history.cancel()
+        invalidateActivityRequests()
+    }
+
+    private func bumpActivityRevision() {
+        activityRevision &+= 1
+    }
+
+    private func invalidateActivityRequests() {
+        activityRequestEpoch = UUID()
+        let hadLoading = !stepDetailLoadingKeys.isEmpty || !olderStepsLoadingTurns.isEmpty
+        stepDetailLoadingKeys.removeAll()
+        olderStepsLoadingTurns.removeAll()
+        if hadLoading { bumpActivityRevision() }
     }
 
     private func makeClient() throws -> AIHubDirectClient {
@@ -216,7 +258,8 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
             result.append(ChatMessage(role: .assistant,
                                       text: streamingDraftText,
                                       id: draftID,
-                                      sourceSeq: nil))
+                                      sourceSeq: nil,
+                                      turn: streamingDraftTurn ?? rawLiveActivityGroup?.turn))
         }
         return result
     }
@@ -273,7 +316,8 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         var message = ChatMessage(role: role,
                                   text: text,
                                   id: baselineMessageID(for: item),
-                                  sourceSeq: item.seq)
+                                  sourceSeq: item.seq,
+                                  turn: item.turn)
         if role == .user || role == .assistant {
             if let time = normalizedDate(item.time) {
                 message.footer = TurnUsageFooter(totalTokens: totalTokens(item.usage), time: time)
@@ -292,7 +336,19 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     func conversationRow(for message: ChatMessage) -> ConversationRow? {
         guard let item = historyItemByMessageID[message.id] else { return nil }
         let showMetadata = metadataRowIDsCache.contains(item.id)
-        let row = RemoteHistoryUIMapper.row(for: item, showMetadata: showMetadata)
+        var row = RemoteHistoryUIMapper.row(for: item, showMetadata: showMetadata)
+        if case .message(var messageRow) = row {
+            if let activity = messageRow.activity {
+                let turn = item.turn ?? activity.turn
+                if let liveTurn = rawLiveActivityGroup?.turn, let turn, turn == liveTurn {
+                    // 当前实时轮优先由 ChatView 的 live ActivityBlock（backend=.remote）展示；历史行同轮不再重复。
+                    messageRow.activity = nil
+                } else {
+                    messageRow.activity = decoratedActivityGroup(activity, fallbackTurn: item.turn)
+                }
+                row = .message(messageRow)
+            }
+        }
         switch row {
         case .system:
             return row
@@ -301,6 +357,7 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
             if messageRow.activity != nil
                 || !messageRow.images.isEmpty
                 || !messageRow.unsupportedBlocks.isEmpty
+                || !(messageRow.metadata?.files.isEmpty ?? true)
                 || messageRow.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 return row
             }
@@ -308,6 +365,15 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
             return nil
         }
     }
+
+    var activityDisplayBackend: ActivityDisplayBackend { .remote }
+
+    var liveActivityGroup: ConversationActivityGroup? {
+        guard let raw = rawLiveActivityGroup else { return nil }
+        return decoratedActivityGroup(raw, fallbackTurn: raw.turn, isLive: true)
+    }
+
+    func activityGroup(for message: ChatMessage) -> ConversationActivityGroup? { nil }
 
     // MARK: - 轮次 / 审批 / 活动过程 / 历史分页 / 本机专属默认
 
@@ -320,7 +386,10 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     var busySendInFlight: Bool { false }
     var busyEnterMode: BusyEnterMode { .queue }
     var usesExplicitOlderHistoryLoading: Bool { true }
-    var showsLiveActivityBlock: Bool { false }
+    var showsLiveActivityBlock: Bool {
+        guard let group = rawLiveActivityGroup else { return false }
+        return !group.isEmpty
+    }
 
     /// 显式翻页：一次调用只请求一页（limit 50，游标与 hasMore 语义由 RemoteHistoryStore 维护）。
     /// 返回 true 仅表示有新的历史项进入时间线（可恢复阅读锚点）；返回 false 不表示已到最早——是否到头只看 `hasMoreHistory`。
@@ -340,6 +409,450 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         let addedRows = history.items.count != beforeCount
             || history.items.contains(where: { !beforeIDs.contains($0.id) })
         return addedRows || history.items.first?.id != beforeFirstID
+    }
+
+    // MARK: - 统一过程块：历史 enrich、步骤补页、详情懒加载、实时 live-steps
+
+    private func activityDetailKey(for step: ConversationActivityStep) -> String {
+        "\(sessionID)|\(step.id)"
+    }
+
+    private func applyDetailOverlay(_ step: inout ConversationActivityStep, key: String) {
+        if let overlay = stepDetailCache[key] {
+            step.detailAvailable = true
+            if let state = overlay.state { step.state = state }
+            if let name = overlay.name, !name.isEmpty { step.name = name }
+            if let text = overlay.text { step.reasoningText = text }
+            if let argsRaw = overlay.argsRaw { step.argsRaw = argsRaw }
+            if let output = overlay.output { step.output = output }
+            if let errorText = overlay.errorText { step.errorText = errorText }
+            if !overlay.diffs.isEmpty { step.diffs = overlay.diffs }
+            if overlay.truncated { step.truncated = true }
+            step.live = overlay.live
+        }
+        step.detailLoading = stepDetailLoadingKeys.contains(key)
+        step.detailError = stepDetailErrors[key]
+    }
+
+    /// 把远程历史行/实时组的步骤叠加：已加载的更早步骤（去重 prepend）、总数/truncated、详情缓存/loading/error。
+    private func decoratedActivityGroup(_ base: ConversationActivityGroup,
+                                        fallbackTurn: Int?,
+                                        isLive: Bool = false) -> ConversationActivityGroup {
+        var group = base
+        let turn = group.turn ?? fallbackTurn
+        group.turn = turn
+        if !isLive, let turn {
+            let older = olderStepsByTurn[turn] ?? []
+            if !older.isEmpty || !group.steps.isEmpty {
+                var byID: [String: ConversationActivityStep] = [:]
+                var order: [String] = []
+                for step in older + group.steps {
+                    if byID[step.id] == nil { order.append(step.id) }
+                    // 同 id 以内联（group.steps 在后）为准，保留内联摘要与身份。
+                    byID[step.id] = step
+                }
+                group.steps = order.compactMap { byID[$0] }
+            }
+            if let total = olderStepsTotalCountByTurn[turn] {
+                group.stepCount = max(group.stepCount, total)
+            }
+            if let hasMore = olderStepsHasMoreByTurn[turn] {
+                group.stepsTruncated = hasMore
+            }
+            group.stepsLoadingMore = olderStepsLoadingTurns.contains(turn)
+            group.stepsLoadError = olderStepsErrorsByTurn[turn]
+        }
+        group.stepCount = max(group.stepCount, group.steps.count)
+        for index in group.steps.indices {
+            let key = activityDetailKey(for: group.steps[index])
+            applyDetailOverlay(&group.steps[index], key: key)
+        }
+        return group
+    }
+
+    /// 构造 `/session/turn-steps` 的不透明 cursor：JSON.stringify([kind, callId ?? "", seq ?? "", index ?? ""])。
+    private func stepCursorIdentity(for step: ConversationActivityStep) -> String? {
+        let kind = step.isThink ? "think" : "tool"
+        let seqValue: Any = step.seq.map { $0 as Any } ?? ""
+        let indexValue: Any = step.index.map { $0 as Any } ?? ""
+        let tuple: [Any] = [kind, step.callID ?? "", seqValue, indexValue]
+        guard JSONSerialization.isValidJSONObject(tuple),
+              let data = try? JSONSerialization.data(withJSONObject: tuple, options: []),
+              let text = String(data: data, encoding: .utf8) else { return nil }
+        return text
+    }
+
+    /// 共享过程块“加载更早步骤”按钮的真实实现：按当前最老一步身份取上一页（默认24），prepend 并去重。
+    func loadMoreActivitySteps(for group: ConversationActivityGroup) async {
+        guard let turn = group.turn else { return }
+        if turn < 1 {
+            olderStepsErrorsByTurn[turn] = "当前轮（turn \(turn)）暂不支持分页加载更早步骤，仅显示内联步骤。"
+            bumpActivityRevision()
+            return
+        }
+        guard group.stepsTruncated else { return }
+        guard !olderStepsLoadingTurns.contains(turn) else { return }
+        guard let oldest = group.steps.first, let cursor = stepCursorIdentity(for: oldest) else {
+            olderStepsErrorsByTurn[turn] = "最老步骤缺少分页位置，暂时只能显示内联步骤。"
+            bumpActivityRevision()
+            return
+        }
+        let sid = sessionID
+        let epoch = activityRequestEpoch
+        olderStepsLoadingTurns.insert(turn)
+        olderStepsErrorsByTurn.removeValue(forKey: turn)
+        bumpActivityRevision()
+        defer {
+            if activityRequestEpoch == epoch, olderStepsLoadingTurns.remove(turn) != nil {
+                bumpActivityRevision()
+            }
+        }
+        do {
+            let client = try makeClient()
+            let reply = try await client.sessionTurnSteps(sessionId: sid, turn: turn, cursor: cursor, limit: 24)
+            try Task.checkCancellation()
+            guard activityRequestEpoch == epoch, sessionID == sid else { return }
+            guard (reply["ok"] as? Bool) != false else {
+                throw TurnOutlineResponseError(message: "电脑端未返回更早步骤，请稍后重试。")
+            }
+            let rawSteps = reply["steps"] as? [JSONObject] ?? []
+            let parsed = rawSteps.compactMap { RemoteTurnStep.parse($0) }
+            let mapped = parsed.map { RemoteHistoryUIMapper.activityStep(from: $0, turn: turn, toolCall: nil) }
+            let hasMore = ConversationActivitySupport.boolValue(reply["hasMore"]) ?? false
+            if hasMore {
+                guard !rawSteps.isEmpty else {
+                    throw TurnOutlineResponseError(message: "这一页没有返回更早步骤，请稍后重试。")
+                }
+                guard let nextCursor = ConversationActivitySupport.stringValue(reply["nextCursor"]),
+                      !nextCursor.isEmpty, nextCursor != cursor else {
+                    throw TurnOutlineResponseError(message: "更早步骤的分页位置没有向前推进，请稍后重试。")
+                }
+            }
+            let existing = olderStepsByTurn[turn] ?? []
+            var seenIDs = Set(existing.map(\.id))
+            var page: [ConversationActivityStep] = []
+            for step in mapped {
+                if seenIDs.insert(step.id).inserted {
+                    page.append(step)
+                }
+            }
+            olderStepsByTurn[turn] = page + existing
+            olderStepsHasMoreByTurn[turn] = hasMore
+            if let count = ConversationActivitySupport.intValue(reply["count"]) {
+                olderStepsTotalCountByTurn[turn] = max(count, olderStepsByTurn[turn]?.count ?? 0)
+            }
+            olderStepsErrorsByTurn.removeValue(forKey: turn)
+        } catch is CancellationError {
+            return
+        } catch {
+            guard !Task.isCancelled, activityRequestEpoch == epoch, sessionID == sid else { return }
+            olderStepsErrorsByTurn[turn] = activityErrorMessage(error, fallback: "加载更早步骤失败")
+        }
+    }
+
+    /// 共享过程块步骤详情懒加载：唯一 `/session/step`；缓存 key=sessionId+步骤身份，切会话/离开页面丢弃在途结果。
+    func loadActivityStepDetail(_ step: ConversationActivityStep, turn: Int?) async {
+        let key = activityDetailKey(for: step)
+        if stepDetailCache[key] != nil || stepDetailLoadingKeys.contains(key) { return }
+        let kind = step.isThink ? "think" : "tool"
+        if kind == "think", step.index == nil {
+            stepDetailErrors[key] = "这一步缺少 index，无法加载思考详情。"
+            bumpActivityRevision()
+            return
+        }
+        if kind == "tool", (step.callID ?? "").isEmpty {
+            stepDetailErrors[key] = "这一步缺少 callId，无法加载工具详情。"
+            bumpActivityRevision()
+            return
+        }
+        let sid = sessionID
+        let epoch = activityRequestEpoch
+        // live 副本没有 seq/resultSeq；若历史快照已落定同一步，优先借其位置回退历史详情（直播桶清理后仍可读）。
+        let persisted = persistedStepIdentity(for: step, turn: turn ?? step.turn)
+        let requestSeq = step.seq ?? persisted.seq
+        let requestResultSeq = step.resultSeq ?? persisted.resultSeq
+        stepDetailLoadingKeys.insert(key)
+        stepDetailErrors.removeValue(forKey: key)
+        bumpActivityRevision()
+        defer {
+            if activityRequestEpoch == epoch, stepDetailLoadingKeys.remove(key) != nil {
+                bumpActivityRevision()
+            }
+        }
+        do {
+            let client = try makeClient()
+            let reply = try await client.sessionStep(sessionId: sid,
+                                                     kind: kind,
+                                                     callId: kind == "tool" ? step.callID : nil,
+                                                     index: kind == "think" ? step.index : nil,
+                                                     seq: requestSeq,
+                                                     resultSeq: requestResultSeq)
+            try Task.checkCancellation()
+            guard activityRequestEpoch == epoch, sessionID == sid else { return }
+            guard (reply["ok"] as? Bool) != false, let raw = reply["step"] as? JSONObject else {
+                throw TurnOutlineResponseError(message: "步骤详情响应缺少 step。")
+            }
+            stepDetailCache[key] = parseStepDetail(raw, keyPrefix: key)
+            stepDetailErrors.removeValue(forKey: key)
+        } catch is CancellationError {
+            return
+        } catch {
+            guard !Task.isCancelled, activityRequestEpoch == epoch, sessionID == sid else { return }
+            stepDetailErrors[key] = activityErrorMessage(error, fallback: "加载步骤详情失败")
+        }
+    }
+
+    private func parseStepDetail(_ raw: JSONObject, keyPrefix: String) -> ActivityStepDetailOverlay {
+        let errorText = ConversationActivitySupport.stringValue(raw["errorText"])
+            ?? ConversationActivitySupport.errorText(raw["error"])
+        return ActivityStepDetailOverlay(
+            state: ConversationActivitySupport.stringValue(raw["state"]),
+            name: ConversationActivitySupport.stringValue(raw["name"]),
+            text: raw["text"] as? String,
+            argsRaw: ConversationActivitySupport.stringValue(raw["argsRaw"]),
+            output: ConversationActivitySupport.stringValue(raw["output"]),
+            errorText: errorText,
+            diffs: ConversationFileDiff.parseList(raw["diffs"], idPrefix: "\(keyPrefix)-"),
+            truncated: ConversationActivitySupport.boolValue(raw["truncated"]) ?? false,
+            live: ConversationActivitySupport.boolValue(raw["live"]) ?? false
+        )
+    }
+
+    private func persistedStepIdentity(for step: ConversationActivityStep,
+                                       turn: Int?) -> (seq: Int?, resultSeq: Int?) {
+        guard let turn else { return (nil, nil) }
+        for item in history.items where item.turn == turn {
+            guard let process = item.turnProcess else { continue }
+            for raw in process.steps {
+                if step.isThink {
+                    if raw.kind == "think", raw.index == step.index {
+                        return (raw.seq, raw.resultSeq)
+                    }
+                } else if let callID = step.callID, !callID.isEmpty, raw.callId == callID {
+                    return (raw.seq, raw.resultSeq)
+                }
+            }
+        }
+        return (nil, nil)
+    }
+
+    private func activityErrorMessage(_ error: Error, fallback: String) -> String {
+        if let messageError = error as? TurnOutlineResponseError {
+            return messageError.localizedDescription
+        }
+        guard let hub = error as? AIHubDirectError else {
+            return "\(fallback)：\(error.localizedDescription)"
+        }
+        switch hub {
+        case .invalidBaseURL, .invalidCredentials, .invalidTicket, .unauthorized(_), .rateLimited(_):
+            return hub.localizedDescription
+        case .invalidRequest(let message):
+            return message.isEmpty ? "\(fallback)：请求参数无效。" : message
+        case .network(let message):
+            return "\(fallback)：无法连接电脑端（\(message)）"
+        case .http(let status, let code, let message, _):
+            if status == 404 || code == "turn-not-found" || code == "step-not-found" || code == "session-not-found" {
+                return "这一步或更早步骤已不在电脑上，可能已被清理。"
+            }
+            if status == 403 || code == "subagent-unauthorized" {
+                return "没有权限读取远程过程详情，请检查电脑端权限或重新配对。"
+            }
+            if status == 401 {
+                return "设备凭据已失效，请返回远程列表重新配对。"
+            }
+            if status >= 500 {
+                return "电脑端过程服务暂时不可用（HTTP \(status)），请稍后重试。"
+            }
+            if let message, !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return message
+            }
+            return hub.localizedDescription
+        case .invalidResponse, .decryptionFailed, .unsupportedCompression:
+            return "\(fallback)：响应无法解析，请重试或检查电脑端插件版本。"
+        }
+    }
+
+    // MARK: - 远程文件卡：状态查询与下载到 App 临时目录
+
+    /// POST `/session/artifacts`：只查询单条状态/大小/mtime；denied/missing 是正常可见状态，不是本机文件。
+    func fetchRemoteArtifactInfo(path: String) async throws -> AIHubRemoteArtifactInfo {
+        let remotePath = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !remotePath.isEmpty else {
+            throw AIHubDirectError.invalidRequest("缺少远程文件路径。")
+        }
+        let sid = sessionID
+        let client = try makeClient()
+        let infos = try await client.remoteArtifactInfos(sessionId: sid, paths: [remotePath])
+        guard sessionID == sid else { throw ArtifactRemoteFileError.serviceUnavailable }
+        guard let info = infos.first(where: { $0.path == remotePath }) ?? infos.first else {
+            throw ArtifactRemoteFileError.invalidResponse
+        }
+        return info
+    }
+
+    /// 下载 `/session/file` 到 App 临时目录；本地文件名只由随机 UUID + 受限扩展名组成，
+    /// 远程路径仅传给 E2EE 下载 API，不参与拼接本地路径。返回的临时 URL 才可用于 QuickLook/分享。
+    func downloadRemoteArtifact(path: String) async throws -> URL {
+        let remotePath = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !remotePath.isEmpty else {
+            throw AIHubDirectError.invalidRequest("缺少远程文件路径。")
+        }
+        let sid = sessionID
+        let client = try makeClient()
+        let fm = FileManager.default
+        let base = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("HarnessRemoteArtifacts", isDirectory: true)
+        let directory = base.appendingPathComponent(Self.artifactDirectoryToken(sid), isDirectory: true)
+        do {
+            try fm.createDirectory(at: directory, withIntermediateDirectories: true, attributes: nil)
+        } catch {
+            throw AIHubFileTransferError.localFile(error.localizedDescription)
+        }
+        let ext = Self.artifactFileExtension(remotePath)
+        let filename = "remote-\(UUID().uuidString.lowercased())" + (ext.isEmpty ? "" : ".\(ext)")
+        let destination = directory.appendingPathComponent(filename, isDirectory: false)
+        do {
+            _ = try await client.downloadRemoteFile(sessionId: sid, path: remotePath, to: destination)
+        } catch {
+            try? fm.removeItem(at: destination)
+            throw error
+        }
+        guard sessionID == sid else {
+            try? fm.removeItem(at: destination)
+            throw AIHubDirectError.invalidRequest("会话已切换，已丢弃远程文件副本。")
+        }
+        return destination
+    }
+
+    private static func artifactDirectoryToken(_ sid: String) -> String {
+        var hash: UInt64 = 5381
+        for scalar in sid.unicodeScalars {
+            hash = ((hash << 5) &+ hash) ^ UInt64(scalar.value)
+        }
+        return String(hash, radix: 16)
+    }
+
+    private static func artifactFileExtension(_ remotePath: String) -> String {
+        let raw = (remotePath as NSString).pathExtension.lowercased()
+        let chars = raw.unicodeScalars.filter { scalar in
+            (scalar.value >= 48 && scalar.value <= 57) || (scalar.value >= 97 && scalar.value <= 122)
+        }.map { String(describing: $0) }.joined()
+        return String(chars.prefix(12))
+    }
+
+    /// 在本机已加载的远程历史项中定位目标轮（turn == wire 轮号，或 seq 落在该轮事件区间内），返回稳定 ChatMessage UUID。
+    private func remoteMessageID(forTurn entry: TurnOutlineEntry, nextSeq: Int?) -> UUID? {
+        let upper = nextSeq ?? Int.max
+        // 以当前统一时间线（history.items + liveMessages + optimistic）为准，先取一次快照再做稳定 ID 校验。
+        let snapshot = messages
+        let matches = history.items.filter { item in
+            if item.turn == entry.turn { return true }
+            return item.seq >= entry.seq && item.seq < upper
+        }
+        if !matches.isEmpty {
+            let ordered = matches.sorted { lhs, rhs in
+                lhs.seq == rhs.seq ? lhs.id < rhs.id : lhs.seq < rhs.seq
+            }
+            if let target = ordered.first(where: { $0.role == "user" || $0.role == "assistant" }) ?? ordered.first {
+                let id = baselineMessageID(for: target)
+                if snapshot.contains(where: { $0.id == id }) { return id }
+            }
+        }
+
+        // 新收到/已完成但尚未进入 history.items 的轮次只存在于 liveMessages：从统一 messages 按 turn 字段或 seq 区间定位。
+        let candidates = snapshot.filter { message in
+            guard message.role == .user || message.role == .assistant else { return false }
+            if let turn = message.turn, turn == entry.turn { return true }
+            if let seq = message.sourceSeq { return seq >= entry.seq && seq < upper }
+            return false
+        }
+        guard !candidates.isEmpty else { return nil }
+        let ordered = candidates.sorted { lhs, rhs in
+            let leftSeq = lhs.sourceSeq ?? Int.max
+            let rightSeq = rhs.sourceSeq ?? Int.max
+            if leftSeq != rightSeq { return leftSeq < rightSeq }
+            return lhs.id.uuidString < rhs.id.uuidString
+        }
+        guard let target = ordered.first(where: { $0.role == .user }) ?? ordered.first else { return nil }
+        // live-only 命中后回读统一 messages，确认该稳定 UUID 仍在（未被完成/重连清掉）；不强制刷新、不丢 live。
+        let current = messages
+        return current.contains(where: { $0.id == target.id }) ? target.id : nil
+    }
+
+    /// 轮次导航跳转（远程）：不用 beforeSeq=entry.seq+1 拿孤页、不拼窗口、不动 streamCursor；
+    /// 仅按现有单页 loadOlderHistory 连续翻页（每页一个请求）直到目标出现或翻过目标 seq / 无可加载。
+    /// 外部刷新/resync 会改变 `history.authoritativeGeneration`，立即停止并报错；流式生成可与 loadOlder 并存。
+    func jumpToTurn(_ entry: TurnOutlineEntry, nextSeq: Int? = nil) async throws -> UUID {
+        try Task.checkCancellation()
+        let sid = sessionID
+        guard isReady else {
+            throw WebEngineError(message: "远程会话尚未加载完成，请稍后重试。")
+        }
+        let historyEpoch = history.authoritativeGeneration
+        while true {
+            try Task.checkCancellation()
+            guard sessionID == sid else {
+                throw WebEngineError(message: "会话已切换，已取消轮次跳转。")
+            }
+            guard history.authoritativeGeneration == historyEpoch else {
+                throw WebEngineError(message: "远程历史已刷新，已取消轮次跳转，请重试。")
+            }
+            if let id = remoteMessageID(forTurn: entry, nextSeq: nextSeq) { return id }
+
+            let items = history.items
+            if let firstSeq = items.first?.seq, firstSeq <= entry.seq {
+                throw WebEngineError(message: "该轮没有可定位的消息")
+            }
+            if let lastSeq = items.last?.seq, entry.seq > lastSeq {
+                throw WebEngineError(message: "该轮尚无已加载的消息，请先刷新到最新后重试。")
+            }
+            guard hasMoreHistory else {
+                throw WebEngineError(message: "该轮没有可定位的消息")
+            }
+            if olderLoadInFlight || history.isLoadingOlder || history.isLoading || history.isRefreshing {
+                throw WebEngineError(message: "正在加载远程历史，请稍后重试跳转。")
+            }
+
+            let beforeCount = items.count
+            let beforeFirstSeq = items.first?.seq
+            let beforeCursor = history.olderPagingCursor
+            let beforeOldestSeq = history.oldestSeq
+            let beforeHasMore = history.hasMore
+            let loaded = await loadOlderHistory()
+            try Task.checkCancellation()
+            guard sessionID == sid else {
+                throw WebEngineError(message: "会话已切换，已取消轮次跳转。")
+            }
+            guard history.authoritativeGeneration == historyEpoch else {
+                throw WebEngineError(message: "远程历史已刷新，已取消轮次跳转，请重试。")
+            }
+            if let id = remoteMessageID(forTurn: entry, nextSeq: nextSeq) { return id }
+
+            let afterCount = history.items.count
+            let afterFirstSeq = history.items.first?.seq
+            let afterCursor = history.olderPagingCursor
+            let progressed = afterCount != beforeCount
+                || afterFirstSeq != beforeFirstSeq
+                || afterCursor != beforeCursor
+                || history.oldestSeq != beforeOldestSeq
+                || history.hasMore != beforeHasMore
+            if progressed { continue }
+            if loaded {
+                throw WebEngineError(message: "加载更早的远程历史没有进展，无法定位该轮。")
+            }
+            if !progressed {
+                if let error = history.olderErrorMessage, !error.isEmpty {
+                    throw WebEngineError(message: error)
+                }
+                if olderLoadInFlight || history.isLoadingOlder || history.isLoading || history.isRefreshing {
+                    throw WebEngineError(message: "正在加载远程历史，请稍后重试跳转。")
+                }
+                if !hasMoreHistory {
+                    throw WebEngineError(message: "该轮没有可定位的消息")
+                }
+                throw WebEngineError(message: "加载更早的远程历史没有进展，无法定位该轮。")
+            }
+        }
     }
 
     var permissionOptions: [PermissionOption] { [] }
@@ -495,6 +1008,7 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
                                         message: ChatMessage(role: .user, text: text, id: UUID(), sourceSeq: nil))
         optimisticSends.append(optimistic)
         activeSendClientMessageID = clientMessageId
+        clearLiveActivityForNewSendIfNeeded()
         isSending = true
         lastTurnFailed = false
         turnStartedAt = nil
@@ -812,6 +1326,10 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     /// resync-required：丢弃 live/draft overlay，回退权威快照并用最新 lastSeq 继续重连。
     private func recoverFromResync(token: UUID) async {
         liveMessages.removeAll()
+        rawLiveActivityGroup = nil
+        liveChunkToolCallIDByIndex.removeAll()
+        liveChunkActiveToolCallID = nil
+        bumpActivityRevision()
         streamingDraftText = ""
         streamingDraftMessageID = nil
         streamingDraftTurn = nil
@@ -868,13 +1386,20 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
             hasFinalAssistantForCurrentTurn = false
             transientErrorText = nil
             streamNoticeText = nil
+            beginLiveActivityTurn(turn: turn)
 
         case "assistant/chunk":
-            guard let chunk = data["chunk"] as? JSONObject,
-                  (chunk["type"] as? String) == "text-delta",
+            guard let chunk = data["chunk"] as? JSONObject else { break }
+            let chunkType = chunk["type"] as? String
+            if chunkType == "tool-call-delta" {
+                applyLiveToolCallDelta(chunk, turn: intValue(data["turn"]))
+                break
+            }
+            guard chunkType == "text-delta",
                   let text = chunk["text"] as? String, !text.isEmpty else { break }
             let turn = intValue(data["turn"])
             if !isSending {
+                clearLiveActivityForNewSendIfNeeded()
                 isSending = true
                 lastTurnFailed = false
                 turnEndedAt = nil
@@ -910,7 +1435,7 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
             if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 let rawID = stringValue(messageObject["id"]) ?? stringValue(data["id"])
                 let id = finalMessageID(seq: seq, rawID: rawID, preferDraft: true)
-                var message = ChatMessage(role: .assistant, text: text, id: id, sourceSeq: seq)
+                var message = ChatMessage(role: .assistant, text: text, id: id, sourceSeq: seq, turn: turn)
                 if let eventTime {
                     let usageSource: Any? = data["usage"] ?? messageObject["usage"]
                     message.footer = TurnUsageFooter(totalTokens: usageTotal(usageSource), time: eventTime)
@@ -938,6 +1463,7 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
                 break
             }
             let text = userVisibleText(messageObject["content"])
+            let turn = intValue(data["turn"])
             let clientID = clientMessageIdentity(message: messageObject, source: source)
             if let cid = clientID,
                let normalizedCID = normalizedClientMessageID(cid),
@@ -955,12 +1481,12 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
                 }
                 if pendingRetry?.clientMessageId == optimistic.clientMessageId { pendingRetry = nil }
                 let finalText = text.isEmpty ? optimistic.text : text
-                let live = ChatMessage(role: .user, text: finalText, id: id, sourceSeq: seq)
+                let live = ChatMessage(role: .user, text: finalText, id: id, sourceSeq: seq, turn: turn)
                 upsertLiveMessage(live, seq: seq)
             } else if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 let rawID = stringValue(messageObject["id"]) ?? stringValue(data["id"])
                 let id = finalMessageID(seq: seq, rawID: rawID, preferDraft: false)
-                let live = ChatMessage(role: .user, text: text, id: id, sourceSeq: seq)
+                let live = ChatMessage(role: .user, text: text, id: id, sourceSeq: seq, turn: turn)
                 upsertLiveMessage(live, seq: seq)
             }
 
@@ -985,8 +1511,16 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
             // 若流式正文未被 assistant/message 收口，保留已显示的草稿正文为最终可见消息，避免回复消失。
             if !streamingDraftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 let draftID = streamingDraftMessageID ?? UUID()
-                let leftover = ChatMessage(role: .assistant, text: streamingDraftText, id: draftID, sourceSeq: nil)
+                let leftover = ChatMessage(role: .assistant,
+                                           text: streamingDraftText,
+                                           id: draftID,
+                                           sourceSeq: nil,
+                                           turn: streamingDraftTurn)
                 upsertLiveMessage(leftover, seq: nil)
+            }
+            finishLiveActivityTurn(kind: kind)
+            if rawLiveActivityGroup != nil {
+                schedulePostTurnHistoryRefresh()
             }
             streamingDraftText = ""
             streamingDraftMessageID = nil
@@ -1002,11 +1536,288 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
             }
             activeSendClientMessageID = nil
 
+        case "session/live-steps":
+            guard let sid = ConversationActivitySupport.stringValue(payload["sessionId"]),
+                  sid == sessionID else { break }
+            let full = ConversationActivitySupport.boolValue(payload["full"]) ?? false
+            let turn = intValue(payload["turn"])
+            let rawSteps = payload["steps"] as? [JSONObject] ?? []
+            applyLiveStepsFrame(full: full, turn: turn, rawSteps: rawSteps)
+
+        case "tool/result":
+            applyLiveToolResult(data)
+
         default:
             // heartbeat / 工具调用/结果 / 审批/提问/投影/队列/工作流/未知事件：M2a 安全忽略。
             break
         }
         return .applied
+    }
+
+    // MARK: - 远程实时过程（session/live-steps → 当前轮过程组）
+
+    private func beginLiveActivityTurn(turn: Int?) {
+        liveChunkToolCallIDByIndex.removeAll()
+        liveChunkActiveToolCallID = nil
+        if var existing = rawLiveActivityGroup, turn != nil, existing.turn == turn {
+            existing.lifecycleState = "running"
+            existing.stayOpen = true
+            rawLiveActivityGroup = existing
+            bumpActivityRevision()
+            return
+        }
+        // 新 turn 先清掉旧 live 组；没有实际步骤帧时不显示空的“0 步”块（纯文本轮无 live-steps）。
+        rawLiveActivityGroup = nil
+        bumpActivityRevision()
+    }
+
+    private func finishLiveActivityTurn(kind: String) {
+        liveChunkToolCallIDByIndex.removeAll()
+        liveChunkActiveToolCallID = nil
+        guard var group = rawLiveActivityGroup else { return }
+        if group.steps.isEmpty {
+            rawLiveActivityGroup = nil
+            bumpActivityRevision()
+            return
+        }
+        let completed = kind == "completed"
+        for index in group.steps.indices {
+            if ConversationActivitySupport.normalizedState(group.steps[index].state) == "running" {
+                group.steps[index].state = completed ? "ok" : "stopped"
+            }
+        }
+        group.lifecycleState = completed ? "completed"
+            : (ConversationActivitySupport.isFailureState(kind) ? kind : "error")
+        group.stayOpen = !completed
+        group.stepsTruncated = false
+        group.stepsLoadingMore = false
+        group.stepsLoadError = nil
+        rawLiveActivityGroup = group
+        bumpActivityRevision()
+    }
+
+    /// live 轮结束后稍等落盘再拉一次权威历史，让过程组随后续历史行持久展示；
+    /// 当前 live 组仍保留，期间由同一 ActivityBlock 显示，不切换、不抖动。
+    private func schedulePostTurnHistoryRefresh() {
+        postTurnRefreshTask?.cancel()
+        postTurnRefreshTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled, let self else { return }
+            await self.refreshRemote()
+        }
+    }
+
+    private func clearLiveActivityForNewSendIfNeeded() {
+        guard let group = rawLiveActivityGroup, !isSending else { return }
+        _ = group
+        rawLiveActivityGroup = nil
+        liveChunkToolCallIDByIndex.removeAll()
+        liveChunkActiveToolCallID = nil
+        bumpActivityRevision()
+    }
+
+    private func applyLiveStepsFrame(full: Bool, turn: Int?, rawSteps: [JSONObject]) {
+        let rawWasActive = rawLiveActivityGroup == nil
+            || ConversationActivitySupport.normalizedState(rawLiveActivityGroup?.lifecycleState) == "running"
+        if !isSending, rawWasActive || full {
+            // 重连时服务端先补一份 opening live-steps（不一定再发 turn/start）：同步进入“生成中”状态，
+            // 否则 ChatView 因 turnStartedAt 为空不会显示实时过程块。
+            isSending = true
+            lastTurnFailed = false
+            if turnStartedAt == nil { turnStartedAt = Date() }
+            turnEndedAt = nil
+        }
+        let effectiveTurn = turn ?? rawLiveActivityGroup?.turn ?? streamingDraftTurn
+        var group: ConversationActivityGroup
+        if full {
+            group = ConversationActivityGroup(lifecycleState: isSending ? "running" : (rawLiveActivityGroup?.lifecycleState ?? "running"),
+                                              stayOpen: isSending ? true : (rawLiveActivityGroup?.stayOpen ?? true),
+                                              turn: effectiveTurn)
+        } else if let current = rawLiveActivityGroup,
+                  turn == nil || current.turn == nil || current.turn == turn {
+            group = current
+            if group.turn == nil { group.turn = effectiveTurn }
+        } else {
+            group = ConversationActivityGroup(lifecycleState: isSending ? "running" : "completed",
+                                              stayOpen: isSending,
+                                              turn: effectiveTurn)
+        }
+        for entry in rawSteps {
+            guard let step = makeLiveActivityStep(entry: entry, turn: group.turn) else { continue }
+            if let existingIndex = group.steps.firstIndex(where: { $0.id == step.id }) {
+                let old = group.steps[existingIndex]
+                var merged = step
+                if merged.name == nil { merged.name = old.name }
+                if merged.summary == nil { merged.summary = old.summary }
+                if merged.callID == nil { merged.callID = old.callID }
+                if merged.index == nil { merged.index = old.index }
+                if merged.state == nil { merged.state = old.state }
+                if merged.seq == nil { merged.seq = old.seq }
+                if merged.resultSeq == nil { merged.resultSeq = old.resultSeq }
+                group.steps[existingIndex] = merged
+            } else {
+                group.steps.append(step)
+            }
+        }
+        group.stepCount = group.steps.count
+        group.stepsTruncated = false
+        group.stepsLoadingMore = false
+        group.stepsLoadError = nil
+        if isSending || group.steps.contains(where: { ConversationActivitySupport.normalizedState($0.state) == "running" }) {
+            group.lifecycleState = "running"
+            group.stayOpen = true
+        } else if group.lifecycleState == nil {
+            group.lifecycleState = "completed"
+            group.stayOpen = false
+        }
+        rawLiveActivityGroup = group
+        bumpActivityRevision()
+    }
+
+    private func makeLiveActivityStep(entry: JSONObject, turn: Int?) -> ConversationActivityStep? {
+        guard let raw = entry["step"] as? JSONObject else { return nil }
+        let key = entry["key"] as? String
+        let rawKind = stringValue(raw["kind"]) ?? "tool"
+        let kind = rawKind == "think" ? "think" : (rawKind.isEmpty ? "tool" : rawKind)
+        var callID = stringValue(raw["callId"])
+        if kind == "tool", callID == nil, let key, key.hasPrefix("tool:") {
+            let value = String(key.dropFirst(5))
+            if !value.isEmpty { callID = value }
+        }
+        var index = intValue(raw["index"])
+        if kind == "think", index == nil, let key, key.hasPrefix("think:") {
+            index = Int(key.dropFirst(6))
+        }
+        let name = stringValue(raw["name"])
+        let summary = stringValue(raw["summary"])
+        let state = ConversationActivitySupport.normalizedState(stringValue(raw["state"]))
+        let seq = intValue(raw["seq"])
+        let resultSeq = intValue(raw["resultSeq"])
+        let id = ConversationActivityStep.stableID(kind: kind,
+                                                    callId: callID,
+                                                    turn: turn,
+                                                    seq: seq,
+                                                    index: index)
+        let canLoad: Bool
+        if kind == "think" {
+            canLoad = index != nil
+        } else {
+            canLoad = !(callID ?? "").isEmpty
+        }
+        return ConversationActivityStep(id: id,
+                                        kind: kind,
+                                        name: name,
+                                        summary: summary,
+                                        state: state,
+                                        callID: callID,
+                                        turn: turn,
+                                        index: index,
+                                        seq: seq,
+                                        resultSeq: resultSeq,
+                                        canLoadDetail: canLoad)
+    }
+
+    private func applyLiveToolCallDelta(_ chunk: JSONObject, turn: Int?) {
+        if !isSending, rawLiveActivityGroup == nil
+            || ConversationActivitySupport.normalizedState(rawLiveActivityGroup?.lifecycleState) == "running" {
+            isSending = true
+            lastTurnFailed = false
+            if turnStartedAt == nil { turnStartedAt = Date() }
+            turnEndedAt = nil
+        }
+        let chunkIndex = intValue(chunk["index"])
+        if let id = stringValue(chunk["id"]) {
+            liveChunkActiveToolCallID = id
+            if let chunkIndex { liveChunkToolCallIDByIndex[chunkIndex] = id }
+        }
+        let callID: String?
+        if let id = stringValue(chunk["id"]) {
+            callID = id
+        } else if let chunkIndex, let mapped = liveChunkToolCallIDByIndex[chunkIndex] {
+            callID = mapped
+        } else {
+            callID = liveChunkActiveToolCallID
+        }
+        guard let callID, !callID.isEmpty else { return }
+        let effectiveTurn = turn ?? rawLiveActivityGroup?.turn ?? streamingDraftTurn
+        var group = rawLiveActivityGroup
+            ?? ConversationActivityGroup(lifecycleState: isSending ? "running" : "completed",
+                                         stayOpen: isSending,
+                                         turn: effectiveTurn)
+        if group.turn == nil { group.turn = effectiveTurn }
+        let name = stringValue(chunk["name"])?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let id = ConversationActivityStep.stableID(kind: "tool",
+                                                    callId: callID,
+                                                    turn: group.turn,
+                                                    seq: nil,
+                                                    index: nil)
+        if let index = group.steps.firstIndex(where: { $0.id == id }) {
+            if let name, !name.isEmpty {
+                group.steps[index].name = name
+                if group.steps[index].summary == nil {
+                    let computed = ConversationActivitySupport.toolStepSummary(name: name, rawArgs: nil)
+                    group.steps[index].summary = computed.isEmpty ? nil : computed
+                }
+                group.steps[index].canLoadDetail = true
+            }
+            let currentState = ConversationActivitySupport.normalizedState(group.steps[index].state)
+            if currentState != "ok", !ConversationActivitySupport.isFailureState(currentState) {
+                group.steps[index].state = "running"
+            }
+        } else {
+            let summary = name.map { ConversationActivitySupport.toolStepSummary(name: $0, rawArgs: nil) }
+            group.steps.append(ConversationActivityStep(id: id,
+                                                        kind: "tool",
+                                                        name: name?.isEmpty == true ? nil : name,
+                                                        summary: summary?.isEmpty == true ? nil : summary,
+                                                        state: "running",
+                                                        callID: callID,
+                                                        turn: group.turn,
+                                                        canLoadDetail: true))
+        }
+        group.stepCount = group.steps.count
+        if isSending || group.steps.contains(where: { ConversationActivitySupport.normalizedState($0.state) == "running" }) {
+            group.lifecycleState = "running"
+            group.stayOpen = true
+        }
+        rawLiveActivityGroup = group
+        bumpActivityRevision()
+    }
+
+    private func applyLiveToolResult(_ data: JSONObject) {
+        guard var group = rawLiveActivityGroup
+                ?? (isSending ? ConversationActivityGroup(lifecycleState: "running",
+                                                          stayOpen: true,
+                                                          turn: streamingDraftTurn) : nil) else { return }
+        let message = data["message"] as? JSONObject ?? [:]
+        let source = message["source"] as? JSONObject ?? data["source"] as? JSONObject
+        guard let callID = stringValue(data["callId"])
+                ?? stringValue(data["toolCallId"])
+                ?? stringValue(message["toolCallId"])
+                ?? stringValue(source?["callId"]), !callID.isEmpty else { return }
+        var state = "ok"
+        if let rawError = data["error"], !(rawError is NSNull) {
+            let code = (rawError as? JSONObject)?["code"] as? String
+            state = (code == "stopped" || code == "aborted" || code == "cancelled") ? "stopped" : "error"
+        } else if (message["isError"] as? Bool) == true {
+            state = "error"
+        }
+        let id = "tool:\(callID)"
+        if let index = group.steps.firstIndex(where: { $0.id == id }) {
+            group.steps[index].state = state
+        } else if isSending || ConversationActivitySupport.normalizedState(group.lifecycleState) == "running" {
+            group.steps.append(ConversationActivityStep(id: id,
+                                                        kind: "tool",
+                                                        state: state,
+                                                        callID: callID,
+                                                        turn: group.turn,
+                                                        canLoadDetail: true))
+            group.stepCount = group.steps.count
+        } else {
+            return
+        }
+        rawLiveActivityGroup = group
+        bumpActivityRevision()
     }
 
     // MARK: - 事件字段解析与 overlay 合并辅助
@@ -1201,61 +2012,214 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
 /// 远程会话统一聊天页包装：复用同一个泛型 `ChatView`，仅负责导航壳与首屏 load + SSE 生命周期。
 struct RemoteChatView: View {
     @StateObject private var store: RemoteConversationStore
-    /// 顶部「本机」快捷入口：只切到本机 Tab，保留两边 NavigationStack 原路径。
+    @StateObject private var turnLoader: RemoteTurnOutlineLoader
+    /// 会话菜单里的「切换到手机」入口：只切到本机 Tab，保留两边 NavigationStack 原路径。
     private let onSwitchToLocal: (() -> Void)?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var activeHeaderMenu: RemoteHeaderMenu?
+    @State private var showTurnNavigation = false
+    @State private var pendingJumpMessageID: UUID?
+    @State private var turnJumpTask: Task<Void, Never>?
+    @State private var turnJumpError: String?
+
+    private enum RemoteHeaderMenu: Equatable {
+        case session
+        case more
+    }
 
     init(profile: ConnectionProfile,
          session: RemoteSessionRow,
          drafts: RemoteChatDraftStore,
          onSwitchToLocal: (() -> Void)? = nil) {
         _store = StateObject(wrappedValue: RemoteConversationStore(profile: profile, session: session, drafts: drafts))
+        _turnLoader = StateObject(wrappedValue: RemoteTurnOutlineLoader(profile: profile, sessionID: session.id))
         self.onSwitchToLocal = onSwitchToLocal
     }
 
     var body: some View {
-        ChatView(store: store)
-            .navigationTitle(store.currentTitle)
-            .navigationBarTitleDisplayMode(.inline)
-            .hmEnableInteractivePop()
-            // 远程聊天页隐藏底部 Tab；返回远程列表/侧栏时系统自动恢复。
-            .toolbar(.hidden, for: .tabBar)
-            .toolbar {
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    if let onSwitchToLocal {
-                        Button {
-                            HMHaptics.tap()
-                            onSwitchToLocal()
-                        } label: {
-                            Text("本机")
-                                .font(.system(size: 13, weight: .semibold))
-                        }
-                        .accessibilityLabel("切换到本机聊天")
-                        .accessibilityHint("只切换底部标签，保留两边页面的当前位置")
-                    }
-                    // 顶部下拉专用于「加载更早一页」；最新增量刷新用这里的明确入口（不叠加 .refreshable）。
-                    Button {
+        ZStack(alignment: .top) {
+            ChatView(store: store, jumpMessageID: $pendingJumpMessageID)
+            if let activeHeaderMenu {
+                Color.black.opacity(0.07)
+                    .contentShape(Rectangle())
+                    .onTapGesture { closeRemoteMenu() }
+                    .transition(.opacity)
+                    .zIndex(10)
+                VStack(spacing: 0) {
+                    remoteMenuCard(activeHeaderMenu)
+                }
+                .frame(maxWidth: .infinity,
+                       alignment: activeHeaderMenu == .session ? .center : .trailing)
+                .padding(.horizontal, activeHeaderMenu == .more ? 10 : 12)
+                .padding(.top, 6)
+                .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
+                .zIndex(11)
+            }
+        }
+        .navigationTitle(store.currentTitle)
+        .navigationBarTitleDisplayMode(.inline)
+        .hmEnableInteractivePop()
+        // 远程聊天页隐藏底部 Tab；返回远程列表/侧栏时系统自动恢复。
+        .toolbar(.hidden, for: .tabBar)
+        .toolbar {
+            ToolbarItem(placement: .principal) {
+                sessionCapsule
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                moreActionsButton
+            }
+        }
+        .sheet(isPresented: $showTurnNavigation) {
+            TurnNavigationSheet(source: .remote(turnLoader)) { entry, nextSeq in
+                beginRemoteTurnJump(entry, nextSeq: nextSeq)
+            }
+        }
+        .alert("无法跳转到该轮", isPresented: Binding(get: { turnJumpError != nil }, set: { if !$0 { turnJumpError = nil } })) {
+            Button("好", role: .cancel) { turnJumpError = nil }
+        } message: {
+            Text(turnJumpError ?? "")
+        }
+        .task(id: store.sessionID) {
+            if !store.isReady {
+                // 首次进入 / 重建：拉权威快照（也重置翻页游标）。
+                await store.load()
+            } else {
+                // 切 Tab / 返回已 ready 的同一聊天页：afterSeq 增量刷新，保留已加载更早历史与翻页游标/位置。
+                await store.refreshRemote()
+            }
+            guard !Task.isCancelled else { return }
+            store.startStreaming()
+        }
+        .onDisappear {
+            activeHeaderMenu = nil
+            turnJumpTask?.cancel()
+            turnJumpTask = nil
+            pendingJumpMessageID = nil
+            turnJumpError = nil
+            turnLoader.cancel()
+            store.stopStreaming()
+            store.cancel()
+        }
+    }
+
+    /// 会话胶囊：菜单仅放「切换到手机」；无切换回调时不伪装成可点菜单。
+    @ViewBuilder
+    private var sessionCapsule: some View {
+        if let onSwitchToLocal {
+            Button {
+                HMHaptics.tap()
+                toggleRemoteMenu(.session)
+            } label: {
+                capsuleLabel(showsChevron: true)
+            }
+            .buttonStyle(.plain)
+            .frame(maxWidth: 220)
+            .accessibilityLabel("\(store.currentTitle)，会话菜单")
+            .accessibilityHint("轻点打开远程会话菜单")
+            .accessibilityAddTraits(.isButton)
+        } else {
+            capsuleLabel(showsChevron: false)
+                .frame(maxWidth: 220)
+                .accessibilityLabel(store.currentTitle)
+        }
+    }
+
+    private func capsuleLabel(showsChevron: Bool) -> some View {
+        return HStack(spacing: 4) {
+            Text(store.currentTitle.isEmpty ? "远程会话" : store.currentTitle)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(HMColor.textPrimary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            if showsChevron {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(HMColor.textTertiary)
+            }
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 36)
+        .modifier(HMGlassCapsuleModifier())
+        .contentShape(Capsule())
+    }
+
+    private var moreActionsButton: some View {
+        Button {
+            HMHaptics.tap()
+            toggleRemoteMenu(.more)
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 16, weight: .semibold))
+        }
+        .accessibilityLabel("更多远程操作")
+        .accessibilityHint("轻点打开刷新等远程会话操作")
+    }
+
+    @ViewBuilder
+    private func remoteMenuCard(_ menu: RemoteHeaderMenu) -> some View {
+        switch menu {
+        case .session:
+            HMChatMenuCard(width: 236) {
+                if let onSwitchToLocal {
+                    HMChatMenuRow(icon: "iphone",
+                                  title: "切换到手机",
+                                  hint: "只切换底部标签，保留两边页面的当前位置") {
                         HMHaptics.tap()
-                        Task { await store.refreshRemote() }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
+                        closeRemoteMenu()
+                        onSwitchToLocal()
                     }
-                    .accessibilityLabel("刷新远程会话，拉取最新内容")
                 }
             }
-            .task(id: store.sessionID) {
-                if !store.isReady {
-                    // 首次进入 / 重建：拉权威快照（也重置翻页游标）。
-                    await store.load()
-                } else {
-                    // 切 Tab / 返回已 ready 的同一聊天页：afterSeq 增量刷新，保留已加载更早历史与翻页游标/位置。
-                    await store.refreshRemote()
+        case .more:
+            HMChatMenuCard(width: 220) {
+                HMChatMenuRow(icon: "list.bullet",
+                              title: "轮次导航",
+                              hint: "搜索并跳转到指定轮次") {
+                    HMHaptics.tap()
+                    closeRemoteMenu()
+                    showTurnNavigation = true
                 }
+                HMDivider(leadingInset: 14)
+                HMChatMenuRow(icon: "arrow.clockwise",
+                              title: "刷新到最新",
+                              hint: "重新拉取远程会话的最新内容，保留已加载的更早历史") {
+                    HMHaptics.tap()
+                    closeRemoteMenu()
+                    Task { await store.refreshRemote() }
+                }
+            }
+        }
+    }
+
+    private func toggleRemoteMenu(_ menu: RemoteHeaderMenu) {
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
+            activeHeaderMenu = activeHeaderMenu == menu ? nil : menu
+        }
+    }
+
+    private func closeRemoteMenu() {
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
+            activeHeaderMenu = nil
+        }
+    }
+
+    private func beginRemoteTurnJump(_ entry: TurnOutlineEntry, nextSeq: Int?) {
+        turnJumpTask?.cancel()
+        pendingJumpMessageID = nil
+        turnJumpError = nil
+        turnJumpTask = Task { @MainActor in
+            do {
+                let id = try await store.jumpToTurn(entry, nextSeq: nextSeq)
                 guard !Task.isCancelled else { return }
-                store.startStreaming()
+                pendingJumpMessageID = id
+            } catch is CancellationError {
+                return
+            } catch let jumpError {
+                guard !Task.isCancelled else { return }
+                do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
+                guard !Task.isCancelled else { return }
+                turnJumpError = jumpError.localizedDescription
             }
-            .onDisappear {
-                store.stopStreaming()
-                store.cancel()
-            }
+        }
     }
 }

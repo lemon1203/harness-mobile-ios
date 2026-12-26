@@ -28,6 +28,8 @@ final class RemoteHistoryStore: ObservableObject {
     private var client: AIHubDirectClient?
     private var generation = UUID()
     private var activeTask: Task<Void, Never>?
+    /// 权威快照 / 手动刷新代次：外部刷新或 resync 会递增，供跨页轮次跳转检测历史已重置。
+    private(set) var authoritativeGeneration = 0
     /// 独立向前翻页游标：只在明确拿到服务端更早的 oldestSeq（严格小于本次 beforeSeq）后推进；
     /// 首轮 older 用当前 `items.first.seq`（不用 thin 初始页可能跳过被裁行的 oldestSeq）。
     private var nextOlderBeforeSeq: Int?
@@ -52,6 +54,9 @@ final class RemoteHistoryStore: ObservableObject {
     var canLoadOlder: Bool {
         hasMore && !isLoading && !isLoadingOlder && !isRefreshing
     }
+
+    /// 当前独立向前翻页游标（给跨页跳转判断服务端游标是否真实推进；只读）。
+    var olderPagingCursor: Int? { nextOlderBeforeSeq }
 
     private func resetFlags() {
         isLoading = false
@@ -153,6 +158,7 @@ final class RemoteHistoryStore: ObservableObject {
 
     /// 首屏：GET /session（尽力读取元数据）+ GET /session/messages?limit=50&thin=1。
     func load() async {
+        authoritativeGeneration &+= 1
         resetOlderPaging()
         let token = beginOperation()
         isLoading = true
@@ -255,6 +261,7 @@ final class RemoteHistoryStore: ObservableObject {
     /// 手动刷新：用 afterSeq=lastSeq 增量合并；resyncRequired 时丢弃旧页重拉权威快照。
     func refresh() async {
         guard !isLoading, !isLoadingOlder, !isRefreshing else { return }
+        authoritativeGeneration &+= 1
         let token = beginOperation()
         isRefreshing = true
         errorMessage = nil
@@ -328,6 +335,7 @@ final class RemoteHistoryStore: ObservableObject {
     }
 
     private func fetchAuthoritativeSnapshot(client: AIHubDirectClient, token: UUID) async throws {
+        authoritativeGeneration &+= 1
         resetOlderPaging()
         let reply = try await client.sessionMessages(sessionId: sessionID, limit: 50, thin: true)
         guard isCurrent(token) else { return }

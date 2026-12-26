@@ -30,12 +30,26 @@ enum RemoteHistoryUIMapper {
     /// 仅 `role == user/assistant` 的项走消息行；纯工具调用 assistant（text 空）与纯图片 user 都保留。
     private static func messageRow(for item: RemoteHistoryItem, showMetadata: Bool) -> ConversationMessageRow {
         let isUser = item.isUserMessage
-        let callIDs = Set(item.toolCalls.map(\.callId).filter { !$0.isEmpty })
-        let dedupedSteps = (item.turnProcess?.steps ?? []).filter { step in
-            guard let callID = step.callId, !callID.isEmpty else { return true }
-            return !callIDs.contains(callID)
+        var toolCallsByID: [String: RemoteToolCall] = [:]
+        for call in item.toolCalls where !call.callId.isEmpty {
+            if toolCallsByID[call.callId] == nil { toolCallsByID[call.callId] = call }
         }
-        let loweredStates = (item.toolCalls.map(\.state) + dedupedSteps.map(\.state))
+        var mappedSteps: [ConversationActivityStep] = []
+        var seenStepIDs = Set<String>()
+        if let process = item.turnProcess, !process.steps.isEmpty {
+            for raw in process.steps {
+                let call = raw.callId.flatMap { toolCallsByID[$0] }
+                let step = activityStep(from: raw, turn: item.turn, toolCall: call)
+                if seenStepIDs.insert(step.id).inserted { mappedSteps.append(step) }
+            }
+        } else {
+            // 老宿主没有 turnProcess：退回把 item 自身工具调用映射为步骤（有内联详情，按钮不可用）。
+            for call in item.toolCalls {
+                let step = fallbackToolStep(call, turn: item.turn)
+                if seenStepIDs.insert(step.id).inserted { mappedSteps.append(step) }
+            }
+        }
+        let loweredStates = (item.toolCalls.map(\.state) + mappedSteps.map(\.state))
             .compactMap { $0?.lowercased() }
         let badStates = ["error", "failed", "aborted", "interrupted", "max-tokens"]
         let lifecycle = item.turnLifecycleState?.lowercased()
@@ -52,20 +66,14 @@ enum RemoteHistoryUIMapper {
                                  phaseText: call.phase?.displayText,
                                  imageCount: call.images.count)
         }
-        let steps = dedupedSteps.map { step in
-            ConversationActivityStep(kind: step.kind,
-                                     name: step.name,
-                                     summary: step.summary,
-                                     state: step.state,
-                                     callID: step.callId)
-        }
-        let activity: ConversationActivityGroup? = (tools.isEmpty && steps.isEmpty) ? nil : ConversationActivityGroup(
+        let activity: ConversationActivityGroup? = (tools.isEmpty && mappedSteps.isEmpty) ? nil : ConversationActivityGroup(
             tools: tools,
-            steps: steps,
-            stepCount: item.turnProcess?.count ?? max(steps.count, tools.count),
+            steps: mappedSteps,
+            stepCount: item.turnProcess?.count ?? max(mappedSteps.count, tools.count),
             stepsTruncated: item.turnProcess?.stepsTruncated ?? false,
             lifecycleState: item.turnLifecycleState,
-            stayOpen: stayOpen
+            stayOpen: stayOpen,
+            turn: item.turn
         )
 
         let images = (item.images + item.unavailableImages).map { image in
@@ -89,10 +97,26 @@ enum RemoteHistoryUIMapper {
             }
         }
 
+        var metadataFiles: [ConversationMetadataFile] = []
+        for (index, file) in item.presentedFiles.enumerated() {
+            metadataFiles.append(ConversationMetadataFile(id: "presented-\(index)-\(file.path)",
+                                                          path: file.path,
+                                                          kind: .presented))
+        }
+        for (index, path) in item.producedFiles.enumerated() {
+            metadataFiles.append(ConversationMetadataFile(id: "produced-\(index)-\(path)",
+                                                          path: path,
+                                                          kind: .produced))
+        }
+        for (index, change) in item.fileChanges.enumerated() {
+            metadataFiles.append(ConversationMetadataFile(id: "changed-\(index)-\(change.path)",
+                                                          path: change.path,
+                                                          kind: .changed,
+                                                          added: change.added,
+                                                          removed: change.removed))
+        }
         let metadata: ConversationMetadata? = showMetadata ? ConversationMetadata(
-            presentedFiles: item.presentedFiles.map(\.path),
-            producedFiles: item.producedFiles,
-            fileChanges: item.fileChanges.map(\.path),
+            files: metadataFiles,
             usageText: usageText(item.usage),
             timingText: item.timing?.runMs.map { String(format: "%.1f 秒", $0 / 1000.0) },
             modelText: item.actualModel?.displayText,
@@ -107,6 +131,63 @@ enum RemoteHistoryUIMapper {
                                       metadata: metadata,
                                       unsupportedBlocks: unsupportedBlocks,
                                       showsAssistantImages: !isUser)
+    }
+
+    static func activityStep(from raw: RemoteTurnStep,
+                             turn: Int?,
+                             toolCall: RemoteToolCall?) -> ConversationActivityStep {
+        let kind = raw.kind == "think" ? "think" : (raw.kind.isEmpty ? "tool" : raw.kind)
+        let callID = raw.callId ?? toolCall?.callId
+        let name = raw.name ?? toolCall?.name
+        var summary = raw.summary?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if summary?.isEmpty ?? true {
+            if kind == "think" {
+                summary = nil
+            } else {
+                let computed = ConversationActivitySupport.toolStepSummary(name: name, rawArgs: toolCall?.argsRaw)
+                summary = computed.isEmpty ? name : computed
+            }
+        }
+        let state = raw.state ?? toolCall?.state
+        let inlineArgs = toolCall?.argsRaw
+        let inlineOutput = toolCall?.output
+        let hasInlineDetail = inlineArgs != nil || inlineOutput != nil
+        // 直播副本可按 index/callId 取详情；历史副本还会带 seq/resultSeq。缺少基本身份才禁用加载。
+        let canLoad = kind == "think" ? raw.index != nil : !(callID ?? "").isEmpty
+        return ConversationActivityStep(id: ConversationActivityStep.stableID(kind: kind,
+                                                                               callId: callID,
+                                                                               turn: turn,
+                                                                               seq: raw.seq,
+                                                                               index: raw.index),
+                                        kind: kind,
+                                        name: name,
+                                        summary: summary,
+                                        state: state,
+                                        callID: callID,
+                                        turn: turn,
+                                        index: raw.index,
+                                        seq: raw.seq,
+                                        resultSeq: raw.resultSeq,
+                                        detailAvailable: hasInlineDetail,
+                                        canLoadDetail: canLoad,
+                                        argsRaw: inlineArgs,
+                                        output: inlineOutput)
+    }
+
+    private static func fallbackToolStep(_ call: RemoteToolCall, turn: Int?) -> ConversationActivityStep {
+        let name = call.name
+        let computed = ConversationActivitySupport.toolStepSummary(name: name, rawArgs: call.argsRaw)
+        let summary = computed.isEmpty ? call.phase?.displayText : computed
+        return ConversationActivityStep(kind: "tool",
+                                        name: name,
+                                        summary: summary,
+                                        state: call.state,
+                                        callID: call.callId.isEmpty ? nil : call.callId,
+                                        turn: turn,
+                                        detailAvailable: call.argsRaw != nil || call.output != nil,
+                                        canLoadDetail: false,
+                                        argsRaw: call.argsRaw,
+                                        output: call.output)
     }
 
     private static func usageText(_ usage: RemoteTokenUsage?) -> String? {

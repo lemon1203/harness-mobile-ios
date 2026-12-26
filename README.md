@@ -4,22 +4,24 @@
 
 > 唯一详细交接文档是工作区根目录本地 `HANDOFF.md`（gitignored，不提交）：包含当前构建/提交/CI 状态、固定团队与协作铁律、环境命令（推送 443 wrapper、CI annotations 查询）、完整架构、远程协议事实、已知限制、下一步路线和常见坑。新会话先读它。
 
-## 当前状态（2026-12-26 晚）
+## 当前状态（2026-12-26 夜）
 
-- **最新版本：build 58（本次提交，SHA 以 `git log -1` 为准）**。**Windows 未本地编译、未真机，待 CI/真机验收。**
-- build 58 = build 57 的编译修复：`ChatView.timelineStart` 增加 `guard` 后补显式 `return`，修复 CI 报错 `missing return in getter expected to return 'Int'`；功能与 57 相同，无行为变更。
+- **最新版本：build 59（本次提交，SHA 以 `git log -1` 为准）**。**Windows 未本地编译、未真机，静态检查通过，待 CI/真机验收。**
+- build 59 = 完整批次：模型供应商配置补齐（显示名称、上下文窗口/最大输出、官方 `llm/discoverModels`、schema 思考档位与 API 参数值、保存顺序）；标题胶囊内纯 Tab 切换手机/电脑、远程 `…` 菜单；会话显示支持统一/本机与远程分开；本机＋远程轮次导航（搜索、连续补页、滚动定位）；本机/远程统一过程摘要、步骤列表与步骤详情（历史+实时、远程按需详情）；产物文件卡（本机预览/分享/复制路径，远程按需查询状态、直连分片下载并 E2EE 解密到手机后预览/分享）。**无本地 Swift 编译，CI 与真机表现待验收。**
+- build 58 = build 57 的编译修复：`ChatView.timelineStart` 增加 `guard` 后补显式 `return`，修复 CI 报错 `missing return in getter expected to return 'Int'`。
 - build 57 = 远程体验与统一历史补齐：远程草稿提升到 App 根级内存存储（返回/切 Tab 恢复）；远程聊天隐藏底部 Tab，本机/远程顶栏加纯 Tab 快捷切换（不改变两边导航栈，切回远程聊天增量刷新保留老页与位置）；本机键盘拉起后左缘右滑返回恢复；远程历史改为 Anywhere 式顶部下拉松手一次一页（独立翻页游标、空页不误判到头、server `hasMore=false` 才显示已到最早、锚回原首条；iOS17 按钮回退）；远程侧栏改为「工作区 / 已归档」两枚互斥胶囊；统一时间线补回工具调用/思考步骤、只读图片、结构化系统行与未知块兜底；`resync-required final:true` 只重连不重建。
 - build 56 = **M2a 远程可对话首版**：统一 `ChatView` 里的远程会话支持发送文本、停止生成、SSE v2 实时流（`/session/stream`）、重连退避、`resync-required` 回退权威快照、乐观消息 + `clientMessageId` 幂等 + `/session/delivery` 不确定结果核对 + 失败恢复草稿 + 403 降级只读。
 - 之前关键节点：build 49 修完 5 条真机 UI/行为反馈（用户确认没问题）；build 52/53 抽取 `ConversationStoreProtocol` 并把 `ChatView` 等泛型化（CI 编译错由 53 修，用户真机确认本机回归正常）；build 54 远程只读接入统一 `ChatView`（`RemoteConversationStore` 只读版，真机可用，但暴露“更早消息加载卡住”）；build 55 修为连续翻页 drain；build 56 重写 `RemoteConversationStore` 加入发送/停止/SSE，并保留 55 的修复；build 57 以独立游标显式单页替代 55 的 drain。
 - **本机回归正常**（build 53 真机确认）。**build 54 真机确认**统一 ChatView 远程只读页可显示、无闪退。
-- **仍缺（后续）**：SSE 实时工具活动/审批/提问、图片/文件附件与画廊、模型/权限/团队、目标/待办/统计、队列/插话未接；纯正文以外的远程富行暂无复制按钮；远程侧栏长按动作（新建/置顶/重命名/分叉/归档等）待下一批接前端端点与权限门控，远程无单会话回收站/彻底删除端点；斜杠命令只提示不显示输出；旧 `RemoteHistoryView/Store` 暂留回退。
+- **仍缺（后续）**：远程审批/提问交互、图片/文件附件上传与画廊、远程模型/权限/团队切换、目标/待办/统计、队列/插话未接；远程侧栏长按动作（新建/置顶/重命名/分叉/归档等）待下一批接前端端点与权限门控，远程无单会话回收站/彻底删除端点；斜杠命令只提示不显示输出；旧 `RemoteHistoryView/Store` 暂留回退。build 59 的远程过程实时帧、按需详情与文件下载/QuickLook 尚待真机验证。
 - 未提交的 ESM 模拟器 WIP（`nodejs-project/patches/plugins/ios-runtime/{node-cli,node-worker-harness}.mjs`、`nodejs-project/tests/node-esm.test.mjs`）**永久不推**，不要混入任何提交。
 
 ## 最近版本
 
 | build | 提交 | 内容 | 状态 |
 |---|---|---|---|
-| 58 | 本次提交 | 修 build 57 CI 编译错：`ChatView.timelineStart` 的 `guard` 后补显式 `return` | 已推送，待 CI/真机 |
+| 59 | 本次提交 | 模型配置补齐、胶囊/菜单与设置作用域、两端轮次导航、统一过程摘要/步骤/详情、本机与远程直连文件卡；只借 LobsterAI 交互原则不搬其协议 | 已推送，待 CI/真机 |
+| 58 | `7c3687a` | 修 build 57 CI 编译错：`ChatView.timelineStart` 的 `guard` 后补显式 `return` | 已推送 |
 | 57 | `f50f3a7` | 草稿跨页保留、隐藏 Tab + 快捷纯切换、键盘左滑返回、Anywhere 式显式单页翻页与锚点、历史工具/结构化富行、远程侧栏两胶囊、resync final 只重连 | 已推送，CI 编译失败由 58 修 |
 | 56 | `61afcac` | M2a：远程文本发送/停止/SSE 实时流接入统一 ChatView；补回 `loadOlderHistory` 连续翻页；turn/end 错误改持久横幅 | 已推送，待 CI/真机 |
 | 55 | `f506ecd` | 修远程统一视图“正在加载更早的消息…”永久卡住（远端历史页 drain） | 已推送 |
@@ -38,7 +40,7 @@
 
 ```
 ├── project.yml                              XcodeGen 工程（iOS 17.0，SWIFT_VERSION 5.0，CURRENT_PROJECT_VERSION 以它为准）
-├── HarnessMobile/                           SwiftUI 前端（63 个 Swift 文件；build 57 新增 RemoteChatDraftStore / RemoteHistoryPagingViews；详见 HANDOFF §4）
+├── HarnessMobile/                           SwiftUI 前端（70 个 Swift 文件；build 59 新增模型能力/过程/轮次/文件卡/菜单组件，详见 HANDOFF §4）
 │   ├── ContentView.swift                    4 Tab：本机 / 远程 / 扩展 / 设置；LocalSidebarPage；ChatDetailView
 │   ├── ChatView.swift                       统一泛型 ChatView<Store: ConversationStoreProtocol>（本机与远程共用）+ ActivityBlock 等
 │   ├── ChatStore.swift                      ConversationStore：本机 DSH 官方 API 状态机（流式/分页/审批/模型/供应商/草稿/统计…）

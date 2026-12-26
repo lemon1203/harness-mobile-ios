@@ -459,7 +459,10 @@ struct ProviderEditorView: View {
     }
 
     private var canFetch: Bool {
-        !baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasBaseURL = !baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasKey = !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        // 新供应商必须填 Key；编辑已有供应商可留空，让引擎用已存 Key（provider=existing.id）获取模型。
+        return hasBaseURL && (hasKey || existing != nil)
     }
 
     private func sectionHeader(_ title: String) -> some View {
@@ -533,7 +536,8 @@ struct ProviderEditorView: View {
 
             Section {
                 Button {
-                    if apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    if existing == nil,
+                       apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         errorText = "请输入 API Key（仅首次需要；保存后会记住）"
                         HMHaptics.warning()
                         return
@@ -609,7 +613,7 @@ struct ProviderEditorView: View {
             } header: {
                 sectionHeader("模型（\(models.count)）")
             } footer: {
-                Text("点开单个模型可设置显示名称、文本 / 图片输入与思考档位；左滑可移除模型。")
+                Text("点开单个模型可设置显示名称、上下文窗口、最大输出 token 数、输入能力与思考档位；左滑可移除模型。")
                     .font(.system(size: 11.5))
                     .foregroundStyle(HMColor.textTertiary)
             }
@@ -645,14 +649,18 @@ struct ProviderEditorView: View {
                 }
             }
             .sheet(isPresented: $showFetcher) {
-                FetchModelsView(baseURL: baseURL, apiKey: apiKey, existing: models) { selected in
-                    let old = Dictionary(uniqueKeysWithValues: models.map { ($0.id, $0) })
-                    models = selected.map { old[$0] ?? ModelConfigDraft(id: $0) }
+                FetchModelsView(chat: chat,
+                                provider: existing?.id,
+                                baseURL: baseURL,
+                                api: api,
+                                apiKey: apiKey,
+                                existing: models) { discovered in
+                    adoptDiscoveredModels(discovered)
                 }
             }
             .sheet(item: $editingModel) { model in
                 NavigationStack {
-                    ModelConfigView(model: model) { updated in
+                    ModelConfigView(chat: chat, model: model, api: api) { updated in
                         if let index = models.firstIndex(where: { $0.id == updated.id }) { models[index] = updated }
                     }
                 }
@@ -672,12 +680,45 @@ struct ProviderEditorView: View {
         var parts: [String] = []
         if model.includeText { parts.append("文本") }
         if model.includeImage { parts.append("图片") }
-        if model.reasoningEnabled, !model.efforts.isEmpty {
-            parts.append("思考档位 " + model.efforts.joined(separator: "/"))
+        if let contextWindow = model.contextWindow {
+            parts.append("上下文 \(ModelCapacity.format(contextWindow))")
+        }
+        if let maxTokens = model.maxTokens {
+            parts.append("输出 \(ModelCapacity.format(maxTokens))")
+        }
+        if model.reasoningEnabled {
+            let levels = model.efforts.map(\.level).filter { !$0.isEmpty }
+            parts.append(levels.isEmpty ? "思考档位待配置" : "思考档位 " + levels.joined(separator: "/"))
         } else {
             parts.append("未启用思考档位")
         }
         return parts.joined(separator: " · ")
+    }
+
+    /// 合并官方发现结果：只追加新 id；已存在模型（含用户改过的显示名/容量/思考配置）完全保留；
+    /// 本次未返回的原列表模型也不丢（models 为基底，仅追加）。
+    private func adoptDiscoveredModels(_ found: [DiscoveredModel]) {
+        var updated = models
+        var known = Set(updated.map(\.id))
+        var seen = Set<String>()
+        for candidate in found where seen.insert(candidate.id).inserted {
+            guard !known.contains(candidate.id) else { continue }
+            let modalities = candidate.inputModalities
+            let hasText = modalities?.contains("text") ?? false
+            let hasImage = modalities?.contains("image") ?? false
+            updated.append(ModelConfigDraft(
+                id: candidate.id,
+                name: candidate.displayName ?? candidate.id,
+                includeText: hasText || !hasImage,
+                includeImage: hasImage,
+                contextWindow: candidate.contextWindow,
+                maxTokens: candidate.maxTokens,
+                reasoningEnabled: false,
+                efforts: []
+            ))
+            known.insert(candidate.id)
+        }
+        models = updated
     }
 
     private func save() {
@@ -735,18 +776,49 @@ struct ProviderEditorView: View {
 // MARK: - 获取并勾选模型（弹窗页面）
 
 struct FetchModelsView: View {
+    @ObservedObject var chat: ConversationStore
+    let provider: String?
     let baseURL: String
+    let api: String
     let apiKey: String
-    let existing: [ModelConfigDraft]
-    let onConfirm: ([String]) -> Void
+    /// 预计算已存在模型 id，候选行/全选/确认都用 O(1) 查找，避免每行线性扫描。
+    let existingIDs: Set<String>
+    let onConfirm: ([DiscoveredModel]) -> Void
     @Environment(\.dismiss) private var dismiss
-    @State private var modelIDs: [String] = []
+    @State private var candidates: [DiscoveredModel] = []
     @State private var selected: Set<String> = []
     @State private var loading = true
     @State private var errorText: String?
 
-    private var allSelected: Bool { !modelIDs.isEmpty && selected.count == modelIDs.count }
+    init(chat: ConversationStore,
+         provider: String?,
+         baseURL: String,
+         api: String,
+         apiKey: String,
+         existing: [ModelConfigDraft],
+         onConfirm: @escaping ([DiscoveredModel]) -> Void) {
+        _chat = ObservedObject(wrappedValue: chat)
+        self.provider = provider
+        self.baseURL = baseURL
+        self.api = api
+        self.apiKey = apiKey
+        self.existingIDs = Set(existing.map(\.id))
+        self.onConfirm = onConfirm
+    }
 
+    /// 本次可新增的候选（已存在行不参与全选/确认）。
+    private var selectableCandidates: [DiscoveredModel] {
+        candidates.filter { !existingIDs.contains($0.id) }
+    }
+
+    private var allSelected: Bool {
+        let selectable = selectableCandidates
+        return !selectable.isEmpty && selectable.allSatisfy { selected.contains($0.id) }
+    }
+
+    private var selectedNewCandidates: [DiscoveredModel] {
+        candidates.filter { !existingIDs.contains($0.id) && selected.contains($0.id) }
+    }
 
     var body: some View {
         NavigationStack {
@@ -766,16 +838,21 @@ struct FetchModelsView: View {
                             HMStateCard(icon: "wifi.exclamationmark", title: "获取模型失败", message: errorText, tint: HMColor.danger)
                                 .padding(16)
                         }
-                    } else if modelIDs.isEmpty {
+                    } else if candidates.isEmpty {
                         ScrollView {
-                            HMStateCard(icon: "tray", title: "没有获取到模型", message: "请检查 Base URL 与 API Key。", tint: HMColor.textSecondary)
+                            HMStateCard(icon: "tray", title: "没有获取到模型", message: "该提供商没有列出任何模型，请检查 API 地址、协议与 API Key 后重试。", tint: HMColor.textSecondary)
                                 .padding(16)
                         }
                     } else {
                         ScrollView {
-                            LazyVStack(spacing: 8) {
-                                ForEach(modelIDs, id: \.self) { id in
-                                    modelOption(id)
+                            LazyVStack(alignment: .leading, spacing: 8) {
+                                Text("以下是模型提供商的可用模型，勾选要添加的模型；已存在的模型保留你当前的设置，不可重复选择。")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(HMColor.textSecondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .padding(.bottom, 2)
+                                ForEach(candidates) { model in
+                                    modelOption(model)
                                 }
                             }
                             .padding(.horizontal, HMMetrics.pagePadding)
@@ -803,18 +880,22 @@ struct FetchModelsView: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button(allSelected ? "取消全选" : "全选") {
                         HMHaptics.select()
-                        selected = allSelected ? [] : Set(modelIDs)
+                        selected = allSelected ? [] : Set(selectableCandidates.map(\.id))
                     }
+                    .disabled(selectableCandidates.isEmpty)
+                    .accessibilityLabel(allSelected ? "取消全选可添加模型" : "全选可添加模型")
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button {
+                        let picked = selectedNewCandidates
+                        guard !picked.isEmpty else { return }
                         HMHaptics.tap()
-                        onConfirm(modelIDs.filter { selected.contains($0) })
+                        onConfirm(picked)
                         dismiss()
                     } label: {
                         Image(systemName: "checkmark")
                     }
-                    .disabled(!(!selected.isEmpty))
+                    .disabled(selectedNewCandidates.isEmpty)
                     .accessibilityLabel("添加已选模型")
                 }
             }
@@ -823,75 +904,156 @@ struct FetchModelsView: View {
     }
 
     @ViewBuilder
-    private func modelOption(_ id: String) -> some View {
-        let isSelected = selected.contains(id)
-        Button {
-            HMHaptics.select()
-            toggle(id)
-        } label: {
-            HStack(spacing: 11) {
+    private func modelOption(_ model: DiscoveredModel) -> some View {
+        let isSelected = selected.contains(model.id)
+        let badges = capacityBadges(for: model)
+        if existingIDs.contains(model.id) {
+            // 已添加行不可选、不可点击，也不显示可勾圆圈；只保留信息与“已添加”标记。
+            candidateRowContent(model, badges: badges, isSelected: false, showsSelectionMark: false, isKnown: true)
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel(accessibilityLabel(for: model,
+                                                       badges: badges,
+                                                       isSelected: false,
+                                                       isKnown: true))
+        } else {
+            Button {
+                HMHaptics.select()
+                toggle(model.id)
+            } label: {
+                candidateRowContent(model,
+                                    badges: badges,
+                                    isSelected: isSelected,
+                                    showsSelectionMark: true,
+                                    isKnown: false)
+            }
+            .buttonStyle(HMScaleButtonStyle())
+            .accessibilityLabel(accessibilityLabel(for: model,
+                                                   badges: badges,
+                                                   isSelected: isSelected,
+                                                   isKnown: false))
+        }
+    }
+
+    private func candidateRowContent(_ model: DiscoveredModel,
+                                     badges: [String],
+                                     isSelected: Bool,
+                                     showsSelectionMark: Bool,
+                                     isKnown: Bool) -> some View {
+        return HStack(alignment: .top, spacing: 11) {
+            if showsSelectionMark {
                 Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
                     .font(.system(size: 19, weight: .medium))
                     .foregroundStyle(isSelected ? HMColor.accent : HMColor.textTertiary)
-                Text(id)
+                    .padding(.top, 1)
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                Text(model.id)
                     .font(.system(size: 13.5, weight: .medium, design: .monospaced))
                     .foregroundStyle(HMColor.textPrimary)
                     .lineLimit(1)
                     .truncationMode(.middle)
-                Spacer(minLength: 4)
+                if let displayName = model.displayName.flatMap({ $0 == model.id ? nil : $0 }) {
+                    Text(displayName)
+                        .font(.system(size: 12))
+                        .foregroundStyle(HMColor.textSecondary)
+                        .lineLimit(1)
+                }
+                if !badges.isEmpty {
+                    HStack(spacing: 5) {
+                        ForEach(badges, id: \.self) { badge in
+                            HMBadge(text: badge, tint: HMColor.textSecondary)
+                        }
+                    }
+                }
             }
-            .padding(.horizontal, 12)
-            .frame(minHeight: 46)
-            .background(isSelected ? HMColor.accentSurface : HMColor.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(isSelected ? HMColor.accent.opacity(0.30) : HMColor.hairline, lineWidth: 0.8)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            Spacer(minLength: 4)
+            if isKnown {
+                Text("已添加")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(HMColor.textTertiary)
+                    .padding(.top, 2)
+            }
         }
-        .buttonStyle(HMScaleButtonStyle())
-        .accessibilityLabel("\(id)\(isSelected ? "，已选" : "")")
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .frame(minHeight: 46, alignment: .leading)
+        .background(isSelected ? HMColor.accentSurface : HMColor.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(isSelected ? HMColor.accent.opacity(0.30) : HMColor.hairline, lineWidth: 0.8)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
+    private func capacityBadges(for model: DiscoveredModel) -> [String] {
+        var badges: [String] = []
+        if let contextWindow = model.contextWindow {
+            badges.append("上下文 \(ModelCapacity.format(contextWindow))")
+        }
+        if let maxTokens = model.maxTokens {
+            badges.append("输出 \(ModelCapacity.format(maxTokens))")
+        }
+        return badges
+    }
+
+    private func accessibilityLabel(for model: DiscoveredModel,
+                                    badges: [String],
+                                    isSelected: Bool,
+                                    isKnown: Bool) -> String {
+        var parts = [model.id]
+        if let name = model.displayName, name != model.id { parts.append(name) }
+        parts.append(contentsOf: badges)
+        if isKnown {
+            parts.append("已添加，不可重复选择")
+        } else if isSelected {
+            parts.append("已选")
+        }
+        return parts.joined(separator: "，")
     }
 
     private func toggle(_ id: String) {
+        guard !existingIDs.contains(id) else { return }
         if selected.contains(id) { selected.remove(id) } else { selected.insert(id) }
     }
 
+    @MainActor
     private func fetch() async {
         loading = true; errorText = nil
         defer { loading = false }
-        let base = baseURL.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard let url = URL(string: base + "/models") else { errorText = "Base URL 无效"; return }
-        var request = URLRequest(url: url)
-        request.httpMethod = "GET"
-        request.setValue("Bearer \(apiKey.trimmingCharacters(in: .whitespacesAndNewlines))", forHTTPHeaderField: "Authorization")
         do {
-            let (data, response) = try await URLSession.shared.data(for: request)
-            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-                throw WebEngineError(message: "获取失败：HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0)")
-            }
-            let object = try JSONSerialization.jsonObject(with: data) as? JSONObject ?? [:]
-            var rawList: [JSONObject] = []
-            if let dataList = object["data"] as? [JSONObject] { rawList = dataList }
-            else if let list = object["models"] as? [JSONObject] { rawList = list }
-            var ids = rawList.compactMap { $0["id"] as? String }
-            for old in existing.map(\.id) where !ids.contains(old) { ids.append(old) }
-            modelIDs = Array(NSOrderedSet(array: ids)) as? [String] ?? ids
-            selected = Set(modelIDs)
-        } catch { errorText = error.localizedDescription }
+            let found = try await chat.discoverModels(provider: provider,
+                                                      baseURL: baseURL,
+                                                      api: api,
+                                                      apiKey: apiKey)
+            guard !Task.isCancelled else { return }
+            candidates = found
+            // 初始只勾选尚未添加的模型；已存在行不可选，也不会覆盖用户当前值。
+            selected = Set(found.compactMap { existingIDs.contains($0.id) ? nil : $0.id })
+        } catch {
+            guard !Task.isCancelled else { return }
+            errorText = error.localizedDescription
+        }
     }
 }
 
-// MARK: - 单个模型设置（文本/图片/思考档位）
+// MARK: - 单个模型设置（显示名称/容量/文本图片/推理等级）
 
 struct ModelConfigView: View {
+    @ObservedObject var chat: ConversationStore
     @State private var model: ModelConfigDraft
+    let api: String
     let onSave: (ModelConfigDraft) -> Void
     @Environment(\.dismiss) private var dismiss
+    @State private var contextText: String
+    @State private var tokensText: String
 
-    init(model: ModelConfigDraft, onSave: @escaping (ModelConfigDraft) -> Void) {
-        self._model = State(initialValue: model)
+    init(chat: ConversationStore, model: ModelConfigDraft, api: String, onSave: @escaping (ModelConfigDraft) -> Void) {
+        _chat = ObservedObject(wrappedValue: chat)
+        self.api = api
         self.onSave = onSave
+        _model = State(initialValue: model)
+        _contextText = State(initialValue: model.contextWindow.map { ModelCapacity.format($0) } ?? "")
+        _tokensText = State(initialValue: model.maxTokens.map { ModelCapacity.format($0) } ?? "")
     }
 
     private func sectionHeader(_ title: String) -> some View {
@@ -901,79 +1063,44 @@ struct ModelConfigView: View {
             .tracking(0.4)
     }
 
+    private var contextParse: ModelCapacity.ParseResult { ModelCapacity.parse(contextText) }
+    private var tokensParse: ModelCapacity.ParseResult { ModelCapacity.parse(tokensText) }
+
+    private var contextError: String? {
+        guard contextParse == .invalid else { return nil }
+        return "上下文窗口必须是正数，例如 131072、256K 或 1M。"
+    }
+
+    private var tokensError: String? {
+        guard tokensParse == .invalid else { return nil }
+        return "最大输出 token 数必须是正数，例如 8192、64K 或 1M。"
+    }
+
+    private var reasoningLimits: (levels: [String], only: Bool) {
+        let schemaLevels = chat.providerReasoningLevels.isEmpty
+            ? ProviderModelSchema.fallbackReasoningLevels
+            : chat.providerReasoningLevels
+        return ModelProviderSupport.protocolReasoning(api: api, levels: schemaLevels)
+    }
+
+    private var allowedEfforts: [String] { reasoningLimits.levels }
+    private var reasoningLevelsOnly: Bool { reasoningLimits.only }
+
+    private var reasoningError: String? {
+        ModelProviderSupport.reasoningError(api: api, efforts: model.efforts, enabled: model.reasoningEnabled)
+    }
+
+    private var hasValidationError: Bool {
+        contextError != nil || tokensError != nil || reasoningError != nil
+    }
+
     var body: some View {
         NavigationStack {
             Form {
-            Section {
-                LabeledContent("模型 ID") {
-                    Text(model.id)
-                        .font(.system(size: 13, weight: .medium, design: .monospaced))
-                        .foregroundStyle(HMColor.textSecondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-                HStack(spacing: 10) {
-                    Image(systemName: "textformat")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(HMColor.textTertiary)
-                        .frame(width: 18)
-                    TextField("显示名称", text: $model.name)
-                        .font(.system(size: 15))
-                }
-            } header: {
-                sectionHeader("模型")
-            }
-
-            Section {
-                Toggle("文本输入", isOn: $model.includeText)
-                Toggle("图片输入", isOn: $model.includeImage)
-            } header: {
-                sectionHeader("输入能力")
-            } footer: {
-                Text("关闭表示模型不支持对应输入。")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(HMColor.textTertiary)
-            }
-
-            Section {
-                Toggle("思考档位", isOn: Binding(get: { model.reasoningEnabled }, set: { enabled in
-                    model.reasoningEnabled = enabled
-                    if enabled && model.efforts.isEmpty { model.efforts = ["low", "medium", "high"] }
-                }))
-                if model.reasoningEnabled {
-                    ForEach(model.efforts.indices, id: \.self) { index in
-                        HStack(spacing: 10) {
-                            Text("\(index + 1)")
-                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(HMColor.textTertiary)
-                                .frame(width: 20, height: 20)
-                                .background(HMColor.fillSoft, in: Circle())
-                            TextField("档位名称", text: Binding(
-                                get: { index < model.efforts.count ? model.efforts[index] : "" },
-                                set: { if index < model.efforts.count { model.efforts[index] = $0 } }
-                            ))
-                            .font(.system(size: 14, weight: .medium, design: .monospaced))
-                            .textInputAutocapitalization(.never).autocorrectionDisabled()
-                            Button(role: .destructive) {
-                                if index < model.efforts.count { model.efforts.remove(at: index) }
-                            } label: { Image(systemName: "minus.circle.fill") }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("删除档位")
-                        }
-                    }
-                    Button { model.efforts.append(nextEffortName()) } label: {
-                        Label("添加档位", systemImage: "plus.circle.fill")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(HMColor.accent)
-                    }
-                }
-            } header: {
-                sectionHeader("思考档位")
-            } footer: {
-                Text("关闭表示模型不支持推理档位；开启默认提供 low / medium / high 三档，可增减和改名。Swift 端会按这些档位显示滑条并提交 reasoningEffort。")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(HMColor.textTertiary)
-            }
+                modelSection
+                capacitySection
+                inputSection
+                reasoningSection
             }
             .hmFormBackground()
             .navigationTitle("模型设置")
@@ -994,25 +1121,307 @@ struct ModelConfigView: View {
                     } label: {
                         Image(systemName: "checkmark")
                     }
+                    .disabled(hasValidationError)
                     .accessibilityLabel("保存模型设置")
                 }
             }
         }
     }
 
+    // MARK: Sections
+
+    private var modelSection: some View {
+        Section {
+            LabeledContent("模型 ID") {
+                Text(model.id)
+                    .font(.system(size: 13, weight: .medium, design: .monospaced))
+                    .foregroundStyle(HMColor.textSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Text("显示名称")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(HMColor.textSecondary)
+                TextField("留空时使用模型 ID", text: $model.name)
+                    .font(.system(size: 15))
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .accessibilityLabel("显示名称")
+            }
+            .padding(.vertical, 2)
+        } header: {
+            sectionHeader("模型")
+        } footer: {
+            Text("显示名称用于模型列表与模型切换器；留空保存时回退为模型 ID。")
+                .font(.system(size: 11.5))
+                .foregroundStyle(HMColor.textTertiary)
+        }
+    }
+
+    private var capacitySection: some View {
+        Section {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("上下文窗口")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(HMColor.textSecondary)
+                TextField("留空使用默认（如 131072、256K、1M）", text: $contextText)
+                    .font(.system(size: 15, design: .monospaced))
+                    .keyboardType(.asciiCapable)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .accessibilityLabel("上下文窗口")
+                if let contextError {
+                    Text(contextError)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(HMColor.danger)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(.vertical, 2)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("最大输出 token 数")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(HMColor.textSecondary)
+                TextField("留空使用默认（如 8192、64K、1M）", text: $tokensText)
+                    .font(.system(size: 15, design: .monospaced))
+                    .keyboardType(.asciiCapable)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .accessibilityLabel("最大输出 token 数")
+                if let tokensError {
+                    Text(tokensError)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(HMColor.danger)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(.vertical, 2)
+        } header: {
+            sectionHeader("上下文与输出")
+        } footer: {
+            Text("留空表示不覆盖引擎默认值；支持纯数字或 K / M 简写（K=1000，M=1,000,000），须为正数。")
+                .font(.system(size: 11.5))
+                .foregroundStyle(HMColor.textTertiary)
+        }
+    }
+
+    private var inputSection: some View {
+        Section {
+            Toggle("文本输入", isOn: $model.includeText)
+            Toggle("图片输入", isOn: $model.includeImage)
+        } header: {
+            sectionHeader("输入能力")
+        } footer: {
+            Text("关闭表示模型不支持对应输入。")
+                .font(.system(size: 11.5))
+                .foregroundStyle(HMColor.textTertiary)
+        }
+    }
+
+    private var reasoningSection: some View {
+        Section {
+            Toggle("启用推理等级", isOn: Binding(get: { model.reasoningEnabled }, set: { enabled in
+                model.reasoningEnabled = enabled
+                if enabled {
+                    if model.efforts.isEmpty { model.efforts = initialEfforts() }
+                } else {
+                    model.efforts = []
+                }
+            }))
+            .accessibilityLabel("启用推理等级")
+
+            if model.reasoningEnabled {
+                ForEach(model.efforts.indices, id: \.self) { index in
+                    if index < model.efforts.count {
+                        effortRow(index: index, entry: model.efforts[index])
+                    }
+                }
+                if nextEffortLevel() != nil {
+                    Button {
+                        HMHaptics.tap()
+                        addEffort()
+                    } label: {
+                        Label("添加档位", systemImage: "plus.circle.fill")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(HMColor.accent)
+                            .frame(minHeight: 36, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("添加推理档位")
+                }
+            }
+        } header: {
+            sectionHeader("思考档位 / 推理等级")
+        } footer: {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("参数值写入请求的推理强度，默认与档位名相同；Off 表示关闭思考（API 参数值禁用）。可选档位来自当前 DSH schema。")
+                if model.reasoningEnabled && reasoningLevelsOnly {
+                    Text("当前为 Gemini 协议：仅允许 minimal、low、medium、high，API 参数值须与档位名相同，不支持 Off。")
+                }
+                if let reasoningError {
+                    Text(reasoningError)
+                        .foregroundStyle(HMColor.danger)
+                }
+            }
+            .font(.system(size: 11.5))
+            .foregroundStyle(HMColor.textTertiary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func effortRow(index: Int, entry: ReasoningEffortDraft) -> some View {
+        return HStack(spacing: 6) {
+            Picker("档位", selection: levelBinding(at: index)) {
+                ForEach(choicesForEffort(at: index), id: \.self) { level in
+                    Text(level).tag(level)
+                }
+            }
+            .pickerStyle(.menu)
+            .labelsHidden()
+            .frame(width: 108, alignment: .leading)
+            .accessibilityLabel("第 \(index + 1) 行档位，当前 \(entry.level)")
+
+            TextField(apiPlaceholder(for: entry), text: apiValueBinding(at: index))
+                .font(.system(size: 13.5, weight: .medium, design: .monospaced))
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .disabled(entry.level == "off" || reasoningLevelsOnly)
+                .frame(minWidth: 64, maxWidth: .infinity, alignment: .leading)
+                .accessibilityLabel(entry.level == "off" ? "关闭思考，API 参数值不可编辑" : "\(entry.level) 的 API 参数值")
+
+            Button {
+                HMHaptics.tap()
+                removeEffort(at: index)
+            } label: {
+                Image(systemName: "minus.circle.fill")
+                    .font(.system(size: 18, weight: .medium))
+                    .foregroundStyle(HMColor.danger)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("删除档位 \(entry.level)")
+        }
+    }
+
+    // MARK: Reasoning helpers
+
+    private func initialEfforts() -> [ReasoningEffortDraft] {
+        ["off", "low", "medium", "high"]
+            .filter { allowedEfforts.contains($0) }
+            .map { level in
+                ReasoningEffortDraft(level: level, apiValue: level == "off" ? nil : level)
+            }
+    }
+
+    private func usedEffortLevels() -> Set<String> {
+        Set(model.efforts.map(\.level))
+    }
+
+    private func choicesForEffort(at index: Int) -> [String] {
+        guard model.efforts.indices.contains(index) else { return allowedEfforts }
+        let current = model.efforts[index].level
+        let used = usedEffortLevels()
+        let preserved: [String] = allowedEfforts.contains(current) ? [] : [current]
+        return preserved + allowedEfforts.filter { $0 == current || !used.contains($0) }
+    }
+
+    /// 官方添加规则：优先比已用最高档位更高的下一个未用档位；否则取第一个未用档位。
+    private func nextEffortLevel() -> String? {
+        let used = usedEffortLevels()
+        let unused = allowedEfforts.enumerated().filter { !used.contains($0.element) }
+        guard !unused.isEmpty else { return nil }
+        let highest = model.efforts.compactMap { allowedEfforts.firstIndex(of: $0.level) }.max() ?? -1
+        return unused.first(where: { $0.offset > highest })?.element ?? unused.first?.element
+    }
+
+    private func addEffort() {
+        guard let level = nextEffortLevel() else { return }
+        model.efforts.append(ReasoningEffortDraft(level: level, apiValue: level == "off" ? nil : level))
+    }
+
+    private func removeEffort(at index: Int) {
+        guard model.efforts.indices.contains(index) else { return }
+        model.efforts.remove(at: index)
+    }
+
+    private func levelBinding(at index: Int) -> Binding<String> {
+        Binding(
+            get: { model.efforts.indices.contains(index) ? model.efforts[index].level : "" },
+            set: { newLevel in
+                updateEffortLevel(at: index, to: newLevel)
+            }
+        )
+    }
+
+    private func apiValueBinding(at index: Int) -> Binding<String> {
+        Binding(
+            get: {
+                guard model.efforts.indices.contains(index) else { return "" }
+                let entry = model.efforts[index]
+                return entry.level == "off" ? "" : (entry.apiValue ?? "")
+            },
+            set: { newValue in
+                guard model.efforts.indices.contains(index), model.efforts[index].level != "off" else { return }
+                let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                model.efforts[index].apiValue = trimmed.isEmpty ? nil : newValue
+            }
+        )
+    }
+
+    private func updateEffortLevel(at index: Int, to newLevel: String) {
+        guard model.efforts.indices.contains(index) else { return }
+        let oldLevel = model.efforts[index].level
+        guard oldLevel != newLevel else { return }
+        let oldWire = model.efforts[index].apiValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if newLevel == "off" {
+            model.efforts[index].apiValue = nil
+        } else if oldLevel == "off" || reasoningLevelsOnly {
+            model.efforts[index].apiValue = newLevel
+        } else if let oldWire, !oldWire.isEmpty, oldWire != oldLevel {
+            model.efforts[index].apiValue = oldWire
+        } else {
+            model.efforts[index].apiValue = newLevel
+        }
+        model.efforts[index].level = newLevel
+    }
+
+    private func apiPlaceholder(for entry: ReasoningEffortDraft) -> String {
+        if entry.level == "off" { return "关闭思考" }
+        if reasoningLevelsOnly { return entry.level }
+        return "API 参数值"
+    }
+
+    // MARK: Save
+
     private func saveEditedModel() {
+        guard !hasValidationError else {
+            HMHaptics.warning()
+            return
+        }
         var value = model
+        let trimmedName = value.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        value.name = trimmedName.isEmpty ? value.id : trimmedName
         if !value.includeText && !value.includeImage { value.includeText = true }
-        value.efforts = value.efforts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-        if value.reasoningEnabled && value.efforts.isEmpty { value.efforts = ["low", "medium", "high"] }
+        value.contextWindow = contextParse.value
+        value.maxTokens = tokensParse.value
+        if value.reasoningEnabled {
+            value.efforts = value.efforts.map { entry in
+                let level = entry.level.trimmingCharacters(in: .whitespacesAndNewlines)
+                if level == "off" {
+                    return ReasoningEffortDraft(id: entry.id, level: "off", apiValue: nil)
+                }
+                let wire = (entry.apiValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let resolved = reasoningLevelsOnly ? level : (wire.isEmpty ? level : wire)
+                return ReasoningEffortDraft(id: entry.id, level: level, apiValue: resolved)
+            }
+        } else {
+            value.efforts = []
+        }
         HMHaptics.select()
         onSave(value)
         dismiss()
-    }
-
-    private func nextEffortName() -> String {
-        let candidates = ["minimal", "low", "medium", "high", "xhigh", "max"]
-        for name in candidates where !model.efforts.contains(name) { return name }
-        return "custom\(model.efforts.count + 1)"
     }
 }

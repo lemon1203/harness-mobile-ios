@@ -235,32 +235,36 @@ struct RemoteTurnStep: Equatable {
     let name: String?
     var state: String?
     let resultSeq: Int?
+
+    static func parse(_ dict: JSONObject) -> RemoteTurnStep {
+        RemoteTurnStep(kind: RemoteHistoryJSON.string(dict["kind"]) ?? "unknown",
+                       seq: RemoteHistoryJSON.int(dict["seq"]),
+                       index: RemoteHistoryJSON.int(dict["index"]),
+                       summary: RemoteHistoryJSON.string(dict["summary"]),
+                       callId: RemoteHistoryJSON.string(dict["callId"]),
+                       name: RemoteHistoryJSON.string(dict["name"]),
+                       state: RemoteHistoryJSON.string(dict["state"]),
+                       resultSeq: RemoteHistoryJSON.int(dict["resultSeq"]))
+    }
 }
 
 struct RemoteTurnProcess: Equatable {
     let count: Int
     var steps: [RemoteTurnStep]
     let stepsTruncated: Bool
+    let startSeq: Int?
 
     static func parse(_ raw: JSONObject?) -> RemoteTurnProcess? {
         guard let raw else { return nil }
         let steps = RemoteHistoryJSON.array(raw["steps"]).compactMap { value -> RemoteTurnStep? in
             guard let dict = value as? JSONObject else { return nil }
-            return RemoteTurnStep(
-                kind: RemoteHistoryJSON.string(dict["kind"]) ?? "unknown",
-                seq: RemoteHistoryJSON.int(dict["seq"]),
-                index: RemoteHistoryJSON.int(dict["index"]),
-                summary: RemoteHistoryJSON.string(dict["summary"]),
-                callId: RemoteHistoryJSON.string(dict["callId"]),
-                name: RemoteHistoryJSON.string(dict["name"]),
-                state: RemoteHistoryJSON.string(dict["state"]),
-                resultSeq: RemoteHistoryJSON.int(dict["resultSeq"])
-            )
+            return RemoteTurnStep.parse(dict)
         }
         let count = RemoteHistoryJSON.int(raw["count"]) ?? steps.count
         return RemoteTurnProcess(count: count,
                                  steps: steps,
-                                 stepsTruncated: RemoteHistoryJSON.bool(raw["stepsTruncated"]) ?? false)
+                                 stepsTruncated: RemoteHistoryJSON.bool(raw["stepsTruncated"]) ?? false,
+                                 startSeq: RemoteHistoryJSON.int(raw["startSeq"]))
     }
 }
 

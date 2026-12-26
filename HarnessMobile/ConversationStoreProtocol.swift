@@ -76,8 +76,22 @@ protocol ConversationStoreProtocol: ObservableObject {
     var usesExplicitOlderHistoryLoading: Bool { get }
     /// 是否渲染独立的本轮 ActivityBlock；远程本轮仅实时正文，历史活动组内嵌在富行里。
     var showsLiveActivityBlock: Bool { get }
+    /// 过程块设置作用域（本机 `.local`，远程一律 `.remote`）。
+    var activityDisplayBackend: ActivityDisplayBackend { get }
+    /// 当前实时/最新轮的过程组（运行中 ActivityBlock 专用；历史行由消息/映射携带）。
+    var liveActivityGroup: ConversationActivityGroup? { get }
     /// 可选富行映射：非 nil 时 ChatView 直接用共享 `ConversationRowView` 渲染该行（本机默认 nil）。
     func conversationRow(for message: ChatMessage) -> ConversationRow?
+    /// 历史最终助手行要挂载的该 turn 过程组（已显示/运行中的实时块不重复挂；本机按 turn 实现）。
+    func activityGroup(for message: ChatMessage) -> ConversationActivityGroup?
+    /// 远程 `turn-steps` 加载更早步骤（本机无分页，空实现）。
+    func loadMoreActivitySteps(for group: ConversationActivityGroup) async
+    /// 远程 `/session/step` 懒加载某步详情并回写缓存（本机详情已内联，空实现）。
+    func loadActivityStepDetail(_ step: ConversationActivityStep, turn: Int?) async
+    /// 远程文件状态（`/session/artifacts`）；本机元数据不用远程路径，默认报未接入。
+    func fetchRemoteArtifactInfo(path: String) async throws -> AIHubRemoteArtifactInfo
+    /// 远程文件下载到 App 临时目录并返回该临时副本 URL；本机默认报未接入。
+    func downloadRemoteArtifact(path: String) async throws -> URL
 
     // MARK: - 草稿命令
 
@@ -124,4 +138,10 @@ extension ConversationStore: ConversationStoreProtocol {
     var usesExplicitOlderHistoryLoading: Bool { false }
     var showsLiveActivityBlock: Bool { true }
     func conversationRow(for message: ChatMessage) -> ConversationRow? { nil }
+    func fetchRemoteArtifactInfo(path: String) async throws -> AIHubRemoteArtifactInfo {
+        throw ArtifactRemoteFileError.serviceUnavailable
+    }
+    func downloadRemoteArtifact(path: String) async throws -> URL {
+        throw ArtifactRemoteFileError.serviceUnavailable
+    }
 }
