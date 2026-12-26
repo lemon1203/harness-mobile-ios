@@ -149,9 +149,27 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     var busyEnterMode: BusyEnterMode { .queue }
 
     func loadOlderHistory() async -> Bool {
-        let previousCount = history.items.count
-        await history.loadOlder()
-        return history.olderErrorMessage == nil && history.items.count > previousCount
+        let initialMessages = messages
+        let initialCount = initialMessages.count
+        let initialOldestID = initialMessages.first?.id
+        var previousRawCount = history.items.count
+        // 历史页里既有正文行也有大量工具/结构化行；当前统一只读视图只展示正文。
+        // 一页 50 条可能全部是本视图跳过的行，若只拉一页就停，外层的“首条可见消息 id”
+        // 不变、ChatLoadOlderTrigger 不会再次触发，会卡在“正在加载更早的消息…”。
+        // 这里在用户请求更早历史时连续向后翻，直到出现新的可见正文或历史真正取完/出错。
+        while history.hasMore && !Task.isCancelled {
+            await history.loadOlder()
+            if Task.isCancelled || history.olderErrorMessage != nil { break }
+            let current = messages
+            if current.count > initialCount || current.first?.id != initialOldestID { return true }
+            if !history.hasMore { break }
+            let currentRawCount = history.items.count
+            // 页没有带来任何原始行增量（防御）：停止，避免同游标忙循环。
+            if currentRawCount <= previousRawCount { break }
+            previousRawCount = currentRawCount
+        }
+        let current = messages
+        return current.count > initialCount || current.first?.id != initialOldestID
     }
 
     // MARK: - 权限 / 模型 / 预设 / 团队（全部只读默认，不暴露本机入口）
