@@ -1,8 +1,8 @@
 import SwiftUI
 
 /// 新建工作区：在 App 沙盒里建独立文件夹，再通过官方 workspace/create + workspace/rename 注册。
-struct AddWorkspaceView: View {
-    @ObservedObject var chat: ConversationStore
+struct AddWorkspaceView<Store: ConversationStoreProtocol>: View {
+    @ObservedObject var chat: Store
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
     @State private var busy = false

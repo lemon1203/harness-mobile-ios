@@ -114,13 +114,13 @@ enum HMStatsFormat {
     }
 }
 
-struct StatsDetailSheet: View {
-    @ObservedObject var store: ConversationStore
+struct StatsDetailSheet<Store: ConversationStoreProtocol>: View {
+    @ObservedObject var store: Store
     @EnvironmentObject private var settings: AppSettings
     @Environment(\.dismiss) private var dismiss
     @State private var section: StatsDetailSection
 
-    init(store: ConversationStore, initialSection: StatsDetailSection) {
+    init(store: Store, initialSection: StatsDetailSection) {
         self._store = ObservedObject(wrappedValue: store)
         self._section = State(initialValue: initialSection)
     }

@@ -31,8 +31,8 @@ private struct HMChatPanelCloseButton: View {
 
 /// 标题胶囊下方的紧凑模式浮层：官方非聊天预设中文名 + 完整说明（自然换行、行高随内容），当前项 ✓。
 /// 不使用 sheet / presentationDetents / 固定高度滚动区；由 ChatDetailView 放在根 ZStack 上层并负责锚定。
-struct HMChatModePanel: View {
-    @ObservedObject var store: ConversationStore
+struct HMChatModePanel<Store: ConversationStoreProtocol>: View {
+    @ObservedObject var store: Store
     let onClose: () -> Void
 
     private var presets: [AgentPresetOption] {

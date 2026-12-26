@@ -285,8 +285,8 @@ private struct ChatLoadOlderTrigger: View {
     }
 }
 
-struct ChatView: View {
-    @ObservedObject var store: ConversationStore
+struct ChatView<Store: ConversationStoreProtocol>: View {
+    @ObservedObject var store: Store
     /// 会话页由标题胶囊统一承接模式/权限浮层；为 nil 时（独立使用 ChatView）保留原底部 sheet 回退。
     var onOpenModePanel: (() -> Void)? = nil
     var onOpenPermissionPanel: (() -> Void)? = nil
@@ -1828,7 +1828,7 @@ struct ChatView: View {
         scrollRequest &+= 1
         commandNotice = nil
         // 草稿由 ConversationStore.send 在确认接受后清空；session/prompt 失败时自动还原到原会话草稿。
-        store.send(text, images: images)
+        store.send(text, images: images, busyMode: nil)
     }
 
     private func sendBusyDraft() {
@@ -2413,8 +2413,8 @@ struct SessionStatsBar: View {
 
 // MARK: - 可折叠思考 / 工具过程块
 
-struct ActivityBlock: View {
-    @ObservedObject var store: ConversationStore
+struct ActivityBlock<Store: ConversationStoreProtocol>: View {
+    @ObservedObject var store: Store
     @EnvironmentObject private var settings: AppSettings
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// nil = 遵循设置里的展开方式；非 nil = 用户在本轮内手动展开 / 收起过。

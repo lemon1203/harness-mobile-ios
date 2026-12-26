@@ -1,0 +1,114 @@
+import Foundation
+import Combine
+
+/// 路线 B 第 1 批：聊天界面（ChatView 及其子视图）实际消费的 store 能力协议。
+///
+/// 仅声明视图读取的状态（只读 `{ get }`）与视图发起的命令；不声明 `@Published`、不要求具体类、
+/// 不包含会话/供应商/网搜/回收站/工作台等管理界面专用的本机 DSH 能力。
+/// `ConversationStore`（本机）通过空扩展显式遵循；后续远程 `RemoteConversationStore` 也应实现本协议，
+/// 以便将 `ChatView` 及子视图泛型化为 `Store: ConversationStoreProtocol`。
+/// 属性只要求 getter：当前聊天视图没有任何 `$store.` / `$chat.` 投影绑定；写入一律经命令方法。
+@MainActor
+protocol ConversationStoreProtocol: ObservableObject {
+
+    // MARK: - 会话状态（只读）
+
+    var currentSessionID: String? { get }
+    var currentTitle: String { get }
+    var isReady: Bool { get }
+    var isSending: Bool { get }
+    var messages: [ChatMessage] { get }
+    var errorText: String? { get }
+    /// 是否允许本机专属的聊天能力（例如工作台入口）；远程只读后端可为 false。
+    var capabilities: AgentCapabilities { get }
+
+    // MARK: - 轮次 / 审批 / 活动过程（只读）
+
+    var pendingApproval: ApprovalInfo? { get }
+    var isRespondingApproval: Bool { get }
+    var lastTurnFailed: Bool { get }
+    var turnStartedAt: Date? { get }
+    var turnEndedAt: Date? { get }
+    var activityItems: [ActivityItem] { get }
+
+    // MARK: - 历史分页状态（只读）
+
+    var hasMoreHistory: Bool { get }
+    var isLoadingOlderHistory: Bool { get }
+    var olderHistoryError: String? { get }
+    var pendingBusySends: [PendingBusySend] { get }
+    var busySendInFlight: Bool { get }
+    var busyEnterMode: BusyEnterMode { get }
+
+    // MARK: - 权限 / 模型 / 预设 / 团队（只读）
+
+    var permissionOptions: [PermissionOption] { get }
+    var currentPermission: String { get }
+    var currentPermissionDisplayName: String { get }
+    var models: [ModelChoice] { get }
+    var selectedModel: ModelChoice? { get }
+    var selectedEffort: String? { get }
+    var agentPresets: [AgentPresetOption] { get }
+    var agentPresetError: String? { get }
+    var selectedPreset: String { get }
+    var slashCommands: [SlashCommandOption] { get }
+    var teamEnabled: Bool { get }
+
+    // MARK: - 会话列表 / 统计 / 目标待办（只读）
+
+    var sessions: [SessionRow] { get }
+    var workspaces: [WorkspaceRow] { get }
+    var workspaceForNewSession: String? { get }
+    var sessionStats: SessionStatsSummary { get }
+    var goal: SessionGoal? { get }
+    var todos: [SessionTodoItem] { get }
+
+    // MARK: - 草稿状态（只读辅助）
+
+    var currentDraftKey: String { get }
+    func draftText(for key: String) -> String
+    func draftImages(for key: String) -> [PendingImageAttachment]
+    func draftFiles(for key: String) -> [PendingFileAttachment]
+
+    // MARK: - 草稿命令
+
+    func setDraftText(_ text: String, for key: String?)
+    func appendDraftImages(_ images: [PendingImageAttachment], for key: String?)
+    func removeDraftImage(id: UUID, for key: String?)
+    func appendDraftFiles(_ files: [PendingFileAttachment], for key: String?)
+    func removeDraftFile(id: UUID, for key: String?)
+    func clearDraft(for key: String?)
+    func noteDraftFocus(for key: String)
+    func consumeDraftFocus(for key: String) -> Bool
+
+    // MARK: - 发送 / 停止 / 命令 / 审批
+
+    func send(_ rawText: String, images: [Data], busyMode: BusyEnterMode?)
+    func cancelCurrentTurn()
+    func executeSlashCommand(_ line: String, images: [Data]) async -> SlashCommandResult
+    func respondApproval(allow: Bool)
+    func setPermission(_ value: String) async
+    func dismissError()
+
+    // MARK: - 历史 / 预设 / 模型 / 团队命令
+
+    func loadOlderHistory() async -> Bool
+    func refreshAgentPresets() async
+    func refreshSlashCommands() async
+    func switchPreset(_ preset: String) async
+    func selectModel(_ choice: ModelChoice, effort: String?) async
+    func setTeamEnabled(_ enabled: Bool) async
+
+    // MARK: - 会话入口与目标命令
+
+    func startNewSession(in workspace: WorkspaceRow?) async
+    /// ChatView 内「新建工作区」sheet（AddWorkspaceView）需要；本机走官方 workspace/create + rename。
+    func createWorkspace(title: String) async throws -> WorkspaceRow
+    func pauseGoal() async throws
+    func resumeGoal() async throws
+    func editGoal(objective: String) async throws
+    func clearGoal() async throws
+}
+
+/// 本机 DSH 实现显式遵循统一聊天界面协议（零行为改动；原有 `ConversationStore` 成员全部保留）。
+extension ConversationStore: ConversationStoreProtocol {}
