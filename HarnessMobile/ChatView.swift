@@ -365,13 +365,15 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
 
     private var canSend: Bool {
         store.capabilities.canSend
-            && hasDraftContent && store.currentSessionID != nil && !store.isSending && !isRunningCommand && store.isReady && store.selectedModel != nil
+            && hasDraftContent && store.currentSessionID != nil && !store.isSending && !isRunningCommand && store.isReady
+            && (store.selectedModel != nil || !store.capabilities.canSelectModel)
     }
 
     private var canSendBusy: Bool {
-        store.capabilities.canSend
+        store.capabilities.canSend && store.capabilities.supportsBusySend
             && hasDraftContent && store.currentSessionID != nil && store.isSending && !isRunningCommand && store.isReady
-            && store.selectedModel != nil && !store.busySendInFlight
+            && (store.selectedModel != nil || !store.capabilities.canSelectModel)
+            && !store.busySendInFlight
     }
 
     private var effectiveBusyMode: BusyEnterMode {
@@ -861,17 +863,17 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
 
     private var isChatMode: Bool { store.selectedPreset == "chat" }
 
-    /// 空态门控：可发送后端显示本机欢迎/工作区/模式入口；只读后端只显示只读占位，不暴露本机入口。
+    /// 空态门控：只有本机能力才显示欢迎/工作区/模式入口；远程（只读或可写）只显示远程空态，不暴露本机入口。
     @ViewBuilder
     private var emptyState: some View {
-        if store.capabilities.canSend {
+        if store.capabilities.supportsLocalWorkspaceSetup {
             localWelcomeState
         } else {
-            remoteReadOnlyEmptyState
+            remoteEmptyState
         }
     }
 
-    private var remoteReadOnlyEmptyState: some View {
+    private var remoteEmptyState: some View {
         VStack(spacing: 14) {
             Spacer(minLength: 20)
             if !store.isReady {
@@ -881,12 +883,12 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
                 Text("正在读取远程会话历史…")
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(HMColor.textSecondary)
-            } else if store.errorText != nil {
+            } else if store.capabilities.canSend {
                 HMStateCard(
-                    icon: "wifi.exclamationmark",
-                    title: "暂时无法读取远程历史",
-                    message: "请确认电脑在线或网络可用；连接恢复后会自动重试。",
-                    tint: HMColor.warning
+                    icon: "bubble.left.and.bubble.right",
+                    title: "此会话暂无可见历史消息",
+                    message: "发一句开始对话；电脑端的回复会实时显示在这里。",
+                    tint: HMColor.textSecondary
                 )
             } else {
                 HMStateCard(
@@ -1206,17 +1208,17 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
 
     private var writableComposer: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if let candidate = screenshotCoordinator.candidate {
+            if store.capabilities.supportsComposerAttachments, let candidate = screenshotCoordinator.candidate {
                 recentScreenshotChip(candidate)
             }
-            if !pendingImages.isEmpty {
+            if store.capabilities.supportsComposerAttachments, !pendingImages.isEmpty {
                 attachmentTray
             }
-            if !pendingFiles.isEmpty {
+            if store.capabilities.supportsComposerAttachments, !pendingFiles.isEmpty {
                 fileTray
             }
 
-            if let imageError {
+            if store.capabilities.supportsComposerAttachments, let imageError {
                 HStack(spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.system(size: 10, weight: .semibold))
@@ -1230,7 +1232,9 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
 
             ZStack(alignment: .topLeading) {
                 if draft.isEmpty {
-                    Text("发消息或创建任务，/ 调用指令，@ 文件或对话")
+                    Text(store.capabilities.supportsComposerAttachments
+                         ? "发消息或创建任务，/ 调用指令，@ 文件或对话"
+                         : "发消息给远程 Agent…")
                         .font(.system(size: 16 * settings.chatFontScale))
                         .foregroundStyle(HMColor.textTertiary)
                         .padding(.horizontal, 4)
@@ -1255,14 +1259,23 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
             // 模型 / 权限 / 忙碌方式已收进「+」托盘；此处最多一条轻量状态行（见 body 的 pendingBusyStrip / errorBanner）。
 
             HStack(spacing: 6) {
-                attachButton
+                if store.capabilities.supportsComposerAttachments {
+                    attachButton
+                }
                 Spacer(minLength: 2)
 
-                if store.isSending && hasDraftContent && !isRunningCommand {
-                    HMGlassChromeButton(systemName: "arrow.up", label: "以\(effectiveBusyMode.title)方式发送当前草稿") {
-                        sendBusyDraft()
+                if store.isSending {
+                    if store.capabilities.supportsBusySend, hasDraftContent, !isRunningCommand {
+                        HMGlassChromeButton(systemName: "arrow.up", label: "以\(effectiveBusyMode.title)方式发送当前草稿") {
+                            sendBusyDraft()
+                        }
                     }
-                    stopButton
+                    if store.capabilities.canStop {
+                        stopButton
+                    } else if !store.capabilities.supportsBusySend {
+                        HMGlassChromeButton(systemName: "arrow.up", label: "当前状态不可发送", isEnabled: false) {
+                        }
+                    }
                 } else {
                     HMGlassChromeButton(systemName: "arrow.up", label: "发送消息", isEnabled: canSend) {
                         sendDraft()

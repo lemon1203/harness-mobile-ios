@@ -338,6 +338,8 @@ struct RemoteHistoryItem: Identifiable, Equatable {
     let time: Double?
     let turn: Int?
     let role: String?
+    /// 服务端对用户消息回带的移动端 clientMessageId（仅普通 user 消息可能有）；用于与本地乐观行对账。
+    let clientMessageId: String?
     let kind: String?
     let text: String
     var blocks: [RemoteHistoryBlock]
@@ -453,6 +455,7 @@ struct RemoteHistoryItem: Identifiable, Equatable {
             time: RemoteHistoryJSON.double(raw["time"]),
             turn: RemoteHistoryJSON.int(raw["turn"]),
             role: RemoteHistoryJSON.string(raw["role"]),
+            clientMessageId: RemoteHistoryJSON.string(raw["clientMessageId"]),
             kind: RemoteHistoryJSON.string(raw["kind"]),
             text: text,
             blocks: blocks,

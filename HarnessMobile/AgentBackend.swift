@@ -21,6 +21,10 @@ struct AgentCapabilities: Equatable {
     var supportsSessionRename: Bool = false
     var supportsSessionArchive: Bool = false
     var supportsSessionFork: Bool = false
+    /// 仅本机 DSH 界面：欢迎页里的工作区选择/新建工作区、输入栏附件入口、生成中排队/插话发送。
+    var supportsLocalWorkspaceSetup: Bool = false
+    var supportsComposerAttachments: Bool = false
+    var supportsBusySend: Bool = false
 
     /// 本机 DSH 的完整能力预设（当前本机入口全部可用）。
     static let localDSH = AgentCapabilities(
@@ -36,11 +40,20 @@ struct AgentCapabilities: Equatable {
         supportsSessionDelete: true,
         supportsSessionRename: true,
         supportsSessionArchive: true,
-        supportsSessionFork: true
+        supportsSessionFork: true,
+        supportsLocalWorkspaceSetup: true,
+        supportsComposerAttachments: true,
+        supportsBusySend: true
     )
 
     /// 远程只读历史首版能力：仅读取/分页/手动刷新，所有写入口关闭。
     static let aiHubReadOnly = AgentCapabilities()
+
+    /// AI Hub 直连可写档（M2a）：可发送文本、可停止；其余模型/审批/目标/团队/工作台/会话管理与本地专属 UI 全部关闭。
+    static let aiHubWritable = AgentCapabilities(
+        canSend: true,
+        canStop: true
+    )
 }
 
 /// 统一后端协议（第 2 批第一刀只定义身份与能力，命令面在后续批次扩展）。
