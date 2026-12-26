@@ -37,18 +37,6 @@ struct RemoteHistoryView: View {
         .navigationTitle(store.title)
         .navigationBarTitleDisplayMode(.inline)
         .hmEnableInteractivePop()
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    HMHaptics.tap()
-                    Task { await store.refresh() }
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                }
-                .disabled(store.isLoading || store.isRefreshing)
-                .accessibilityLabel(store.isRefreshing ? "正在刷新远程历史" : "刷新远程历史")
-            }
-        }
         .task(id: store.sessionID) {
             didInitialScroll = false
             followBottom = true

@@ -659,6 +659,9 @@ final class ConversationStore: ObservableObject {
         if draftFocusKey == target { draftFocusKey = nil }
     }
 
+    /// 关闭本机实时错误横幅；不影响历史失败轮的 lastTurnFailed / 消息 footer。
+    func dismissError() { errorText = nil }
+
     /// 记录离开聊天页时输入框是否仍有焦点（按草稿 key），回到同一会话时用于尽量恢复光标。
     func noteDraftFocus(for key: String) {
         draftFocusKey = key
@@ -984,6 +987,8 @@ final class ConversationStore: ObservableObject {
             hasMoreHistory = (frame["hasMore"] as? Bool) ?? false
             historySnapshotVersion &+= 1
             resetMessageDerivedStateForHistory()
+            // 新的权威快照到达：清掉上一次会话/实时请求留下的 transient 错误，历史失败轮只保留 lastTurnFailed/footer。
+            errorText = nil
             todos = []; goal = nil
             if let projections = frame["projections"] as? JSONObject,
                let values = projections["values"] as? JSONObject {
@@ -1305,7 +1310,7 @@ final class ConversationStore: ObservableObject {
             let reason = data["reason"] as? JSONObject
             let kind = reason?["kind"] as? String ?? "unknown"
             lastTurnFailed = kind != "completed"
-            if kind != "completed" {
+            if kind != "completed", !fromSnapshot {
                 let error = reason?["error"] as? JSONObject
                 errorText = error?["message"] as? String ?? "本轮未正常完成（\(kind)）"
             }
@@ -2806,6 +2811,7 @@ final class ConversationStore: ObservableObject {
 
     func refreshAfterProviderChange() async {
         guard let client, let mux else { return }
+        errorText = nil
         do {
             let catalog = try await client.call("models/catalog") as? JSONObject ?? [:]
             parseCatalog(catalog)
@@ -3040,6 +3046,7 @@ final class ConversationStore: ObservableObject {
 
     func startNewSession(in workspace: WorkspaceRow? = nil) async {
         guard let client, let mux, let choice = selectedModel, !isSending else { return }
+        errorText = nil
         do {
             followTask?.cancel()
             let workdir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -3070,6 +3077,7 @@ final class ConversationStore: ObservableObject {
 
     func switchSession(_ id: String) async {
         guard let client, let mux, id != sessionId, !isSending else { return }
+        errorText = nil
         followTask?.cancel()
         resetHistoryState()
         sessionId = id; messages = []; toolCalls = [:]; liveAssistantId = nil; pendingApproval = nil
@@ -3131,6 +3139,7 @@ final class ConversationStore: ObservableObject {
             if sessionId == id {
                 // 当前会话归档后回到空白新会话状态
                 resetHistoryState()
+                errorText = nil
                 sessionId = nil; messages = []; currentTitle = "新会话"; isReady = false
                 activityItems = []; activityIndexByCallId = [:]; reasoningIndex = nil; turnStartedAt = nil; turnEndedAt = nil; lastTurnFailed = false
                 resetSessionStats()
@@ -3245,6 +3254,7 @@ final class ConversationStore: ObservableObject {
     private func detachActiveSessionForDelete() -> (id: String, title: String)? {
         guard let id = sessionId else { return nil }
         let previousTitle = currentTitle
+        errorText = nil
         followTask?.cancel()
         followTask = nil
         resetHistoryState()
@@ -3272,6 +3282,7 @@ final class ConversationStore: ObservableObject {
     /// 删除失败（如插件拒绝运行中的会话）时恢复被脱离的当前会话：重新打开 follow 拉回历史快照与投影。
     private func restoreActiveSessionAfterFailedDelete(id: String, title: String) async {
         guard let client, let mux else { return }
+        errorText = nil
         followTask?.cancel()
         followTask = nil
         sessionId = id

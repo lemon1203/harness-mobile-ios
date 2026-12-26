@@ -746,21 +746,6 @@ final class ConnectionRegistry: ObservableObject {
         return profiles[index]
     }
 
-    /// 手动添加自建中转/Cloudflare 备用地址；不改模式、不自动切换。
-    func addManualCandidateLine(profileID: UUID,
-                                urlString: String,
-                                label: String,
-                                kind: RemoteNetworkLineKind) -> ConnectionProfile? {
-        guard let index = profiles.firstIndex(where: { $0.id == profileID }),
-              let url = AIHubDirectAddress.normalizedBaseURL(from: urlString) else { return nil }
-        let line = RemoteNetworkLine(urlString: url.absoluteString, label: label, kind: kind)
-        var lines = profiles[index].candidateLines.filter { $0.urlString != line.urlString }
-        lines.append(line)
-        profiles[index].candidateLines = lines
-        save()
-        return profiles[index]
-    }
-
     /// 兼容旧调用：仅添加未配对档案，不联网。新界面只通过配对流程添加。
     func add(name: String, host: String, port: Int) {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1454,13 +1439,6 @@ private struct RemoteConnectionDetailView: View {
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button {
-                    HMHaptics.tap()
-                    showNetworkLines = true
-                } label: {
-                    Image(systemName: "network")
-                }
-                .accessibilityLabel("网络线路")
-                Button {
                     Task { await refreshDetail() }
                 } label: {
                     Image(systemName: "arrow.clockwise")
@@ -1931,8 +1909,6 @@ private struct RemoteNetworkLinesSheet: View {
     @State private var isMeasuring = false
     @State private var switchError: String?
     @State private var measureTask: Task<Void, Never>?
-    @State private var manualAddress = ""
-    @State private var manualAddError: String?
 
     private var currentProfile: ConnectionProfile {
         registry.profiles.first(where: { $0.id == profile.id }) ?? profile
@@ -1961,32 +1937,7 @@ private struct RemoteNetworkLinesSheet: View {
                 } header: {
                     Text("线路选择")
                 } footer: {
-                    Text("自动模式优先直连，直连不可达时经自建中转/Cloudflare 兜底；手动模式固定指定线路。只支持同一台电脑的局域网/IPv6/手填直连/自建中转/Cloudflare，不支持裸 TCP 或厂家云中转。")
-                }
-                Section {
-                    TextField("https://your-relay.example.com", text: $manualAddress)
-                        .font(.system(size: 13, design: .monospaced))
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    Button {
-                        addManualAddress()
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "plus.circle")
-                            Text("添加中转地址")
-                        }
-                        .font(.system(size: 13.5, weight: .medium))
-                        .foregroundStyle(HMColor.accent)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(manualAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    if let manualAddError {
-                        HMNotice(text: manualAddError, tone: .error, icon: "exclamationmark.triangle.fill")
-                    }
-                } header: {
-                    Text("手动添加兜底地址")
-                } footer: {
-                    Text("只填自建中转公网地址（https://...）；注册密钥只保存在电脑端、手机不需要填。手动添加不改变自动/手动模式，也不会自动切换。")
+                    Text("线路地址由电脑自动下发（含配对二维码与连接信息）；自动模式优先直连，直连不可达时经自建中转/Cloudflare 兜底，手动模式固定指定线路。不支持裸 TCP 或厂家云中转。")
                 }
                 if let switchError {
                     Section {
@@ -2168,24 +2119,5 @@ private struct RemoteNetworkLinesSheet: View {
         HMHaptics.select()
         dismiss()
         Task { await state.autoSelectBestLine(profile: updated, registry: registry) }
-    }
-
-    private func addManualAddress() {
-        manualAddError = nil
-        let trimmed = manualAddress.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = AIHubDirectAddress.normalizedBaseURL(from: trimmed) else {
-            manualAddError = "请输入有效的 http/https 中转地址（例如 https://...）。"
-            return
-        }
-        guard registry.addManualCandidateLine(profileID: currentProfile.id,
-                                              urlString: url.absoluteString,
-                                              label: "自建中转",
-                                              kind: .relay) != nil else {
-            manualAddError = "添加失败：找不到该远程电脑档案。"
-            return
-        }
-        manualAddress = ""
-        HMHaptics.success()
-        Task { await measureAll() }
     }
 }

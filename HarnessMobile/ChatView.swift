@@ -1094,6 +1094,18 @@ struct ChatView: View {
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
+            Button {
+                HMHaptics.tap()
+                store.dismissError()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(HMColor.textTertiary)
+                    .frame(width: 24, height: 24)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("关闭错误提示")
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
@@ -2669,25 +2681,47 @@ struct MessageBubble: View {
     @State private var activityChoice: Bool? = nil
 
     var body: some View {
-        let row = LocalChatUIMapper.messageRow(message,
-                                               isStreaming: isStreaming,
-                                               showsCopyAction: false,
-                                               copied: false,
-                                               onCopy: nil,
-                                               onOpenImage: onOpenImage)
-        VStack(alignment: .leading, spacing: 10) {
+        if message.role == .user {
+            let row = LocalChatUIMapper.messageRow(message,
+                                                   isStreaming: isStreaming,
+                                                   showsCopyAction: false,
+                                                   copied: false,
+                                                   onCopy: nil,
+                                                   onOpenImage: onOpenImage)
             ConversationRowView(row: .message(row), activityChoice: $activityChoice)
                 .environmentObject(settings)
-            if message.role != .user {
-                if message.text.isEmpty && isStreaming { HMTypingIndicator() }
-                if !message.changedFiles.isEmpty { ChangedFilesCard(files: message.changedFiles) }
-                if let footer = message.footer { localUsageFooter(footer) }
-                if showsCopyAction && !isStreaming { localMessageActionsRow }
-            }
+        } else {
+            assistantMessage
         }
     }
 
-    private func localUsageFooter(_ footer: TurnUsageFooter) -> some View {
+    /// 本机助手正文列严格保持 build45 布局：头像 26pt + spacing 10 = 36pt 缩进，
+    /// 空文本流式指示器、文件改动、用量页脚、复制按钮都在正文列内，顺序与样式一字不改。
+    private var assistantMessage: some View {
+        HStack(alignment: .top, spacing: 10) {
+            HMAssistantAvatar()
+            VStack(alignment: .leading, spacing: 10) {
+                if !message.text.isEmpty {
+                    HMMarkdownText(text: message.text, isStreaming: isStreaming)
+                } else if isStreaming {
+                    HMTypingIndicator()
+                }
+                if !message.changedFiles.isEmpty {
+                    ChangedFilesCard(files: message.changedFiles)
+                }
+                if let footer = message.footer {
+                    usageFooter(footer)
+                }
+                if showsCopyAction && !isStreaming {
+                    messageActionsRow
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func usageFooter(_ footer: TurnUsageFooter) -> some View {
         return HStack(spacing: 5) {
             if footer.totalTokens > 0, settings.usageDetail == .detailed {
                 Image(systemName: "sum")
@@ -2707,13 +2741,12 @@ struct MessageBubble: View {
 
     /// 已完成的助手回复只提供逐条「复制」；分叉是整段会话级操作，统一由侧栏原生 contextMenu 提供。
     /// 重新生成/点赞点踩暂未接入（官方移动端 overlay 已禁用 feedback 类插件，且无 regenerate RPC），故不放置假按钮。
-    private var localMessageActionsRow: some View {
-        HStack(spacing: 12) {
+    private var messageActionsRow: some View {
+        HStack(spacing: 8) {
             Button {
-                HMHaptics.tap()
                 onCopy?()
             } label: {
-                HStack(spacing: 4) {
+                HStack(spacing: 5) {
                     Image(systemName: copied ? "checkmark" : "doc.on.doc")
                         .font(.system(size: 10.5, weight: .semibold))
                     Text(copied ? "已复制" : "复制")
