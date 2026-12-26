@@ -1862,7 +1862,7 @@ private struct RemoteSessionRowView: View {
 
     var body: some View {
         return NavigationLink {
-            RemoteHistoryView(profile: profile, session: row)
+            RemoteChatView(profile: profile, session: row)
                 .id(row.id)
         } label: {
             HMSidebarSessionRowContent(title: row.title) {

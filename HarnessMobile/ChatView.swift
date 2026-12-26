@@ -364,11 +364,13 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
     }
 
     private var canSend: Bool {
-        hasDraftContent && store.currentSessionID != nil && !store.isSending && !isRunningCommand && store.isReady && store.selectedModel != nil
+        store.capabilities.canSend
+            && hasDraftContent && store.currentSessionID != nil && !store.isSending && !isRunningCommand && store.isReady && store.selectedModel != nil
     }
 
     private var canSendBusy: Bool {
-        hasDraftContent && store.currentSessionID != nil && store.isSending && !isRunningCommand && store.isReady
+        store.capabilities.canSend
+            && hasDraftContent && store.currentSessionID != nil && store.isSending && !isRunningCommand && store.isReady
             && store.selectedModel != nil && !store.busySendInFlight
     }
 
@@ -859,8 +861,52 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
 
     private var isChatMode: Bool { store.selectedPreset == "chat" }
 
-    /// 空态：大标题/引导/工作区胶囊 + Agent|聊天 分段；聊天隐藏模式胶囊并显示说明，Agent 显示真实模式胶囊。
+    /// 空态门控：可发送后端显示本机欢迎/工作区/模式入口；只读后端只显示只读占位，不暴露本机入口。
+    @ViewBuilder
     private var emptyState: some View {
+        if store.capabilities.canSend {
+            localWelcomeState
+        } else {
+            remoteReadOnlyEmptyState
+        }
+    }
+
+    private var remoteReadOnlyEmptyState: some View {
+        VStack(spacing: 14) {
+            Spacer(minLength: 20)
+            if !store.isReady {
+                ProgressView()
+                    .controlSize(.regular)
+                    .tint(HMColor.accent)
+                Text("正在读取远程会话历史…")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(HMColor.textSecondary)
+            } else if store.errorText != nil {
+                HMStateCard(
+                    icon: "wifi.exclamationmark",
+                    title: "暂时无法读取远程历史",
+                    message: "请确认电脑在线或网络可用；连接恢复后会自动重试。",
+                    tint: HMColor.warning
+                )
+            } else {
+                HMStateCard(
+                    icon: "bubble.left.and.bubble.right",
+                    title: "此会话暂无可见历史消息",
+                    message: "只读模式 · 电脑端产生新的对话后会自动显示在这里。",
+                    tint: HMColor.textSecondary
+                )
+            }
+            Spacer(minLength: 20)
+        }
+        .padding(.horizontal, HMMetrics.pagePadding)
+        .frame(maxWidth: 560)
+        .frame(maxWidth: .infinity)
+        .padding(.top, 30)
+        .accessibilityElement(children: .combine)
+    }
+
+    /// 本机空态：大标题/引导/工作区胶囊 + Agent|聊天 分段；聊天隐藏模式胶囊并显示说明，Agent 显示真实模式胶囊。
+    private var localWelcomeState: some View {
         VStack(spacing: 0) {
             Spacer(minLength: 0)
             VStack(alignment: .center, spacing: 14) {
@@ -1116,7 +1162,49 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
 
     // MARK: - 输入栏（多行输入 + 附件 / 权限 / 模型 / 发送停止工具栏）
 
+    @ViewBuilder
     private var composer: some View {
+        if store.capabilities.canSend {
+            writableComposer
+        } else {
+            remoteReadOnlyBar
+        }
+    }
+
+    /// 只读后端底栏：不渲染 TextField、附件、发送/停止、模型/权限等任何可写入口。
+    private var remoteReadOnlyBar: some View {
+        HStack(alignment: .top, spacing: 9) {
+            Image(systemName: "lock.shield")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(HMColor.textSecondary)
+                .padding(.top, 1)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("只读历史 · 来自电脑端会话")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(HMColor.textPrimary)
+                Text("不支持在此发送、审批或编辑；电脑端继续对话后，这里会自动更新。")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(HMColor.textSecondary)
+                    .lineSpacing(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(HMColor.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(HMColor.hairline, lineWidth: 0.8)
+        )
+        .padding(.horizontal, 12)
+        .padding(.top, 6)
+        .padding(.bottom, showsSessionStatsBar ? 0 : 12)
+        .accessibilityElement(children: .combine)
+    }
+
+    private var writableComposer: some View {
         VStack(alignment: .leading, spacing: 6) {
             if let candidate = screenshotCoordinator.candidate {
                 recentScreenshotChip(candidate)
