@@ -6,7 +6,8 @@
 
 ## 当前状态（2026-12-26 夜）
 
-- **最新版本：build 64（本次提交，SHA 以 `git log -1` 为准）**。**Windows 未本地编译、未真机，静态检查与离线回放通过，待 CI/真机验收。**
+- **最新版本：build 65（本次提交，SHA 以 `git log -1` 为准）**。**Windows 未本地编译、未真机，静态检查与离线回放通过，待 CI/真机验收。**
+- build 65 = 修 build 64 CI 唯一 Swift 独占访问编译错：远程工具步骤追加前先读 `order` 并构造局部 record/entry，再单独 append，行为不变。
 - build 64 = 修 build 63 CI 三处 Swift 编译错：远程 store 补等价 `officialToolResultText`；思考正文改用实际组件 `HMMarkdownText`；官方过程组排序拆成显式类型循环/排序，解除 `OfficialProcessPresentation.swift:726` 类型检查超时。官方过程规则不变。
 - build 63 = 修 build 62 CI 编译错：新增官方图标 `Assets.xcassets` 后，assetcatalog 要求名为 `AppIcon` 的图标集；补充不透明 1024×1024 AppIcon（深色底、终端提示符与青蓝点缀）及单尺寸 universal Contents.json。build 62 的官方过程/终态逻辑无改动。
 - build 62 = 官方过程语义对齐 + 远程结束态根治：去掉自创“执行过程 · N 步”汇总卡，按官方 DSH 源码重做轮次头（已完成/用时、已停止、处理失败、深度求索中）、过程组归纳、思考/工具/重试独立行、内联详情、失败原因/max-tokens 提示与官方图标资产；本机历史/实时和远程历史/实时映射，远程历史缺字段处明确降级；权威历史终态集合过滤重连 opening `live-steps` 缓存，修复完成后仍显示运行中；会话显示升级为官方四档并迁移旧设置，手机默认标准且折叠后仅最终回答。
@@ -25,7 +26,8 @@
 
 | build | 提交 | 内容 | 状态 |
 |---|---|---|---|
-| 64 | 本次提交 | 修 build 63 CI：补 `officialToolResultText`、思考用 `HMMarkdownText`、拆显式排序消除类型检查超时 | 已推送，待 CI/真机 |
+| 65 | 本次提交 | 修 build 64 CI：拆开 `officialLiveTimeline` append 与参数重读，消除 Swift exclusivity violation | 已推送，待 CI/真机 |
+| 64 | `5ed5c1f` | 修 build 63 CI：补 `officialToolResultText`、思考用 `HMMarkdownText`、拆显式排序消除类型检查超时 | 已推送，CI 独占访问错由 65 修 |
 | 63 | `aec710f` | 修 build 62 CI：补 1024×1024 AppIcon 及 appiconset，解决新增 Assets.xcassets 后缺少 AppIcon 的编译错 | 已推送，CI 编译错由 64 修 |
 | 62 | `3ac1af3` | 官方四级过程显示、重试/工具/思考行与官方图标；权威历史终态对账；官方四档会话显示设置 | 已推送，CI 缺 AppIcon 由 63 修 |
 | 61 | `af80787` | 远程胶囊/结束态/文件卡直接操作 + 远程用量条与作用域 | 已推送，真机验证文件卡/胶囊/统计；结束态仍有问题由 62 根治 |

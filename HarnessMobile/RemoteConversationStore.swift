@@ -1215,8 +1215,10 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
                                                 detailAvailable: args != nil,
                                                 canLoadDetail: true,
                                                 argsRaw: args, live: true)
-            officialLiveTimeline?.entries.append(.tool(OfficialToolRecord(
-                step: step, startedAt: time, order: officialLiveTimeline?.entries.count ?? 0)))
+            let order = officialLiveTimeline?.entries.count ?? 0
+            let record = OfficialToolRecord(step: step, startedAt: time, order: order)
+            let entry = OfficialTurnEntry.tool(record)
+            officialLiveTimeline?.entries.append(entry)
         }
     }
 
