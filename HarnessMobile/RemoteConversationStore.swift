@@ -62,6 +62,8 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     @Published private(set) var lastTurnFailed = false
     @Published private(set) var activityItems: [ActivityItem] = []
     @Published private(set) var transientErrorText: String?
+    /// 底部用量统计条/明细弹层：官方 session/stats projections（与 ConversationStore 同解析口径）。
+    @Published private(set) var sessionStats = SessionStatsSummary()
     /// 默认乐观：尝试发送/停止；遇 403 permission-denied 降级 `.aiHubReadOnly`（不自动重试，保留草稿）。
     @Published private(set) var capabilities: AgentCapabilities = .aiHubWritable
 
@@ -85,6 +87,8 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     /// 过程块详情/补页缓存变更信号（只用于驱动 SwiftUI 重算；数据在下方的私有字典/集合）。
     @Published private(set) var activityRevision = 0
     private var rawLiveActivityGroup: ConversationActivityGroup?
+    /// `turn/end` 权威收口过的最大 turn；之后迟到/重放的同 turn live 帧只可补全步骤，不得复活发送态或 running。
+    private var lastEndedLiveTurn: Int?
     private var stepDetailCache: [String: ActivityStepDetailOverlay] = [:]
     private var stepDetailLoadingKeys: Set<String> = []
     private var stepDetailErrors: [String: String] = [:]
@@ -97,6 +101,9 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     private var liveChunkToolCallIDByIndex: [Int: String] = [:]
     private var liveChunkActiveToolCallID: String?
     private var postTurnRefreshTask: Task<Void, Never>?
+    private var statsTask: Task<Void, Never>?
+    private var statsGeneration = UUID()
+    private var statsSessionID: String?
 
     private var streamTask: Task<Void, Never>?
     private var streamTaskToken = UUID()
@@ -130,17 +137,56 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         streamCursor = max(streamCursor, history.lastSeq)
         reconcileOptimisticWithHistory()
         if !isReady { isReady = true }
+        scheduleStatsRefresh()
     }
 
     func refreshRemote() async {
         // 同一时间只允许一个历史请求：翻页在途时不并发刷新（避免 beginOperation 取消在途翻页）。
-        guard !olderLoadInFlight else { return }
+        guard !olderLoadInFlight else {
+            scheduleStatsRefresh()
+            return
+        }
         dismissedErrorMessage = nil
         await history.refresh()
         guard !Task.isCancelled else { return }
         streamCursor = max(streamCursor, history.lastSeq)
         reconcileOptimisticWithHistory()
         if !isReady { isReady = true }
+        scheduleStatsRefresh()
+    }
+
+    /// 统计只随首屏/权威刷新/生成收口拉取，不跟每个 token 走；迟到响应按 sessionID + 代次丢弃，失败保留旧值或空态。
+    private func scheduleStatsRefresh(delayMilliseconds: Int = 0) {
+        statsTask?.cancel()
+        let sid = sessionID
+        let generation = UUID()
+        statsGeneration = generation
+        statsTask = Task { @MainActor [weak self] in
+            if delayMilliseconds > 0 {
+                do {
+                    try await Task.sleep(for: .milliseconds(delayMilliseconds))
+                } catch {
+                    return
+                }
+            }
+            guard !Task.isCancelled, let self,
+                  self.sessionID == sid,
+                  self.statsGeneration == generation else { return }
+            do {
+                let client = try self.makeClient()
+                let projections = try await client.sessionStats(sessionId: sid)
+                guard !Task.isCancelled,
+                      self.sessionID == sid,
+                      self.statsGeneration == generation,
+                      self.statsSessionID == nil || self.statsSessionID == sid else { return }
+                self.sessionStats = ConversationStore.parseSessionStats(projections)
+                self.statsSessionID = sid
+            } catch is CancellationError {
+                // 被更新的请求或取消取代。
+            } catch {
+                // 统计是辅助信息：保留已有值（或空态），不打断聊天、不写错误横幅。
+            }
+        }
     }
 
     /// 兼容旧调用；M2a 的 RemoteChatView 不再启动 history 2.8s 轮询。
@@ -171,6 +217,11 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     func cancel() {
         postTurnRefreshTask?.cancel()
         postTurnRefreshTask = nil
+        statsTask?.cancel()
+        statsTask = nil
+        statsGeneration = UUID()
+        statsSessionID = nil
+        sessionStats = SessionStatsSummary()
         stopStreaming()
         history.cancel()
         invalidateActivityRequests()
@@ -203,6 +254,23 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
 
     var currentSessionID: String? { history.sessionID }
     var currentTitle: String { history.title }
+
+    /// 远程标题胶囊第二行：模式用 GET /session 的 agentPreset + 既有 HMPresetDisplay 中文映射；只读展示，不提供切换。
+    var headerPresetDisplayName: String? {
+        guard let raw = history.sessionDetail?.agentPreset?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else { return nil }
+        return HMPresetDisplay.name(for: raw)
+    }
+
+    /// 最近一条带非空 actualModel.model 的历史项；模型名为主，provider 不抢主名、缺失不补假值。
+    var latestModelDisplayName: String? {
+        history.items.compactMap { item -> (seq: Int, model: String)? in
+            guard let raw = item.actualModel?.model.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !raw.isEmpty else { return nil }
+            return (seq: item.seq, model: raw)
+        }
+        .max(by: { $0.seq < $1.seq })?.model
+    }
 
     var errorText: String? {
         if let transient = transientErrorText, !transient.isEmpty { return transient }
@@ -869,7 +937,6 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     var sessions: [SessionRow] { [] }
     var workspaces: [WorkspaceRow] { [] }
     var workspaceForNewSession: String? { nil }
-    var sessionStats: SessionStatsSummary { SessionStatsSummary() }
     var goal: SessionGoal? { nil }
     var todos: [SessionTodoItem] { [] }
 
@@ -1370,13 +1437,18 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
             return isFinal ? .reconnectOnly : .resyncRequired
 
         case "turn/start":
+            let incomingTurn = intValue(data["turn"])
+            if let incomingTurn, let ended = lastEndedLiveTurn, incomingTurn <= ended {
+                // 重放/迟到的旧轮 turn/start：turn/end 已权威收口，直接忽略。
+                break
+            }
             isSending = true
             lastTurnFailed = false
             turnStartedAt = eventTime ?? Date()
             turnEndedAt = nil
             activityItems = []
             streamingDraftText = ""
-            let turn = intValue(data["turn"])
+            let turn = incomingTurn
             if streamingDraftMessageID == nil
                 || (streamingDraftTurn != nil && turn != nil && streamingDraftTurn != turn)
                 || hasFinalAssistantForCurrentTurn {
@@ -1398,6 +1470,10 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
             guard chunkType == "text-delta",
                   let text = chunk["text"] as? String, !text.isEmpty else { break }
             let turn = intValue(data["turn"])
+            if isFinishedLiveTurn(turn) {
+                // 同一轮在 turn/end 之后迟到的正文增量：不复活 isSending / 草稿。
+                break
+            }
             if !isSending {
                 clearLiveActivityForNewSendIfNeeded()
                 isSending = true
@@ -1493,6 +1569,14 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         case "turn/end":
             let reason = data["reason"] as? JSONObject
             let kind = stringValue(reason?["kind"]) ?? "completed"
+            let endedTurn = intValue(data["turn"]) ?? rawLiveActivityGroup?.turn ?? streamingDraftTurn
+            if let endedTurn {
+                lastEndedLiveTurn = max(lastEndedLiveTurn ?? endedTurn, endedTurn)
+                if var raw = rawLiveActivityGroup, raw.turn == nil {
+                    raw.turn = endedTurn
+                    rawLiveActivityGroup = raw
+                }
+            }
             isSending = false
             turnEndedAt = eventTime ?? Date()
             lastTurnFailed = kind != "completed"
@@ -1520,7 +1604,10 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
             }
             finishLiveActivityTurn(kind: kind)
             if rawLiveActivityGroup != nil {
+                // 历史刷新完成时 refreshRemote() 会拉取权威统计，无需再发一次。
                 schedulePostTurnHistoryRefresh()
+            } else {
+                scheduleStatsRefresh(delayMilliseconds: 320)
             }
             streamingDraftText = ""
             streamingDraftMessageID = nil
@@ -1556,7 +1643,53 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
 
     // MARK: - 远程实时过程（session/live-steps → 当前轮过程组）
 
+    private func resolvedLiveTurn(_ incoming: Int?) -> Int? {
+        incoming ?? rawLiveActivityGroup?.turn ?? streamingDraftTurn
+    }
+
+    /// turn/end 已收口的轮（含更早轮）视为 finished；只有明确更大的新 turn 才重新进入 live。
+    private func isFinishedLiveTurn(_ incoming: Int?) -> Bool {
+        guard let ended = lastEndedLiveTurn else { return false }
+        guard let turn = resolvedLiveTurn(incoming) else { return true }
+        return turn <= ended
+    }
+
+    private func lateTerminalState(group: ConversationActivityGroup, incoming: String?) -> String {
+        if let normalized = ConversationActivitySupport.normalizedState(incoming),
+           normalized == "error" || normalized == "stopped" || normalized == "max-tokens" {
+            return normalized
+        }
+        return ConversationActivitySupport.normalizedState(group.lifecycleState) == "ok" ? "ok" : "stopped"
+    }
+
+    /// 已收口 turn 的迟到 full/增量帧：只补全步骤字段/追加缺失步骤，绝不改发送态、组 lifecycle/stayOpen 或把步骤写回 running。
+    private func mergeLateLiveSteps(_ rawSteps: [JSONObject], into group: inout ConversationActivityGroup) {
+        for entry in rawSteps {
+            guard var incoming = makeLiveActivityStep(entry: entry, turn: group.turn) else { continue }
+            if let existingIndex = group.steps.firstIndex(where: { $0.id == incoming.id }) {
+                var step = group.steps[existingIndex]
+                if (step.name ?? "").isEmpty { step.name = incoming.name }
+                if (step.summary ?? "").isEmpty { step.summary = incoming.summary }
+                if step.callID == nil { step.callID = incoming.callID }
+                if step.index == nil { step.index = incoming.index }
+                if step.seq == nil { step.seq = incoming.seq }
+                if step.resultSeq == nil { step.resultSeq = incoming.resultSeq }
+                if !step.canLoadDetail { step.canLoadDetail = incoming.canLoadDetail }
+                let currentState = ConversationActivitySupport.normalizedState(step.state)
+                if currentState == nil || currentState == "running" {
+                    step.state = lateTerminalState(group: group, incoming: incoming.state)
+                }
+                group.steps[existingIndex] = step
+            } else {
+                incoming.state = lateTerminalState(group: group, incoming: incoming.state)
+                group.steps.append(incoming)
+            }
+        }
+        group.stepCount = max(group.stepCount, group.steps.count)
+    }
+
     private func beginLiveActivityTurn(turn: Int?) {
+        if let turn, let ended = lastEndedLiveTurn, turn <= ended { return }
         liveChunkToolCallIDByIndex.removeAll()
         liveChunkActiveToolCallID = nil
         if var existing = rawLiveActivityGroup, turn != nil, existing.turn == turn {
@@ -1617,29 +1750,35 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     }
 
     private func applyLiveStepsFrame(full: Bool, turn: Int?, rawSteps: [JSONObject]) {
-        let rawWasActive = rawLiveActivityGroup == nil
-            || ConversationActivitySupport.normalizedState(rawLiveActivityGroup?.lifecycleState) == "running"
-        if !isSending, rawWasActive || full {
-            // 重连时服务端先补一份 opening live-steps（不一定再发 turn/start）：同步进入“生成中”状态，
-            // 否则 ChatView 因 turnStartedAt 为空不会显示实时过程块。
+        let effectiveTurn = resolvedLiveTurn(turn)
+        if isFinishedLiveTurn(turn) {
+            guard var existing = rawLiveActivityGroup,
+                  let effectiveTurn,
+                  existing.turn == effectiveTurn else { return }
+            mergeLateLiveSteps(rawSteps, into: &existing)
+            rawLiveActivityGroup = existing
+            bumpActivityRevision()
+            return
+        }
+        if !isSending {
+            // 重连时服务端先补一份 opening live-steps（不一定再发 turn/start）：仅当 turn 未被收口且确属新轮时进入“生成中”。
             isSending = true
             lastTurnFailed = false
             if turnStartedAt == nil { turnStartedAt = Date() }
             turnEndedAt = nil
         }
-        let effectiveTurn = turn ?? rawLiveActivityGroup?.turn ?? streamingDraftTurn
         var group: ConversationActivityGroup
         if full {
-            group = ConversationActivityGroup(lifecycleState: isSending ? "running" : (rawLiveActivityGroup?.lifecycleState ?? "running"),
-                                              stayOpen: isSending ? true : (rawLiveActivityGroup?.stayOpen ?? true),
+            group = ConversationActivityGroup(lifecycleState: "running",
+                                              stayOpen: true,
                                               turn: effectiveTurn)
         } else if let current = rawLiveActivityGroup,
-                  turn == nil || current.turn == nil || current.turn == turn {
+                  effectiveTurn == nil || current.turn == nil || current.turn == effectiveTurn {
             group = current
             if group.turn == nil { group.turn = effectiveTurn }
         } else {
-            group = ConversationActivityGroup(lifecycleState: isSending ? "running" : "completed",
-                                              stayOpen: isSending,
+            group = ConversationActivityGroup(lifecycleState: "running",
+                                              stayOpen: true,
                                               turn: effectiveTurn)
         }
         for entry in rawSteps {
@@ -1663,13 +1802,8 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         group.stepsTruncated = false
         group.stepsLoadingMore = false
         group.stepsLoadError = nil
-        if isSending || group.steps.contains(where: { ConversationActivitySupport.normalizedState($0.state) == "running" }) {
-            group.lifecycleState = "running"
-            group.stayOpen = true
-        } else if group.lifecycleState == nil {
-            group.lifecycleState = "completed"
-            group.stayOpen = false
-        }
+        group.lifecycleState = "running"
+        group.stayOpen = true
         rawLiveActivityGroup = group
         bumpActivityRevision()
     }
@@ -1718,13 +1852,6 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     }
 
     private func applyLiveToolCallDelta(_ chunk: JSONObject, turn: Int?) {
-        if !isSending, rawLiveActivityGroup == nil
-            || ConversationActivitySupport.normalizedState(rawLiveActivityGroup?.lifecycleState) == "running" {
-            isSending = true
-            lastTurnFailed = false
-            if turnStartedAt == nil { turnStartedAt = Date() }
-            turnEndedAt = nil
-        }
         let chunkIndex = intValue(chunk["index"])
         if let id = stringValue(chunk["id"]) {
             liveChunkActiveToolCallID = id
@@ -1739,18 +1866,61 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
             callID = liveChunkActiveToolCallID
         }
         guard let callID, !callID.isEmpty else { return }
-        let effectiveTurn = turn ?? rawLiveActivityGroup?.turn ?? streamingDraftTurn
-        var group = rawLiveActivityGroup
-            ?? ConversationActivityGroup(lifecycleState: isSending ? "running" : "completed",
-                                         stayOpen: isSending,
-                                         turn: effectiveTurn)
-        if group.turn == nil { group.turn = effectiveTurn }
         let name = stringValue(chunk["name"])?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let id = ConversationActivityStep.stableID(kind: "tool",
-                                                    callId: callID,
-                                                    turn: group.turn,
-                                                    seq: nil,
-                                                    index: nil)
+        let id = "tool:\(callID)"
+        let effectiveTurn = turn ?? rawLiveActivityGroup?.turn ?? streamingDraftTurn
+        if isFinishedLiveTurn(turn) {
+            // 已收口 turn 的迟到工具身份帧：只补名字/摘要/新步骤，保持完成态，不置 isSending、不写 running。
+            guard var group = rawLiveActivityGroup,
+                  let effectiveTurn,
+                  group.turn == effectiveTurn else { return }
+            if let index = group.steps.firstIndex(where: { $0.id == id }) {
+                var step = group.steps[index]
+                if let name, !name.isEmpty {
+                    step.name = name
+                    if (step.summary ?? "").isEmpty {
+                        let computed = ConversationActivitySupport.toolStepSummary(name: name, rawArgs: nil)
+                        if !computed.isEmpty { step.summary = computed }
+                    }
+                }
+                step.canLoadDetail = true
+                let currentState = ConversationActivitySupport.normalizedState(step.state)
+                if currentState == nil || currentState == "running" {
+                    step.state = lateTerminalState(group: group, incoming: step.state)
+                }
+                group.steps[index] = step
+            } else {
+                let summary = name.map { ConversationActivitySupport.toolStepSummary(name: $0, rawArgs: nil) }
+                group.steps.append(ConversationActivityStep(id: id,
+                                                            kind: "tool",
+                                                            name: name?.isEmpty == true ? nil : name,
+                                                            summary: summary?.isEmpty == true ? nil : summary,
+                                                            state: lateTerminalState(group: group, incoming: "running"),
+                                                            callID: callID,
+                                                            turn: group.turn,
+                                                            canLoadDetail: true))
+            }
+            group.stepCount = max(group.stepCount, group.steps.count)
+            rawLiveActivityGroup = group
+            bumpActivityRevision()
+            return
+        }
+        if !isSending {
+            isSending = true
+            lastTurnFailed = false
+            if turnStartedAt == nil { turnStartedAt = Date() }
+            turnEndedAt = nil
+        }
+        var group: ConversationActivityGroup
+        if let current = rawLiveActivityGroup,
+           effectiveTurn == nil || current.turn == nil || current.turn == effectiveTurn {
+            group = current
+        } else {
+            group = ConversationActivityGroup(lifecycleState: "running",
+                                              stayOpen: true,
+                                              turn: effectiveTurn)
+        }
+        if group.turn == nil { group.turn = effectiveTurn }
         if let index = group.steps.firstIndex(where: { $0.id == id }) {
             if let name, !name.isEmpty {
                 group.steps[index].name = name
@@ -1776,10 +1946,8 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
                                                         canLoadDetail: true))
         }
         group.stepCount = group.steps.count
-        if isSending || group.steps.contains(where: { ConversationActivitySupport.normalizedState($0.state) == "running" }) {
-            group.lifecycleState = "running"
-            group.stayOpen = true
-        }
+        group.lifecycleState = "running"
+        group.stayOpen = true
         rawLiveActivityGroup = group
         bumpActivityRevision()
     }
@@ -1803,6 +1971,17 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
             state = "error"
         }
         let id = "tool:\(callID)"
+        let eventTurn = intValue(data["turn"])
+        if let eventTurn, let ended = lastEndedLiveTurn, eventTurn <= ended {
+            // 已收口轮迟到的结果：只更新同轮已存在步骤的状态，不追加到新轮、不复活 running/isSending。
+            guard var existing = rawLiveActivityGroup, existing.turn == eventTurn else { return }
+            if let index = existing.steps.firstIndex(where: { $0.id == id }) {
+                existing.steps[index].state = state
+                rawLiveActivityGroup = existing
+                bumpActivityRevision()
+            }
+            return
+        }
         if let index = group.steps.firstIndex(where: { $0.id == id }) {
             group.steps[index].state = state
         } else if isSending || ConversationActivitySupport.normalizedState(group.lifecycleState) == "running" {
@@ -2113,32 +2292,56 @@ struct RemoteChatView: View {
                 capsuleLabel(showsChevron: true)
             }
             .buttonStyle(.plain)
-            .frame(maxWidth: 220)
-            .accessibilityLabel("\(store.currentTitle)，会话菜单")
+            .accessibilityLabel("\(store.currentTitle)，\(remoteStatusText)，会话菜单")
             .accessibilityHint("轻点打开远程会话菜单")
             .accessibilityAddTraits(.isButton)
+            .frame(maxWidth: 300)
         } else {
             capsuleLabel(showsChevron: false)
-                .frame(maxWidth: 220)
-                .accessibilityLabel(store.currentTitle)
+                .frame(maxWidth: 300)
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel("\(store.currentTitle)，\(remoteStatusText)")
+        }
+    }
+
+    /// 第二行状态：生成中只显示「正在生成」；空闲时为「模式 · 模型」，缺失项自然省略。
+    private var remoteStatusText: String {
+        if store.isSending { return "正在生成" }
+        let preset = store.headerPresetDisplayName
+        let model = store.latestModelDisplayName
+        switch (preset, model) {
+        case let (preset?, model?):
+            return "\(preset) · \(model)"
+        case let (preset?, nil):
+            return preset
+        case let (nil, model?):
+            return model
+        default:
+            return "远程会话"
         }
     }
 
     private func capsuleLabel(showsChevron: Bool) -> some View {
-        return HStack(spacing: 4) {
-            Text(store.currentTitle.isEmpty ? "远程会话" : store.currentTitle)
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(HMColor.textPrimary)
-                .lineLimit(1)
-                .truncationMode(.tail)
-            if showsChevron {
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(HMColor.textTertiary)
+        return VStack(spacing: 1) {
+            HStack(spacing: 4) {
+                Text(store.currentTitle.isEmpty ? "远程会话" : store.currentTitle)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(HMColor.textPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                if showsChevron {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(HMColor.textTertiary)
+                }
             }
+            Text(remoteStatusText)
+                .font(.system(size: 11, weight: .regular))
+                .foregroundStyle(HMColor.textSecondary)
+                .lineLimit(1)
         }
         .padding(.horizontal, 12)
-        .frame(height: 36)
+        .frame(height: 44)
         .modifier(HMGlassCapsuleModifier())
         .contentShape(Capsule())
     }

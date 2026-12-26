@@ -61,6 +61,8 @@ struct RemoteSessionDetail: Equatable {
     let sessionId: String
     let title: String
     let cwd: String?
+    /// GET /session 的当前模式 id（如 standard / ptc）；缺失或空串时头部状态行优雅降级。
+    let agentPreset: String?
     let blank: Bool
     let lastSeq: Int?
 
@@ -72,6 +74,7 @@ struct RemoteSessionDetail: Equatable {
             sessionId: sessionId,
             title: RemoteHistoryJSON.string(raw["title"]) ?? "",
             cwd: RemoteHistoryJSON.string(raw["cwd"]),
+            agentPreset: RemoteHistoryJSON.string(raw["agentPreset"]),
             blank: RemoteHistoryJSON.bool(raw["blank"]) ?? false,
             lastSeq: RemoteHistoryJSON.int(raw["lastSeq"])
         )

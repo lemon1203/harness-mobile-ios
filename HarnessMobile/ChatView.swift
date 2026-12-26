@@ -455,7 +455,7 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
                 composer
                 // 统计条回到 composer 正下方（用户确认的底部布局），点开明细弹层能力保留。
                 if showsSessionStatsBar {
-                    SessionStatsBar(stats: store.sessionStats) { section in
+                    SessionStatsBar(stats: store.sessionStats, usageDetail: effectiveUsageDetail) { section in
                         HMHaptics.tap()
                         statsDetailSection = section
                         showStatsDetail = true
@@ -619,9 +619,13 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
     }
 
     /// 当前显示模式下确实有可展示的统计组（避免简洁模式只有总 token 时出现空白条；键盘隐藏时才参与底部布局）。
+    private var effectiveUsageDetail: UsageDetail {
+        settings.usageDetail(for: store.activityDisplayBackend)
+    }
+
     private var hasAvailableSessionStats: Bool {
         store.sessionStats.hasVisibleStats
-            && !SessionStatsBar.groups(for: store.sessionStats, detail: settings.usageDetail).isEmpty
+            && !SessionStatsBar.groups(for: store.sessionStats, detail: effectiveUsageDetail).isEmpty
     }
 
     /// 实际显示统计条：键盘可见时按无统计条处理，composer 用最小底部间距、模型浮层用无统计条基准。
@@ -2642,8 +2646,8 @@ struct TodoPanelView: View {
 // MARK: - 会话统计条（官方 sessionStats / tokenUsage / contextPressure）
 
 struct SessionStatsBar: View {
-    @EnvironmentObject private var settings: AppSettings
     let stats: SessionStatsSummary
+    let usageDetail: UsageDetail
     let onOpen: (StatsDetailSection) -> Void
 
     struct StatGroup: Identifiable {
@@ -2767,7 +2771,7 @@ struct SessionStatsBar: View {
 
     @ViewBuilder
     var body: some View {
-        let groups = Self.groups(for: stats, detail: settings.usageDetail)
+        let groups = Self.groups(for: stats, detail: usageDetail)
         if !groups.isEmpty {
             HStack(spacing: 10) {
                 ForEach(groups) { group in
@@ -2805,6 +2809,10 @@ struct MessageBubble: View {
     var onLoadOlderSteps: (() async -> Void)? = nil
     var onLoadStepDetail: ((ConversationActivityStep) -> Void)? = nil
     @State private var activityChoice: Bool? = nil
+
+    private var effectiveUsageDetail: UsageDetail {
+        settings.usageDetail(for: activityBackend)
+    }
 
     var body: some View {
         if message.role == .user {
@@ -2886,7 +2894,7 @@ struct MessageBubble: View {
 
     private func usageFooter(_ footer: TurnUsageFooter) -> some View {
         return HStack(spacing: 5) {
-            if footer.totalTokens > 0, settings.usageDetail == .detailed {
+            if footer.totalTokens > 0, effectiveUsageDetail == .detailed {
                 Image(systemName: "sum")
                     .font(.system(size: 8.5, weight: .semibold))
                 Text("用量 \(HMStatsFormat.compact(footer.totalTokens)) tok")

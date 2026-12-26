@@ -568,6 +568,21 @@ final class AIHubDirectClient {
                               query: Self.queryString([("sessionId", trimmed)]))
     }
 
+    /// GET `/api/mobile/v1/session/stats`：只读会话统计投影（sessionStats / tokenUsage / contextPressure / contextBreakdown）。
+    /// 响应 `{ok:true, projections:{...}}`，仅返回 projections；失败抛错，由调用方保留旧值/空态。
+    func sessionStats(sessionId: String) async throws -> JSONObject {
+        let trimmed = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw AIHubDirectError.invalidRequest("缺少 sessionId。") }
+        let reply = try await send(method: "GET",
+                                   path: "session/stats",
+                                   query: Self.queryString([("sessionId", trimmed)]))
+        guard (reply["ok"] as? Bool) == true,
+              let projections = reply["projections"] as? JSONObject else {
+            throw AIHubDirectError.invalidResponse
+        }
+        return projections
+    }
+
     /// POST `/api/mobile/v1/workspace/unarchive-session`：把归档会话恢复到活跃列表（需 files.write 权限）。
     func unarchiveSession(sessionId: String, requestId: String = UUID().uuidString) async throws -> JSONObject {
         let trimmed = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)

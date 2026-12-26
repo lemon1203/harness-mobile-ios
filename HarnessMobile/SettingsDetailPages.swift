@@ -170,7 +170,7 @@ struct SettingsConversationDisplayPage: View {
                         footer: "只影响远程电脑会话的过程显示与展开方式；修改这里不会影响本机手机。"
                     )
                 }
-                usageGroup
+                usageGroups
             }
         }
     }
@@ -178,7 +178,7 @@ struct SettingsConversationDisplayPage: View {
     private var scopeGroup: some View {
         HMSettingsGroup(
             header: "作用范围",
-            footer: "统一设置：本机与远程共用同一套工作步骤显示与展开方式。分开设置：本机手机与远程电脑各存一套，只影响对应端，互不影响；未单独改过的一端跟随当前统一配置。"
+            footer: "统一设置：本机与远程共用同一套工作步骤显示、展开方式与用量口径。分开设置：本机手机与远程电脑各存一套，只影响对应端，互不影响；未单独改过的一端跟随当前统一配置。切换作用域不会丢掉已保存的独立设置。"
         ) {
             HMSettingControlBlock(title: "会话显示作用域", subtitle: settings.activityDisplayScope.detail) {
                 HMSegmentedPicker(
@@ -250,12 +250,39 @@ struct SettingsConversationDisplayPage: View {
         }
     }
 
-    private var usageGroup: some View {
-        HMSettingsGroup(header: "用量与性能", footer: "详细显示轮次、步数、速度、总 token、缓存命中与上下文占用；简洁只显示速度、缓存命中与上下文占用（每轮详细显示用量、简洁只显示时间）。") {
+    @ViewBuilder
+    private var usageGroups: some View {
+        let footer = "详细显示轮次、步数、速度、总 token、缓存命中与上下文占用；简洁只显示速度、缓存命中与上下文占用（每轮详细显示用量、简洁只显示时间）。"
+        if settings.activityDisplayScope == .unified {
+            usageGroup(header: "用量与性能", footer: footer, selection: $settings.usageDetail)
+        } else {
+            usageGroup(header: "用量与性能 · 本机手机",
+                       footer: footer + "只影响本机手机上的底部统计条、明细与每轮用量；远程电脑使用自己的口径。",
+                       selection: usageBinding(for: .local))
+            usageGroup(header: "用量与性能 · 远程电脑",
+                       footer: footer + "只影响远程电脑会话的底部统计条、明细与每轮用量；修改这里不会影响本机手机。",
+                       selection: usageBinding(for: .remote))
+        }
+    }
+
+    private func usageBinding(for backend: ActivityDisplayBackend) -> Binding<UsageDetail> {
+        Binding(
+            get: { settings.usageDetail(for: backend) },
+            set: { newValue in
+                guard newValue != settings.usageDetail(for: backend) else { return }
+                settings.setUsageDetail(newValue, for: backend)
+            }
+        )
+    }
+
+    private func usageGroup(header: String,
+                            footer: String,
+                            selection: Binding<UsageDetail>) -> some View {
+        return HMSettingsGroup(header: header, footer: footer) {
             HMSettingControlBlock(title: "底部与每轮显示") {
                 HMSegmentedPicker(
                     options: UsageDetail.allCases,
-                    selection: $settings.usageDetail,
+                    selection: selection,
                     title: { $0.title }
                 )
             }

@@ -149,8 +149,8 @@ enum ActivityDisplayScope: String, CaseIterable, Identifiable, Hashable {
 
     var detail: String {
         switch self {
-        case .unified: return "本机手机与远程电脑共用同一套工作步骤与展开方式。"
-        case .separate: return "本机手机与远程电脑各存一套，只影响对应端，互不影响。"
+        case .unified: return "本机手机与远程电脑共用同一套工作步骤、展开方式与用量显示口径。"
+        case .separate: return "本机手机与远程电脑各存一套工作步骤、展开方式与用量显示口径，只影响对应端，互不影响。"
         }
     }
 }
@@ -253,6 +253,8 @@ final class AppSettings: ObservableObject {
     static let remoteActivityVisibilityKey = "harness-mobile.settings.activity-remote-visibility.v1"
     static let remoteActivityExpansionKey = "harness-mobile.settings.activity-remote-expansion.v1"
     static let usageDetailKey = "harness-mobile.settings.usage-detail.v1"
+    static let localUsageDetailKey = "harness-mobile.settings.usage-detail-local.v1"
+    static let remoteUsageDetailKey = "harness-mobile.settings.usage-detail-remote.v1"
     static let imageQualityKey = "harness-mobile.settings.image-quality.v1"
 
     private let defaults: UserDefaults
@@ -299,6 +301,15 @@ final class AppSettings: ObservableObject {
         didSet { defaults.set(usageDetail.rawValue, forKey: Self.usageDetailKey) }
     }
 
+    /// 分开设置时本机/远程的用量显示覆盖值：nil 继承当前统一 usageDetail，不写回独立 key。
+    @Published private var localUsageDetailOverride: UsageDetail? {
+        didSet { persistOptional(localUsageDetailOverride?.rawValue, key: Self.localUsageDetailKey) }
+    }
+
+    @Published private var remoteUsageDetailOverride: UsageDetail? {
+        didSet { persistOptional(remoteUsageDetailOverride?.rawValue, key: Self.remoteUsageDetailKey) }
+    }
+
     @Published var imageSendQuality: ImageSendQuality {
         didSet { defaults.set(imageSendQuality.rawValue, forKey: Self.imageQualityKey) }
     }
@@ -315,6 +326,8 @@ final class AppSettings: ObservableObject {
         self.remoteActivityVisibilityOverride = defaults.string(forKey: Self.remoteActivityVisibilityKey).flatMap { ActivityVisibility(rawValue: $0) }
         self.remoteActivityExpansionOverride = defaults.string(forKey: Self.remoteActivityExpansionKey).flatMap { ActivityExpansion(rawValue: $0) }
         self.usageDetail = UsageDetail(rawValue: defaults.string(forKey: Self.usageDetailKey) ?? "") ?? .detailed
+        self.localUsageDetailOverride = defaults.string(forKey: Self.localUsageDetailKey).flatMap { UsageDetail(rawValue: $0) }
+        self.remoteUsageDetailOverride = defaults.string(forKey: Self.remoteUsageDetailKey).flatMap { UsageDetail(rawValue: $0) }
         self.imageSendQuality = ImageSendQuality(rawValue: defaults.string(forKey: Self.imageQualityKey) ?? "") ?? .high
     }
 
@@ -377,6 +390,24 @@ final class AppSettings: ObservableObject {
         switch backend {
         case .local: localActivityExpansionOverride = value
         case .remote: remoteActivityExpansionOverride = value
+        }
+    }
+
+    /// 用量显示口径与过程显示共用同一作用域：统一时两端都用 usageDetail；
+    /// 分开时各读自己的覆盖值，缺失则继承当前统一值。
+    func usageDetail(for backend: ActivityDisplayBackend) -> UsageDetail {
+        guard activityDisplayScope == .separate else { return usageDetail }
+        switch backend {
+        case .local: return localUsageDetailOverride ?? usageDetail
+        case .remote: return remoteUsageDetailOverride ?? usageDetail
+        }
+    }
+
+    /// 分开设置时只写对应端的用量口径覆盖值，统一配置与另一端不受影响。
+    func setUsageDetail(_ value: UsageDetail, for backend: ActivityDisplayBackend) {
+        switch backend {
+        case .local: localUsageDetailOverride = value
+        case .remote: remoteUsageDetailOverride = value
         }
     }
 }

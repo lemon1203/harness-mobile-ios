@@ -6,7 +6,8 @@
 
 ## 当前状态（2026-12-26 夜）
 
-- **最新版本：build 60（本次提交，SHA 以 `git log -1` 为准）**。**Windows 未本地编译、未真机，静态检查通过，待 CI/真机验收。**
+- **最新版本：build 61（本次提交，SHA 以 `git log -1` 为准）**。**Windows 未本地编译、未真机，静态检查通过，待 CI/真机验收。**
+- build 61 = build 60 真机反馈与统计补齐：远程标题胶囊对齐本机两行（模式 · 模型／正在生成）；`turn/end` 权威收口并忽略同轮迟到实时帧恢复运行态；文件卡移除必经详情页，卡片放大并直接预览/分享/更多，自动查询状态、下载校验后 QuickLook/系统分享；远程接入 `/session/stats` 复用本机用量条与明细；用量详细/简洁支持统一或本机/远程分开。
 - build 60 = 修 build 59 CI 编译错：`ArtifactFiles.swift` 补 `import QuickLook` 使 `.quickLookPreview` 可用；`resolveLocalFileURL` 调用补 `path:` 标签；静态检查工具白名单加入 iOS 系统框架 `QuickLook`。功能与 59 相同。
 - build 59 = 完整批次：模型供应商配置补齐（显示名称、上下文窗口/最大输出、官方 `llm/discoverModels`、schema 思考档位与 API 参数值、保存顺序）；标题胶囊内纯 Tab 切换手机/电脑、远程 `…` 菜单；会话显示支持统一/本机与远程分开；本机＋远程轮次导航（搜索、连续补页、滚动定位）；本机/远程统一过程摘要、步骤列表与步骤详情（历史+实时、远程按需详情）；产物文件卡（本机预览/分享/复制路径，远程按需查询状态、直连分片下载并 E2EE 解密到手机后预览/分享）。**无本地 Swift 编译，CI 与真机表现待验收。**
 - build 58 = build 57 的编译修复：`ChatView.timelineStart` 增加 `guard` 后补显式 `return`，修复 CI 报错 `missing return in getter expected to return 'Int'`。
@@ -21,7 +22,8 @@
 
 | build | 提交 | 内容 | 状态 |
 |---|---|---|---|
-| 60 | 本次提交 | 修 build 59 CI 编译错：补 `QuickLook` import、补 `path:` 标签，检查器白名单加入 QuickLook | 已推送，待 CI/真机 |
+| 61 | 本次提交 | 远程胶囊/结束态/文件卡直接操作 + 远程用量条与作用域 | 已推送，待 CI/真机 |
+| 60 | `45b89ea` | 修 build 59 CI 编译错：补 `QuickLook` import、补 `path:` 标签，检查器白名单加入 QuickLook | 已推送，CI 编译成功，真机测试发现 61 修复项 |
 | 59 | `b7eca61` | 模型配置补齐、胶囊/菜单与设置作用域、两端轮次导航、统一过程摘要/步骤/详情、本机与远程直连文件卡；只借 LobsterAI 交互原则不搬其协议 | 已推送，CI 编译失败由 60 修 |
 | 58 | `7c3687a` | 修 build 57 CI 编译错：`ChatView.timelineStart` 的 `guard` 后补显式 `return` | 已推送 |
 | 57 | `f50f3a7` | 草稿跨页保留、隐藏 Tab + 快捷纯切换、键盘左滑返回、Anywhere 式显式单页翻页与锚点、历史工具/结构化富行、远程侧栏两胶囊、resync final 只重连 | 已推送，CI 编译失败由 58 修 |
