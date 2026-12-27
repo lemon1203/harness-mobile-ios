@@ -3412,8 +3412,6 @@ struct RemoteChatView: View {
     @StateObject private var turnLoader: RemoteTurnOutlineLoader
     /// 会话菜单里的「切换到手机」入口：只切到本机 Tab，保留两边 NavigationStack 原路径。
     private let onSwitchToLocal: (() -> Void)?
-    /// 唯一抽屉入口：M2 第一包过渡期在远程会话页打开全局抽屉。
-    var onOpenDrawer: (() -> Void)? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var activeHeaderMenu: RemoteHeaderMenu?
     @State private var showTurnNavigation = false
@@ -3429,12 +3427,10 @@ struct RemoteChatView: View {
     init(profile: ConnectionProfile,
          session: RemoteSessionRow,
          drafts: RemoteChatDraftStore,
-         onSwitchToLocal: (() -> Void)? = nil,
-         onOpenDrawer: (() -> Void)? = nil) {
+         onSwitchToLocal: (() -> Void)? = nil) {
         _store = StateObject(wrappedValue: RemoteConversationStore(profile: profile, session: session, drafts: drafts))
         _turnLoader = StateObject(wrappedValue: RemoteTurnOutlineLoader(profile: profile, sessionID: session.id))
         self.onSwitchToLocal = onSwitchToLocal
-        self.onOpenDrawer = onOpenDrawer
     }
 
     var body: some View {
@@ -3460,25 +3456,9 @@ struct RemoteChatView: View {
         .navigationTitle(store.currentTitle)
         .navigationBarTitleDisplayMode(.inline)
         .hmEnableInteractivePop()
-        .navigationBarBackButtonHidden(onOpenDrawer != nil)
         // 远程聊天页隐藏底部 Tab；返回远程列表/侧栏时系统自动恢复。
         .toolbar(.hidden, for: .tabBar)
         .toolbar {
-            if let onOpenDrawer {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button {
-                        HMHaptics.tap()
-                        onOpenDrawer()
-                    } label: {
-                        Image(systemName: "line.3.horizontal")
-                            .font(.system(size: 16, weight: .medium))
-                            .frame(width: 44, height: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("打开会话抽屉")
-                }
-            }
             ToolbarItem(placement: .principal) {
                 sessionCapsule
             }

@@ -793,22 +793,15 @@ final class ConnectionRegistry: ObservableObject {
 }
 
 struct RemoteConnectionsView: View {
-    @ObservedObject var registry: ConnectionRegistry
+    @StateObject private var registry = ConnectionRegistry()
     let remoteDrafts: RemoteChatDraftStore
     /// 远程聊天页顶部「本机」快捷入口：只切到本机 Tab，不改变本机/远程各自的页面栈。
     var onSwitchToLocal: (() -> Void)? = nil
-    /// 管理模式：只显示档案/连接修复/线路/归档恢复，不展示 active 会话列表。
-    var managementOnly: Bool = false
     @State private var showPairing = false
 
-    init(registry: ConnectionRegistry,
-         remoteDrafts: RemoteChatDraftStore,
-         onSwitchToLocal: (() -> Void)? = nil,
-         managementOnly: Bool = false) {
-        self.registry = registry
+    init(remoteDrafts: RemoteChatDraftStore, onSwitchToLocal: (() -> Void)? = nil) {
         self.remoteDrafts = remoteDrafts
         self.onSwitchToLocal = onSwitchToLocal
-        self.managementOnly = managementOnly
     }
 
     var body: some View {
@@ -871,9 +864,7 @@ struct RemoteConnectionsView: View {
                                                    state: registry.state(for: profile.id),
                                                    registry: registry,
                                                    remoteDrafts: remoteDrafts,
-                                                   onSwitchToLocal: onSwitchToLocal,
-                                                   showsActiveSessions: !managementOnly,
-                                                   initialContentMode: managementOnly ? .archived : .workspaces)
+                                                   onSwitchToLocal: onSwitchToLocal)
                     } label: {
                         RemoteProfileRow(profile: profile, state: registry.state(for: profile.id))
                     }
@@ -1399,13 +1390,12 @@ private struct AIHubQRScannerScreen: View {
 }
 
 /// 远程只读详情：读取 Keychain 凭据 → E2EE 拉取 sessions 与归档列表；仅提供归档恢复，不提供发送/模型/归档等其它写操作。
-struct RemoteConnectionDetailView: View {
+private struct RemoteConnectionDetailView: View {
     let profile: ConnectionProfile
     @ObservedObject var state: RemoteConnectionState
     @ObservedObject var registry: ConnectionRegistry
     let remoteDrafts: RemoteChatDraftStore
     var onSwitchToLocal: (() -> Void)? = nil
-    var showsActiveSessions: Bool = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showRepair = false
     @State private var showNetworkLines = false
@@ -1413,24 +1403,8 @@ struct RemoteConnectionDetailView: View {
     @State private var searchText = ""
     @State private var contentMode: RemoteDetailContentMode = .workspaces
 
-    init(profile: ConnectionProfile,
-         state: RemoteConnectionState,
-         registry: ConnectionRegistry,
-         remoteDrafts: RemoteChatDraftStore,
-         onSwitchToLocal: (() -> Void)? = nil,
-         showsActiveSessions: Bool = true,
-         initialContentMode: RemoteDetailContentMode = .workspaces) {
-        self.profile = profile
-        self.state = state
-        self.registry = registry
-        self.remoteDrafts = remoteDrafts
-        self.onSwitchToLocal = onSwitchToLocal
-        self.showsActiveSessions = showsActiveSessions
-        _contentMode = State(initialValue: showsActiveSessions ? initialContentMode : .archived)
-    }
-
     /// 远程详情侧栏的两个互斥内容模式：工作区列表 / 已归档列表。
-    enum RemoteDetailContentMode: Equatable {
+    private enum RemoteDetailContentMode: Equatable {
         case workspaces
         case archived
     }
@@ -1711,23 +1685,21 @@ struct RemoteConnectionDetailView: View {
     /// 顶部两个互斥内容模式胶囊：工作区 N / 已归档 M；计数都随当前搜索词更新。
     @ViewBuilder
     private var remoteContentModeChips: some View {
-        if showsActiveSessions {
-            HStack(spacing: 8) {
-                HMSidebarFilterChip(title: "工作区",
-                                    count: totalSearchMatchedCount,
-                                    selected: contentMode == .workspaces) {
-                    selectContentMode(.workspaces)
-                }
-                HMSidebarFilterChip(title: "已归档",
-                                    count: searchMatchedArchivedSessions.count,
-                                    selected: contentMode == .archived) {
-                    selectContentMode(.archived)
-                }
-                Spacer(minLength: 0)
+        HStack(spacing: 8) {
+            HMSidebarFilterChip(title: "工作区",
+                                count: totalSearchMatchedCount,
+                                selected: contentMode == .workspaces) {
+                selectContentMode(.workspaces)
             }
-            .padding(.horizontal, 2)
-            .padding(.vertical, 2)
+            HMSidebarFilterChip(title: "已归档",
+                                count: searchMatchedArchivedSessions.count,
+                                selected: contentMode == .archived) {
+                selectContentMode(.archived)
+            }
+            Spacer(minLength: 0)
         }
+        .padding(.horizontal, 2)
+        .padding(.vertical, 2)
     }
 
     private func selectContentMode(_ mode: RemoteDetailContentMode) {
@@ -1740,15 +1712,11 @@ struct RemoteConnectionDetailView: View {
 
     @ViewBuilder
     private var remoteModeContent: some View {
-        if !showsActiveSessions {
+        switch contentMode {
+        case .workspaces:
+            workspaceModeContent
+        case .archived:
             archivedModeContent
-        } else {
-            switch contentMode {
-            case .workspaces:
-                workspaceModeContent
-            case .archived:
-                archivedModeContent
-            }
         }
     }
 

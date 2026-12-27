@@ -199,7 +199,8 @@ struct HMDrawerOverlay: View {
                         .accessibilityHidden(true)
                 }
             }
-            .frame(width: geo.size.width, height: geo.size.height)
+            .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
+            .clipped()
         }
         .onChange(of: backend.scopeKey, initial: true) { _, _ in
             cachedScope = ""
