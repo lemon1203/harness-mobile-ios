@@ -302,49 +302,107 @@ struct RemoteWorkspaceItem: Identifiable, Equatable {
                             directories: directories ?? self.directories)
     }
 
+    /// 解析单条工作区对象（`/workspaces` item 或 `workspace/create` 的 `workspace`）；缺 workspaceId 返回 nil。
+    static func item(from raw: JSONObject, fallbackPath: String? = nil) -> RemoteWorkspaceItem? {
+        guard let workspaceID = (raw["workspaceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !workspaceID.isEmpty else { return nil }
+        let rawPath = (raw["path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let fallback = fallbackPath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let path = rawPath.isEmpty ? fallback : rawPath
+        let rawTitle = (raw["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let title = rawTitle.isEmpty ? RemoteWorkspaceGroup.fallbackWorkspaceTitle(path) : rawTitle
+        let sessionIds: [String]
+        if let typed = raw["sessionIds"] as? [String] {
+            sessionIds = typed
+        } else if let list = raw["sessionIds"] as? [Any] {
+            sessionIds = list.compactMap { $0 as? String }
+        } else {
+            sessionIds = []
+        }
+        let rawDirectories: [String]
+        if let typed = raw["directories"] as? [String] {
+            rawDirectories = typed.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        } else if let list = raw["directories"] as? [Any] {
+            rawDirectories = list.compactMap { $0 as? String }
+                .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        } else {
+            rawDirectories = []
+        }
+        let directories = rawDirectories.isEmpty ? (path.isEmpty ? [] : [path]) : rawDirectories
+        return RemoteWorkspaceItem(id: workspaceID,
+                                   title: title,
+                                   path: path,
+                                   sessionIds: sessionIds,
+                                   directories: directories)
+    }
+
     /// 解析失败（没有 items 数组）返回 nil，由调用方保留降级提示；空数组表示电脑端确实没有工作区。
     static func items(from reply: JSONObject) -> [RemoteWorkspaceItem]? {
         guard let rawItems = reply["items"] as? [JSONObject] else { return nil }
         var result: [RemoteWorkspaceItem] = []
         var seen = Set<String>()
-        for item in rawItems {
-            guard let workspaceID = (item["workspaceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !workspaceID.isEmpty, seen.insert(workspaceID).inserted else { continue }
-            let path = (item["path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let rawTitle = (item["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let title = rawTitle.isEmpty ? RemoteWorkspaceGroup.fallbackWorkspaceTitle(path) : rawTitle
-            let sessionIds: [String]
-            if let typed = item["sessionIds"] as? [String] {
-                sessionIds = typed
-            } else if let raw = item["sessionIds"] as? [Any] {
-                sessionIds = raw.compactMap { $0 as? String }
-            } else {
-                sessionIds = []
-            }
-            let rawDirectories: [String]
-            if let typed = item["directories"] as? [String] {
-                rawDirectories = typed.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-            } else if let raw = item["directories"] as? [Any] {
-                rawDirectories = raw.compactMap { $0 as? String }
-                    .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-            } else {
-                rawDirectories = []
-            }
-            let directories = rawDirectories.isEmpty ? (path.isEmpty ? [] : [path]) : rawDirectories
-            result.append(RemoteWorkspaceItem(id: workspaceID,
-                                              title: title,
-                                              path: path,
-                                              sessionIds: sessionIds,
-                                              directories: directories))
+        for rawItem in rawItems {
+            guard let parsed = item(from: rawItem), seen.insert(parsed.id).inserted else { continue }
+            result.append(parsed)
         }
         return result
     }
 }
 
-/// 统一远程写动作的进行中键：按会话或工作区查询。
+/// 远程目录根（`GET /directory/roots` 的 `roots[]`：name/path；hidden 恒 false，仅用于跨盘跳转）。
+struct RemoteDirectoryRoot: Identifiable, Equatable {
+    let id: String
+    let name: String
+    let path: String
+}
+
+/// 远程目录项（`listing.entries[]` 实际只返回可进入目录 `{name,path,hidden}`；保留 isDirectory 供前端过滤）。
+struct RemoteDirectoryEntry: Identifiable, Equatable {
+    let id: String
+    let name: String
+    let path: String
+    let isDirectory: Bool
+    let isHidden: Bool
+
+    init(id: String,
+         name: String,
+         path: String,
+         isDirectory: Bool = true,
+         isHidden: Bool = false) {
+        self.id = id
+        self.name = name
+        self.path = path
+        self.isDirectory = isDirectory
+        self.isHidden = isHidden
+    }
+}
+
+/// 一层远程目录（`GET /directory/list` 的 `listing`：path/home/crumbs/entries/truncated）。
+struct RemoteDirectoryListing: Equatable {
+    let path: String
+    let home: String?
+    let entries: [RemoteDirectoryEntry]
+    let crumbs: [RemoteDirectoryEntry]
+    let truncated: Bool
+
+    init(path: String,
+         home: String? = nil,
+         entries: [RemoteDirectoryEntry],
+         crumbs: [RemoteDirectoryEntry] = [],
+         truncated: Bool = false) {
+        self.path = path
+        self.home = home
+        self.entries = entries
+        self.crumbs = crumbs
+        self.truncated = truncated
+    }
+}
+
+/// 统一远程写动作的进行中键：按会话/工作区查询，或全局新建工作区。
 enum RemoteWriteKey: Hashable {
     case session(String)
     case workspace(String)
+    case newWorkspace
 }
 
 /// 归档被 `workspace/session-active` 拒绝时的确认提示数据（供 UI 弹一次「停止并归档」确认后带 stopActivity:true 重试）。
@@ -403,6 +461,13 @@ final class RemoteConnectionState: ObservableObject {
     var actionError: String? { archivedActionError }
     var actionSuccess: String? { archivedActionSuccess }
     var isPerformingWrite: Bool { !pendingWriteKeys.isEmpty }
+    /// 远程新建工作区进行中（覆盖 POST workspace/create + 可选 rename + fresh 刷新）。
+    var isCreatingWorkspace: Bool { pendingWriteKeys.contains(.newWorkspace) }
+
+    /// 清除统一成功提示（供 frontend 自动隐藏其他非新建会话成功提示）；失败提示保留。
+    func clearActionSuccess() {
+        archivedActionSuccess = nil
+    }
 
     /// 查询某会话是否有远程写动作在途。
     func isWritePending(sessionID: String) -> Bool {
@@ -945,10 +1010,11 @@ final class RemoteConnectionState: ObservableObject {
         return client
     }
 
-    /// 写成功后的统一收尾：保留成功提示；再以 fresh=1 串行重读。刷新失败不反写为操作失败/回滚。
+    /// 写成功后的统一收尾：保留成功提示（传 nil 则不保留持久成功提示）；再以 fresh=1 串行重读。
+    /// 刷新失败不反写为操作失败/回滚。
     private func finishSuccessfulWrite(profile: ConnectionProfile,
                                        generation: UUID,
-                                       successText: String) async {
+                                       successText: String?) async {
         guard sessionGeneration == generation, !Task.isCancelled else { return }
         sessionActivePrompt = nil
         archivedActionSuccess = successText
@@ -1055,6 +1121,21 @@ final class RemoteConnectionState: ObservableObject {
         if normalized == "workspace/environment-unsupported" {
             return "当前电脑端宿主不支持多目录工作区，无法添加目录。"
         }
+        if normalized == "workspace/invalid-path" {
+            return "目录路径无效或不在允许范围内，请重新选择远程目录。"
+        }
+        if normalized == "directory-picker/unreadable" {
+            return "无法读取该目录，可能不存在或没有访问权限。"
+        }
+        if normalized == "directory-picker/exists" {
+            return "同名文件夹已存在，请换一个名称。"
+        }
+        if normalized == "directory-picker/create-failed" {
+            return "无法创建文件夹，请检查名称或目录权限后重试。"
+        }
+        if normalized == "directory-picker/unavailable" {
+            return "当前电脑端宿主不支持目录浏览。"
+        }
         if normalized == "workspace-update-failed" || normalized == "workspace-update" {
             return "电脑端更新工作区目录失败。" + (trimmedMessage.isEmpty ? "" : "（\(trimmedMessage)）")
         }
@@ -1098,6 +1179,25 @@ final class RemoteConnectionState: ObservableObject {
             return status >= 500
         default:
             return false
+        }
+    }
+
+    /// 供组合操作（如创建后改名失败）复用现有中文错误分类，不写状态/日志。
+    private static func writeFailureSummary(_ error: Error) -> String {
+        guard let hub = error as? AIHubDirectError else {
+            return error.localizedDescription
+        }
+        switch hub {
+        case .permissionDenied(let required, _, let message):
+            return permissionDeniedText(required: required, message: message)
+        case .outsideAllowed(let message):
+            return outsideAllowedText(message)
+        case .sessionActive(let message, _, let activity):
+            return sessionActiveText(message: message, activity: activity)
+        case .http(let status, let code, let message, _):
+            return friendlyHTTPError(status: status, code: code, message: message)
+        default:
+            return hub.localizedDescription
         }
     }
 
@@ -1450,8 +1550,189 @@ final class RemoteConnectionState: ObservableObject {
                                        pendingInteraction: nil)
             await finishSuccessfulWrite(profile: profile,
                                         generation: generation,
-                                        successText: "已在工作区「\(workspaceTitle)」新建会话。")
+                                        successText: nil)
             return row
+        } catch {
+            guard sessionGeneration == generation, !Task.isCancelled else { return nil }
+            handleWriteFailure(error)
+            return nil
+        }
+    }
+
+    // MARK: - 目录浏览 / 新建目录 / 新建工作区
+
+    /// 目录读取/建目录共用客户端检查：仅在线且 client 就绪时可用；不置 needsRepair、不清列表、不改提示。
+    /// 离线/凭据失效抛出明确 AIHubDirectError，由 frontend 展示真实错误。
+    private func directoryClientOrThrow() throws -> AIHubDirectClient {
+        if isLoading || status == .connecting {
+            throw AIHubDirectError.network("正在连接电脑，请稍后再试。")
+        }
+        if needsRepair || status == .unpaired {
+            throw AIHubDirectError.invalidCredentials
+        }
+        guard status == .online, let client else {
+            throw AIHubDirectError.network("当前未连接电脑，请先刷新远程会话后再试。")
+        }
+        return client
+    }
+
+    private static func directoryFallbackName(for path: String) -> String {
+        let parts = path.split(whereSeparator: { $0 == "/" || $0 == "\\" })
+        if let last = parts.last, !last.isEmpty { return String(last) }
+        return path
+    }
+
+    /// 解析 `listing.entries` / `listing.crumbs`：真实目录项只有 `{name,path,hidden}`（均为目录）；
+    /// 若出现显式 isDirectory=false 或 type 非目录则过滤。保留路径/名称原样（含尾部空格）。
+    private static func directoryEntries(from rawEntries: [JSONObject], fallbackIsDirectory: Bool) -> [RemoteDirectoryEntry] {
+        var result: [RemoteDirectoryEntry] = []
+        var seen = Set<String>()
+        for raw in rawEntries {
+            if let isDir = raw["isDirectory"] as? Bool, !isDir { continue }
+            if let type = (raw["type"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               !type.isEmpty, type != "directory", type != "dir" {
+                continue
+            }
+            guard let path = raw["path"] as? String,
+                  !path.isEmpty,
+                  !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+            guard seen.insert(path).inserted else { continue }
+            let rawName = (raw["name"] as? String) ?? ""
+            let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? Self.directoryFallbackName(for: path)
+                : rawName
+            let hidden = (raw["hidden"] as? Bool) ?? false
+            result.append(RemoteDirectoryEntry(id: path,
+                                               name: name,
+                                               path: path,
+                                               isDirectory: fallbackIsDirectory,
+                                               isHidden: hidden))
+        }
+        return result
+    }
+
+    /// GET `/directory/roots`（files.read）：只读目录根；错误原样抛出，不置 needsRepair/不清列表。
+    func fetchDirectoryRoots(profile: ConnectionProfile) async throws -> [RemoteDirectoryRoot] {
+        let client = try directoryClientOrThrow()
+        let reply = try await client.directoryRoots()
+        guard let rawRoots = reply["roots"] as? [JSONObject] else {
+            throw AIHubDirectError.invalidResponse
+        }
+        var roots: [RemoteDirectoryRoot] = []
+        var seen = Set<String>()
+        for raw in rawRoots {
+            guard let path = raw["path"] as? String,
+                  !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  seen.insert(path).inserted else { continue }
+            let rawName = (raw["name"] as? String) ?? ""
+            let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? Self.directoryFallbackName(for: path)
+                : rawName
+            roots.append(RemoteDirectoryRoot(id: path, name: name, path: path))
+        }
+        return roots
+    }
+
+    /// GET `/directory/list?path=…`（files.read）：返回一层目录（仅目录项；保留 hidden 标记）。
+    /// 错误原样抛出，不置 needsRepair/不清列表。
+    func fetchDirectoryListing(path: String?, profile: ConnectionProfile) async throws -> RemoteDirectoryListing {
+        let client = try directoryClientOrThrow()
+        let reply = try await client.listDirectory(path: path)
+        guard let listing = reply["listing"] as? JSONObject,
+              let rawPath = listing["path"] as? String,
+              !rawPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw AIHubDirectError.invalidResponse
+        }
+        guard let rawEntries = listing["entries"] as? [JSONObject] else {
+            throw AIHubDirectError.invalidResponse
+        }
+        let rawHome = (listing["home"] as? String) ?? ""
+        let home = rawHome.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : rawHome
+        let rawCrumbs = (listing["crumbs"] as? [JSONObject]) ?? []
+        let entries = Self.directoryEntries(from: rawEntries, fallbackIsDirectory: true)
+        let crumbs = Self.directoryEntries(from: rawCrumbs, fallbackIsDirectory: true)
+        let truncated = (listing["truncated"] as? Bool) ?? false
+        return RemoteDirectoryListing(path: rawPath,
+                                      home: home,
+                                      entries: entries,
+                                      crumbs: crumbs,
+                                      truncated: truncated)
+    }
+
+    /// POST `/directory/create`（files.write）：在 parentPath 下建一个子文件夹，返回新建目录的远程绝对路径。
+    /// 失败原样抛 AIHubDirectError（401/403 permission-denied / directory-picker/exists 等由 UI 展示）。
+    func createRemoteDirectory(parentPath: String, name: String, profile: ConnectionProfile) async throws -> String {
+        let client = try directoryClientOrThrow()
+        let reply = try await client.createDirectory(path: parentPath, name: name)
+        guard let createdPath = reply["path"] as? String,
+              !createdPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw AIHubDirectError.invalidResponse
+        }
+        return createdPath
+    }
+
+    /// 把远程目录采纳为新工作区（files.write）：POST workspace/create，可选随后 renameWorkspace。
+    /// 返回最新 workspaceItems 中的项（fresh 刷新失败则返回本地构造项，不丢已创建事实）。
+    /// rename 失败策略：工作区**已创建**，不谎报改名成功；返回已创建工作区并保留成功提示 + 追加明确改名失败错误。
+    @discardableResult
+    func createWorkspace(path: String, title: String?, profile: ConnectionProfile) async -> RemoteWorkspaceItem? {
+        let key = RemoteWriteKey.newWorkspace
+        guard prepareWrite(key: key) else { return nil }
+        defer { endWrite(key) }
+        guard let client = writeClientOrReportUnavailable() else { return nil }
+        let generation = sessionGeneration
+        let trimmedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        do {
+            let reply = try await client.createWorkspace(path: path)
+            guard sessionGeneration == generation, !Task.isCancelled else { return nil }
+            guard let workspaceObject = reply["workspace"] as? JSONObject,
+                  let createdItem = RemoteWorkspaceItem.item(from: workspaceObject, fallbackPath: path) else {
+                archivedActionSuccess = nil
+                archivedActionError = "电脑端已返回创建工作区结果，但缺少工作区信息。请刷新工作区列表确认是否已创建，再决定是否重试。"
+                return nil
+            }
+            var localItem = createdItem
+            var renameFailureSummary: String?
+            if !trimmedTitle.isEmpty, trimmedTitle != createdItem.title {
+                do {
+                    let renameReply = try await client.renameWorkspace(workspaceId: createdItem.id,
+                                                                       title: trimmedTitle)
+                    guard sessionGeneration == generation, !Task.isCancelled else { return createdItem }
+                    let replyTitle = ((renameReply["workspace"] as? JSONObject)?["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let resolvedTitle: String
+                    if let replyTitle, !replyTitle.isEmpty {
+                        resolvedTitle = replyTitle
+                    } else {
+                        resolvedTitle = trimmedTitle
+                    }
+                    localItem = createdItem.with(title: resolvedTitle)
+                } catch {
+                    guard sessionGeneration == generation, !Task.isCancelled else { return createdItem }
+                    renameFailureSummary = Self.writeFailureSummary(error)
+                    if let hub = error as? AIHubDirectError, hub.requiresRepair {
+                        applyUnrepairableCredentialFailure(hub)
+                    }
+                }
+            }
+            let successText = (trimmedTitle.isEmpty || renameFailureSummary != nil)
+                ? "已创建工作区「\(createdItem.title)」。"
+                : "已创建工作区「\(localItem.title)」。"
+            await finishSuccessfulWrite(profile: profile,
+                                        generation: generation,
+                                        successText: successText)
+            guard sessionGeneration == generation, !Task.isCancelled else { return localItem }
+            if let renameFailureSummary {
+                let renameNotice = "工作区已创建（当前名称「\(createdItem.title)」），但重命名失败：\(renameFailureSummary)"
+                if let existing = archivedActionError, !existing.isEmpty {
+                    archivedActionError = "\(renameNotice) \(existing)"
+                } else {
+                    archivedActionError = renameNotice
+                }
+            }
+            if let latest = workspaceItems.first(where: { $0.id == createdItem.id }) {
+                return latest
+            }
+            return localItem
         } catch {
             guard sessionGeneration == generation, !Task.isCancelled else { return nil }
             handleWriteFailure(error)

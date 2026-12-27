@@ -5130,6 +5130,59 @@ final class ConversationStore: ObservableObject {
         return finalRow
     }
 
+    /// 重命名本机工作区：官方 workspace/rename，仅改登记标题，成功后同步本地行。
+    func renameWorkspace(id: String, title: String) async throws {
+        guard let client else { throw WebEngineError(message: "引擎未连接") }
+        let workspaceID = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !workspaceID.isEmpty else { throw WebEngineError(message: "缺少工作区 ID") }
+        guard !trimmed.isEmpty else { throw WebEngineError(message: "工作区名称不能为空") }
+        let args: JSONObject = ["request": ["workspaceId": workspaceID, "title": trimmed]]
+        let raw = try await client.call("workspace/rename", args: args) as? JSONObject
+        let updated: WorkspaceRow?
+        if let view = raw?["workspace"] as? JSONObject, let row = parseWorkspace(view), row.id == workspaceID {
+            updated = row
+        } else {
+            updated = nil
+        }
+        if let index = workspaces.firstIndex(where: { $0.id == workspaceID }) {
+            if let updated {
+                workspaces[index] = updated
+            } else {
+                let old = workspaces[index]
+                workspaces[index] = WorkspaceRow(id: old.id,
+                                                 title: trimmed,
+                                                 path: old.path,
+                                                 sessionIds: old.sessionIds)
+            }
+        } else if let updated {
+            workspaces.append(updated)
+        }
+    }
+
+    /// 删除本机工作区登记：官方 workspace/delete；保留目录和会话，只移除登记并刷新归属。
+    func deleteWorkspace(id: String) async throws {
+        guard let client else { throw WebEngineError(message: "引擎未连接") }
+        let workspaceID = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !workspaceID.isEmpty else { throw WebEngineError(message: "缺少工作区 ID") }
+        _ = try await client.call("workspace/delete", args: ["request": ["workspaceId": workspaceID]])
+        workspaces.removeAll { $0.id == workspaceID }
+        if defaultWorkspaceId == workspaceID {
+            defaultWorkspaceId = workspaces.first?.id
+        }
+        await loadSessions()
+    }
+
+    /// 本机 DSH 0.3 工作区只支持单一主目录，没有多目录工作区 API；明确失败，不伪造成功。
+    func addWorkspaceDirectory(id: String, path: String) async throws {
+        let workspaceID = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !workspaceID.isEmpty, !trimmedPath.isEmpty else {
+            throw WebEngineError(message: "缺少工作区 ID 或目录路径")
+        }
+        throw WebEngineError(message: "当前本机引擎不支持多目录工作区")
+    }
+
     /// 空白页 Agent / 聊天 模式切换：Agent = 官方原版 standard preset，聊天 = 官方 chat preset。
     /// 官方 preset 只在创建会话时确定；仅空态/空白会话（无消息且不在生成）可切换并新建/复用空白会话，
     /// 已有历史的消息禁止从任何入口换 preset，避免误改当前对话或另起空白会话丢失上下文。

@@ -30,12 +30,13 @@ struct ContentView: View {
     @State private var activeChat: HMActiveChat?
     @State private var activeRemoteRow: RemoteSessionRow?
     @State private var showPairing = false
-    @State private var showAddWorkspace = false
+    @State private var addWorkspacePresentation: HMRootAddWorkspacePresentation?
     @State private var linesProfileID: UUID?
     @State private var repairProfileID: UUID?
     @State private var utilitySheet: HMRootUtilitySheet?
     @State private var didAttemptRestore = false
     @State private var localRestoreInFlight = false
+    @State private var drawerCloseToken = 0
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @EnvironmentObject private var taskNotifications: TaskNotificationCoordinator
@@ -68,7 +69,7 @@ struct ContentView: View {
               utilitySheet == nil,
               !showPairing,
               repairProfileID == nil,
-              !showAddWorkspace,
+              addWorkspacePresentation == nil,
               linesProfileID == nil else { return nil }
         switch activeChat {
         case .local(let sessionID):
@@ -104,6 +105,7 @@ struct ContentView: View {
     @MainActor
     private func openLocalNotificationDestination(_ sessionID: String) {
         didAttemptRestore = true
+        cancelScheduledDrawerClose()
         selectedSource = .local
         Task { @MainActor in
             if !chat.isReady {
@@ -130,6 +132,7 @@ struct ContentView: View {
     @MainActor
     private func openRemoteNotificationDestination(profileID: UUID, sessionID: String) {
         didAttemptRestore = true
+        cancelScheduledDrawerClose()
         guard let profile = registry.profiles.first(where: { $0.id == profileID }) else {
             selectedSource = .local
             drawerPresented = true
@@ -230,6 +233,9 @@ struct ContentView: View {
             HMRootLastChatStore.save(nil)
             drawerPresented = true
         }
+        if case .some(.remote(let profileID)) = addWorkspacePresentation, !ids.contains(profileID) {
+            addWorkspacePresentation = nil
+        }
     }
 
     var body: some View {
@@ -252,7 +258,7 @@ struct ContentView: View {
                                           search: rootSearch,
                                           metadata: metadata,
                                           onSelectLocalSession: { selectLocalSession($0) },
-                                          onOpenAddWorkspace: { showAddWorkspace = true },
+                                          onOpenAddWorkspace: { openAddWorkspaceForSelectedSource() },
                                           onOpenProviders: { utilitySheet = .providers },
                                           onOpenPairing: { showPairing = true },
                                           onOpenExtensions: { utilitySheet = .extensions },
@@ -333,8 +339,8 @@ struct ContentView: View {
                 AIHubPairingSheet(registry: registry, repairProfileID: repairProfileID)
             }
         }
-        .sheet(isPresented: $showAddWorkspace) {
-            AddWorkspaceView(chat: chat)
+        .sheet(item: $addWorkspacePresentation) { presentation in
+            addWorkspaceSheetContent(presentation)
         }
         .sheet(isPresented: Binding(get: { linesProfileID != nil },
                                    set: { if !$0 { linesProfileID = nil } })) {
@@ -448,6 +454,7 @@ struct ContentView: View {
     private func finishLocalRestore(sessionID: String) async {
         guard !didAttemptRestore else { return }
         guard chat.isReady else { return }
+        cancelScheduledDrawerClose()
         await chat.loadSessions()
         guard !Task.isCancelled,
               chat.sessions.contains(where: { $0.id == sessionID && !chat.archivedSessionIDs.contains($0.id) }) else {
@@ -463,13 +470,17 @@ struct ContentView: View {
             return
         }
         didAttemptRestore = true
-        activeChat = .local(sessionID: sessionID)
+        let target = HMActiveChat.local(sessionID: sessionID)
+        activeChat = target
         selectedSource = .local
-        drawerPresented = false
+        HMRootLastChatStore.save(target)
+        // 恢复/通知回跳与手动选会话一致：先挂载新页完成首帧，再关闭抽屉弹簧。
+        await closeDrawerAfterMountedPage(expected: target)
     }
 
     @MainActor
     private func restoreRemote(profile: ConnectionProfile, sessionID: String) async {
+        cancelScheduledDrawerClose()
         await ensureLoaded(profile: profile)
         let state = registry.state(for: profile.id)
         guard !Task.isCancelled else { return }
@@ -482,9 +493,12 @@ struct ContentView: View {
             drawerPresented = true
             return
         }
+        let target = HMActiveChat.remote(profileID: profile.id, sessionID: sessionID)
         activeRemoteRow = row
-        activeChat = .remote(profileID: profile.id, sessionID: sessionID)
-        drawerPresented = false
+        activeChat = target
+        selectedSource = .remote(profileID: profile.id)
+        HMRootLastChatStore.save(target)
+        await closeDrawerAfterMountedPage(expected: target)
     }
 
     /// 单一等待入口：若已有 load 在途则等待结束，避免 guard !isLoading 静默丢弃导致误判离线。
@@ -517,29 +531,101 @@ struct ContentView: View {
         Task { await loadAndProbe(profile: profile) }
     }
 
+    /// 根页左下「新建工作区」按当前来源分流：本机走本地 AddWorkspaceView，远程只走远程专用 Sheet，绝不回落本机。
+    private func openAddWorkspaceForSelectedSource() {
+        switch selectedSource {
+        case .local:
+            addWorkspacePresentation = .local
+        case .remote(let profileID):
+            guard registry.profiles.contains(where: { $0.id == profileID }) else { return }
+            addWorkspacePresentation = .remote(profileID: profileID)
+        }
+    }
+
+    @ViewBuilder
+    private func addWorkspaceSheetContent(_ presentation: HMRootAddWorkspacePresentation) -> some View {
+        switch presentation {
+        case .local:
+            AddWorkspaceView(chat: chat)
+        case .remote(let profileID):
+            if let profile = registry.profiles.first(where: { $0.id == profileID }) {
+                RemoteAddWorkspaceSheet(profile: profile,
+                                        state: registry.state(for: profile.id))
+            } else {
+                Color.clear
+            }
+        }
+    }
+
+    @MainActor
+    private func cancelScheduledDrawerClose() {
+        drawerCloseToken &+= 1
+    }
+
+    /// 新聊天页先在抽屉仍打开时挂载并完成首帧布局，再启动抽屉关闭弹簧；
+    /// 避免 activeChat 切换 / RemoteChatView 首次重建与 spring 同帧争主线程。
+    @MainActor
+    private func closeDrawerAfterMountedPage(expected: HMActiveChat) async {
+        drawerCloseToken &+= 1
+        let token = drawerCloseToken
+        guard drawerPresented else { return }
+        // 两次 yield + 主队列下一轮 + 约两帧，只做极短调度，不等待网络结果。
+        await Task.yield()
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        await Task.yield()
+        do {
+            try await Task.sleep(for: .milliseconds(32))
+        } catch {
+            return
+        }
+        guard !Task.isCancelled, token == drawerCloseToken,
+              activeChat == expected, drawerPresented else { return }
+        drawerPresented = false
+    }
+
     private func selectLocalSession(_ id: String) {
         guard !id.isEmpty else { return }
         didAttemptRestore = true
+        cancelScheduledDrawerClose()
         Task { @MainActor in
             await chat.switchSession(id)
             guard !Task.isCancelled, chat.currentSessionID == id else {
                 drawerPresented = true
                 return
             }
-            activeChat = .local(sessionID: id)
+            let target = HMActiveChat.local(sessionID: id)
+            activeChat = target
             selectedSource = .local
-            HMRootLastChatStore.save(.local(sessionID: id))
-            drawerPresented = false
+            HMRootLastChatStore.save(target)
+            await closeDrawerAfterMountedPage(expected: target)
         }
     }
 
     private func selectRemoteSession(profile: ConnectionProfile, row: RemoteSessionRow) {
         didAttemptRestore = true
+        cancelScheduledDrawerClose()
+        let target = HMActiveChat.remote(profileID: profile.id, sessionID: row.id)
         activeRemoteRow = row
-        activeChat = .remote(profileID: profile.id, sessionID: row.id)
+        activeChat = target
         selectedSource = .remote(profileID: profile.id)
-        HMRootLastChatStore.save(.remote(profileID: profile.id, sessionID: row.id))
-        drawerPresented = false
+        HMRootLastChatStore.save(target)
+        Task { @MainActor in
+            await closeDrawerAfterMountedPage(expected: target)
+        }
+    }
+}
+
+private enum HMRootAddWorkspacePresentation: Identifiable {
+    case local
+    case remote(profileID: UUID)
+
+    var id: String {
+        switch self {
+        case .local: return "local"
+        case .remote(let profileID): return "remote-\(profileID.uuidString)"
+        }
     }
 }
 
@@ -586,6 +672,7 @@ struct RootProvidersPage: View {
                 .hmEnableInteractivePop()
         }
         .tint(HMColor.accent)
+        .hmInteractiveDismissOnSwipe()
     }
 }
 struct ChatDetailView: View {
@@ -1105,6 +1192,35 @@ struct ChatDetailView: View {
 
 // MARK: - 本机侧边栏（整页）
 
+private enum LocalWorkspacePrompt: Identifiable {
+    case rename(workspaceID: String, title: String)
+    case addDirectoryUnsupported
+    case delete(workspaceID: String, title: String)
+
+    var id: String {
+        switch self {
+        case .rename(let id, _): return "workspace-rename-\(id)"
+        case .addDirectoryUnsupported: return "workspace-add-directory-unsupported"
+        case .delete(let id, _): return "workspace-delete-\(id)"
+        }
+    }
+}
+
+/// LocalSidebarPage 单一 alert 调度：会话重命名 / 运行中归档确认 / 工作区重命名、添加目录、删除共用同一 alert。
+private enum LocalSidebarAlert: Identifiable {
+    case renameSession(SessionRow)
+    case archiveRunningSession(SessionRow)
+    case workspace(LocalWorkspacePrompt)
+
+    var id: String {
+        switch self {
+        case .renameSession(let row): return "rename-session-\(row.id)"
+        case .archiveRunningSession(let row): return "archive-session-\(row.id)"
+        case .workspace(let prompt): return "workspace-\(prompt.id)"
+        }
+    }
+}
+
 struct LocalSidebarPage: View {
     @ObservedObject var chat: ConversationStore
     let onOpenChat: (String) -> Void
@@ -1115,9 +1231,8 @@ struct LocalSidebarPage: View {
     let archivedFilter: HMRootArchivedFilter
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @EnvironmentObject private var taskNotificationPreferences: TaskNotificationPreferences
-    @State private var renameTarget: SessionRow?
+    @State private var activeAlert: LocalSidebarAlert?
     @State private var renameText = ""
-    @State private var archiveConfirmTarget: SessionRow?
     @State private var deletePrompt: SidebarDeletePrompt?
     @State private var deleteNotice: SidebarNotice?
     @State private var deleteInProgressID: String?
@@ -1127,6 +1242,9 @@ struct LocalSidebarPage: View {
     @State private var tagEditorTarget: SessionTagEditorTarget?
     @State private var taskNotificationTarget: TaskNotificationTargetContext?
     @State private var taskNotificationRequestToken = 0
+    @State private var pendingWorkspacePrompt: LocalWorkspacePrompt?
+    @State private var workspacePromptToken = 0
+    @State private var workspacePromptText = ""
     @State private var collapsedWorkspaceIDs: Set<String> = Set(
         UserDefaults.standard.stringArray(forKey: "harness-mobile.sidebar.collapsed-workspaces.v1") ?? []
     )
@@ -1299,24 +1417,13 @@ struct LocalSidebarPage: View {
                                           Task { await performDelete(prompt.session, permanent: true) }
                                       })
         }
-        .alert("重命名会话", isPresented: Binding(get: { renameTarget != nil }, set: { if !$0 { renameTarget = nil } })) {
-            TextField("会话标题", text: $renameText)
-            Button("取消", role: .cancel) { renameTarget = nil }
-            Button("保存") {
-                if let target = renameTarget { Task { await chat.renameSession(id: target.id, title: renameText) } }
-                renameTarget = nil
-            }
-        }
-        .alert("停止并归档此会话？",
-               isPresented: Binding(get: { archiveConfirmTarget != nil }, set: { if !$0 { archiveConfirmTarget = nil } }),
-               presenting: archiveConfirmTarget) { row in
-            Button("取消", role: .cancel) { archiveConfirmTarget = nil }
-            Button("停止并归档", role: .destructive) {
-                archiveConfirmTarget = nil
-                archiveSession(row, stopActivity: true)
-            }
-        } message: { row in
-            Text("「\(row.title)」仍有正在进行的工作。归档会先停止这些工作；之后可在「全部对话（显示已归档）」或「仅显示已归档」中取消归档，被停止的工作不会自动继续。")
+        .alert(sidebarAlertTitle(activeAlert),
+               isPresented: Binding(get: { activeAlert != nil },
+                                    set: { if !$0 { activeAlert = nil } }),
+               presenting: activeAlert) { alert in
+            sidebarAlertActions(alert)
+        } message: { alert in
+            Text(sidebarAlertMessage(alert))
         }
         .sheet(item: $tagEditorTarget) { target in
             SessionTagEditorSheet(target: target,
@@ -1378,7 +1485,27 @@ struct LocalSidebarPage: View {
                     HMHaptics.tap()
                     queueTaskNotificationSheet(taskNotificationWorkspaceContext(for: workspace))
                 } label: {
-                    Label("任务提醒…", systemImage: "bell")
+                    Label("任务提醒", systemImage: "bell")
+                }
+                Divider()
+                Button {
+                    HMHaptics.tap()
+                    queueWorkspacePrompt(.rename(workspaceID: workspace.id, title: workspace.title))
+                } label: {
+                    Label("重命名工作区", systemImage: "pencil")
+                }
+                Button {
+                    HMHaptics.tap()
+                    queueWorkspacePrompt(.addDirectoryUnsupported)
+                } label: {
+                    Label("添加目录", systemImage: "folder.badge.plus")
+                }
+                Divider()
+                Button(role: .destructive) {
+                    HMHaptics.tap()
+                    queueWorkspacePrompt(.delete(workspaceID: workspace.id, title: workspace.title))
+                } label: {
+                    Label("删除工作区", systemImage: "trash")
                 }
             }
 
@@ -1532,6 +1659,137 @@ struct LocalSidebarPage: View {
         }
     }
 
+    private func queueWorkspacePrompt(_ prompt: LocalWorkspacePrompt) {
+        workspacePromptToken &+= 1
+        let token = workspacePromptToken
+        pendingWorkspacePrompt = prompt
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            guard token == workspacePromptToken,
+                  let pending = pendingWorkspacePrompt else { return }
+            pendingWorkspacePrompt = nil
+            switch pending {
+            case .rename(_, let title):
+                workspacePromptText = title
+            case .addDirectoryUnsupported, .delete:
+                workspacePromptText = ""
+            }
+            activeAlert = .workspace(pending)
+        }
+    }
+
+    private func sidebarAlertTitle(_ alert: LocalSidebarAlert?) -> String {
+        switch alert {
+        case .renameSession: return "重命名会话"
+        case .archiveRunningSession: return "停止并归档此会话？"
+        case .workspace(let prompt): return workspacePromptTitle(prompt)
+        case .none: return ""
+        }
+    }
+
+    private func sidebarAlertMessage(_ alert: LocalSidebarAlert) -> String {
+        switch alert {
+        case .renameSession:
+            return ""
+        case .archiveRunningSession(let row):
+            return "「\(row.title)」仍有正在进行的工作。归档会先停止这些工作；之后可在「全部对话（显示已归档）」或「仅显示已归档」中取消归档，被停止的工作不会自动继续。"
+        case .workspace(let prompt):
+            return workspacePromptMessage(prompt)
+        }
+    }
+
+    @ViewBuilder
+    private func sidebarAlertActions(_ alert: LocalSidebarAlert) -> some View {
+        switch alert {
+        case .renameSession(let row):
+            TextField("会话标题", text: $renameText)
+            Button("取消", role: .cancel) { activeAlert = nil }
+            Button("保存") {
+                let title = renameText
+                activeAlert = nil
+                Task { await chat.renameSession(id: row.id, title: title) }
+            }
+        case .archiveRunningSession(let row):
+            Button("取消", role: .cancel) { activeAlert = nil }
+            Button("停止并归档", role: .destructive) {
+                activeAlert = nil
+                archiveSession(row, stopActivity: true)
+            }
+        case .workspace(let prompt):
+            workspacePromptActions(prompt)
+        }
+    }
+
+    private func workspacePromptTitle(_ prompt: LocalWorkspacePrompt) -> String {
+        switch prompt {
+        case .rename: return "重命名工作区"
+        case .addDirectoryUnsupported: return "当前本机引擎不支持多目录工作区"
+        case .delete: return "删除工作区"
+        }
+    }
+
+    private func workspacePromptMessage(_ prompt: LocalWorkspacePrompt) -> String {
+        switch prompt {
+        case .rename:
+            return "输入新的工作区名称；只修改本机工作区登记，不改目录与会话。"
+        case .addDirectoryUnsupported:
+            return "当前本机 DSH 0.3 引擎没有多目录工作区 API，工作区路径保持不变。"
+        case .delete(_, let title):
+            return "将删除工作区「\(title)」的登记；目录和会话记录都会保留，相关会话会显示在「其他会话」中。"
+        }
+    }
+
+    @ViewBuilder
+    private func workspacePromptActions(_ prompt: LocalWorkspacePrompt) -> some View {
+        switch prompt {
+        case .rename(let workspaceID, _):
+            TextField("工作区名称", text: $workspacePromptText)
+            Button("取消", role: .cancel) { activeAlert = nil }
+            Button("保存") {
+                let title = workspacePromptText
+                activeAlert = nil
+                Task { @MainActor in await renameWorkspace(id: workspaceID, title: title) }
+            }
+        case .addDirectoryUnsupported:
+            Button("好", role: .cancel) { activeAlert = nil }
+        case .delete(let workspaceID, let title):
+            Button("取消", role: .cancel) { activeAlert = nil }
+            Button("删除工作区", role: .destructive) {
+                activeAlert = nil
+                Task { @MainActor in await deleteWorkspace(id: workspaceID, title: title) }
+            }
+        }
+    }
+
+    @MainActor
+    private func renameWorkspace(id: String, title: String) async {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            HMHaptics.warning()
+            showDeleteNotice("工作区名称不能为空。", isError: true)
+            return
+        }
+        do {
+            try await chat.renameWorkspace(id: id, title: trimmed)
+            HMHaptics.success()
+            showDeleteNotice("已重命名工作区为「\(trimmed)」。", isError: false)
+        } catch {
+            HMHaptics.error()
+            showDeleteNotice("重命名工作区失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    @MainActor
+    private func deleteWorkspace(id: String, title: String) async {
+        do {
+            try await chat.deleteWorkspace(id: id)
+            HMHaptics.success()
+            showDeleteNotice("已删除工作区「\(title)」的登记，目录和会话仍保留。", isError: false)
+        } catch {
+            HMHaptics.error()
+            showDeleteNotice("删除工作区失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
     private func archiveSession(_ row: SessionRow, stopActivity: Bool) {
         HMHaptics.tap()
         Task {
@@ -1577,7 +1835,7 @@ struct LocalSidebarPage: View {
         }
     }
 
-    /// 动作菜单完全收起后再执行所选动作，避免 renameTarget 的 alert / deletePrompt 的确认 sheet 与菜单收起冲突。
+    /// 动作菜单完全收起后再执行所选动作，避免 activeAlert 的 alert / deletePrompt 的确认 sheet 与菜单收起冲突。
     private func executePendingSessionMenuAction() {
         guard let pending = pendingSessionMenuAction else { return }
         pendingSessionMenuAction = nil
@@ -1588,7 +1846,7 @@ struct LocalSidebarPage: View {
             Task { await chat.setPinned(id: row.id, pinned: target) }
         case "rename":
             renameText = row.title
-            renameTarget = row
+            activeAlert = .renameSession(row)
         case "tags":
             tagEditorTarget = SessionTagEditorTarget(sessionID: row.id,
                                                      title: row.title,
@@ -1612,7 +1870,7 @@ struct LocalSidebarPage: View {
         case "archive":
             if row.running || (row.id == chat.currentSessionID && chat.isSending) {
                 HMHaptics.tap()
-                archiveConfirmTarget = row
+                activeAlert = .archiveRunningSession(row)
             } else {
                 archiveSession(row, stopActivity: false)
             }

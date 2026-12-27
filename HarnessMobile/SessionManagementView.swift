@@ -261,7 +261,7 @@ struct SessionManagementContent: View {
                 rowActionButton(title: busy ? "恢复中…" : "恢复", icon: "arrow.uturn.backward", tint: HMColor.accent, emphasis: true, disabled: locked) {
                     Task { await restore(row) }
                 }
-                rowActionButton(title: "彻底删除…", icon: "trash.fill", tint: HMColor.danger, emphasis: false, disabled: locked) {
+                rowActionButton(title: "彻底删除", icon: "trash.fill", tint: HMColor.danger, emphasis: false, disabled: locked) {
                     HMHaptics.tap()
                     purgeTarget = row
                 }

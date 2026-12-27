@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import UIKit
 
@@ -13,20 +14,240 @@ extension View {
                 .accessibilityHidden(true)
         )
     }
+
+    /// 全屏工具页（fullScreenCover 根页）的左缘右滑交互关闭：
+    /// 只在所属 NavigationStack 处于根页（stack.count == 1）时接管左缘手势，跟手平移整页，
+    /// 松手未过阈值/被取消时弹簧回弹；过阈值/快速轻扫时动画滑出并通过 SwiftUI dismiss 关闭。
+    /// 根页 push 了子页后自动让位给系统原生 interactivePop，子页右滑先 pop 回根页。
+    func hmInteractiveDismissOnSwipe() -> some View {
+        return HMInteractiveDismissContainer { self }
+    }
+}
+
+// MARK: - 全屏根页交互关闭
+
+private struct HMInteractiveDismissModelKey: EnvironmentKey {
+    static let defaultValue: HMInteractiveDismissModel? = nil
+}
+
+extension EnvironmentValues {
+    var hmInteractiveDismissModel: HMInteractiveDismissModel? {
+        get { self[HMInteractiveDismissModelKey.self] }
+        set { self[HMInteractiveDismissModelKey.self] = newValue }
+    }
+}
+
+/// 全屏根页左缘右滑状态：只发布 0...1 的 progress，由外层容器平移整页；不介入业务页面状态。
+final class HMInteractiveDismissModel: ObservableObject {
+    @Published private(set) var progress: CGFloat = 0
+    @Published private(set) var dragWidth: CGFloat = 0
+
+    private(set) var isDismissing = false
+    var reduceMotion = false
+    private var dismissAction: (() -> Void)?
+    private var isTracking = false
+
+    var offsetX: CGFloat {
+        progress * dragWidth
+    }
+
+    func configure(dismiss: @escaping () -> Void, reduceMotion: Bool) {
+        dismissAction = dismiss
+        self.reduceMotion = reduceMotion
+    }
+
+    func begin(width: CGFloat) {
+        guard !isDismissing else { return }
+        dragWidth = max(width, 1)
+        isTracking = true
+        progress = 0
+    }
+
+    func update(translation: CGFloat) {
+        guard isTracking, !isDismissing else { return }
+        let width = max(dragWidth, 1)
+        let clamped = min(max(translation, 0), width)
+        let next = clamped / width
+        if next != progress { progress = next }
+    }
+
+    func finish(translation: CGFloat, velocity: CGFloat) {
+        guard isTracking, !isDismissing else { return }
+        isTracking = false
+        let width = max(dragWidth, 1)
+        let clamped = min(max(translation, 0), width)
+        let projected = clamped + max(velocity, 0) * 0.18
+        let distanceThreshold = min(140, width * 0.3)
+        let shouldDismiss = clamped >= distanceThreshold
+            || projected >= width * 0.4
+            || velocity >= 900
+        guard shouldDismiss else {
+            cancel()
+            return
+        }
+        isDismissing = true
+        let animation: Animation? = reduceMotion ? nil : .easeOut(duration: 0.2)
+        withAnimation(animation) { progress = 1 }
+        let delay = reduceMotion ? 0.02 : 0.2
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, self.isDismissing else { return }
+            if let dismissAction = self.dismissAction {
+                dismissAction()
+            } else {
+                self.resetAfterMissingDismiss()
+            }
+        }
+    }
+
+    func cancel() {
+        guard !isDismissing else { return }
+        isTracking = false
+        let animation: Animation? = reduceMotion
+            ? nil
+            : .spring(response: 0.32, dampingFraction: 0.86)
+        withAnimation(animation) { progress = 0 }
+    }
+
+    private func resetAfterMissingDismiss() {
+        isDismissing = false
+        progress = 0
+    }
+}
+
+private struct HMInteractiveDismissContainer<Content: View>: View {
+    @ViewBuilder let content: Content
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @StateObject private var model = HMInteractiveDismissModel()
+
+    var body: some View {
+        content
+            .environment(\.hmInteractiveDismissModel, model)
+            .offset(x: model.offsetX)
+            .onAppear {
+                model.configure(dismiss: { dismiss() }, reduceMotion: reduceMotion)
+            }
+            .onChange(of: reduceMotion) { _, newValue in
+                model.reduceMotion = newValue
+            }
+    }
+}
+
+/// 挂在全屏根页所属 UINavigationController.view 上的左缘手势：
+/// - stack.count == 1：根页，左缘右滑驱动 SwiftUI 平移/关闭 fullScreenCover；
+/// - stack.count > 1：push 子页，手势禁用，由原有 HMInteractivePopCoordinator 走系统原生 pop。
+final class HMInteractiveDismissGestureHandler: NSObject, UIGestureRecognizerDelegate {
+    weak var navigation: UINavigationController?
+    weak var gesture: UIScreenEdgePanGestureRecognizer?
+    let model: HMInteractiveDismissModel
+    private var observer: NSObjectProtocol?
+
+    init(navigation: UINavigationController, model: HMInteractiveDismissModel) {
+        self.navigation = navigation
+        self.model = model
+        super.init()
+        let pan = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(handleEdgePan(_:)))
+        pan.edges = .left
+        pan.maximumNumberOfTouches = 1
+        pan.cancelsTouchesInView = true
+        pan.delegate = self
+        navigation.view.addGestureRecognizer(pan)
+        gesture = pan
+        observer = NotificationCenter.default.addObserver(
+            forName: Notification.Name("UINavigationControllerDidShowViewControllerNotification"),
+            object: navigation,
+            queue: .main
+        ) { [weak self] _ in
+            self?.updateEnabled()
+        }
+        updateEnabled()
+    }
+
+    func tearDown() {
+        if let observer {
+            NotificationCenter.default.removeObserver(observer)
+            self.observer = nil
+        }
+        if let gesture, let view = gesture.view {
+            view.removeGestureRecognizer(gesture)
+        }
+        gesture = nil
+    }
+
+    func updateEnabled() {
+        guard let navigation else {
+            gesture?.isEnabled = false
+            return
+        }
+        let isRoot = navigation.viewControllers.count == 1
+        gesture?.isEnabled = isRoot && !model.isDismissing
+    }
+
+    @objc private func handleEdgePan(_ recognizer: UIScreenEdgePanGestureRecognizer) {
+        guard let view = recognizer.view else { return }
+        let translation = recognizer.translation(in: view).x
+        switch recognizer.state {
+        case .began:
+            model.begin(width: view.bounds.width)
+            model.update(translation: translation)
+        case .changed:
+            model.update(translation: translation)
+        case .ended:
+            model.finish(translation: translation,
+                         velocity: recognizer.velocity(in: view).x)
+        case .cancelled, .failed:
+            model.cancel()
+        default:
+            break
+        }
+    }
+
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard let navigation, let pan = gestureRecognizer as? UIScreenEdgePanGestureRecognizer else { return false }
+        // 仅全屏根页响应；push 子页禁用让系统原生 pop 接管。
+        guard navigation.viewControllers.count == 1 else { return false }
+        guard navigation.transitionCoordinator == nil else { return false }
+        guard !navigation.isBeingPresented, !navigation.isBeingDismissed else { return false }
+        guard navigation.view.window != nil, navigation.presentedViewController == nil else { return false }
+        guard !model.isDismissing else { return false }
+        let translation = pan.translation(in: navigation.view)
+        if translation != .zero, abs(translation.y) > abs(translation.x) { return false }
+        let velocity = pan.velocity(in: navigation.view)
+        if velocity != .zero, abs(velocity.y) > abs(velocity.x) { return false }
+        return true
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        // 与列表/ScrollView 的普通 pan 并存：横向左缘手势优先，纵向滚动仍由对方的滚动识别器处理。
+        guard !(otherGestureRecognizer is UIScreenEdgePanGestureRecognizer) else { return false }
+        return otherGestureRecognizer is UIPanGestureRecognizer
+    }
 }
 
 private struct HMInteractivePopBridge: UIViewControllerRepresentable {
+    @Environment(\.hmInteractiveDismissModel) private var dismissModel: HMInteractiveDismissModel?
+
     func makeUIViewController(context: Context) -> HMInteractivePopBridgeController {
-        HMInteractivePopBridgeController()
+        let controller = HMInteractivePopBridgeController()
+        controller.dismissModel = dismissModel
+        return controller
     }
 
     func updateUIViewController(_ controller: HMInteractivePopBridgeController, context: Context) {
+        controller.dismissModel = dismissModel
         controller.attachIfNeeded()
+    }
+
+    static func dismantleUIViewController(_ controller: HMInteractivePopBridgeController, coordinator: ()) {
+        controller.detachDismissGesture()
     }
 }
 
 final class HMInteractivePopBridgeController: UIViewController {
     private weak var attachedNavigation: UINavigationController?
+    var dismissModel: HMInteractiveDismissModel?
+    private var dismissHandler: HMInteractiveDismissGestureHandler?
 
     override func loadView() {
         let probe = UIView()
@@ -53,13 +274,33 @@ final class HMInteractivePopBridgeController: UIViewController {
     func attachIfNeeded() {
         guard let navigation = resolveNavigationController() else { return }
         let gesture = navigation.interactivePopGestureRecognizer
-        if attachedNavigation === navigation,
-           gesture?.delegate === HMInteractivePopCoordinator.shared,
-           gesture?.isEnabled == true {
+        if attachedNavigation !== navigation
+            || gesture?.delegate !== HMInteractivePopCoordinator.shared
+            || gesture?.isEnabled != true {
+            attachedNavigation = navigation
+            HMInteractivePopCoordinator.shared.install(on: navigation)
+        }
+        syncDismissGesture(on: navigation)
+    }
+
+    private func syncDismissGesture(on navigation: UINavigationController) {
+        guard let dismissModel else {
+            detachDismissGesture()
             return
         }
-        attachedNavigation = navigation
-        HMInteractivePopCoordinator.shared.install(on: navigation)
+        if let existing = dismissHandler,
+           existing.navigation === navigation,
+           existing.model === dismissModel {
+            existing.updateEnabled()
+            return
+        }
+        dismissHandler?.tearDown()
+        dismissHandler = HMInteractiveDismissGestureHandler(navigation: navigation, model: dismissModel)
+    }
+
+    func detachDismissGesture() {
+        dismissHandler?.tearDown()
+        dismissHandler = nil
     }
 
     /// 优先沿 UIViewController.parent / navigationController 查找；SwiftUI 的 hosting controller

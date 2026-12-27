@@ -21,8 +21,8 @@ enum HMDrawerAction: String, Equatable {
         switch self {
         case .pin: return "置顶会话"
         case .rename: return "重命名"
-        case .tags: return "标签…"
-        case .alerts: return "任务提醒…"
+        case .tags: return "标签"
+        case .alerts: return "任务提醒"
         case .fork: return "分叉会话"
         case .copyID: return "复制会话 ID"
         case .exportLog: return "导出运行日志"
@@ -30,7 +30,7 @@ enum HMDrawerAction: String, Equatable {
         case .unarchive: return "取消归档"
         case .refresh: return "刷新远程会话"
         case .trash: return "移入回收站"
-        case .permanentDelete: return "彻底删除…"
+        case .permanentDelete: return "彻底删除"
         }
     }
 
@@ -59,8 +59,8 @@ func hmDrawerMenuItems(for row: HMDrawerRow,
                        perform: @escaping (HMDrawerAction, HMDrawerRow) -> Void) -> some View {
     if row.isArchived {
         if row.isRemote {
-            Button { perform(.tags, row) } label: { Label("标签…", systemImage: "tag") }
-            Button { perform(.alerts, row) } label: { Label("任务提醒…", systemImage: "bell") }
+            Button { perform(.tags, row) } label: { Label("标签", systemImage: "tag") }
+            Button { perform(.alerts, row) } label: { Label("任务提醒", systemImage: "bell") }
             if row.canUnarchive {
                 Divider()
                 Button { perform(.unarchive, row) } label: { Label("取消归档", systemImage: "arrow.up.bin") }
@@ -69,8 +69,8 @@ func hmDrawerMenuItems(for row: HMDrawerRow,
             Divider()
             Button { perform(.copyID, row) } label: { Label("复制会话 ID", systemImage: "doc.on.doc") }
         } else {
-            Button { perform(.tags, row) } label: { Label("标签…", systemImage: "tag") }
-            Button { perform(.alerts, row) } label: { Label("任务提醒…", systemImage: "bell") }
+            Button { perform(.tags, row) } label: { Label("标签", systemImage: "tag") }
+            Button { perform(.alerts, row) } label: { Label("任务提醒", systemImage: "bell") }
             Divider()
             if row.canUnarchive {
                 Button { perform(.unarchive, row) } label: { Label("取消归档", systemImage: "arrow.up.bin") }
@@ -79,8 +79,8 @@ func hmDrawerMenuItems(for row: HMDrawerRow,
             Button { perform(.copyID, row) } label: { Label("复制会话 ID", systemImage: "doc.on.doc") }
         }
     } else if row.isRemote {
-        Button { perform(.tags, row) } label: { Label("标签…", systemImage: "tag") }
-        Button { perform(.alerts, row) } label: { Label("任务提醒…", systemImage: "bell") }
+        Button { perform(.tags, row) } label: { Label("标签", systemImage: "tag") }
+        Button { perform(.alerts, row) } label: { Label("任务提醒", systemImage: "bell") }
         if row.canPin || row.canRename || row.canFork {
             Divider()
             if row.canPin {
@@ -110,8 +110,8 @@ func hmDrawerMenuItems(for row: HMDrawerRow,
                 .disabled(row.remoteWritesDisabled)
         }
     } else if row.isRemoteReadOnly {
-        Button { perform(.tags, row) } label: { Label("标签…", systemImage: "tag") }
-        Button { perform(.alerts, row) } label: { Label("任务提醒…", systemImage: "bell") }
+        Button { perform(.tags, row) } label: { Label("标签", systemImage: "tag") }
+        Button { perform(.alerts, row) } label: { Label("任务提醒", systemImage: "bell") }
         Divider()
         Button { perform(.copyID, row) } label: { Label("复制会话 ID", systemImage: "doc.on.doc") }
         Button { perform(.refresh, row) } label: { Label("刷新远程会话", systemImage: "arrow.clockwise") }
@@ -127,8 +127,8 @@ func hmDrawerMenuItems(for row: HMDrawerRow,
         if row.canRename {
             Button { perform(.rename, row) } label: { Label("重命名", systemImage: "square.and.pencil") }
         }
-        Button { perform(.tags, row) } label: { Label("标签…", systemImage: "tag") }
-        Button { perform(.alerts, row) } label: { Label("任务提醒…", systemImage: "bell") }
+        Button { perform(.tags, row) } label: { Label("标签", systemImage: "tag") }
+        Button { perform(.alerts, row) } label: { Label("任务提醒", systemImage: "bell") }
         if row.canFork {
             Button { perform(.fork, row) } label: { Label("分叉会话", systemImage: "arrow.triangle.branch") }
         }
@@ -145,7 +145,7 @@ func hmDrawerMenuItems(for row: HMDrawerRow,
                 }
                 .disabled(row.deleteDisabled)
                 Button(role: .destructive) { perform(.permanentDelete, row) } label: {
-                    Label("彻底删除…", systemImage: "trash.fill")
+                    Label("彻底删除", systemImage: "trash.fill")
                 }
                 .disabled(row.deleteDisabled)
             }

@@ -4,9 +4,20 @@
 
 > 唯一详细交接文档是工作区根目录本地 `HANDOFF.md`（gitignored，不提交）：包含当前构建/提交/CI 状态、固定团队与协作铁律、环境命令（推送 443 wrapper、CI annotations 查询）、完整架构、远程协议事实、已知限制、下一步路线和常见坑。新会话先读它。
 
-## 当前状态（2026-12-27 下午）
+## 当前状态（2026-12-27 晚）
 
-- **最新版本：build 81（本次提交；CI #81 / 真机待验收）**。修 build 80 CI 唯一编译错：`RemoteConversationStore.swift:3674` `remoteStateProvider?()` 返回 `RemoteConnectionState?`，需再解包一层 `remoteStateProvider?()?.objectWillChange` 才能取 `objectWillChange`；行为不变。
+- **最新版本：build 82（本次提交；CI #82 / 真机待验收）**。按 build 81 真机反馈完成整批整改：
+  - **扩展/设置全屏页左缘右滑返回**：新增 `hmInteractiveDismissOnSwipe()`（`InteractivePopGesture.swift`）；在所属 `UINavigationController.view` 安装 `UIScreenEdgePanGestureRecognizer(.left)`，仅 `viewControllers.count == 1` 的全屏根页启用，跟手平移整页，过阈值/快速右滑动画滑出后调用 SwiftUI `dismiss()` 关闭 fullScreenCover；未过阈值/取消弹簧回弹；push 子页后自动禁用、让系统原生 interactive pop 先回设置/扩展根页，回根页后重新启用。接入 `ExtensionsView`、`SettingsView`、`RootProvidersPage`（模型与供应商直达）；保留顶部返回按钮与其他 pushed 页行为。
+  - **根页搜索键盘隔离 + 聊天输入键盘恢复**：`HMHalfDrawerContainer` 根容器始终忽略键盘安全区并移除固定全屏 frame/clipped；抽屉层固定窗口 `safeArea.top`/全屏并始终忽略键盘（搜索栏/标题/列表/底部胶囊不被键盘顶起）；聊天卡片关闭时自己监听键盘 frame，把 `max(0, 停靠键盘重叠高度 - window safeArea.bottom)` 作为额外底部 padding 只加给聊天内容，抽屉打开/拖动/搜索时不施加、也不记录抽屉自己的搜索键盘（关闭抽屉时聊天栏不会先跳一下）。本机/远程聊天输入栏、发送栏、pending 控件随键盘上浮；拖抽屉一半取消仍保留聊天键盘避让。
+  - **会话信息 Sheet 改固定紧凑半屏真玻璃**：默认 detent 约屏高 54%（上拉 `.large`），内容超长在卡片内滚动；`.presentationBackground(.clear)` + `HMSheetGlassBackground`（`.ultraThinMaterial` + 低 alpha tint）和低 alpha 半透明卡片底，透出底层聊天。只保留头部状态点 + 23pt 粗体标题（最多 3 行）+ 一行工作区/真实路径、六个固定图标位（置顶 / 未读占位 / 静音 / 压缩占位 / 分叉 / 分享占位，占位点击 2 秒轻提示并 VoiceOver 播报）、模型行、媒体行、任务提醒 Toggle + 极短单行说明（总开关关闭时也有明确提示）、仅本机的红色「移入回收站」（远程隐藏）；无顶部标题/X/Context/成本/统计/轮次导航。成功提示约 4 秒自动消失，错误保留。
+  - **媒体 Sheet 按 OpenCode 结构重做**：自绘顶栏（左 44pt 圆形玻璃布局切换、中「媒体」、右 44pt 圆形玻璃关闭；布局按钮仅在媒体 Tab 显示，网格模式图标 `list.bullet`、列表模式 `square.grid.2x2`）；三段胶囊 Tab `媒体 / 文件 / 链接`；媒体默认 2 列真实已加载图片缩略图网格，可切列表（缩略图 + 真实文件名/「图片」+ `图片 · 你/助手/工具` + chevron），点开全屏预览；文件复用 `ArtifactFileCard`（本机 QuickLook/分享/复制路径，远程按需查询/分片下载校验）；链接为真实正文 http/https 链接（去尾部标点、系统打开）；远程仅有图片元数据而手机端尚未加载像素时绝不造假图，空态如实说明数量；底部固定尾注「仅显示已加载消息中的媒体、文件与链接；更早消息尚未加载或搜索」。
+  - **切换会话先挂载再关抽屉**：新增 `drawerCloseToken` 与 `closeDrawerAfterMountedPage(expected:)`。本机 `await chat.switchSession` 成功、远程同步切换 `activeChat`/`activeRemoteRow`（不等待慢网络）后，先在抽屉仍打开时挂载目标聊天页并让出主队列 + 约两帧（32ms）稳定首帧，再 `drawerPresented = false` 启动关闭弹簧；token 防快速连选/旧回跳误关；手动选会话、冷启动恢复、通知回跳统一走该路径。
+  - **菜单去 `…` 与提示生命周期**：所有长按菜单、操作按钮、VoiceOver 动作去末尾 `…`（标签、任务提醒、重命名工作区、添加目录、删除工作区、彻底删除等），远程行尾仍不显示 `…`；远程 `createSession` 成功不再设置持久绿色提示（`finishSuccessfulWrite(successText: nil)`）；其余远程成功提示与卡片成功提示约 4 秒自动消失（`clearActionSuccess()` / token 校验），错误提示保留；本机新建会话保持无提示。
+  - **本机工作区菜单补齐**：本机工作区长按为置顶/取消置顶、任务提醒、重命名工作区、添加目录、删除工作区；`ChatStore` 新增真实 `workspace/rename`、`workspace/delete`（仅删登记、保留目录与会话并刷新归属）；本机 DSH 0.3 无多目录工作区 API，「添加目录」保留菜单并明确提示「当前本机引擎不支持多目录工作区」；本机侧栏会话重命名、运行中归档确认、工作区重命名/添加目录/删除统一到一个 alert 调度，成功/失败走现有 banner。
+  - **远程根页左下「新建工作区」走远程专用流程 + 空远程工作区显示**：按 `selectedSource` 分流，本机仍 `AddWorkspaceView`；远程打开新 `RemoteAddWorkspaceSheet`（`profile` + `registry.state(for:)`），只调用远程目录/工作区接口，绝不调用本机 `ConversationStore`、不建本地目录、不回落本机。`directory/roots`（单根自动进入、多根选择）→ `directory/list`（面包屑、上一级、主目录、根目录、刷新、隐藏文件夹开关、`truncated` 提示、空目录、真实错误与重试）→ `directory/create` 新建单段文件夹（空/`.`/`..`/分隔符本地校验，失败显示真实中文错误，成功后刷新列表）→ `workspace/create` 登记并可选 `workspace/rename`（名称预填目录名、可清空沿用远端自动标题）。`files.write` 已知缺失时仍可浏览但禁用新建/创建并提示；离线/需重新配对显示真实状态与重试；`isCreatingWorkspace` 覆盖创建+改名+刷新全程 loading/防重复；创建成功但改名/刷新不完整时保留根页真实提示、不误报创建失败。远程列表以真实 `/workspaces` `workspaceItems` 为权威，显示 0 会话空工作区（计数 0、可折叠、长按菜单、右侧 `+` 新建会话），搜索或仅归档筛选时隐藏空壳，`workspaceItems` 为空时保留旧分组降级。
+  - **远程目录/工作区协议与状态层**：`AIHubDirectClient` 新增 `directoryRoots()`、`listDirectory(path:)`、`createDirectory(path:name:)`、`createWorkspace(path:)` 与 `directory-picker/*`、`workspace/invalid-path` 中文错误映射；`RemoteConnectionState` 新增 `RemoteDirectoryRoot/Entry/Listing`、`fetchDirectoryRoots(profile:)`、`fetchDirectoryListing(path:profile:)`、`createRemoteDirectory(parentPath:name:profile:)`、`createWorkspace(path:title:profile:)`、`RemoteWriteKey.newWorkspace`、`isCreatingWorkspace`、`clearActionSuccess()`；`RemoteWorkspaceItem.item(from:fallbackPath:)` 统一解析。
+  - **验证与边界**：`check.py` PASS（92 个 Swift 文件、JS/JSON/YAML 通过）；`official_process_replay.py` / `remote_terminal_replay.py` ALL PASS；`git diff --check` 通过；Windows 无 `swiftc`/Xcode，**未本地编译/未真机**；CI #82 与真机待验收。仍未接：APNs/后台推送、真实未读/已读、远程删除/回收站、远程审批/提问交互、附件上传、远程图片像素加载（当前诚实空态）、Compact/完整导出、本机多目录工作区（DSH 0.3 不支持）。
+- build 81（历史，`3b44c98`）：修 build 80 CI 唯一编译错：`RemoteConversationStore.remoteStatePublisher` 对 `remoteStateProvider?()` 结果再解包一层；行为不变。
 - build 80（历史，`4b36834`）：修复 SideStore 原生新装后无官方 Key/无模型时被误判“未就绪”而卡在「正在连接引擎/本机连接中」：
   - `ChatStore.setUp` 不再因 `selectedModel == nil` 提前返回；`models/catalog` 读取改为 best-effort；握手/事件通道/工作区 follow 就绪后，无论模型目录/官方 Key 是否存在都落默认工作区、置 `isReady = true`、清空 `errorText` 并 `loadSessions()`；无模型时仅不绑定模型/不发送，抽屉、会话列表、设置、扩展正常可用。
   - `parseCatalog` 过滤空 provider/model，目录为空时清空陈旧 `selectedModel/selectedEffort`；默认不匹配但原选择仍在目录中时保留（effort 仍有效才沿用）。
@@ -52,14 +63,15 @@
 - build 56 = **M2a 远程可对话首版**：统一 `ChatView` 里的远程会话支持发送文本、停止生成、SSE v2 实时流（`/session/stream`）、重连退避、`resync-required` 回退权威快照、乐观消息 + `clientMessageId` 幂等 + `/session/delivery` 不确定结果核对 + 失败恢复草稿 + 403 降级只读。
 - 之前关键节点：build 49 修完 5 条真机 UI/行为反馈（用户确认没问题）；build 52/53 抽取 `ConversationStoreProtocol` 并把 `ChatView` 等泛型化（CI 编译错由 53 修，用户真机确认本机回归正常）；build 54 远程只读接入统一 `ChatView`（`RemoteConversationStore` 只读版，真机可用，但暴露“更早消息加载卡住”）；build 55 修为连续翻页 drain；build 56 重写 `RemoteConversationStore` 加入发送/停止/SSE，并保留 55 的修复；build 57 以独立游标显式单页替代 55 的 drain。
 - **本机回归正常**（build 53 真机确认）。**build 54 真机确认**统一 ChatView 远程只读页可显示、无闪退。
-- **仍缺（后续）**：远程审批/提问交互、图片/文件附件上传与画廊、远程 Agent 权限/团队切换、目标/待办/统计、队列/插话、远程 `/session/search`、真实未读/已读、Compact/真实会话导出、APNs 后台推送尚未接；远程模型切换（`session/models` + `session/select-model`）和远程新建会话（`session/new`）已在 build 79 接入；媒体列表目前仅基于已加载会话文件/链接（不额外全量索引服务端）；会话信息中未读/压缩/分享只保留占位，本机删除走真实回收站，远程无删除/回收站端点故隐藏；远程写动作（置顶/重命名/分叉/归档/取消归档/工作区重命名/加目录/删除）已在 build 78 按真实插件端点与权限门控接入；斜杠命令只提示不显示输出；旧 `RemoteHistoryView/Store` 暂留回退。
+- **仍缺（后续）**：远程审批/提问交互、图片/文件附件上传与画廊、远程 Agent 权限/团队切换、目标/待办/统计、队列/插话、远程 `/session/search`、真实未读/已读、Compact/真实会话导出、APNs 后台推送尚未接；远程模型切换（`session/models` + `session/select-model`）和远程新建会话（`session/new`）已在 build 79 接入；媒体列表目前仅基于已加载消息中的图片/文件/链接（不额外全量索引服务端，远程图片暂无像素数据时诚实空态）；会话信息中未读/压缩/分享只保留占位，本机删除走真实回收站，远程无删除/回收站端点故隐藏；远程写动作（置顶/重命名/分叉/归档/取消归档/工作区重命名/加目录/删除）已在 build 78 按真实插件端点与权限门控接入；斜杠命令只提示不显示输出；旧 `RemoteHistoryView/Store` 暂留回退。
 - 未提交的 ESM 模拟器 WIP（`nodejs-project/patches/plugins/ios-runtime/{node-cli,node-worker-harness}.mjs`、`nodejs-project/tests/node-esm.test.mjs`）**永久不推**，不要混入任何提交。
 
 ## 最近版本
 
 | build | 提交 | 内容 | 状态 |
 |---|---|---|---|
-| 81 | 本次提交 | 修 build 80 CI：`RemoteConversationStore.remoteStatePublisher` 对 `remoteStateProvider?()` 结果再解包一层；行为不变 | 已推送；CI #81/真机待验收 |
+| 82 | 本次提交 | 扩展/设置全屏页左缘右滑交互返回；根页搜索键盘隔离+聊天输入键盘恢复；会话信息固定紧凑半屏真玻璃；媒体 Sheet 按 OpenCode 重做（布局切换/三 Tab/真实图片·文件·链接/尾注）；切换会话先挂载后关抽屉；菜单去 `…`、远程新建会话无残留绿条、成功提示 4s 自动消失；本机工作区菜单补齐（真实 rename/delete + 添加目录能力说明）；远程新建工作区专用流程 + 空远程工作区显示 | 随本次提交推送；CI #82/真机待验收 |
+| 81 | `3b44c98` | 修 build 80 CI：`RemoteConversationStore.remoteStatePublisher` 对 `remoteStateProvider?()` 结果再解包一层；行为不变 | 已推送并编译通过；真机反馈由 82 修 |
 | 80 | `4b36834` | 无官方 Key/无模型不再阻塞启动：isReady 照常就绪、清空陈旧模型、根页配置引导直达模型与供应商、配置后自动恢复；保留真实握手失败诊断/重试 | 已推送；CI #80 编译失败（可选 provider 未解包），由 81 修 |
 | 79 | `04e5d3c` | 键盘不顶抽屉、左下真融合胶囊、冷启动首滑轻量化；远程去可见 `…` 回归长按 + 工作区 `+` 真实新建会话；会话信息改紧凑半高玻璃卡（占位/模型切换/媒体/任务提醒/本机删除）；SideStore 本机连接错误显示/重试/诊断 | 已推送并编译通过；真机反馈无 Key 卡启动由 80 修 |
 | 78 | `21b5757` | 根页方案 1 布局与 16pt 外轨、右滑常驻遮罩修复灰闪、本地标签与置顶工作区、远程真实写动作与权限错误/`fresh=1` 刷新、会话信息 Sheet、本地任务通知与设置 | 已推送并编译通过；真机反馈由 79 修 |
@@ -101,7 +113,7 @@
 
 ```
 ├── project.yml                              XcodeGen 工程（iOS 26.0，SWIFT_VERSION 5.0，CURRENT_PROJECT_VERSION 以它为准）
-├── HarnessMobile/                           SwiftUI 前端（91 个 Swift 文件；build 67 新增 SessionDrawer，build 78 新增本地元数据/标签/任务通知/会话信息，build 79 新增媒体/本机连接诊断）
+├── HarnessMobile/                           SwiftUI 前端（92 个 Swift 文件；build 67 新增 SessionDrawer，build 78 新增本地元数据/标签/任务通知/会话信息，build 79 新增媒体/本机连接诊断，build 82 新增 RemoteAddWorkspaceSheet）
 │   ├── SessionDrawer/                       安静会话行/动作模型/缓存/overlay 组件；本机根页复用其行与动作，overlay 保留但当前不挂载
 │   ├── ContentView.swift                    四 Tab 真实根页：本机工作区/会话列表、远程档案管理、扩展、设置；本机工作区入口与动作完整保留
 │   ├── ChatView.swift                       统一泛型 ChatView<Store: ConversationStoreProtocol>（本机与远程共用）+ ActivityBlock 等
@@ -121,7 +133,10 @@
 │   ├── AIHubSessionStream.swift             /session/stream SSE 逐帧客户端：URLSessionDataDelegate、data 帧 frameSeq、v2 解密、取消清理
 │   ├── AIHubGzip.swift                      纯 Foundation RFC1952 gzip/DEFLATE 解压（z:"g"；当前不协商压缩）
 │   ├── AIHubPairingInvite.swift / AIHubQRScannerView.swift  dshpair:// 解析（lan/direct/ipv6/cloudflare/relay 候选）、AVFoundation 扫码
-│   ├── RemoteConnectionsView.swift          远程 Tab：档案、配对、详情页（网络线路行/刷新/会话列表/归档恢复）、RemoteNetworkLinesSheet
+│   ├── RemoteConnectionsView.swift          远程档案/配对/线路、RemoteConnectionState（加载、权限、统一写动作、fresh 刷新、目录浏览与新建工作区、fork 幂等、成功提示自动清除）
+│   ├── RemoteAddWorkspaceSheet.swift        build 82 远程专用新建工作区：远程目录根/逐层浏览/新建文件夹/登记工作区/可选重命名，不触碰本机 ConversationStore
+│   ├── SessionInfoSheet.swift               build 78/82 统一会话信息卡（固定紧凑半屏真玻璃、六图标、模型/媒体/任务提醒/本机回收站）
+│   ├── SessionMediaSheet.swift              build 79/82 会话媒体 Sheet（自绘顶栏与布局切换、媒体/文件/链接三 Tab、真实已加载图片/文件/链接、尾注）
 │   ├── RemoteNetworkLines.swift             RemoteNetworkLineKind / 延迟探测状态 / 自动|手动模式
 │   ├── RemoteHistoryModels.swift            远程历史解析/合并/折叠展示模型（旧只读页与 RemoteHistoryStore 仍用）
 │   ├── RemoteHistoryStore.swift / RemoteHistoryView.swift / RemoteHistoryRowViews.swift   旧只读实现（保留回退，新入口已不走）
@@ -154,7 +169,7 @@ $repo='G:\IOS\Harness Mobile'
 Remove-Item "$repo\tools\dev_checks\__pycache__" -Recurse -Force -ErrorAction SilentlyContinue
 ```
 
-- 推送前：逐行审 diff → `check.py` PASS → `git diff --check` → secret scan 0 → `git add -- <明确文件>`（绝不带入 ESM WIP）→ commit → SSH 443 推送（见 `HANDOFF.md` §3）→ `ls-remote` 核对远端 SHA → `git update-ref refs/remotes/origin/main <sha>`。**只有用户明确说“推送”才 commit/push；一次授权一次。**
+- 推送前：逐行审 diff → `check.py` PASS → `git diff --check` → secret scan 0 → `git add -- <明确文件>`（绝不带入 ESM WIP）→ commit → SSH 443 推送（见 `HANDOFF.md` §8）→ `ls-remote` 核对远端 SHA → `git update-ref refs/remotes/origin/main <sha>`。**只有用户明确说“推送”才 commit/push；一次授权一次。**
 - 本机引擎运行数据在 App 沙盒 `Application Support/harness-mobile/`：`node-host.json`（含一次性 launch token，勿外传）、`engine.log`、`home/.dsh/`、`workspace/`、`workspaces/<uuid>/`、`tmp/` 等。
 
 ## 架构要点
@@ -175,7 +190,7 @@ Remove-Item "$repo\tools\dev_checks\__pycache__" -Recurse -Force -ErrorAction Si
 | Target / Scheme | HarnessMobile |
 | Bundle ID | com.lemon1203.harnessmobile |
 | URL Scheme | harnessmobile |
-| 版本 | MARKETING_VERSION `1.0.0`；CURRENT_PROJECT_VERSION 以 `project.yml` 为准（当前 build 69 候选，恢复真实根页与工作区能力、删除占位首页，待 CI/真机复验） |
+| 版本 | MARKETING_VERSION `1.0.0`；CURRENT_PROJECT_VERSION 以 `project.yml` 为准（当前 build 82 候选：本轮真机反馈整改整批，待推送后 CI/真机验收） |
 
 ## 产品定位与固定分工（长期约束）
 

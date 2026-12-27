@@ -71,6 +71,7 @@ struct ExtensionsView: View {
             .task { await refreshSummary() }
             .onAppear { Task { await refreshSummary() } }
         }
+        .hmInteractiveDismissOnSwipe()
     }
 
     private var summaryText: String {

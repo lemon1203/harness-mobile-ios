@@ -27,14 +27,20 @@ final class HMDrawerSafeAreaProvider: ObservableObject {
         if screenSize != bounds { screenSize = bounds }
     }
 
-    private static var keyWindow: UIWindow? {
+    /// 只取 App 的普通层级窗口：键盘所在窗口不是普通窗口，不能拿它的 safeArea 作为内容顶部/底部基准。
+    static var keyWindow: UIWindow? {
         let scenes = UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }
             .filter { $0.activationState == .foregroundActive || $0.activationState == .foregroundInactive }
-        for scene in scenes {
-            if let key = scene.windows.first(where: { $0.isKeyWindow }) { return key }
+        let normalWindows = scenes.flatMap { scene in
+            scene.windows.filter { !$0.isHidden && $0.windowLevel == .normal }
         }
-        return scenes.first?.windows.first
+        if let key = normalWindows.first(where: { $0.isKeyWindow }) { return key }
+        if let first = normalWindows.first { return first }
+        for scene in scenes {
+            if let key = scene.windows.first(where: { $0.isKeyWindow && $0.windowLevel == .normal }) { return key }
+        }
+        return scenes.first?.windows.first { $0.windowLevel == .normal }
     }
 }
 
@@ -216,10 +222,11 @@ struct HMHalfDrawerContainer<Content: View, Drawer: View>: View {
                               onScrimTap: closeFromScrim,
                               content: content)
         }
-        .frame(width: safeArea.screenSize.width, height: safeArea.screenSize.height, alignment: .topLeading)
-        .clipped()
-        // 只固定覆盖物理全屏；键盘策略由两个图层各自承担，根 modifier 不再随开合变化。
+        // 根容器不再固定高度/裁切，并且始终忽略键盘安全区：SwiftUI 根不因键盘改变布局/原点，
+        // 抽屉搜索栏绝不被顶向状态栏/灵动岛。抽屉层固定物理全屏；聊天卡片的键盘避让由卡片层
+        // 自己监听键盘 frame 计算并只施加给卡片内容。
         .ignoresSafeArea(.container, edges: .all)
+        .ignoresSafeArea(.keyboard, edges: .bottom)
         .simultaneousGesture(rootDrag(width: width))
         .onAppear {
             safeArea.refresh()
@@ -320,7 +327,9 @@ private struct HMDrawerLayer<Drawer: View>: View {
     }
 }
 
-/// 聊天卡片图层：只订阅 progress/activeDrag 做平移 + 遮罩透明度；抽屉存在时忽略键盘，关闭后恢复聊天键盘避让。
+/// 聊天卡片图层：只订阅 progress/activeDrag 做平移 + 遮罩透明度。
+/// 根容器始终忽略键盘；抽屉打开/拖动时卡片保持固定，关闭时由本层监听键盘 frame，
+/// 把键盘与屏幕底部的重叠高度（扣除已垫的 window safeArea.bottom，避免双算）只加给卡片内容。
 private struct HMDrawerCardLayer<Content: View>: View {
     @ObservedObject var motion: HMDrawerMotionModel
     @ObservedObject var safeArea: HMDrawerSafeAreaProvider
@@ -330,9 +339,15 @@ private struct HMDrawerCardLayer<Content: View>: View {
     let onScrimTap: () -> Void
     let content: Content
 
+    @State private var keyboardOverlap: CGFloat = 0
+
+    private var drawerOwnsKeyboard: Bool {
+        isPresented || motion.activeDrag || motion.progress > 0.001
+    }
+
     var body: some View {
         let p = motion.progress
-        let drawerOwnsKeyboard = isPresented || motion.activeDrag || p > 0.001
+        let extraKeyboardBottom = drawerOwnsKeyboard ? 0 : max(0, keyboardOverlap - safeArea.bottom)
         return ZStack(alignment: .topLeading) {
             HMColor.canvas
             content
@@ -340,6 +355,7 @@ private struct HMDrawerCardLayer<Content: View>: View {
                                     leading: safeArea.leading,
                                     bottom: safeArea.bottom,
                                     trailing: safeArea.trailing))
+                .padding(.bottom, extraKeyboardBottom)
                 .allowsHitTesting(!isPresented && !motion.activeDrag)
                 .accessibilityHidden(isPresented)
             // 遮罩常驻渲染、仅 opacity 随 progress 连续变化：不按开合/拖动插入移除，消除灰闪。
@@ -359,6 +375,63 @@ private struct HMDrawerCardLayer<Content: View>: View {
                                           topTrailingRadius: corner,
                                           style: .continuous))
         .offset(x: p * width)
-        .ignoresSafeArea(.keyboard, edges: drawerOwnsKeyboard ? .bottom : [])
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
+            applyKeyboardOverlap(Self.dockedKeyboardOverlap(from: note), note: note)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { note in
+            applyKeyboardOverlap(Self.dockedKeyboardOverlap(from: note), note: note)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidChangeFrameNotification)) { note in
+            applyKeyboardOverlap(Self.dockedKeyboardOverlap(from: note), note: note)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { note in
+            applyKeyboardOverlap(0, note: note)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidHideNotification)) { _ in
+            applyKeyboardOverlap(0, note: nil)
+        }
+        .onChange(of: isPresented) { _, open in
+            // 只有抽屉真正提交打开（此时会收起键盘）才清零；拖动开始/取消不清零，
+            // 保证聊天键盘仍在时取消拖动能恢复原避让。
+            if open { keyboardOverlap = 0 }
+        }
+    }
+
+    private func applyKeyboardOverlap(_ next: CGFloat, note: Notification?) {
+        guard !drawerOwnsKeyboard else { return }
+        let clamped = max(0, next)
+        guard abs(clamped - keyboardOverlap) > 0.5 else { return }
+        if let note, let animation = Self.keyboardAnimation(from: note) {
+            withAnimation(animation) { keyboardOverlap = clamped }
+        } else {
+            keyboardOverlap = clamped
+        }
+    }
+
+    /// 键盘与屏幕底部重叠高度：仅贴住底边的停靠键盘生效；浮动/外接/收起键盘返回 0。
+    private static func dockedKeyboardOverlap(from note: Notification) -> CGFloat {
+        guard let rawFrame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect,
+              let window = HMDrawerSafeAreaProvider.keyWindow else { return 0 }
+        let frame = window.convert(rawFrame, from: nil)
+        let screenHeight = window.bounds.height
+        guard screenHeight > 1 else { return 0 }
+        guard frame.maxY >= screenHeight - 1, frame.minY < screenHeight - 1 else { return 0 }
+        let overlap = screenHeight - frame.minY
+        // 外接键盘的快捷栏/极小浮动条不视为软件键盘，overlap 归零。
+        return overlap > 120 ? min(overlap, screenHeight) : 0
+    }
+
+    private static func keyboardAnimation(from note: Notification) -> Animation? {
+        guard let duration = note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double,
+              duration > 0 else { return nil }
+        let curveRaw = (note.userInfo?[UIResponder.keyboardAnimationCurveUserInfoKey] as? Int)
+            ?? UIView.AnimationCurve.easeInOut.rawValue
+        switch UIView.AnimationCurve(rawValue: curveRaw) ?? .easeInOut {
+        case .easeInOut: return .easeInOut(duration: duration)
+        case .easeIn: return .easeIn(duration: duration)
+        case .easeOut: return .easeOut(duration: duration)
+        case .linear: return .linear(duration: duration)
+        default: return .easeOut(duration: duration)
+        }
     }
 }

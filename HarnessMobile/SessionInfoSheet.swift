@@ -64,13 +64,29 @@ struct HMSessionInfoActions {
     var remoteArtifactDownloader: ArtifactRemoteDownloader?
 }
 
-private struct HMSessionInfoHeightKey: PreferenceKey {
-    static var defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+/// 公共 sheet 真玻璃底：presentationBackground(.clear) + 超薄材质，透出下方聊天；浅/深色都保持通透与可读。
+struct HMSheetGlassBackground: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    var body: some View {
+        ZStack {
+            if reduceTransparency {
+                HMColor.canvas
+            } else {
+                Rectangle().fill(.ultraThinMaterial)
+                Rectangle().fill(colorScheme == .dark
+                                   ? Color.black.opacity(contrast == .increased ? 0.30 : 0.14)
+                                   : Color.white.opacity(contrast == .increased ? 0.34 : 0.08))
+            }
+        }
+        .ignoresSafeArea()
+    }
 }
 
-/// 本机/远程共用的会话信息 Sheet（标题胶囊点击）：参考参考图的紧凑半高玻璃卡片。
-/// 无顶部标题/X/状态文字/只读长说明；内容自适应高度，可上拉全屏，系统材质透出底部聊天。
+/// 本机/远程共用的会话信息 Sheet（标题胶囊点击）：紧凑半高真玻璃卡片。
+/// 默认 detent 不超过屏幕约 56%；内容超高在卡片内滚动，可上拉全屏；无顶部标题/X/状态文字/只读长说明。
 struct HMSessionInfoSheet: View {
     let model: HMSessionInfoModel
     let actions: HMSessionInfoActions
@@ -87,9 +103,9 @@ struct HMSessionInfoSheet: View {
     @State private var actionNotice: String?
     @State private var tileNotice: String?
     @State private var tileNoticeToken = 0
+    @State private var actionNoticeToken = 0
     @State private var showTrashConfirm = false
     @State private var showMedia = false
-    @State private var measuredContentHeight: CGFloat = 0
 
     private enum BusyAction: String {
         case pin
@@ -99,24 +115,28 @@ struct HMSessionInfoSheet: View {
 
     // MARK: - 材质与尺寸
 
+    /// 低 alpha 半透明卡片底，与 sheet 真玻璃背景叠加，避免不透明实底。
     private var cardFill: AnyShapeStyle {
         switch (colorScheme, colorSchemeContrast) {
-        case (.dark, .increased): return AnyShapeStyle(.fill.tertiary)
-        case (.dark, _): return AnyShapeStyle(.fill.quaternary)
-        case (_, .increased): return AnyShapeStyle(Color.primary.opacity(0.1))
-        default: return AnyShapeStyle(Color.primary.opacity(0.05))
+        case (.dark, .increased): return AnyShapeStyle(Color.white.opacity(0.16))
+        case (.dark, _): return AnyShapeStyle(Color.white.opacity(0.085))
+        case (_, .increased): return AnyShapeStyle(Color.black.opacity(0.11))
+        default: return AnyShapeStyle(Color.black.opacity(0.055))
         }
     }
 
-    private var maxSheetHeight: CGFloat {
-        let screenHeight = UIScreen.main.bounds.height
-        let reserved: CGFloat = verticalSizeClass == .compact ? 24 : 112
-        return max(320, screenHeight - reserved)
-    }
-
-    private var idealSheetHeight: CGFloat {
-        let natural = measuredContentHeight > 1 ? measuredContentHeight : 440
-        return max(300, min(natural, maxSheetHeight))
+    /// 固定紧凑 detent：iPhone 竖屏 54%，iPad 56%，横屏 compact 72%；不随内容量高跳变。
+    private var compactSheetHeight: CGFloat {
+        let screen = UIScreen.main.bounds
+        let fraction: CGFloat
+        if verticalSizeClass == .compact {
+            fraction = 0.72
+        } else if UIDevice.current.userInterfaceIdiom == .pad {
+            fraction = 0.56
+        } else {
+            fraction = 0.54
+        }
+        return max(240, min(screen.height * fraction, screen.height - 96))
     }
 
     private var canOpenModelRow: Bool {
@@ -138,7 +158,7 @@ struct HMSessionInfoSheet: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 10) {
                 hero
 
                 if let actionError, !actionError.isEmpty {
@@ -157,36 +177,29 @@ struct HMSessionInfoSheet: View {
                     deleteRow
                 }
             }
-            .padding(.horizontal, 18)
-            .padding(.top, 26)
-            .padding(.bottom, 24)
+            .padding(.horizontal, 16)
+            .padding(.top, 18)
+            .padding(.bottom, 14)
             .frame(maxWidth: 640)
             .frame(maxWidth: .infinity)
-            .background(
-                GeometryReader { geometry in
-                    Color.clear.preference(key: HMSessionInfoHeightKey.self, value: geometry.size.height)
-                }
-            )
         }
         .scrollBounceBehavior(.basedOnSize)
         .scrollIndicators(.hidden)
+        .scrollContentBackground(.hidden)
+        .background { HMSheetGlassBackground() }
         .overlay(alignment: .bottom) {
             if let tileNotice, !tileNotice.isEmpty {
                 HMNotice(text: tileNotice, tone: .info, icon: "info.circle")
-                    .padding(.horizontal, 18)
-                    .padding(.bottom, 14)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 12)
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
                     .allowsHitTesting(false)
             }
         }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: tileNotice)
-        .onPreferenceChange(HMSessionInfoHeightKey.self) { height in
-            guard height > 1, abs(height - measuredContentHeight) > 0.5 else { return }
-            measuredContentHeight = height
-        }
-        .presentationDetents([.height(idealSheetHeight), .large])
+        .presentationDetents([.height(compactSheetHeight), .large])
         .presentationDragIndicator(.visible)
-        .presentationBackground(.ultraThinMaterial)
+        .presentationBackground(.clear)
         .confirmationDialog("移入回收站？", isPresented: $showTrashConfirm, titleVisibility: .visible) {
             Button("移入回收站", role: .destructive) { performTrash() }
             Button("取消", role: .cancel) {}
@@ -203,16 +216,15 @@ struct HMSessionInfoSheet: View {
     // MARK: - 头部：状态点 / 大号标题 / 工作区+真实路径
 
     private var hero: some View {
-        HStack(alignment: .top, spacing: 11) {
+        HStack(alignment: .top, spacing: 10) {
             statusIndicator
-                .padding(.top, 5)
-            VStack(alignment: .leading, spacing: 4) {
+                .padding(.top, 3)
+            VStack(alignment: .leading, spacing: 3) {
                 Text(model.title)
                     .font(.system(size: 23, weight: .bold))
                     .foregroundStyle(HMColor.textPrimary)
                     .lineLimit(3)
                     .multilineTextAlignment(.leading)
-                    .fixedSize(horizontal: false, vertical: true)
                 if let location = model.location {
                     locationLine(location)
                 }
@@ -228,14 +240,14 @@ struct HMSessionInfoSheet: View {
         HStack(alignment: .firstTextBaseline, spacing: 7) {
             if !location.title.isEmpty {
                 Text(location.title)
-                    .font(.system(size: 13.5, weight: .medium))
+                    .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(HMColor.textSecondary)
                     .lineLimit(1)
                     .layoutPriority(1)
             }
             if !path.isEmpty {
                 Text(path)
-                    .font(.system(size: 12.5, weight: .regular))
+                    .font(.system(size: 12, weight: .regular))
                     .foregroundStyle(HMColor.textTertiary)
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -273,7 +285,7 @@ struct HMSessionInfoSheet: View {
     // MARK: - 六个固定图标位
 
     private var tiles: some View {
-        LazyVGrid(columns: tileColumns, spacing: 6) {
+        LazyVGrid(columns: tileColumns, spacing: 2) {
             pinTile
             unreadTile
             muteTile
@@ -381,14 +393,14 @@ struct HMSessionInfoSheet: View {
         Button {
             openModel()
         } label: {
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 3) {
                 HStack(alignment: .center, spacing: 10) {
                     Text("模型")
-                        .font(.system(size: 15, weight: .medium))
+                        .font(.system(size: 14.5, weight: .medium))
                         .foregroundStyle(HMColor.textPrimary)
                     Spacer(minLength: 8)
                     Text(model.modelTitle)
-                        .font(.system(size: 14, weight: .medium))
+                        .font(.system(size: 13.5, weight: .medium))
                         .foregroundStyle(canOpenModelRow ? HMColor.textSecondary : HMColor.textTertiary)
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -399,21 +411,21 @@ struct HMSessionInfoSheet: View {
                 }
                 if !canOpenModelRow, let reason = model.modelBlockedReason, !reason.isEmpty {
                     Text(reason)
-                        .font(.system(size: 12, weight: .regular))
+                        .font(.system(size: 11.5, weight: .regular))
                         .foregroundStyle(HMColor.textTertiary)
-                        .lineSpacing(1.5)
+                        .lineLimit(2)
                         .multilineTextAlignment(.leading)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(!canOpenModelRow)
-        .background(cardFill, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .background(cardFill, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("模型")
         .accessibilityValue(modelAccessibilityValue)
@@ -430,11 +442,11 @@ struct HMSessionInfoSheet: View {
         } label: {
             HStack(alignment: .center, spacing: 10) {
                 Text("媒体")
-                    .font(.system(size: 15, weight: .medium))
+                    .font(.system(size: 14.5, weight: .medium))
                     .foregroundStyle(HMColor.textPrimary)
                 Spacer(minLength: 8)
                 Text("文件与链接")
-                    .font(.system(size: 14, weight: .medium))
+                    .font(.system(size: 13.5, weight: .medium))
                     .foregroundStyle(HMColor.textSecondary)
                     .lineLimit(1)
                 Image(systemName: "chevron.right")
@@ -442,35 +454,41 @@ struct HMSessionInfoSheet: View {
                     .foregroundStyle(HMColor.textTertiary)
                     .accessibilityHidden(true)
             }
-            .padding(.horizontal, 16)
-            .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+            .padding(.horizontal, 14)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .background(cardFill, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .background(cardFill, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("媒体")
-        .accessibilityValue(model.media.isEmpty
-            ? "文件与链接，暂无文件或链接"
-            : "文件与链接，\(model.media.files.count) 个文件，\(model.media.links.count) 个链接")
-        .accessibilityHint("打开已加载消息中的文件与链接")
+        .accessibilityValue(mediaAccessibilityValue)
+        .accessibilityHint("打开已加载消息中的媒体、文件与链接")
         .accessibilityAddTraits(.isButton)
+    }
+
+    private var mediaAccessibilityValue: String {
+        var parts: [String] = []
+        if !model.media.images.isEmpty { parts.append("\(model.media.images.count) 张图片") }
+        if !model.media.files.isEmpty { parts.append("\(model.media.files.count) 个文件") }
+        if !model.media.links.isEmpty { parts.append("\(model.media.links.count) 个链接") }
+        return parts.isEmpty ? "文件与链接，暂无已加载内容" : parts.joined(separator: "，")
     }
 
     // MARK: - 任务提醒卡（绑定当前会话本地覆盖）
 
+    private var notificationFootnote: String {
+        model.notificationMasterEnabled
+            ? "仅 App 存活且收到状态时提醒；后台推送未接入，开关见设置→通知"
+            : "总开关已关闭（设置→通知）；仅 App 存活且收到状态时提醒"
+    }
+
     private var notificationCard: some View {
-        VStack(alignment: .leading, spacing: 9) {
+        VStack(alignment: .leading, spacing: 3) {
             HStack(alignment: .center, spacing: 10) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("任务提醒")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(HMColor.textPrimary)
-                    Text(model.alwaysNotify ? "始终提醒此会话（本地覆盖三项全开）" : "关闭时跟随全局 / 工作区默认")
-                        .font(.system(size: 12, weight: .regular))
-                        .foregroundStyle(HMColor.textTertiary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+                Text("任务提醒")
+                    .font(.system(size: 14.5, weight: .medium))
+                    .foregroundStyle(HMColor.textPrimary)
                 Spacer(minLength: 8)
                 Toggle("", isOn: Binding(
                     get: { model.alwaysNotify },
@@ -489,26 +507,23 @@ struct HMSessionInfoSheet: View {
                 .accessibilityValue(model.alwaysNotify ? "始终提醒" : "跟随全局默认")
             }
             if model.canChangeNotification {
-                Text("仅在此 App 进程仍存活且真实收到状态变化时提醒；后台 / 锁屏推送尚未接入。通知总开关在「设置 → 通知」。")
-                    .font(.system(size: 12, weight: .regular))
+                Text(notificationFootnote)
+                    .font(.system(size: 11.5, weight: .regular))
                     .foregroundStyle(HMColor.textTertiary)
-                    .lineSpacing(2)
-                    .fixedSize(horizontal: false, vertical: true)
-                if !model.notificationMasterEnabled {
-                    HMNotice(text: "「任务提醒」总开关当前关闭；这里仍可修改偏好，但需在「设置 → 通知」开启后才会提醒。",
-                             tone: .info,
-                             icon: "bell.slash")
-                }
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                    .allowsTightening(true)
             } else {
                 Text("当前会话没有可用的本地任务提醒设置。")
-                    .font(.system(size: 12, weight: .regular))
+                    .font(.system(size: 11.5, weight: .regular))
                     .foregroundStyle(HMColor.textTertiary)
+                    .lineLimit(1)
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 3)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(cardFill, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .background(cardFill, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
     }
 
     // MARK: - 删除行（仅本机；远程隐藏整行）
@@ -533,14 +548,14 @@ struct HMSessionInfoSheet: View {
                         .accessibilityHidden(true)
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, dynamicTypeSize.isAccessibilitySize ? 12 : 0)
-            .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+            .padding(.horizontal, 14)
+            .padding(.vertical, dynamicTypeSize.isAccessibilitySize ? 10 : 0)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(busyAction != nil)
-        .background(cardFill, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .background(cardFill, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         .accessibilityLabel("移入回收站")
         .accessibilityValue(model.trashBlockedReason ?? "可用")
         .accessibilityHint(model.trashBlockedReason ?? "移入本机回收站，可在会话管理中恢复")
@@ -627,6 +642,7 @@ struct HMSessionInfoSheet: View {
     private func beginAction(_ action: BusyAction) {
         busyAction = action
         actionError = nil
+        actionNoticeToken &+= 1
         actionNotice = nil
     }
 
@@ -634,11 +650,25 @@ struct HMSessionInfoSheet: View {
         if busyAction == action { busyAction = nil }
         switch outcome {
         case .success(let notice, let shouldDismiss):
-            if let notice, !notice.isEmpty { actionNotice = notice }
+            if let notice, !notice.isEmpty {
+                actionNotice = notice
+                scheduleActionNoticeAutoClear(notice)
+            }
             if shouldDismiss { dismiss() }
         case .failure(let message):
             HMHaptics.error()
             actionError = message.isEmpty ? "操作失败" : message
+        }
+    }
+
+    /// 成功提示 4 秒后自动消失；错误提示保留到用户操作/刷新。
+    private func scheduleActionNoticeAutoClear(_ notice: String) {
+        actionNoticeToken &+= 1
+        let token = actionNoticeToken
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(4))
+            guard !Task.isCancelled, token == actionNoticeToken, actionNotice == notice else { return }
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) { actionNotice = nil }
         }
     }
 
@@ -674,7 +704,7 @@ private struct SessionSheetTile: View {
     }
 
     var body: some View {
-        VStack(spacing: 6) {
+        VStack(spacing: 4) {
             ZStack {
                 if isBusy {
                     ProgressView()
@@ -682,19 +712,19 @@ private struct SessionSheetTile: View {
                         .tint(HMColor.textSecondary)
                 } else {
                     Image(systemName: systemImage)
-                        .font(.system(size: 22, weight: isOn ? .semibold : .regular))
+                        .font(.system(size: 20, weight: isOn ? .semibold : .regular))
                         .foregroundStyle(isOn ? HMColor.textPrimary : HMColor.textSecondary)
-                        .frame(height: 26)
+                        .frame(height: 22)
                 }
             }
-            .frame(height: 26)
+            .frame(height: 22)
             Text(title)
-                .font(.system(size: 11.5, weight: isOn ? .semibold : .medium))
+                .font(.system(size: 11, weight: isOn ? .semibold : .medium))
                 .foregroundStyle(isOn ? HMColor.textPrimary : HMColor.textSecondary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.78)
         }
-        .frame(maxWidth: .infinity, minHeight: 58)
+        .frame(maxWidth: .infinity, minHeight: 48)
         .opacity(opacity)
         .contentShape(Rectangle())
     }

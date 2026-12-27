@@ -161,7 +161,7 @@ struct SettingsNotificationsPage: View {
     private var categoryGroup: some View {
         HMSettingsGroup(
             header: "提醒类型",
-            footer: "三类默认都开启，仅总开关开启时生效。可在单个工作区或会话的「任务提醒…」中单独覆盖；会话覆盖优先于所在工作区覆盖，再回退全局默认。"
+            footer: "三类默认都开启，仅总开关开启时生效。可在单个工作区或会话的「任务提醒」中单独覆盖；会话覆盖优先于所在工作区覆盖，再回退全局默认。"
         ) {
             categoryRow(.completion)
             HMDivider(leadingInset: 14)

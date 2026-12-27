@@ -191,6 +191,7 @@ struct SettingsView: View {
             }
             .hmEnableInteractivePop()
         }
+        .hmInteractiveDismissOnSwipe()
         .onAppear {
             Task { await chat.refreshBusyEnterSetting() }
             Task { @MainActor in await taskNotifications.refreshPermission() }

@@ -4125,7 +4125,7 @@ struct RemoteChatView: View {
             notificationMasterEnabled: taskNotificationPreferences.masterEnabled,
             canTrash: false,
             trashBlockedReason: nil,
-            media: SessionMediaSnapshot(messages: store.messages, isRemote: true)
+            media: SessionMediaSnapshot(remoteHistoryItems: history.items)
         )
     }
 

@@ -141,6 +141,16 @@ enum AIHubDirectError: Error, LocalizedError, Equatable {
                     return "这张二维码已过期，请重新扫描电脑面板上当前的二维码。"
                 case "pairing-code-retired":
                     return "六位配对码已停用，请重新扫描电脑面板上当前的二维码。"
+                case "directory-picker/unreadable":
+                    return "无法读取该目录，可能不存在或没有访问权限。"
+                case "directory-picker/exists":
+                    return "同名文件夹已存在，请换一个名称。"
+                case "directory-picker/create-failed":
+                    return "无法创建文件夹，请检查名称或目录权限后重试。"
+                case "directory-picker/unavailable":
+                    return "当前电脑端宿主不支持目录浏览。"
+                case "workspace/invalid-path":
+                    return "目录路径无效或不在允许范围内，请重新选择远程目录。"
                 default:
                     break
                 }
@@ -876,6 +886,52 @@ final class AIHubDirectClient {
         let first = scalars[0].value
         let isDriveLetter = (first >= 65 && first <= 90) || (first >= 97 && first <= 122)
         return isDriveLetter && scalars[1].value == 58 && (scalars[2].value == 47 || scalars[2].value == 92)
+    }
+
+    // MARK: - 目录浏览与新建工作区（复用现有 send；响应保留原始 JSONObject）
+
+    /// GET `/api/mobile/v1/directory/roots`（files.read）→ `{ok:true, roots:[{name,path,hidden}]}`。
+    func directoryRoots() async throws -> JSONObject {
+        return try await send(method: "GET", path: "directory/roots")
+    }
+
+    /// GET `/api/mobile/v1/directory/list?path=…`（files.read）→ `{ok:true, listing:{path,home,crumbs,entries,truncated}}`。
+    /// `path` 为 nil 或仅空白时不传 query（电脑端默认列主目录）；非空时原样编码，保留目录名里的空格。
+    func listDirectory(path: String? = nil) async throws -> JSONObject {
+        var query = ""
+        if let path, !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            query = Self.queryString([("path", path)])
+        }
+        return try await send(method: "GET", path: "directory/list", query: query)
+    }
+
+    /// POST `/api/mobile/v1/directory/create`（files.write）`{path,name}` → `{ok:true,path}`。
+    /// `name` 必须是单个非空路径段（不含 `/` 或 `\`）；`path` 非空。
+    func createDirectory(path: String, name: String) async throws -> JSONObject {
+        guard !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw AIHubDirectError.invalidRequest("缺少目录 path。")
+        }
+        guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw AIHubDirectError.invalidRequest("文件夹名称不能为空。")
+        }
+        guard !name.contains("/"), !name.contains("\\") else {
+            throw AIHubDirectError.invalidRequest("文件夹名称不能包含路径分隔符。")
+        }
+        return try await send(method: "POST",
+                              path: "directory/create",
+                              jsonBody: ["path": path, "name": name])
+    }
+
+    /// POST `/api/mobile/v1/workspace/create`（files.write）`{path}` → `{ok:true,workspace:{workspaceId,title,path,...},created}`。
+    /// 把远程已存在目录采纳为工作区（重复路径返回现有项，`created` 可能为 false）；path 必须为绝对路径。
+    func createWorkspace(path: String) async throws -> JSONObject {
+        guard !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              Self.isAbsoluteRemotePath(path) else {
+            throw AIHubDirectError.invalidRequest("目录 path 必须是绝对路径。")
+        }
+        return try await send(method: "POST",
+                              path: "workspace/create",
+                              jsonBody: ["path": path])
     }
 
     /// GET `/api/mobile/v1/session/messages`：普通会话按 sessionId 读取；子代理必须同时提供 parentSessionId 与有效 mode。

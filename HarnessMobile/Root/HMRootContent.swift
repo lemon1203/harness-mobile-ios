@@ -337,6 +337,7 @@ private struct HMRootRemoteWorkspaceList: View {
     @State private var promptToken = 0
     @State private var remotePendingBaseline: [String: String] = [:]
     @State private var remotePendingBaselineReady = false
+    @State private var actionSuccessClearToken = 0
 
     private var collapsedStorageKey: String {
         "harness-mobile.root.remote.collapsed.\(profile.id.uuidString).v1"
@@ -350,8 +351,40 @@ private struct HMRootRemoteWorkspaceList: View {
         Set(state.archivedSessions.map(\.id))
     }
 
+    /// 真实 `/workspaces` 返回 `workspaceItems` 时以其为权威顺序/集合，合并分组中的会话；
+    /// 无会话的真实工作区生成空组（供 0 计数、折叠、长按菜单与右侧 `+` 新建会话）。
+    /// `workspaceItems` 为空（/workspaces 失败或旧宿主）时保留原有 grouped 降级。
     private var groupedAll: [RemoteWorkspaceGroup] {
-        state.combinedWorkspaceGroups.isEmpty ? state.workspaceGroups : state.combinedWorkspaceGroups
+        let baseGroups = state.combinedWorkspaceGroups.isEmpty ? state.workspaceGroups : state.combinedWorkspaceGroups
+        let items = state.workspaceItems
+        guard !items.isEmpty else { return baseGroups }
+        var baseByID: [String: RemoteWorkspaceGroup] = [:]
+        for group in baseGroups where !group.isUngrouped {
+            if baseByID[group.id] == nil { baseByID[group.id] = group }
+        }
+        let assignedSessionIDs = Set(items.flatMap { $0.sessionIds })
+        var result: [RemoteWorkspaceGroup] = []
+        var seen = Set<String>()
+        for item in items {
+            guard seen.insert(item.id).inserted else { continue }
+            let existing = baseByID[item.id]
+            let trimmedTitle = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedPath = item.path.trimmingCharacters(in: .whitespacesAndNewlines)
+            result.append(RemoteWorkspaceGroup(id: item.id,
+                                               title: trimmedTitle.isEmpty ? (existing?.title ?? "未命名工作区") : trimmedTitle,
+                                               path: trimmedPath.isEmpty ? (existing?.path ?? "") : trimmedPath,
+                                               sessions: existing?.sessions ?? []))
+        }
+        if let ungrouped = baseGroups.first(where: { $0.isUngrouped }) {
+            let remaining = ungrouped.sessions.filter { !assignedSessionIDs.contains($0.id) }
+            if !remaining.isEmpty {
+                result.append(RemoteWorkspaceGroup(id: ungrouped.id,
+                                                   title: ungrouped.title,
+                                                   path: ungrouped.path,
+                                                   sessions: remaining))
+            }
+        }
+        return result
     }
 
     private var groupTitleBySessionID: [String: String] {
@@ -390,6 +423,9 @@ private struct HMRootRemoteWorkspaceList: View {
         let parsed = parsedSearch
         let pinned = Set(pinnedRows.map(\.id))
         let archived = archivedIDs
+        let includeEmptyWorkspaceGroups = normalizedQuery.isEmpty
+            && archivedFilter != .onlyArchived
+            && !state.workspaceItems.isEmpty
         var result: [RemoteVisibleGroup] = []
         for group in groupedAll {
             let rows = group.sessions.filter { row in
@@ -407,6 +443,9 @@ private struct HMRootRemoteWorkspaceList: View {
             }
             if !rows.isEmpty {
                 result.append(RemoteVisibleGroup(group: group, rows: rows))
+            } else if includeEmptyWorkspaceGroups, !group.isUngrouped, group.sessions.isEmpty {
+                // 默认/无搜索/非 onlyArchived 时才显示真实 0 会话工作区；搜索或仅归档不显示空壳。
+                result.append(RemoteVisibleGroup(group: group, rows: []))
             }
         }
         return orderedVisibleGroups(result)
@@ -482,9 +521,18 @@ private struct HMRootRemoteWorkspaceList: View {
                     VStack(alignment: .leading, spacing: 6) {
                         remoteGroupHeader(item.group, count: item.rows.count)
                         if !collapsedGroupIDs.contains(item.group.id) {
-                            VStack(spacing: 2) {
-                                ForEach(item.rows) { row in
-                                    remoteRow(row, archived: archivedIDs.contains(row.id))
+                            if item.rows.isEmpty && !item.group.isUngrouped {
+                                Text("这个工作区还没有会话")
+                                    .font(.system(size: 12.5, weight: .regular))
+                                    .foregroundStyle(HMColor.textTertiary)
+                                    .padding(.leading, 12)
+                                    .padding(.vertical, 6)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            } else {
+                                VStack(spacing: 2) {
+                                    ForEach(item.rows) { row in
+                                        remoteRow(row, archived: archivedIDs.contains(row.id))
+                                    }
                                 }
                             }
                         }
@@ -501,6 +549,7 @@ private struct HMRootRemoteWorkspaceList: View {
         .onAppear {
             collapsedGroupIDs = Set(UserDefaults.standard.stringArray(forKey: collapsedStorageKey) ?? [])
             primeRemotePendingBaseline()
+            scheduleActionSuccessAutoClear(state.archivedActionSuccess)
             if let prompt = state.sessionActivePrompt {
                 queueRemotePrompt(.sessionActive(prompt), delay: 0.35)
             }
@@ -531,6 +580,9 @@ private struct HMRootRemoteWorkspaceList: View {
         .onChange(of: state.isLoading) { _, _ in
             markRemotePendingBaselineReadyIfNeeded()
         }
+        .onChange(of: state.archivedActionSuccess) { _, success in
+            scheduleActionSuccessAutoClear(success)
+        }
         .onDisappear {
             promptToken &+= 1
             remotePrompt = nil
@@ -549,6 +601,21 @@ private struct HMRootRemoteWorkspaceList: View {
             remotePromptActions(prompt)
         } message: { prompt in
             Text(remotePromptMessage(prompt.kind))
+        }
+    }
+
+    /// 所有远程写动作成功提示 4 秒自动消失；错误提示保留到用户操作/刷新。
+    /// 新写操作/刷新清空或替换成功文案时 token 递增，旧计时不会误清刚出现的新提示。
+    private func scheduleActionSuccessAutoClear(_ success: String?) {
+        actionSuccessClearToken &+= 1
+        let token = actionSuccessClearToken
+        guard let success, !success.isEmpty else { return }
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(4))
+            guard !Task.isCancelled,
+                  token == actionSuccessClearToken,
+                  state.archivedActionSuccess == success else { return }
+            state.clearActionSuccess()
         }
     }
 
@@ -727,7 +794,7 @@ private struct HMRootRemoteWorkspaceList: View {
             HMHaptics.tap()
             queueTaskNotificationSheet(taskNotificationWorkspaceContext(for: group))
         } label: {
-            Label("任务提醒…", systemImage: "bell")
+            Label("任务提醒", systemImage: "bell")
         }
         if filesWriteAllowed {
             Divider()
@@ -737,7 +804,7 @@ private struct HMRootRemoteWorkspaceList: View {
                 queueRemotePrompt(.renameWorkspace(workspaceID: group.id,
                                                    title: item?.title ?? group.title))
             } label: {
-                Label("重命名工作区…", systemImage: "pencil")
+                Label("重命名工作区", systemImage: "pencil")
             }
             .disabled(blocked)
             Button {
@@ -747,7 +814,7 @@ private struct HMRootRemoteWorkspaceList: View {
                                                          title: item?.title ?? group.title,
                                                          directories: item?.directories ?? []))
             } label: {
-                Label("添加目录…", systemImage: "folder.badge.plus")
+                Label("添加目录", systemImage: "folder.badge.plus")
             }
             .disabled(blocked)
             Divider()
@@ -757,7 +824,7 @@ private struct HMRootRemoteWorkspaceList: View {
                 queueRemotePrompt(.deleteWorkspace(workspaceID: group.id,
                                                    title: item?.title ?? group.title))
             } label: {
-                Label("删除工作区…", systemImage: "trash")
+                Label("删除工作区", systemImage: "trash")
             }
             .disabled(blocked)
         }
