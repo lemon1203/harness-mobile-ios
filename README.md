@@ -6,16 +6,18 @@
 
 ## 当前状态（2026-12-27 下午）
 
-- **最新版本：build 78（本次提交；CI #78 / 真机待验收）**。根页布局重整 + 第一批日常能力：
-  - **根页方案 1**：顶部 `Harness Mobile` 右侧只留独立 44×44 玻璃搜索圆，点开向左展开成顶部玻璃搜索胶囊 + 独立取消圆（无 placeholder、自动聚焦、键盘不顶页）；「工作区」行无按钮、无下分割线；底部两枚 44pt 高融合玻璃胶囊：左「新建工作区 + 调节」、右「连接电脑 + 扩展 + 设置」；顶部搜索/取消圆、标题与底部胶囊统一 16pt 水平外轨。
-  - **文件夹与会话对齐**：去掉文件夹折叠箭头，图标前移；整行文件夹标题可点折叠/展开（`folder`/`folder.fill`、`tray`/`tray.fill`）；会话标题与文件夹名称左缘对齐；本机 `+` 去掉圆底改小号图标；本机/远程列表统一 16pt 外轨、文件夹图标 x=28、标题 x=50、组间 12pt/标题到首行 6pt/行间 2pt。
-  - **右滑变灰闪一下修复**：灰色遮罩与屏幕圆角常驻渲染，只让透明度随持久 `progress` 连续变化；不再在拖动首帧条件插入/移除或切换裁剪形状；保留 1:1 跟手、提交/回落同弹簧与单次 `.snap`。
-  - **本地标签**：会话长按/远程 `…`「标签…」；最多 6 个、中英文逗号或空格分隔、去重与去前导 `#`；按本机/每台远程电脑隔离存 UserDefaults，不写远程；根页行不显示；普通搜索匹配标题/预览/工作区/标签，本机全文搜索与服务端命中取并集；`#标签` 精确筛选（多标签 AND，不发远程/全文搜索）。
-  - **本地置顶工作区**：本机/远程真实工作区长按「置顶项目 / 取消置顶」；置顶排前并在计数后显示 14pt `pin.fill`；未分组/其他会话不参与；只存本机偏好，不改 `/workspaces` 顺序、不写远程。
-  - **远程写动作与菜单**：按已安装 `dsh-mobile-plugin@0.5.226` 协议接入真实写端点（会话重命名/分叉/置顶/取消置顶/归档/取消归档，工作区重命名/添加目录/删除）；区分 403 缺权限（保留在线/列表，提示所需权限，不重新配对）、401 重新配对、`outside-allowed` 路径受限、`workspace/session-active` 运行中拒绝；写后串行 `fresh=1` 重读活跃/归档/工作区，避免 `.connecting` 闪回与并发刷新被吞；写成功但刷新失败保留成功提示并如实提示列表可能过期。工作区行尾 `…` 菜单重命名/添加目录/删除（删除只移除工作区登记，目录/会话保留并落「未分组」）；远程会话行尾 `…` 与长按同一套动作；权限不足隐藏写项，运行中归档先确认「停止并归档」，服务端漏报活动触发 `sessionActivePrompt` 再确认。
-  - **会话信息 Sheet**：本机/远程标题胶囊点击打开同一 `HMSessionInfoSheet`；真实状态/标题/位置/模型/Context%（真实 stats，缺失「暂无数据」）/轮次导航；本机可切模型、切 Agent 权限（沿用 danger/auto 确认）、置顶/取消置顶、分叉、重命名、移入回收站，复用现有真实链路；远程只读，仅显示真实已加载信息 + 复制会话 ID，无任何本机动作或假写入口；信息 Sheet 打开时远程 SSE 不中断。
-  - **本地任务通知**：设置 → 通知（真实系统权限状态/请求/前往系统设置）；任务提醒总开关默认关闭（仅在用户主动开启/允许时请求 `[.alert, .sound]`）；全局三类默认「已完成 / 执行失败 / 需要处理」；工作区/会话「任务提醒…」覆盖（会话 > 工作区 > 全局，可恢复跟随全局），按来源/profile 隔离存本机；通知仅标题 + 固定状态文案，不带正文/预览/路径/凭据；只在 App 进程真实收到事件时提醒，前台且正在看该会话/无覆盖层时抑制，同轮/同请求去重，点击回跳本机/远程对应会话；不接 APNs/后台推送、不造假未读/已读/角标；远程完成/失败仅在远程会话页收到实时流时触发，远程「需要处理」仅来自根列表刷新收到的真实 `pendingInteraction`。
-  - **验证与边界**：`check.py` PASS（89 个 Swift 文件；import 白名单加入系统 `UserNotifications`）、`official_process_replay.py` / `remote_terminal_replay.py` PASS、`git diff --check`/staged 敏感扫描通过；Windows 无 `swiftc`，以上为静态检查与规则回放，**不代表 CI 编译通过或真机通过**；CI #78 与真机验收待结果。锁屏/后台稳定推送（APNs/NSE/远程登记）、真实未读/已读、远程审批/提问/模型/权限/团队切换、附件上传与画廊仍后置，不造假。
+- **最新版本：build 79（本次提交；CI #79 / 真机待验收）**。build 78 真机反馈修复 + 会话信息卡片重做 + 远程新建/模型切换：
+  - **键盘不再顶起抽屉**：抽屉层改为固定全屏 `HMDrawerLayer` 始终忽略键盘；聊天卡片层仅在抽屉打开/拖动时忽略键盘，关闭后恢复聊天输入栏键盘避让。根页底部两枚胶囊改为固定占位高度（60pt）overlay，搜索聚焦时只淡出/禁命中，不增删布局高度；顶部搜索圆/胶囊、取消、列表和底部栏在键盘弹出时保持不动。
+  - **左下真融合胶囊**：移除左侧 `Menu`，改为两个普通 `footerButton` 同处 `GlassEffectContainer(spacing:0)` + 同一 `glassEffectUnion`，真正形成 88×44 胶囊；调节弹原生 `.confirmationDialog` 三态筛选（当前项带勾），文案/持久化不变。
+  - **冷启动首滑轻量化**：拖动 `progress/activeDrag/起点/预测` 移入 `HMDrawerMotionModel`，只有 `HMDrawerLayer`/`HMDrawerCardLayer` 两个轻量观察层逐帧更新，根 body/列表/聊天页不参与；首滑路径移除 `HMHaptics.prepare()`，改容器出现后延迟 450ms 预热；保留 1:1 跟手、release 弹簧、单次 `.snap`、取消回位、灰闪修复。
+  - **远程列表回归长按**：删除远程工作区/会话行尾可见 `…` 菜单与 `…` overlay；远程会话仅长按/无障碍动作（标签、任务提醒、置顶/取消置顶、重命名、分叉、复制 ID、刷新、归档/取消归档，按权限/pending/离线门控）；远程真实工作区整行长按包含置顶/取消置顶、任务提醒、重命名工作区/添加目录/删除工作区。工作区行尾改为真实 `+` 新建会话（`dispatch` 权限；本地同款 15pt 无圆底 44pt 热区）：调用真实 `/session/new`（workspaceId），成功 fresh 刷新并打开返回的真实新会话，不把空白假行塞进列表；pending/离线/权限状态明确。
+  - **会话信息 Sheet 重做（按参考紧凑玻璃卡）**：去顶部「会话信息」标题/右上角 X/整页导航壳/状态文字/重复路径/Context/成本/统计入口；内容自适应高度的半高 Sheet（`.height(...)` + `.large`，下拉条，`.presentationBackground(.ultraThinMaterial)`，卡片低对比半透明表面）。头部是状态点 + 23pt 粗体会话名 + 一行「工作区/项目名 + 真实路径」（本机取真实工作区/cwd，远程取真实工作区项/cwd，单行中间截断）。
+    * 六个固定图标位：**置顶**（本机/远程真实）、**未读**（占位 0.42 透明，点击轻提示未接入，不造假）、**静音**（本机任务通知会话 override，三项全关/恢复跟随）、**压缩**（占位）、**分叉**（本机/远程真实，运行中/权限/归档禁用说明）、**分享**（占位，提示未接入）。占位/禁用提示 2 秒消失并 VoiceOver 播报。
+    * 详情卡只保留**模型**一行：本机沿用 `ModelPanelView(store: chat)`；远程接 `session/models` + `session/select-model`（`RemoteConversationStore` 目录/当前选择/effort/切换，`input` 权限与目录可用性门控，失败保留原选择并显示真实错误），两端都可切换。
+    * 下方：**媒体**（文件与链接：真实已加载 `presentedFiles/changedFiles` 与正文 http/https 链接，复用 `ArtifactFileCard`/远程下载校验与系统链接；空态「暂无文件或链接」，不编造假文件）；**任务提醒** Toggle（会话级「始终提醒」= 三项全 true / 关=清除覆盖跟随全局/工作区；与静音联动；说明仅本机进程存活且收到真实状态变化时提醒、后台锁屏未接、总开关在设置→通知）；**删除**仅本机显示红色「移入回收站」（确认 + 运行/发送中拦截 + 真实 `moveSessionToTrash`，失败如实提示），远程无删除/回收站端点整行隐藏。
+  - **SideStore 本机连接诊断**：`ChatStore.retryConfigure(launchURL:)` 不重启 Node 重试认证/初始化；握手/初始化失败原因脱敏追加到 `engine.log`（`LocalConnectionDiagnostics`）并存最近 20 条 UserDefaults；根页本机数据源行与设置引擎卡在 `engineReady && !chat.isReady` 时显示真实错误 `chat.errorText` 并提供「重试/重试连接本机引擎」。本机回环/ATS/端口与 Node 启动逻辑未改。
+  - **验证与边界**：`check.py` PASS（91 个 Swift 文件；import 白名单含 `UserNotifications`）、`official_process_replay.py` / `remote_terminal_replay.py` PASS、`git diff --check`/staged 敏感扫描通过；Windows 无 `swiftc`，以上仅为静态检查与规则回放，**不代表 CI 或真机通过**。锁屏/后台 APNs、真实未读/已读、Compact/真实导出、远程删除/回收站、完整媒体索引、远程审批/提问/权限/团队/附件上传仍后置，不造假。CI #79 与真机验收待结果。
+- build 78（历史，`21b5757`）：根页方案 1 与 16pt 外轨、灰闪修复、本地标签与置顶工作区、远程真实写动作/权限错误/`fresh=1` 刷新、首版会话信息 Sheet、本地任务通知与设置；`check.py` PASS（89 Swift）。
 - build 77（历史）：顶部搜索 morph/滑杆、持久 progress 滑动与单次 `.snap`、归档留在原工作区/远程按 `/workspaces` `sessionIds` 分组、长按归档/取消归档与远程只读菜单、文件夹折叠箭头。
 - build 76（历史）：修 build 75 CI 唯一编译错：`HMRootContent.swift:409/414/419` 文件级 `remoteArchivedNotices` 访问 `@MainActor` 的 `RemoteConnectionState` 属性，补 `@MainActor`；行为不变。
 - build 75（历史）：抽屉全屏/层级倒置/跟手动画与触感；三态归档筛选；长按归档/取消归档 + 运行环；根页字号比例；本机/远程头部 44pt 圆按钮与 22pt 间隙；扩展/设置左侧返回；远程归档行真实恢复；CI #75 编译失败由 76 修。
@@ -41,14 +43,15 @@
 - build 56 = **M2a 远程可对话首版**：统一 `ChatView` 里的远程会话支持发送文本、停止生成、SSE v2 实时流（`/session/stream`）、重连退避、`resync-required` 回退权威快照、乐观消息 + `clientMessageId` 幂等 + `/session/delivery` 不确定结果核对 + 失败恢复草稿 + 403 降级只读。
 - 之前关键节点：build 49 修完 5 条真机 UI/行为反馈（用户确认没问题）；build 52/53 抽取 `ConversationStoreProtocol` 并把 `ChatView` 等泛型化（CI 编译错由 53 修，用户真机确认本机回归正常）；build 54 远程只读接入统一 `ChatView`（`RemoteConversationStore` 只读版，真机可用，但暴露“更早消息加载卡住”）；build 55 修为连续翻页 drain；build 56 重写 `RemoteConversationStore` 加入发送/停止/SSE，并保留 55 的修复；build 57 以独立游标显式单页替代 55 的 drain。
 - **本机回归正常**（build 53 真机确认）。**build 54 真机确认**统一 ChatView 远程只读页可显示、无闪退。
-- **仍缺（后续）**：远程审批/提问交互、图片/文件附件上传与画廊、远程模型/权限/团队切换、目标/待办/统计、队列/插话、远程 `/session/search`、真实未读/已读、APNs 后台推送尚未接；远程写动作（置顶/重命名/分叉/归档/取消归档/工作区重命名/加目录/删除）已在 build 78 按真实插件端点与权限门控接入，远程无单会话回收站/彻底删除端点故不造；斜杠命令只提示不显示输出；旧 `RemoteHistoryView/Store` 暂留回退。
+- **仍缺（后续）**：远程审批/提问交互、图片/文件附件上传与画廊、远程 Agent 权限/团队切换、目标/待办/统计、队列/插话、远程 `/session/search`、真实未读/已读、Compact/真实会话导出、APNs 后台推送尚未接；远程模型切换（`session/models` + `session/select-model`）和远程新建会话（`session/new`）已在 build 79 接入；媒体列表目前仅基于已加载会话文件/链接（不额外全量索引服务端）；会话信息中未读/压缩/分享只保留占位，本机删除走真实回收站，远程无删除/回收站端点故隐藏；远程写动作（置顶/重命名/分叉/归档/取消归档/工作区重命名/加目录/删除）已在 build 78 按真实插件端点与权限门控接入；斜杠命令只提示不显示输出；旧 `RemoteHistoryView/Store` 暂留回退。
 - 未提交的 ESM 模拟器 WIP（`nodejs-project/patches/plugins/ios-runtime/{node-cli,node-worker-harness}.mjs`、`nodejs-project/tests/node-esm.test.mjs`）**永久不推**，不要混入任何提交。
 
 ## 最近版本
 
 | build | 提交 | 内容 | 状态 |
 |---|---|---|---|
-| 78 | 本次提交 | 根页方案 1 布局与 16pt 外轨、右滑常驻遮罩修复灰闪、本地标签与置顶工作区、远程真实写动作与权限错误/`fresh=1` 刷新、会话信息 Sheet、本地任务通知与设置 | 已推送；CI #78/真机待验收 |
+| 79 | 本次提交 | 键盘不顶抽屉、左下真融合胶囊、冷启动首滑轻量化；远程去可见 `…` 回归长按 + 工作区 `+` 真实新建会话；会话信息改紧凑半高玻璃卡（占位/模型切换/媒体/任务提醒/本机删除）；SideStore 本机连接错误显示/重试/诊断 | 已推送；CI #79/真机待验收 |
+| 78 | `21b5757` | 根页方案 1 布局与 16pt 外轨、右滑常驻遮罩修复灰闪、本地标签与置顶工作区、远程真实写动作与权限错误/`fresh=1` 刷新、会话信息 Sheet、本地任务通知与设置 | 已推送并编译通过；真机反馈由 79 修 |
 | 77 | `75de658` | build 76 真机反馈修复：滑动持久 progress/回落弹簧/单次 snap、键盘不顶页面、玻璃搜索 morph+无 placeholder+玻璃滑杆、底部两枚 50pt 图标圆、归档回原工作区+远端按 workspaces 分组、长按归档/取消归档与远程只读菜单、文件夹折叠箭头 | 已推送；CI #77/真机待验收 |
 | 76 | `bcd9fb1` | 修 build 75 CI：`HMRootContent.swift` 文件级 `remoteArchivedNotices` 补 `@MainActor`（访问 main-actor 隔离的 archived 提示/错误/成功属性）；行为不变 | 已推送；CI #76 成功并装机，真机反馈由 77 修 |
 | 75 | `9e1b2f9` | 抽屉全屏/层级倒置（会话卡片上层右移+圆角变暗、根页下层缩放）、1:1 跟手+`.snap` 触感+统一弹簧动画、三态归档筛选、长按归档/取消归档、18pt 运行环、根页字号比例与头部对齐（本机/远程返回 44pt 圆）、扩展/设置左侧返回、搜索不换行 | 已推送；CI #75 编译失败（`remoteArchivedNotices` 非 main actor），由 76 修 |
@@ -87,7 +90,7 @@
 
 ```
 ├── project.yml                              XcodeGen 工程（iOS 26.0，SWIFT_VERSION 5.0，CURRENT_PROJECT_VERSION 以它为准）
-├── HarnessMobile/                           SwiftUI 前端（89 个 Swift 文件；build 67 新增 SessionDrawer，build 78 新增本地元数据/标签/任务通知/会话信息，详见 HANDOFF §4）
+├── HarnessMobile/                           SwiftUI 前端（91 个 Swift 文件；build 67 新增 SessionDrawer，build 78 新增本地元数据/标签/任务通知/会话信息，build 79 新增媒体/本机连接诊断）
 │   ├── SessionDrawer/                       安静会话行/动作模型/缓存/overlay 组件；本机根页复用其行与动作，overlay 保留但当前不挂载
 │   ├── ContentView.swift                    四 Tab 真实根页：本机工作区/会话列表、远程档案管理、扩展、设置；本机工作区入口与动作完整保留
 │   ├── ChatView.swift                       统一泛型 ChatView<Store: ConversationStoreProtocol>（本机与远程共用）+ ActivityBlock 等

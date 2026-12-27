@@ -46,6 +46,7 @@ struct HMRootHeaderView: View {
     @ObservedObject var search: HMRootSearchState
 
     let onOpenLines: (UUID) -> Void
+    var onRetryLocal: () -> Void = {}
 
     @Namespace private var searchGlass
     @FocusState private var searchFieldFocused: Bool
@@ -252,34 +253,69 @@ struct HMRootHeaderView: View {
         }
     }
 
+    private var localFailureText: String? {
+        guard !chat.isReady else { return nil }
+        let trimmed = chat.errorText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private func localAccessibilityLabel(failure: String?) -> String {
+        if chat.isReady { return "本机" }
+        if let failure { return "本机，连接失败：\(failure)" }
+        return "本机，连接中"
+    }
+
     @ViewBuilder
     private var localSourceRow: some View {
         let selected = selectedSource == .local
-        return Button {
-            HMHaptics.select()
-            selectedSource = .local
-        } label: {
-            HStack(spacing: 10) {
-                Text("本机")
-                    .font(.body.weight(selected ? .semibold : .regular))
-                    .foregroundStyle(HMColor.textPrimary.opacity(selected ? 1 : quietPrimaryOpacity))
-                Spacer(minLength: 6)
-                if !chat.isReady {
-                    Text("连接中")
-                        .font(.footnote)
-                        .foregroundStyle(HMColor.textTertiary)
+        let failure = localFailureText
+        HStack(spacing: 0) {
+            Button {
+                HMHaptics.select()
+                selectedSource = .local
+            } label: {
+                HStack(spacing: 8) {
+                    Text("本机")
+                        .font(.body.weight(selected ? .semibold : .regular))
+                        .foregroundStyle(HMColor.textPrimary.opacity(selected ? 1 : quietPrimaryOpacity))
+                    Spacer(minLength: 6)
+                    if !chat.isReady {
+                        Text(failure ?? "连接中")
+                            .font(.footnote)
+                            .foregroundStyle(failure == nil ? HMColor.textTertiary : HMColor.warning)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
                 }
+                .padding(.leading, 12)
+                .padding(.trailing, failure == nil ? 12 : 4)
+                .frame(height: 44)
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 12)
-            .frame(height: 44)
-            .background(selected ? HMColor.surfaceMuted : Color.clear,
-                        in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .buttonStyle(.plain)
+            .accessibilityLabel(localAccessibilityLabel(failure: failure))
+            .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+
+            if !chat.isReady {
+                Button {
+                    HMHaptics.tap()
+                    onRetryLocal()
+                } label: {
+                    Text("重试")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(HMColor.accent)
+                        .padding(.horizontal, 8)
+                        .frame(height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("重试连接本机引擎")
+                .accessibilityHint(failure ?? "重新连接本机引擎，不重启 Node")
+            }
         }
-        .buttonStyle(.plain)
+        .background(selected ? HMColor.surfaceMuted : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .padding(.horizontal, 10)
-        .accessibilityLabel(chat.isReady ? "本机" : "本机，连接中")
-        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
     }
 
     @ViewBuilder

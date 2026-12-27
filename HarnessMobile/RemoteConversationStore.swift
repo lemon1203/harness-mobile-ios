@@ -3,6 +3,13 @@ import Foundation
 import SwiftUI
 import UIKit
 
+enum RemoteModelCatalogState: Equatable {
+    case idle
+    case loading
+    case ready
+    case unavailable(String)
+}
+
 /// 远程会话的统一 store（路线 B / M2a）：复用同一个泛型 `ChatView` 展示远程只读历史 + 文本发送/停止 + SSE 实时流。
 /// - 历史基线来自 `RemoteHistoryStore`（2.8s 轮询停用，仅保留 load/refresh 兜底）；
 /// - 实时 overlay 来自 `/api/mobile/v1/session/stream` 的 v2 逐帧解密事件（仅消费正文相关事件）；
@@ -67,6 +74,12 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     @Published private(set) var sessionStats = SessionStatsSummary()
     /// 默认乐观：尝试发送/停止；遇 403 permission-denied 降级 `.aiHubReadOnly`（不自动重试，保留草稿）。
     @Published private(set) var capabilities: AgentCapabilities = .aiHubWritable
+    /// 远程模型目录（GET session/models）与会话当前选择；不影响发送/停止/流/历史状态机。
+    @Published private(set) var models: [ModelChoice] = []
+    @Published private(set) var selectedModel: ModelChoice?
+    @Published private(set) var selectedEffort: String?
+    @Published private(set) var modelCatalogState: RemoteModelCatalogState = .idle
+    @Published private(set) var modelErrorText: String?
 
     // MARK: 内部状态
 
@@ -116,6 +129,7 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     private var statsTask: Task<Void, Never>?
     private var statsGeneration = UUID()
     private var statsSessionID: String?
+    private var modelCatalogTask: Task<Void, Never>?
 
     // 仅内存诊断环：只记事件类型/序号/turn/状态机字段，绝不记录正文、附件、路径、URL、凭据或 APIKey。
     private let diagnosticStartedAt = Date()
@@ -161,6 +175,8 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         appendDiagnostic("load done \(diagnosticHistorySummary()) before[\(beforeReconcile)] after[\(diagnosticSnapshot())]")
         if !isReady { isReady = true }
         scheduleStatsRefresh()
+        // 目录加载不阻塞 isReady / 首屏历史；失败只记录在模型状态里，不破坏会话。
+        startModelCatalogLoad(fresh: false)
     }
 
     func refreshRemote() async {
@@ -183,6 +199,111 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         appendDiagnostic("refreshRemote done \(diagnosticHistorySummary()) before[\(beforeReconcile)] after[\(diagnosticSnapshot())]")
         if !isReady { isReady = true }
         scheduleStatsRefresh()
+        startModelCatalogLoad(fresh: true)
+    }
+
+    // MARK: - 远程模型目录 / 切换（仅会话级，不修改电脑默认）
+
+    /// 异步读取 session/models；不阻塞 load()/isReady，失败保留当前显示并记录真实错误。
+    func startModelCatalogLoad(fresh: Bool = false) {
+        modelCatalogTask?.cancel()
+        let sid = sessionID
+        guard !sid.isEmpty else { return }
+        if models.isEmpty { modelCatalogState = .loading }
+        modelCatalogTask = Task { @MainActor [weak self] in
+            await self?.loadModelCatalog(fresh: fresh, sessionID: sid)
+        }
+    }
+
+    private func loadModelCatalog(fresh: Bool, sessionID sid: String) async {
+        do {
+            let client = try makeClient()
+            let reply = try await client.sessionModels(sessionId: sid, fresh: fresh)
+            try Task.checkCancellation()
+            guard sessionID == sid else { return }
+            guard (reply["ok"] as? Bool) != false else { throw AIHubDirectError.invalidResponse }
+            applyModelCatalog(reply)
+            appendDiagnostic("models loaded count=\(models.count)")
+        } catch is CancellationError {
+            return
+        } catch {
+            guard sessionID == sid else { return }
+            if models.isEmpty {
+                modelCatalogState = .unavailable(errorMessage(of: error))
+            }
+            appendDiagnostic("models load failed \(diagnosticErrorSummary(error))")
+        }
+    }
+
+    private func applyModelCatalog(_ reply: JSONObject) {
+        var choices: [ModelChoice] = []
+        for group in reply["groups"] as? [JSONObject] ?? [] {
+            let provider = (group["id"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !provider.isEmpty else { continue }
+            let rawProviderName = (group["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let providerName = rawProviderName.isEmpty ? provider : rawProviderName
+            for raw in group["models"] as? [JSONObject] ?? [] {
+                let modelID = (raw["id"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !modelID.isEmpty else { continue }
+                let rawName = (raw["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let name = rawName.isEmpty ? modelID : rawName
+                let reasoning = raw["reasoning"] as? JSONObject
+                var efforts: [String] = []
+                var seenEfforts = Set<String>()
+                for item in reasoning?["efforts"] as? [JSONObject] ?? [] {
+                    let rawID = (item["id"] as? String ?? item["name"] as? String ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !rawID.isEmpty, seenEfforts.insert(rawID).inserted else { continue }
+                    efforts.append(rawID)
+                }
+                let rawDefault = (reasoning?["defaultEffort"] as? String ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                choices.append(ModelChoice(provider: provider,
+                                           providerName: providerName,
+                                           model: modelID,
+                                           name: name,
+                                           efforts: efforts,
+                                           defaultEffort: rawDefault.isEmpty ? nil : rawDefault))
+            }
+        }
+        models = choices
+
+        let current = (reply["current"] as? JSONObject) ?? (reply["defaultModel"] as? JSONObject)
+        let provider = (current?["provider"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let model = (current?["model"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawEffort = (current?["reasoningEffort"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let effort = rawEffort.isEmpty ? nil : rawEffort
+        if !provider.isEmpty, !model.isEmpty {
+            if let match = choices.first(where: { $0.provider == provider && $0.model == model }) {
+                selectedModel = match
+                selectedEffort = effort ?? match.defaultEffort
+            } else {
+                // 当前模型不在返回目录里：保留真实 provider/model 作展示，不伪造目录项或 provider 名称。
+                selectedModel = ModelChoice(provider: provider,
+                                            providerName: provider,
+                                            model: model,
+                                            name: model,
+                                            efforts: effort.map { [$0] } ?? [],
+                                            defaultEffort: effort)
+                selectedEffort = effort
+            }
+        } else if let first = choices.first {
+            selectedModel = first
+            selectedEffort = first.defaultEffort
+        } else {
+            selectedModel = nil
+            selectedEffort = nil
+        }
+        modelCatalogState = choices.isEmpty ? .unavailable("远程电脑没有返回可切换的模型。") : .ready
+        modelErrorText = nil
+    }
+
+    /// 对话页 header 用：目录已加载时优先会话当前选择；未加载/失败时回退历史真实最新模型，不猜默认值。
+    var headerModelDisplayName: String? {
+        if let selected = selectedModel?.name.trimmingCharacters(in: .whitespacesAndNewlines), !selected.isEmpty {
+            return selected
+        }
+        return latestModelDisplayName
     }
 
     /// 统计只随首屏/权威刷新/生成收口拉取，不跟每个 token 走；迟到响应按 sessionID + 代次丢弃，失败保留旧值或空态。
@@ -472,6 +593,8 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     func cancel() {
         postTurnRefreshTask?.cancel()
         postTurnRefreshTask = nil
+        modelCatalogTask?.cancel()
+        modelCatalogTask = nil
         pendingAuthoritativeRefreshAfterOlderLoad = false
         officialLiveTimeline = nil
         officialLivePendingStartIndex = nil
@@ -545,6 +668,7 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
 
     var errorText: String? {
         if let transient = transientErrorText, !transient.isEmpty { return transient }
+        if let modelError = modelErrorText, !modelError.isEmpty { return modelError }
         guard let message = history.errorMessage else { return nil }
         return message == dismissedErrorMessage ? nil : message
     }
@@ -664,6 +788,11 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
             if !item.fileChanges.isEmpty {
                 message.changedFiles = item.fileChanges.map { change in
                     TurnChangedFile(path: change.path, added: change.added, removed: change.removed)
+                }
+            }
+            if !item.presentedFiles.isEmpty {
+                message.presentedFiles = item.presentedFiles.map { file in
+                    TurnPresentedFile(path: file.path, description: file.description)
                 }
             }
         }
@@ -2061,9 +2190,6 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     var permissionOptions: [PermissionOption] { [] }
     var currentPermission: String { "readonly" }
     var currentPermissionDisplayName: String { capabilities.canSend ? "可输入" : "只读" }
-    var models: [ModelChoice] { [] }
-    var selectedModel: ModelChoice? { nil }
-    var selectedEffort: String? { nil }
     var agentPresets: [AgentPresetOption] { [] }
     var agentPresetError: String? { nil }
     var selectedPreset: String { "chat" }
@@ -2134,6 +2260,7 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     func dismissError() {
         transientErrorText = nil
         streamNoticeText = nil
+        modelErrorText = nil
         dismissedErrorMessage = history.errorMessage
         objectWillChange.send()
     }
@@ -2222,6 +2349,7 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         hasFinalAssistantForCurrentTurn = false
         transientErrorText = nil
         streamNoticeText = nil
+        modelErrorText = nil
         dismissedErrorMessage = history.errorMessage
 
         Task { @MainActor [weak self] in
@@ -3402,8 +3530,47 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         // 远程不切换本机模式。
     }
 
+    /// 切换远程会话当前模型（POST session/select-model，input 权限）；成功后更新当前选择，失败保留原选择并暴露真实错误。
     func selectModel(_ choice: ModelChoice, effort: String?) async {
-        // 远程不修改模型。
+        guard !isSending else {
+            modelErrorText = "正在生成，停止后可切换模型。"
+            return
+        }
+        let sid = sessionID
+        guard !sid.isEmpty else {
+            modelErrorText = "会话尚未就绪，无法切换模型。"
+            return
+        }
+        let previousModel = selectedModel
+        let previousEffort = selectedEffort
+        modelErrorText = nil
+        do {
+            let client = try makeClient()
+            let reply = try await client.selectModel(sessionId: sid,
+                                                     provider: choice.provider,
+                                                     model: choice.model,
+                                                     reasoningEffort: effort)
+            guard sessionID == sid else { return }
+            guard (reply["ok"] as? Bool) != false else { throw AIHubDirectError.invalidResponse }
+            selectedModel = models.first(where: { $0.id == choice.id }) ?? choice
+            let selected = reply["selected"] as? JSONObject
+            let current = reply["current"] as? JSONObject
+            let repliedEffort = (selected?["reasoningEffort"] as? String ?? current?["reasoningEffort"] as? String ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !repliedEffort.isEmpty {
+                selectedEffort = repliedEffort
+            } else {
+                selectedEffort = effort ?? selectedModel?.defaultEffort
+            }
+            modelErrorText = nil
+            appendDiagnostic("model select ok provider=\(choice.provider)")
+        } catch {
+            guard sessionID == sid else { return }
+            selectedModel = previousModel
+            selectedEffort = previousEffort
+            modelErrorText = "切换模型失败：\(errorMessage(of: error))"
+            appendDiagnostic("model select failed \(diagnosticErrorSummary(error))")
+        }
     }
 
     func setTeamEnabled(_ enabled: Bool) async {
@@ -3440,11 +3607,16 @@ struct RemoteChatView: View {
     @StateObject private var store: RemoteConversationStore
     @StateObject private var turnLoader: RemoteTurnOutlineLoader
     private let session: RemoteSessionRow
+    private let profile: ConnectionProfile
     private let profileID: UUID
     private let workspaceIDProvider: (() -> String?)?
+    private let remoteStateProvider: (() -> RemoteConnectionState?)?
+    private let workspaceLocationProvider: (() -> HMSessionInfoLocation?)?
+    private let modelInputAllowedProvider: (() -> Bool)?
+    private let onOpenRemoteSession: ((RemoteSessionRow) -> Void)?
     var onOpenDrawer: (() -> Void)? = nil
-    @EnvironmentObject private var settings: AppSettings
     @EnvironmentObject private var taskNotifications: TaskNotificationCoordinator
+    @EnvironmentObject private var taskNotificationPreferences: TaskNotificationPreferences
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var activeHeaderMenu: RemoteHeaderMenu?
     @State private var activeSheet: RemoteChatSheet?
@@ -3453,6 +3625,8 @@ struct RemoteChatView: View {
     @State private var pendingJumpMessageID: UUID?
     @State private var turnJumpTask: Task<Void, Never>?
     @State private var turnJumpError: String?
+    @State private var showModelPanel = false
+    @State private var remoteStateRevision = 0
 
     private enum RemoteHeaderMenu: Equatable {
         case more
@@ -3461,36 +3635,49 @@ struct RemoteChatView: View {
     private enum RemoteChatSheet: Identifiable, Equatable {
         case sessionInfo
         case turnNavigation
-        case stats(StatsDetailSection)
 
         var id: String {
             switch self {
             case .sessionInfo: return "sessionInfo"
             case .turnNavigation: return "turnNavigation"
-            case .stats(let section): return "stats.\(section.rawValue)"
             }
         }
     }
 
     private enum RemoteInfoFollowUp: Equatable {
-        case turnNavigation
-        case stats(StatsDetailSection)
+        case model
     }
 
     init(profile: ConnectionProfile,
          session: RemoteSessionRow,
          drafts: RemoteChatDraftStore,
          onOpenDrawer: (() -> Void)? = nil,
-         workspaceIDProvider: (() -> String?)? = nil) {
+         workspaceIDProvider: (() -> String?)? = nil,
+         remoteStateProvider: (() -> RemoteConnectionState?)? = nil,
+         workspaceLocationProvider: (() -> HMSessionInfoLocation?)? = nil,
+         modelInputAllowedProvider: (() -> Bool)? = nil,
+         onOpenRemoteSession: ((RemoteSessionRow) -> Void)? = nil) {
         _store = StateObject(wrappedValue: RemoteConversationStore(profile: profile, session: session, drafts: drafts))
         _turnLoader = StateObject(wrappedValue: RemoteTurnOutlineLoader(profile: profile, sessionID: session.id))
         self.session = session
+        self.profile = profile
         self.profileID = profile.id
         self.workspaceIDProvider = workspaceIDProvider
+        self.remoteStateProvider = remoteStateProvider
+        self.workspaceLocationProvider = workspaceLocationProvider
+        self.modelInputAllowedProvider = modelInputAllowedProvider
+        self.onOpenRemoteSession = onOpenRemoteSession
         self.onOpenDrawer = onOpenDrawer
     }
 
+    private var remoteStatePublisher: AnyPublisher<Void, Never> {
+        remoteStateProvider?().objectWillChange.eraseToAnyPublisher()
+            ?? Empty<Void, Never>().eraseToAnyPublisher()
+    }
+
     var body: some View {
+        let _ = remoteStateRevision
+        let _ = taskNotificationPreferences.masterEnabled
         ZStack(alignment: .top) {
             if onOpenDrawer != nil {
                 VStack(spacing: 0) {
@@ -3516,6 +3703,24 @@ struct RemoteChatView: View {
                 .padding(.top, onOpenDrawer != nil ? 62 : 6)
                 .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
                 .zIndex(11)
+            }
+            if showModelPanel {
+                Color.black.opacity(0.10)
+                    .ignoresSafeArea()
+                    .contentShape(Rectangle())
+                    .onTapGesture { closeRemoteModelPanel() }
+                    .transition(.opacity)
+                    .zIndex(12)
+                VStack(spacing: 0) {
+                    ModelPanelView(store: store) {
+                        closeRemoteModelPanel()
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .center)
+                .padding(.horizontal, 14)
+                .padding(.top, 58)
+                .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
+                .zIndex(13)
             }
         }
         .navigationTitle(store.currentTitle)
@@ -3554,8 +3759,12 @@ struct RemoteChatView: View {
         .onChange(of: store.isSending) { oldValue, newValue in
             handleRemoteSendingChange(from: oldValue, to: newValue)
         }
+        .onReceive(remoteStatePublisher) { _ in
+            remoteStateRevision &+= 1
+        }
         .onDisappear {
             activeHeaderMenu = nil
+            showModelPanel = false
             pendingInfoFollowUp = nil
             infoFollowUpToken &+= 1
             activeSheet = nil
@@ -3602,14 +3811,14 @@ struct RemoteChatView: View {
         .buttonStyle(.plain)
         .frame(maxWidth: 300)
         .accessibilityLabel("\(store.currentTitle.isEmpty ? "远程会话" : store.currentTitle)，\(remoteStatusText)，轻点打开会话信息")
-        .accessibilityHint("查看会话状态、模型、上下文与只读操作")
+        .accessibilityHint("查看会话状态、模型、文件与本地提醒操作")
     }
 
-    /// 第二行状态：生成中只显示「正在生成」；空闲时为「模式 · 模型」，缺失项自然省略。
+    /// 第二行状态：生成中只显示「正在生成」；空闲时为「模式 · 模型」，当前会话选择优先、未加载目录时回退历史真实模型。
     private var remoteStatusText: String {
         if store.isSending { return "正在生成" }
         let preset = store.headerPresetDisplayName
-        let model = store.latestModelDisplayName
+        let model = store.headerModelDisplayName
         switch (preset, model) {
         case let (preset?, model?):
             return "\(preset) · \(model)"
@@ -3704,7 +3913,7 @@ struct RemoteChatView: View {
         }
     }
 
-    // MARK: 会话信息 Sheet（标题胶囊点击，只读）
+    // MARK: 会话信息 Sheet（标题胶囊点击；本地偏好/远程真实动作）
 
     @ViewBuilder
     private func remoteSheetContent(_ sheet: RemoteChatSheet) -> some View {
@@ -3715,9 +3924,6 @@ struct RemoteChatView: View {
             TurnNavigationSheet(source: .remote(turnLoader)) { entry, nextSeq in
                 beginRemoteTurnJump(entry, nextSeq: nextSeq)
             }
-        case .stats(let section):
-            StatsDetailSheet(store: store, initialSection: section)
-                .environmentObject(settings)
         }
     }
 
@@ -3735,83 +3941,243 @@ struct RemoteChatView: View {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
             guard token == infoFollowUpToken else { return }
             switch followUp {
-            case .turnNavigation:
-                activeSheet = .turnNavigation
-            case .stats(let section):
-                activeSheet = .stats(section)
+            case .model:
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
+                    showModelPanel = true
+                }
             }
         }
     }
 
+    private func closeRemoteModelPanel() {
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
+            showModelPanel = false
+        }
+    }
+
+    private var liveRemoteState: RemoteConnectionState? {
+        remoteStateProvider?()
+    }
+
+    private var liveRemoteRow: RemoteSessionRow {
+        guard let state = liveRemoteState else { return session }
+        return state.sessions.first(where: { $0.id == session.id }) ?? session
+    }
+
+    private var isRemoteArchived: Bool {
+        liveRemoteState?.archivedSessions.contains(where: { $0.id == session.id }) ?? false
+    }
+
+    private var remoteNotificationScope: String {
+        SessionLocalScope.remote(profileID: profile.id)
+    }
+
     private var remoteSessionInfoActions: HMSessionInfoActions {
         var actions = HMSessionInfoActions()
-        actions.openStats = { pendingInfoFollowUp = .stats(.context) }
-        actions.openTurnNavigation = { pendingInfoFollowUp = .turnNavigation }
+        actions.openModel = { pendingInfoFollowUp = .model }
+        actions.togglePin = { await toggleRemotePin() }
+        actions.fork = { await forkRemoteSession() }
+        let sid = store.sessionID
+        let scope = remoteNotificationScope
+        actions.setMuted = { muted in
+            guard !sid.isEmpty else { return }
+            taskNotificationPreferences.setSessionMuted(muted, scope: scope, sessionID: sid)
+        }
+        actions.setAlwaysNotify = { enabled in
+            guard !sid.isEmpty else { return }
+            taskNotificationPreferences.setSessionAlwaysNotify(enabled, scope: scope, sessionID: sid)
+        }
+        actions.remoteArtifactInfoLoader = { path in
+            try await store.fetchRemoteArtifactInfo(path: path)
+        }
+        actions.remoteArtifactDownloader = { path in
+            try await store.downloadRemoteArtifact(path: path)
+        }
         return actions
     }
 
+    /// 远程工作区 title/path 优先；没有真实工作区归属时回退会话真实 cwd + 末级目录名，不猜。
     private var remoteSessionLocation: HMSessionInfoLocation {
-        if let raw = store.currentDirectory?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
-            let name = URL(fileURLWithPath: raw).lastPathComponent
-            return HMSessionInfoLocation(title: name.isEmpty ? "远程会话" : name, detail: raw)
+        let cwd = store.currentDirectory?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if let workspace = workspaceLocationProvider?(),
+           !workspace.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let workspacePath = workspace.detail?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let detail = workspacePath.isEmpty ? (cwd.isEmpty ? nil : cwd) : workspacePath
+            return HMSessionInfoLocation(title: workspace.title, detail: detail)
+        }
+        if !cwd.isEmpty {
+            let name = URL(fileURLWithPath: cwd).lastPathComponent
+            return HMSessionInfoLocation(title: name.isEmpty ? "远程会话" : name, detail: cwd)
         }
         return HMSessionInfoLocation(title: "远程会话", detail: nil)
     }
 
+    private func remoteModelBlockedReason() -> String? {
+        let inputAllowed = modelInputAllowedProvider?() ?? true
+        if !inputAllowed {
+            return "当前设备凭据缺少 input 权限，无法切换远程模型。"
+        }
+        if store.models.isEmpty {
+            switch store.modelCatalogState {
+            case .idle, .loading:
+                return "正在读取远程模型目录…"
+            case .ready:
+                return "远程电脑没有返回可切换的模型。"
+            case .unavailable(let message):
+                return "远程模型目录不可用：\(message)"
+            }
+        }
+        if !store.isReady { return "远程会话尚未就绪，暂时无法切换模型。" }
+        return nil
+    }
+
     private var remoteSessionInfoModel: HMSessionInfoModel {
+        let _ = remoteStateRevision
+        let live = liveRemoteRow
+        let state = liveRemoteState
         let status: HMSessionInfoStatus
-        if let pending = session.pendingInteraction, !pending.isEmpty {
+        if let pending = live.pendingInteraction, !pending.isEmpty {
             status = .attention
-        } else if store.isSending || session.running {
+        } else if store.isSending || live.running {
             status = .running
         } else {
             status = .idle
         }
-        let stats = store.sessionStats
-        let hasContextData = HMSessionInfoContext.hasData(stats)
+
         let trimmedTitle = store.currentTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        let preset = store.headerPresetDisplayName
-        let latestModel = store.latestModelDisplayName
         let modelTitle: String
-        if let latestModel, !latestModel.isEmpty {
-            modelTitle = latestModel
-        } else if let preset, !preset.isEmpty {
+        if let selected = store.selectedModel?.name.trimmingCharacters(in: .whitespacesAndNewlines), !selected.isEmpty {
+            modelTitle = selected
+        } else if let latest = store.latestModelDisplayName, !latest.isEmpty {
+            modelTitle = latest
+        } else if let preset = store.headerPresetDisplayName, !preset.isEmpty {
             modelTitle = preset
         } else {
             modelTitle = "暂无模型信息"
         }
-        let modelDetail: String
-        if latestModel != nil, let preset, !preset.isEmpty {
-            modelDetail = "模式：\(preset) · 远程只读"
+        let modelBlocked = remoteModelBlockedReason()
+
+        let filesWriteAllowed = state?.permissionGranted("files.write") != false
+        let dispatchAllowed = state?.permissionGranted("dispatch") != false
+        let connectionBlocked: Bool = {
+            guard let state else { return true }
+            return state.isLoading || state.status != .online || state.needsRepair
+        }()
+        let sessionPending = state?.isWritePending(sessionID: session.id) ?? false
+        let archived = isRemoteArchived
+
+        let pinBlockedReason: String?
+        if archived {
+            pinBlockedReason = "已归档会话需先取消归档后再置顶。"
+        } else if !filesWriteAllowed {
+            pinBlockedReason = "当前设备凭据缺少 files.write 权限，无法置顶远程会话。"
+        } else if connectionBlocked {
+            pinBlockedReason = "远程电脑当前离线或需重新配对，无法置顶远程会话。"
+        } else if sessionPending {
+            pinBlockedReason = "正在处理该会话的远程操作，请稍候。"
+        } else if state == nil {
+            pinBlockedReason = "远程连接状态不可用，无法置顶远程会话。"
         } else {
-            modelDetail = "远程只读，不支持在手机上切换"
+            pinBlockedReason = nil
         }
+        let canPin = pinBlockedReason == nil
+
+        let forkBlockedReason: String?
+        if archived {
+            forkBlockedReason = "已归档会话需先取消归档后再分叉。"
+        } else if !dispatchAllowed {
+            forkBlockedReason = "当前设备凭据缺少 dispatch 权限，无法分叉远程会话。"
+        } else if connectionBlocked {
+            forkBlockedReason = "远程电脑当前离线或需重新配对，无法分叉远程会话。"
+        } else if sessionPending {
+            forkBlockedReason = "正在处理该会话的远程操作，请稍候。"
+        } else if store.isSending || live.running {
+            forkBlockedReason = "正在生成，停止后可分叉并打开新会话。"
+        } else if state == nil {
+            forkBlockedReason = "远程连接状态不可用，无法分叉远程会话。"
+        } else {
+            forkBlockedReason = nil
+        }
+        let canFork = forkBlockedReason == nil
+
+        let sid = store.sessionID
+        let scope = remoteNotificationScope
+        let hasSessionID = !sid.isEmpty
+        let isMuted = hasSessionID ? taskNotificationPreferences.isSessionMuted(scope: scope, sessionID: sid) : false
+        let alwaysNotify = hasSessionID ? taskNotificationPreferences.isSessionAlwaysNotify(scope: scope, sessionID: sid) : false
+
         return HMSessionInfoModel(
             title: trimmedTitle.isEmpty ? "远程会话" : trimmedTitle,
             status: status,
             location: remoteSessionLocation,
-            sessionID: store.sessionID,
             isRemote: true,
             modelTitle: modelTitle,
-            modelDetail: modelDetail,
-            canOpenModel: false,
-            hasContextData: hasContextData,
-            contextPercent: HMSessionInfoContext.percent(stats),
-            contextUsage: HMSessionInfoContext.usage(stats),
-            canOpenStats: true,
-            permissionName: nil,
-            permissionHint: nil,
-            permissionValue: nil,
-            canOpenPermission: false,
-            canOpenTurnNavigation: true,
-            isPinned: false,
-            canPin: false,
-            canFork: false,
-            forkBlockedReason: nil,
-            canRename: false,
+            modelBlockedReason: modelBlocked,
+            canOpenModel: modelBlocked == nil,
+            isPinned: !archived && live.pinned,
+            canPin: canPin,
+            pinBlockedReason: pinBlockedReason,
+            canFork: canFork,
+            forkBlockedReason: forkBlockedReason,
+            isMuted: isMuted,
+            alwaysNotify: alwaysNotify,
+            canChangeNotification: hasSessionID,
+            notificationMasterEnabled: taskNotificationPreferences.masterEnabled,
             canTrash: false,
-            trashBlockedReason: nil
+            trashBlockedReason: nil,
+            media: SessionMediaSnapshot(messages: store.messages, isRemote: true)
         )
+    }
+
+    @MainActor
+    private func toggleRemotePin() async -> HMSessionInfoActionOutcome {
+        guard let state = liveRemoteState else { return .failure("远程连接状态不可用，无法置顶远程会话。") }
+        let live = liveRemoteRow
+        if isRemoteArchived { return .failure("已归档会话需先取消归档后再置顶。") }
+        if state.permissionGranted("files.write") == false {
+            return .failure("当前设备凭据缺少 files.write 权限，无法置顶远程会话。")
+        }
+        if state.isLoading || state.status != .online || state.needsRepair {
+            return .failure("远程电脑当前离线或需重新配对，无法置顶远程会话。")
+        }
+        guard !state.isWritePending(sessionID: session.id) else {
+            return .failure("正在处理该会话的远程操作，请稍候。")
+        }
+        let target = !live.pinned
+        let ok = await state.setSessionPinned(target, sessionID: session.id, profile: profile)
+        if ok {
+            return .success(notice: target ? "已置顶该会话" : "已取消置顶", dismiss: false)
+        }
+        let message = state.archivedActionError?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return .failure(message.isEmpty ? "置顶操作失败" : message)
+    }
+
+    @MainActor
+    private func forkRemoteSession() async -> HMSessionInfoActionOutcome {
+        guard let state = liveRemoteState else { return .failure("远程连接状态不可用，无法分叉远程会话。") }
+        let live = liveRemoteRow
+        if isRemoteArchived { return .failure("已归档会话需先取消归档后再分叉。") }
+        if state.permissionGranted("dispatch") == false {
+            return .failure("当前设备凭据缺少 dispatch 权限，无法分叉远程会话。")
+        }
+        if state.isLoading || state.status != .online || state.needsRepair {
+            return .failure("远程电脑当前离线或需重新配对，无法分叉远程会话。")
+        }
+        guard !state.isWritePending(sessionID: session.id) else {
+            return .failure("正在处理该会话的远程操作，请稍候。")
+        }
+        if store.isSending || live.running {
+            return .failure("正在生成，请先停止后再分叉。")
+        }
+        guard let childID = await state.forkSession(sessionID: session.id, profile: profile) else {
+            let message = state.archivedActionError?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return .failure(message.isEmpty ? "分叉远程会话失败。" : message)
+        }
+        guard let child = state.sessions.first(where: { $0.id == childID }) else {
+            return .failure("已分叉远程会话，但未在最新列表中找到新会话，请刷新列表。")
+        }
+        onOpenRemoteSession?(child)
+        return .success(notice: "已分叉并打开新会话", dismiss: true)
     }
 
     private func handleRemoteSendingChange(from oldValue: Bool, to newValue: Bool) {

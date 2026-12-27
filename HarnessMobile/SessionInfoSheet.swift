@@ -25,31 +25,27 @@ struct HMSessionInfoLocation: Equatable {
     }
 }
 
+/// 会话信息模型：只保留参考图需要的字段（头部 / 六个图标 / 模型 / 媒体 / 任务提醒 / 删除）。
 struct HMSessionInfoModel: Equatable {
     var title: String
     var status: HMSessionInfoStatus
     var location: HMSessionInfoLocation?
-    var sessionID: String?
     var isRemote: Bool
     var modelTitle: String
-    var modelDetail: String?
+    var modelBlockedReason: String? = nil
     var canOpenModel: Bool = false
-    var hasContextData: Bool
-    var contextPercent: Int?
-    var contextUsage: String?
-    var canOpenStats: Bool = false
-    var permissionName: String?
-    var permissionHint: String?
-    var permissionValue: String?
-    var canOpenPermission: Bool = false
-    var canOpenTurnNavigation: Bool = false
     var isPinned: Bool = false
     var canPin: Bool = false
+    var pinBlockedReason: String? = nil
     var canFork: Bool = false
     var forkBlockedReason: String? = nil
-    var canRename: Bool = false
+    var isMuted: Bool = false
+    var alwaysNotify: Bool = false
+    var canChangeNotification: Bool = false
+    var notificationMasterEnabled: Bool = false
     var canTrash: Bool = false
     var trashBlockedReason: String? = nil
+    var media: SessionMediaSnapshot = .empty
 }
 
 enum HMSessionInfoActionOutcome: Equatable {
@@ -59,41 +55,22 @@ enum HMSessionInfoActionOutcome: Equatable {
 
 struct HMSessionInfoActions {
     var openModel: (() -> Void)?
-    var openStats: (() -> Void)?
-    var openPermission: (() -> Void)?
-    var openTurnNavigation: (() -> Void)?
     var togglePin: (() async -> HMSessionInfoActionOutcome)?
     var fork: (() async -> HMSessionInfoActionOutcome)?
-    var rename: ((String) async -> HMSessionInfoActionOutcome)?
+    var setMuted: ((Bool) -> Void)?
+    var setAlwaysNotify: ((Bool) -> Void)?
     var trash: (() async -> HMSessionInfoActionOutcome)?
+    var remoteArtifactInfoLoader: ArtifactRemoteInfoLoader?
+    var remoteArtifactDownloader: ArtifactRemoteDownloader?
 }
 
-/// 会话 stats → 上下文占用的统一展示口径（与 StatsDetailSheet 一致；无数据时不写 0%）。
-enum HMSessionInfoContext {
-    static func hasData(_ stats: SessionStatsSummary) -> Bool {
-        stats.contextWindow > 0
-    }
-
-    static func percent(_ stats: SessionStatsSummary) -> Int? {
-        guard stats.contextWindow > 0 else { return nil }
-        if let percent = stats.contextPercent {
-            return min(100, max(0, percent))
-        }
-        let used = Double(max(0, stats.contextUsedTokens))
-        let window = Double(max(stats.contextWindow, 1))
-        let ratio = min(1, max(0, used / window))
-        return Int((ratio * 100).rounded())
-    }
-
-    static func usage(_ stats: SessionStatsSummary) -> String? {
-        guard stats.contextWindow > 0 else { return nil }
-        let used = max(0, stats.contextUsedTokens)
-        return "~\(HMStatsFormat.compact(used)) / \(HMStatsFormat.compact(stats.contextWindow))"
-    }
+private struct HMSessionInfoHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
 }
 
-/// 本机/远程共用的会话信息 Sheet（标题胶囊点击）：
-/// 顶部状态点 + 标题 + 位置；模型/上下文/权限/轮次导航；本机真实动作或远程只读区。
+/// 本机/远程共用的会话信息 Sheet（标题胶囊点击）：参考参考图的紧凑半高玻璃卡片。
+/// 无顶部标题/X/状态文字/只读长说明；内容自适应高度，可上拉全屏，系统材质透出底部聊天。
 struct HMSessionInfoSheet: View {
     let model: HMSessionInfoModel
     let actions: HMSessionInfoActions
@@ -101,151 +78,144 @@ struct HMSessionInfoSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+
     @State private var busyAction: BusyAction?
     @State private var actionError: String?
     @State private var actionNotice: String?
-    @State private var showRenameAlert = false
-    @State private var renameDraft = ""
+    @State private var tileNotice: String?
+    @State private var tileNoticeToken = 0
     @State private var showTrashConfirm = false
+    @State private var showMedia = false
+    @State private var measuredContentHeight: CGFloat = 0
 
     private enum BusyAction: String {
         case pin
         case fork
-        case rename
         case trash
     }
 
-    private var hasLocalActionRows: Bool {
-        model.sessionID != nil && (model.canPin || model.canFork || model.canRename || model.canTrash)
+    // MARK: - 材质与尺寸
+
+    private var cardFill: AnyShapeStyle {
+        switch (colorScheme, colorSchemeContrast) {
+        case (.dark, .increased): return AnyShapeStyle(.fill.tertiary)
+        case (.dark, _): return AnyShapeStyle(.fill.quaternary)
+        case (_, .increased): return AnyShapeStyle(Color.primary.opacity(0.1))
+        default: return AnyShapeStyle(Color.primary.opacity(0.05))
+        }
+    }
+
+    private var maxSheetHeight: CGFloat {
+        let screenHeight = UIScreen.main.bounds.height
+        let reserved: CGFloat = verticalSizeClass == .compact ? 24 : 112
+        return max(320, screenHeight - reserved)
+    }
+
+    private var idealSheetHeight: CGFloat {
+        let natural = measuredContentHeight > 1 ? measuredContentHeight : 440
+        return max(300, min(natural, maxSheetHeight))
     }
 
     private var canOpenModelRow: Bool {
         model.canOpenModel && actions.openModel != nil
     }
 
-    private var canOpenStatsRow: Bool {
-        model.canOpenStats && actions.openStats != nil
+    private var modelAccessibilityValue: String {
+        if canOpenModelRow { return model.modelTitle }
+        if let reason = model.modelBlockedReason, !reason.isEmpty {
+            return "\(model.modelTitle)，\(reason)"
+        }
+        return model.modelTitle
     }
 
-    private var canOpenPermissionRow: Bool {
-        !model.isRemote && model.canOpenPermission && actions.openPermission != nil
-    }
-
-    private var canOpenTurnNavigationRow: Bool {
-        model.canOpenTurnNavigation && actions.openTurnNavigation != nil
+    private var tileColumns: [GridItem] {
+        let across = dynamicTypeSize.isAccessibilitySize ? 3 : 6
+        return Array(repeating: GridItem(.flexible(), spacing: 0, alignment: .top), count: across)
     }
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    hero
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                hero
 
-                    if let actionError {
-                        HMNotice(text: actionError, tone: .error, icon: "exclamationmark.triangle.fill")
-                    }
-                    if let actionNotice {
-                        HMNotice(text: actionNotice, tone: .success, icon: "checkmark.circle.fill")
-                    }
-
-                    detailsCard
-
-                    if model.isRemote {
-                        remoteReadOnlySection
-                    } else if hasLocalActionRows {
-                        localActionSection
-                    } else if model.sessionID == nil {
-                        Text("新会话产生内容并保存后，可在这里置顶、分叉、重命名或移入回收站。")
-                            .font(.system(size: 12.5, weight: .regular))
-                            .foregroundStyle(HMColor.textTertiary)
-                            .lineSpacing(2)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .padding(.horizontal, 4)
-                    }
+                if let actionError, !actionError.isEmpty {
+                    HMNotice(text: actionError, tone: .error, icon: "exclamationmark.triangle.fill")
                 }
-                .padding(.horizontal, HMMetrics.pagePadding)
-                .padding(.top, 12)
-                .padding(.bottom, 24)
-                .frame(maxWidth: 640)
-                .frame(maxWidth: .infinity)
-            }
-            .scrollBounceBehavior(.basedOnSize)
-            .alert("重命名会话", isPresented: $showRenameAlert) {
-                TextField("会话标题", text: $renameDraft)
-                    .submitLabel(.done)
-                Button("取消", role: .cancel) {}
-                Button("保存") { submitRename() }
-            }
-            .navigationTitle("会话信息")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        HMHaptics.tap()
-                        dismiss()
-                    } label: {
-                        Image(systemName: "xmark")
-                    }
-                    .accessibilityLabel("关闭会话信息")
+                if let actionNotice, !actionNotice.isEmpty {
+                    HMNotice(text: actionNotice, tone: .success, icon: "checkmark.circle.fill")
                 }
+
+                tiles
+
+                detailsCard
+                mediaCard
+                notificationCard
+                if !model.isRemote && model.canTrash {
+                    deleteRow
+                }
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 26)
+            .padding(.bottom, 24)
+            .frame(maxWidth: 640)
+            .frame(maxWidth: .infinity)
+            .background(
+                GeometryReader { geometry in
+                    Color.clear.preference(key: HMSessionInfoHeightKey.self, value: geometry.size.height)
+                }
+            )
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .scrollIndicators(.hidden)
+        .overlay(alignment: .bottom) {
+            if let tileNotice, !tileNotice.isEmpty {
+                HMNotice(text: tileNotice, tone: .info, icon: "info.circle")
+                    .padding(.horizontal, 18)
+                    .padding(.bottom, 14)
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+                    .allowsHitTesting(false)
             }
         }
-        .tint(HMColor.accent)
-        .hmSolidSheet()
-        .presentationDetents([.medium, .large])
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: tileNotice)
+        .onPreferenceChange(HMSessionInfoHeightKey.self) { height in
+            guard height > 1, abs(height - measuredContentHeight) > 0.5 else { return }
+            measuredContentHeight = height
+        }
+        .presentationDetents([.height(idealSheetHeight), .large])
         .presentationDragIndicator(.visible)
+        .presentationBackground(.ultraThinMaterial)
         .confirmationDialog("移入回收站？", isPresented: $showTrashConfirm, titleVisibility: .visible) {
             Button("移入回收站", role: .destructive) { performTrash() }
             Button("取消", role: .cancel) {}
         } message: {
             Text("「\(model.title)」将移入本机回收站，可在会话管理中恢复。")
         }
+        .sheet(isPresented: $showMedia) {
+            SessionMediaSheet(media: model.media,
+                              remoteInfoLoader: actions.remoteArtifactInfoLoader,
+                              remoteDownloader: actions.remoteArtifactDownloader)
+        }
     }
 
-    // MARK: - 顶部：状态点 / 标题 / 位置
+    // MARK: - 头部：状态点 / 大号标题 / 工作区+真实路径
 
     private var hero: some View {
-        HStack(alignment: .top, spacing: 12) {
+        HStack(alignment: .top, spacing: 11) {
             statusIndicator
-                .padding(.top, 4)
+                .padding(.top, 5)
             VStack(alignment: .leading, spacing: 4) {
                 Text(model.title)
-                    .font(.system(size: 21, weight: .bold))
+                    .font(.system(size: 23, weight: .bold))
                     .foregroundStyle(HMColor.textPrimary)
                     .lineLimit(3)
                     .multilineTextAlignment(.leading)
                     .fixedSize(horizontal: false, vertical: true)
                 if let location = model.location {
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(alignment: .firstTextBaseline, spacing: 6) {
-                            Image(systemName: model.isRemote ? "desktopcomputer" : "folder")
-                                .font(.system(size: 11.5, weight: .semibold))
-                                .foregroundStyle(HMColor.textTertiary)
-                                .accessibilityHidden(true)
-                            Text(location.title)
-                                .font(.system(size: 13.5, weight: .medium))
-                                .foregroundStyle(HMColor.textSecondary)
-                                .lineLimit(2)
-                                .multilineTextAlignment(.leading)
-                        }
-                        if let detail = location.detail, !detail.isEmpty {
-                            Text(detail)
-                                .font(.system(size: 12, weight: .regular))
-                                .foregroundStyle(HMColor.textTertiary)
-                                .lineLimit(3)
-                                .truncationMode(.middle)
-                                .multilineTextAlignment(.leading)
-                        }
-                    }
-                    .accessibilityElement(children: .combine)
-                    .accessibilityLabel("位置：\(location.title)\(location.detail.map { "，\($0)" } ?? "")")
+                    locationLine(location)
                 }
-                Text("状态：\(model.status.label)")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(HMColor.textSecondary)
-                    .padding(.top, 2)
-                    .accessibilityLabel("会话状态")
-                    .accessibilityValue(model.status.label)
             }
             Spacer(minLength: 0)
         }
@@ -253,337 +223,391 @@ struct HMSessionInfoSheet: View {
     }
 
     @ViewBuilder
-    private var statusIndicator: some View {
-        switch model.status {
-        case .attention:
-            ZStack {
-                Circle()
-                    .fill(HMColor.warning)
-                    .frame(width: 9, height: 9)
+    private func locationLine(_ location: HMSessionInfoLocation) -> some View {
+        let path = location.detail?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        HStack(alignment: .firstTextBaseline, spacing: 7) {
+            if !location.title.isEmpty {
+                Text(location.title)
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(HMColor.textSecondary)
+                    .lineLimit(1)
+                    .layoutPriority(1)
             }
-            .frame(width: 18, height: 18)
-            .accessibilityHidden(true)
-        case .running:
-            HMSessionInfoRunningRing(reduceMotion: reduceMotion)
-                .accessibilityHidden(true)
-        case .idle:
-            ZStack {
-                Circle()
-                    .strokeBorder(HMColor.textTertiary.opacity(0.7), lineWidth: 1.6)
-                    .frame(width: 10, height: 10)
+            if !path.isEmpty {
+                Text(path)
+                    .font(.system(size: 12.5, weight: .regular))
+                    .foregroundStyle(HMColor.textTertiary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .layoutPriority(0)
             }
-            .frame(width: 18, height: 18)
-            .accessibilityHidden(true)
         }
-    }
-
-    // MARK: - 模型 / 上下文 / 权限 / 轮次导航
-
-    private var detailsCard: some View {
-        VStack(spacing: 0) {
-            infoRow(icon: "cpu",
-                    tint: HMColor.accent,
-                    glyphValue: nil,
-                    title: "模型",
-                    value: model.modelTitle,
-                    detail: model.modelDetail,
-                    tappable: canOpenModelRow,
-                    action: canOpenModelRow ? { openNavigation(actions.openModel) } : nil)
-            rowDivider
-            infoRow(icon: "gauge",
-                    tint: HMColor.accentDeep,
-                    glyphValue: nil,
-                    title: "上下文",
-                    value: contextValueText,
-                    detail: contextDetailText,
-                    tappable: canOpenStatsRow,
-                    action: canOpenStatsRow ? { openNavigation(actions.openStats) } : nil)
-            if !model.isRemote, let permissionName = model.permissionName {
-                rowDivider
-                infoRow(icon: "checkmark.shield.fill",
-                        tint: permissionTint,
-                        glyphValue: model.permissionValue,
-                        title: "Agent 权限",
-                        value: permissionName,
-                        detail: model.permissionHint,
-                        tappable: canOpenPermissionRow,
-                        action: canOpenPermissionRow ? { openNavigation(actions.openPermission) } : nil)
-            }
-            rowDivider
-            infoRow(icon: "list.bullet",
-                    tint: HMColor.textSecondary,
-                    glyphValue: nil,
-                    title: "轮次导航",
-                    value: nil,
-                    detail: "搜索并跳转到指定轮次",
-                    tappable: canOpenTurnNavigationRow,
-                    action: canOpenTurnNavigationRow ? { openNavigation(actions.openTurnNavigation) } : nil)
-        }
-        .hmCard(radius: 18, fill: HMColor.surface, shadow: false)
-    }
-
-    private var rowDivider: some View {
-        HMDivider(leadingInset: 54)
-    }
-
-    private var contextValueText: String {
-        guard model.hasContextData else { return "暂无数据" }
-        if let percent = model.contextPercent {
-            return "\(min(100, max(0, percent)))%"
-        }
-        return "暂无数据"
-    }
-
-    private var contextDetailText: String? {
-        guard model.hasContextData else { return nil }
-        return model.contextUsage
-    }
-
-    private var permissionTint: Color {
-        HMPermissionStyle(value: model.permissionValue ?? "").tint
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("位置：\(location.title)\(path.isEmpty ? "" : "，\(path)")")
     }
 
     @ViewBuilder
-    private func infoRow(icon: String,
-                         tint: Color,
-                         glyphValue: String?,
-                         title: String,
-                         value: String?,
-                         detail: String?,
-                         tappable: Bool,
-                         action: (() -> Void)?) -> some View {
-        let row = HMSessionInfoRow(icon: icon,
-                                   tint: tint,
-                                   glyphValue: glyphValue,
-                                   title: title,
-                                   value: value,
-                                   detail: detail,
-                                   showsChevron: tappable && action != nil)
-        if let action, tappable {
-            Button {
-                HMHaptics.tap()
-                action()
-            } label: {
-                row.contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(title)
-            .accessibilityValue(rowAccessibilityValue(value: value, detail: detail))
-            .accessibilityAddTraits(.isButton)
-        } else {
-            row
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel(title)
-                .accessibilityValue(rowAccessibilityValue(value: value, detail: detail))
+    private var statusIndicator: some View {
+        switch model.status {
+        case .attention:
+            Circle()
+                .fill(HMColor.warning)
+                .frame(width: 9, height: 9)
+                .frame(width: 18, height: 18)
+                .accessibilityLabel("状态")
+                .accessibilityValue(model.status.label)
+        case .running:
+            HMSessionInfoRunningRing(reduceMotion: reduceMotion)
+                .accessibilityLabel("状态")
+                .accessibilityValue(model.status.label)
+        case .idle:
+            Circle()
+                .strokeBorder(HMColor.textTertiary.opacity(0.7), lineWidth: 1.6)
+                .frame(width: 10, height: 10)
+                .frame(width: 18, height: 18)
+                .accessibilityLabel("状态")
+                .accessibilityValue(model.status.label)
         }
     }
 
-    private func rowAccessibilityValue(value: String?, detail: String?) -> String {
-        var parts: [String] = []
-        if let value, !value.isEmpty { parts.append(value) }
-        if let detail, !detail.isEmpty { parts.append(detail) }
-        return parts.joined(separator: "，")
+    // MARK: - 六个固定图标位
+
+    private var tiles: some View {
+        LazyVGrid(columns: tileColumns, spacing: 6) {
+            pinTile
+            unreadTile
+            muteTile
+            compactTile
+            forkTile
+            exportTile
+        }
+        .padding(.horizontal, -4)
     }
 
-    private func openNavigation(_ action: (() -> Void)?) {
-        guard let action else { return }
-        actionError = nil
-        actionNotice = nil
-        action()
-        dismiss()
+    private var pinTile: some View {
+        Button {
+            handlePinTap()
+        } label: {
+            SessionSheetTile(title: model.isPinned ? "已置顶" : "置顶",
+                             systemImage: model.isPinned ? "pin.fill" : "pin",
+                             isOn: model.isPinned,
+                             isBusy: busyAction == .pin,
+                             dimmed: !model.canPin || busyAction != nil)
+        }
+        .buttonStyle(.plain)
+        .disabled(busyAction != nil)
+        .accessibilityLabel("置顶")
+        .accessibilityValue(model.isPinned ? "已置顶" : "未置顶")
+        .accessibilityHint(model.canPin ? (model.isPinned ? "取消置顶" : "置顶该会话") : (model.pinBlockedReason ?? "当前不可置顶"))
     }
 
-    // MARK: - 本机动作区
+    private var unreadTile: some View {
+        Button {
+            showTransientNotice("未读暂未接入")
+        } label: {
+            SessionSheetTile(title: "未读",
+                             systemImage: "envelope.open",
+                             placeholder: true)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("未读")
+        .accessibilityValue("暂未接入")
+        .accessibilityHint("未读状态暂未接入，不会修改会话状态")
+    }
 
-    private var localActionSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HMSectionLabel(title: "会话操作")
-            VStack(spacing: 0) {
-                if model.canPin {
-                    actionButton(icon: model.isPinned ? "pin.fill" : "pin",
-                                 iconTint: HMColor.textSecondary,
-                                 title: model.isPinned ? "取消置顶" : "置顶会话",
-                                 detail: model.isPinned ? "从根页「已置顶」分组移除" : "固定到根页「已置顶」分组",
-                                 busy: busyAction == .pin,
-                                 disabled: busyAction != nil) {
-                        performPin()
-                    }
-                    actionDivider
+    private var muteTile: some View {
+        Button {
+            handleMuteTap()
+        } label: {
+            SessionSheetTile(title: model.isMuted ? "已静音" : "静音",
+                             systemImage: model.isMuted ? "bell.slash.fill" : "bell",
+                             isOn: model.isMuted,
+                             dimmed: !model.canChangeNotification)
+        }
+        .buttonStyle(.plain)
+        .disabled(!model.canChangeNotification)
+        .accessibilityLabel("静音")
+        .accessibilityValue(model.isMuted ? "已静音" : "未静音")
+        .accessibilityHint(model.isMuted ? "取消静音并恢复跟随全局默认" : "静音该会话的本地任务提醒")
+    }
+
+    private var compactTile: some View {
+        Button {
+            showTransientNotice("压缩暂未接入")
+        } label: {
+            SessionSheetTile(title: "压缩",
+                             systemImage: "rectangle.compress.vertical",
+                             placeholder: true)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("压缩")
+        .accessibilityValue("暂未接入")
+        .accessibilityHint("压缩暂未接入")
+    }
+
+    private var forkTile: some View {
+        Button {
+            handleForkTap()
+        } label: {
+            SessionSheetTile(title: "分叉",
+                             systemImage: "arrow.triangle.branch",
+                             isBusy: busyAction == .fork,
+                             dimmed: !model.canFork || busyAction != nil)
+        }
+        .buttonStyle(.plain)
+        .disabled(busyAction != nil)
+        .accessibilityLabel("分叉")
+        .accessibilityValue(model.canFork ? "可用" : "不可用")
+        .accessibilityHint(model.canFork ? "创建分叉并打开新会话" : (model.forkBlockedReason ?? "当前不可分叉"))
+    }
+
+    private var exportTile: some View {
+        Button {
+            showTransientNotice("分享暂未接入")
+        } label: {
+            SessionSheetTile(title: "分享",
+                             systemImage: "square.and.arrow.up",
+                             placeholder: true)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("分享")
+        .accessibilityValue("暂未接入")
+        .accessibilityHint("分享暂未接入，不会导出不完整内容")
+    }
+
+    // MARK: - 详情卡：仅「模型」
+
+    private var detailsCard: some View {
+        Button {
+            openModel()
+        } label: {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .center, spacing: 10) {
+                    Text("模型")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(HMColor.textPrimary)
+                    Spacer(minLength: 8)
+                    Text(model.modelTitle)
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(canOpenModelRow ? HMColor.textSecondary : HMColor.textTertiary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundStyle(HMColor.textTertiary)
+                        .accessibilityHidden(true)
                 }
-                if model.canFork {
-                    actionButton(icon: "arrow.triangle.branch",
-                                 iconTint: HMColor.textSecondary,
-                                 title: "分叉会话",
-                                 detail: model.forkBlockedReason ?? "创建副本并打开新会话",
-                                 busy: busyAction == .fork,
-                                 disabled: busyAction != nil || model.forkBlockedReason != nil) {
-                        performFork()
-                    }
-                    actionDivider
-                }
-                if model.canRename {
-                    actionButton(icon: "square.and.pencil",
-                                 iconTint: HMColor.textSecondary,
-                                 title: "重命名",
-                                 detail: "修改当前会话标题",
-                                 busy: busyAction == .rename,
-                                 disabled: busyAction != nil) {
-                        beginRename()
-                    }
-                    actionDivider
-                }
-                if model.canTrash {
-                    actionButton(icon: "trash",
-                                 iconTint: HMColor.danger,
-                                 title: "移入回收站",
-                                 detail: model.trashBlockedReason ?? "移入本机回收站，可稍后恢复",
-                                 busy: busyAction == .trash,
-                                 disabled: busyAction != nil,
-                                 titleTint: HMColor.danger,
-                                 role: .destructive) {
-                        requestTrash()
-                    }
+                if !canOpenModelRow, let reason = model.modelBlockedReason, !reason.isEmpty {
+                    Text(reason)
+                        .font(.system(size: 12, weight: .regular))
+                        .foregroundStyle(HMColor.textTertiary)
+                        .lineSpacing(1.5)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            .hmCard(radius: 18, fill: HMColor.surface, shadow: false)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .disabled(!canOpenModelRow)
+        .background(cardFill, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("模型")
+        .accessibilityValue(modelAccessibilityValue)
+        .accessibilityHint(canOpenModelRow ? "打开模型与推理设置" : (model.modelBlockedReason ?? "当前不可切换模型"))
+        .accessibilityAddTraits(canOpenModelRow ? .isButton : [])
     }
 
-    private var actionDivider: some View {
-        HMDivider(leadingInset: 54)
-    }
+    // MARK: - 媒体行
 
-    private func actionButton(icon: String,
-                              iconTint: Color,
-                              title: String,
-                              detail: String?,
-                              busy: Bool,
-                              disabled: Bool,
-                              titleTint: Color = HMColor.textPrimary,
-                              role: ButtonRole? = nil,
-                              action: @escaping () -> Void) -> some View {
-        return Button(role: role) {
-            action()
+    private var mediaCard: some View {
+        Button {
+            HMHaptics.tap()
+            showMedia = true
         } label: {
             HStack(alignment: .center, spacing: 10) {
-                HMIconTile(systemName: icon, tint: iconTint, size: 30, iconSize: 13)
+                Text("媒体")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(HMColor.textPrimary)
+                Spacer(minLength: 8)
+                Text("文件与链接")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(HMColor.textSecondary)
+                    .lineLimit(1)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10.5, weight: .bold))
+                    .foregroundStyle(HMColor.textTertiary)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 16)
+            .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .background(cardFill, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("媒体")
+        .accessibilityValue(model.media.isEmpty
+            ? "文件与链接，暂无文件或链接"
+            : "文件与链接，\(model.media.files.count) 个文件，\(model.media.links.count) 个链接")
+        .accessibilityHint("打开已加载消息中的文件与链接")
+        .accessibilityAddTraits(.isButton)
+    }
+
+    // MARK: - 任务提醒卡（绑定当前会话本地覆盖）
+
+    private var notificationCard: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(alignment: .center, spacing: 10) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(title)
+                    Text("任务提醒")
                         .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(titleTint)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
-                    if let detail, !detail.isEmpty {
-                        Text(detail)
-                            .font(.system(size: 12.5, weight: .regular))
-                            .foregroundStyle(HMColor.textTertiary)
-                            .lineSpacing(2)
-                            .multilineTextAlignment(.leading)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+                        .foregroundStyle(HMColor.textPrimary)
+                    Text(model.alwaysNotify ? "始终提醒此会话（本地覆盖三项全开）" : "关闭时跟随全局 / 工作区默认")
+                        .font(.system(size: 12, weight: .regular))
+                        .foregroundStyle(HMColor.textTertiary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 8)
-                if busy {
+                Toggle("", isOn: Binding(
+                    get: { model.alwaysNotify },
+                    set: { newValue in
+                        guard model.canChangeNotification else { return }
+                        HMHaptics.select()
+                        actionError = nil
+                        actionNotice = nil
+                        actions.setAlwaysNotify?(newValue)
+                    }
+                ))
+                .labelsHidden()
+                .tint(HMColor.accent)
+                .disabled(!model.canChangeNotification)
+                .accessibilityLabel("任务提醒")
+                .accessibilityValue(model.alwaysNotify ? "始终提醒" : "跟随全局默认")
+            }
+            if model.canChangeNotification {
+                Text("仅在此 App 进程仍存活且真实收到状态变化时提醒；后台 / 锁屏推送尚未接入。通知总开关在「设置 → 通知」。")
+                    .font(.system(size: 12, weight: .regular))
+                    .foregroundStyle(HMColor.textTertiary)
+                    .lineSpacing(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                if !model.notificationMasterEnabled {
+                    HMNotice(text: "「任务提醒」总开关当前关闭；这里仍可修改偏好，但需在「设置 → 通知」开启后才会提醒。",
+                             tone: .info,
+                             icon: "bell.slash")
+                }
+            } else {
+                Text("当前会话没有可用的本地任务提醒设置。")
+                    .font(.system(size: 12, weight: .regular))
+                    .foregroundStyle(HMColor.textTertiary)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(cardFill, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+    }
+
+    // MARK: - 删除行（仅本机；远程隐藏整行）
+
+    private var deleteRow: some View {
+        Button(role: .destructive) {
+            requestTrash()
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: "trash")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(HMColor.danger)
+                    .frame(width: 22, alignment: .center)
+                Text("移入回收站")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(HMColor.danger)
+                Spacer(minLength: 8)
+                if busyAction == .trash {
                     ProgressView()
                         .controlSize(.small)
                         .tint(HMColor.textSecondary)
                         .accessibilityHidden(true)
                 }
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 11)
-            .frame(maxWidth: .infinity, minHeight: 50, alignment: .leading)
+            .padding(.horizontal, 16)
+            .padding(.vertical, dynamicTypeSize.isAccessibilitySize ? 12 : 0)
+            .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(disabled)
-        .opacity(disabled && !busy ? 0.55 : 1)
-        .accessibilityLabel(title)
-        .accessibilityValue(detail ?? "")
-        .accessibilityHint(detail ?? "")
-    }
-
-    // MARK: - 远程只读区
-
-    private var remoteReadOnlySection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HMSectionLabel(title: "只读")
-            VStack(spacing: 0) {
-                if let sessionID = model.sessionID, !sessionID.isEmpty {
-                    actionButton(icon: "doc.on.doc",
-                                 iconTint: HMColor.textSecondary,
-                                 title: "复制会话 ID",
-                                 detail: "仅复制远程会话标识，不发送写请求",
-                                 busy: false,
-                                 disabled: false) {
-                        copySessionID(sessionID)
-                    }
-                }
-            }
-            .hmCard(radius: 18, fill: HMColor.surface, shadow: false)
-            Text("远程会话在此仅可查看模型、上下文、轮次导航与复制 ID；置顶、分叉、重命名、移入回收站及模型/权限切换不会在此提供。")
-                .font(.system(size: 12, weight: .regular))
-                .foregroundStyle(HMColor.textTertiary)
-                .lineSpacing(2)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.horizontal, 4)
-        }
+        .disabled(busyAction != nil)
+        .background(cardFill, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .accessibilityLabel("移入回收站")
+        .accessibilityValue(model.trashBlockedReason ?? "可用")
+        .accessibilityHint(model.trashBlockedReason ?? "移入本机回收站，可在会话管理中恢复")
     }
 
     // MARK: - 动作执行
 
-    private func performPin() {
-        guard busyAction == nil, let togglePin = actions.togglePin else { return }
+    private func openModel() {
+        guard canOpenModelRow, let openModel = actions.openModel else { return }
+        HMHaptics.tap()
+        actionError = nil
+        actionNotice = nil
+        openModel()
+        dismiss()
+    }
+
+    private func handlePinTap() {
+        guard busyAction == nil else { return }
+        guard model.canPin, actions.togglePin != nil else {
+            showTransientNotice(model.pinBlockedReason ?? "当前无法置顶该会话")
+            return
+        }
         HMHaptics.tap()
         beginAction(.pin)
         Task { @MainActor in
-            let outcome = await togglePin()
+            let outcome = await actions.togglePin?() ?? .failure("置顶操作失败")
             finishAction(outcome, for: .pin)
         }
     }
 
-    private func performFork() {
-        guard busyAction == nil, model.forkBlockedReason == nil, let fork = actions.fork else { return }
+    private func handleForkTap() {
+        guard busyAction == nil else { return }
+        guard model.canFork, actions.fork != nil else {
+            showTransientNotice(model.forkBlockedReason ?? "当前无法分叉会话")
+            return
+        }
         HMHaptics.tap()
         beginAction(.fork)
         Task { @MainActor in
-            let outcome = await fork()
+            let outcome = await actions.fork?() ?? .failure("分叉失败")
             finishAction(outcome, for: .fork)
         }
     }
 
-    private func beginRename() {
-        guard busyAction == nil else { return }
-        HMHaptics.tap()
-        actionError = nil
-        renameDraft = model.title
-        showRenameAlert = true
-    }
-
-    private func submitRename() {
-        guard busyAction == nil else { return }
-        let trimmed = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            HMHaptics.warning()
-            actionError = "会话标题不能为空。"
+    private func handleMuteTap() {
+        guard model.canChangeNotification, let setMuted = actions.setMuted else {
+            showTransientNotice("当前会话没有本地任务提醒设置")
             return
         }
-        guard trimmed != model.title else { return }
-        guard let rename = actions.rename else { return }
-        HMHaptics.tap()
-        beginAction(.rename)
-        Task { @MainActor in
-            let outcome = await rename(trimmed)
-            finishAction(outcome, for: .rename)
+        HMHaptics.select()
+        actionError = nil
+        actionNotice = nil
+        if model.isMuted {
+            setMuted(false)
+            showTransientNotice("已取消静音，恢复跟随全局 / 工作区默认")
+        } else {
+            setMuted(true)
+            showTransientNotice("已静音此会话的本地任务提醒")
         }
     }
 
     private func requestTrash() {
         guard busyAction == nil, actions.trash != nil else { return }
-        if let reason = model.trashBlockedReason {
+        if let reason = model.trashBlockedReason, !reason.isEmpty {
             HMHaptics.warning()
             actionError = reason
+            actionNotice = nil
             return
         }
         HMHaptics.tap()
@@ -618,96 +642,61 @@ struct HMSessionInfoSheet: View {
         }
     }
 
-    private func copySessionID(_ id: String) {
+    /// 占位/禁用提示：卡片内短暂 HMNotice，2 秒消失，同时 VoiceOver 播报。
+    private func showTransientNotice(_ text: String) {
         HMHaptics.tap()
-        UIPasteboard.general.string = id
-        HMHaptics.success()
-        actionError = nil
-        actionNotice = "已复制会话 ID"
+        tileNoticeToken &+= 1
+        let token = tileNoticeToken
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
+            tileNotice = text
+        }
+        UIAccessibility.post(notification: .announcement, argument: text)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+            guard token == tileNoticeToken else { return }
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
+                if tileNotice == text { tileNotice = nil }
+            }
+        }
     }
 }
 
-private struct HMSessionInfoRow: View {
-    let icon: String
-    let tint: Color
-    let glyphValue: String?
+/// 参考 SessionSheetTile：无底色的安静图标 + 标签；选中实心加粗；占位 0.42 透明度、禁用 0.55。
+private struct SessionSheetTile: View {
     let title: String
-    let value: String?
-    let detail: String?
-    let showsChevron: Bool
+    let systemImage: String
+    var isOn = false
+    var isBusy = false
+    var placeholder = false
+    var dimmed = false
 
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    private var opacity: Double {
+        placeholder ? 0.42 : (dimmed ? 0.55 : 1)
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            if dynamicTypeSize.isAccessibilitySize {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 10) {
-                        leadingIcon
-                        Text(title)
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundStyle(HMColor.textPrimary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Spacer(minLength: 6)
-                        if showsChevron { chevron }
-                    }
-                    if let value, !value.isEmpty {
-                        Text(value)
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(HMColor.textSecondary)
-                            .multilineTextAlignment(.leading)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .padding(.leading, 40)
-                    }
-                }
-            } else {
-                HStack(alignment: .center, spacing: 10) {
-                    leadingIcon
-                    Text(title)
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(HMColor.textPrimary)
-                        .lineLimit(1)
-                    Spacer(minLength: 8)
-                    if let value, !value.isEmpty {
-                        Text(value)
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(HMColor.textSecondary)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.trailing)
-                    }
-                    if showsChevron { chevron }
+        VStack(spacing: 6) {
+            ZStack {
+                if isBusy {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(HMColor.textSecondary)
+                } else {
+                    Image(systemName: systemImage)
+                        .font(.system(size: 22, weight: isOn ? .semibold : .regular))
+                        .foregroundStyle(isOn ? HMColor.textPrimary : HMColor.textSecondary)
+                        .frame(height: 26)
                 }
             }
-            if let detail, !detail.isEmpty {
-                Text(detail)
-                    .font(.system(size: 12.5, weight: .regular))
-                    .foregroundStyle(HMColor.textTertiary)
-                    .lineSpacing(2)
-                    .multilineTextAlignment(.leading)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.leading, 40)
-            }
+            .frame(height: 26)
+            Text(title)
+                .font(.system(size: 11.5, weight: isOn ? .semibold : .medium))
+                .foregroundStyle(isOn ? HMColor.textPrimary : HMColor.textSecondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.78)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 11)
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    @ViewBuilder
-    private var leadingIcon: some View {
-        if let glyphValue, !glyphValue.isEmpty {
-            HMPermissionGlyph(value: glyphValue, size: 30)
-        } else {
-            HMIconTile(systemName: icon, tint: tint, size: 30, iconSize: 13)
-        }
-    }
-
-    private var chevron: some View {
-        Image(systemName: "chevron.right")
-            .font(.system(size: 10.5, weight: .bold))
-            .foregroundStyle(HMColor.textTertiary)
-            .frame(width: 12, height: 18)
-            .accessibilityHidden(true)
+        .frame(maxWidth: .infinity, minHeight: 58)
+        .opacity(opacity)
+        .contentShape(Rectangle())
     }
 }
 

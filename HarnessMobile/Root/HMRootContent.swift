@@ -21,9 +21,13 @@ struct HMRootContentView: View {
     let onRetryRemote: () -> Void
 
     @State private var archivedFilter: HMRootArchivedFilter = .load()
+    @State private var showArchivedFilterDialog = false
     @Namespace private var footerLeftGlass
     @Namespace private var footerRightGlass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    /// 底部两枚胶囊固定占位（44 + 上下 8+8），改为 overlay 后列表高度不随搜索聚焦/键盘变化跳动。
+    private static let bottomBarReservedHeight: CGFloat = 60
 
     private var remoteProfile: ConnectionProfile? {
         guard case .remote(let id) = source else { return nil }
@@ -44,25 +48,40 @@ struct HMRootContentView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            Text("工作区")
-                .font(.headline)
-                .foregroundStyle(HMColor.textSecondary)
-                .lineLimit(1)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, HMMetrics.pagePadding)
-                .padding(.vertical, 6)
-            contentBody
-        }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
+        ZStack(alignment: .bottom) {
+            VStack(spacing: 0) {
+                Text("工作区")
+                    .font(.headline)
+                    .foregroundStyle(HMColor.textSecondary)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, HMMetrics.pagePadding)
+                    .padding(.vertical, 6)
+                contentBody
+            }
+            // 固定预留高度：搜索聚焦/取消只淡出胶囊，不让出/顶动列表或底部栏。
+            .padding(.bottom, Self.bottomBarReservedHeight)
+            .refreshable {
+                await refreshCurrentSource()
+            }
+
             bottomBar
                 .opacity(bottomBarHidden ? 0 : 1)
                 .allowsHitTesting(!bottomBarHidden)
                 .accessibilityHidden(bottomBarHidden)
                 .animation(searchAnimation, value: bottomBarHidden)
         }
-        .refreshable {
-            await refreshCurrentSource()
+        .confirmationDialog("筛选会话", isPresented: $showArchivedFilterDialog, titleVisibility: .visible) {
+            ForEach(HMRootArchivedFilter.allCases) { filter in
+                Button(filter == archivedFilter ? "✓ \(filter.title)" : filter.title) {
+                    HMHaptics.select()
+                    archivedFilter = filter
+                }
+                .accessibilityLabel(filter == archivedFilter ? "\(filter.title)，已选中" : filter.title)
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("选择是否在会话列表中显示已归档会话。")
         }
         .onChange(of: source) { _, _ in
             UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
@@ -139,7 +158,13 @@ struct HMRootContentView: View {
                         HMHaptics.tap()
                         onOpenAddWorkspace()
                     }
-                    footerFilterMenu
+                    footerButton(icon: "slider.horizontal.3",
+                                 label: "视图选项，筛选会话，当前\(archivedFilter.title)",
+                                 unionID: "rootBottomLeft",
+                                 namespace: footerLeftGlass) {
+                        HMHaptics.tap()
+                        showArchivedFilterDialog = true
+                    }
                 }
             }
             Spacer(minLength: 12)
@@ -191,27 +216,6 @@ struct HMRootContentView: View {
         .glassEffect(.regular.interactive(), in: .capsule)
         .glassEffectUnion(id: unionID, namespace: namespace)
         .accessibilityLabel(label)
-    }
-
-    private var footerFilterMenu: some View {
-        Menu {
-            Picker("筛选会话", selection: $archivedFilter) {
-                ForEach(HMRootArchivedFilter.allCases) { filter in
-                    Text(filter.title).tag(filter)
-                }
-            }
-        } label: {
-            Image(systemName: "slider.horizontal.3")
-                .font(.system(size: 20, weight: .medium))
-                .foregroundStyle(HMColor.textPrimary)
-                .frame(width: 44, height: 44)
-                .contentShape(Rectangle())
-                .glassEffect(.regular.interactive(), in: .capsule)
-                .glassEffectUnion(id: "rootBottomLeft", namespace: footerLeftGlass)
-        }
-        .menuStyle(.button)
-        .buttonStyle(.plain)
-        .accessibilityLabel("视图选项，筛选会话")
     }
 }
 
@@ -589,39 +593,24 @@ private struct HMRootRemoteWorkspaceList: View {
         .padding(.bottom, 4)
     }
 
-    /// 远程文件夹行：无 chevron；整行 44pt 可点折叠；真实工作区按 files.write 权限在行尾显示 44pt 菜单或进行中指示。
+    /// 远程文件夹行：无 chevron；整行 44pt 可点折叠；真实工作区整行长按打开工作区菜单（未分组无菜单）。
+    /// 行尾不再显示 `…`：有 dispatch 权限时显示与本地一致的 `+` 新建会话，pending 时显示 ProgressView。
     @ViewBuilder
     private func remoteGroupHeader(_ group: RemoteWorkspaceGroup, count: Int) -> some View {
         let pinned = !group.isUngrouped && isWorkspacePinned(group.id)
-        let showsAccessory = !group.isUngrouped && filesWriteAllowed
-        HStack(spacing: 0) {
-            if group.isUngrouped {
-                remoteGroupHeaderButton(group, count: count, pinned: false, trailingInset: 12)
-            } else {
-                remoteGroupHeaderButton(group,
-                                        count: count,
-                                        pinned: pinned,
-                                        trailingInset: showsAccessory ? 0 : 12)
-                    .contextMenu {
-                        Button {
-                            HMHaptics.tap()
-                            metadata.togglePinned(workspaceID: group.id, scope: metadataScope)
-                        } label: {
-                            Label(pinned ? "取消置顶" : "置顶项目",
-                                  systemImage: pinned ? "pin.slash" : "pin")
-                        }
-                        Divider()
-                        Button {
-                            HMHaptics.tap()
-                            queueTaskNotificationSheet(taskNotificationWorkspaceContext(for: group))
-                        } label: {
-                            Label("任务提醒…", systemImage: "bell")
-                        }
-                    }
+        if group.isUngrouped {
+            HStack(spacing: 0) {
+                remoteGroupHeaderButton(group, count: count, pinned: false)
             }
-            if showsAccessory {
+            .padding(.trailing, 12)
+        } else {
+            HStack(spacing: 0) {
+                remoteGroupHeaderButton(group, count: count, pinned: pinned)
                 remoteWorkspaceAccessory(for: group)
-                    .frame(width: 44, height: 44)
+            }
+            .padding(.trailing, 12)
+            .contextMenu {
+                workspaceContextMenu(for: group, pinned: pinned)
             }
         }
     }
@@ -629,8 +618,7 @@ private struct HMRootRemoteWorkspaceList: View {
     @ViewBuilder
     private func remoteGroupHeaderButton(_ group: RemoteWorkspaceGroup,
                                          count: Int,
-                                         pinned: Bool,
-                                         trailingInset: CGFloat) -> some View {
+                                         pinned: Bool) -> some View {
         let collapsed = collapsedGroupIDs.contains(group.id)
         let baseIcon = group.isUngrouped ? "tray" : "folder"
         let icon = collapsed ? baseIcon : baseIcon + ".fill"
@@ -659,7 +647,6 @@ private struct HMRootRemoteWorkspaceList: View {
                 Spacer(minLength: 4)
             }
             .padding(.leading, 12)
-            .padding(.trailing, trailingInset)
             .frame(maxWidth: .infinity, alignment: .leading)
             .frame(height: 44)
             .contentShape(Rectangle())
@@ -668,30 +655,25 @@ private struct HMRootRemoteWorkspaceList: View {
         .accessibilityLabel("\(group.title)，\(pinned ? "已置顶，" : "")共 \(count) 个会话，\(collapsed ? "已折叠，轻点展开" : "已展开，轻点折叠")")
     }
 
+    /// 真实工作区整行长按菜单：本地偏好（置顶 / 任务提醒）+ 原 `…` 里的写操作（按 files.write / 在线 / pending 禁用）。
     @ViewBuilder
-    private func remoteWorkspaceAccessory(for group: RemoteWorkspaceGroup) -> some View {
-        if state.isWritePending(workspaceID: group.id) {
-            ProgressView()
-                .controlSize(.small)
-                .tint(HMColor.textSecondary)
-                .frame(width: 44, height: 44)
-                .allowsHitTesting(false)
-                .accessibilityLabel("正在处理工作区操作")
-        } else {
-            remoteWorkspaceMenu(for: group)
+    private func workspaceContextMenu(for group: RemoteWorkspaceGroup, pinned: Bool) -> some View {
+        let blocked = remoteConnectionWriteBlocked || state.isWritePending(workspaceID: group.id)
+        Button {
+            HMHaptics.tap()
+            metadata.togglePinned(workspaceID: group.id, scope: metadataScope)
+        } label: {
+            Label(pinned ? "取消置顶" : "置顶项目",
+                  systemImage: pinned ? "pin.slash" : "pin")
         }
-    }
-
-    @ViewBuilder
-    private func remoteWorkspaceMenu(for group: RemoteWorkspaceGroup) -> some View {
-        let blocked = remoteConnectionWriteBlocked
-        Menu {
-            Button {
-                HMHaptics.tap()
-                queueTaskNotificationSheet(taskNotificationWorkspaceContext(for: group))
-            } label: {
-                Label("任务提醒…", systemImage: "bell")
-            }
+        Divider()
+        Button {
+            HMHaptics.tap()
+            queueTaskNotificationSheet(taskNotificationWorkspaceContext(for: group))
+        } label: {
+            Label("任务提醒…", systemImage: "bell")
+        }
+        if filesWriteAllowed {
             Divider()
             Button {
                 HMHaptics.tap()
@@ -722,16 +704,39 @@ private struct HMRootRemoteWorkspaceList: View {
                 Label("删除工作区…", systemImage: "trash")
             }
             .disabled(blocked)
-        } label: {
-            Image(systemName: "ellipsis")
-                .font(.system(size: 18, weight: .medium))
-                .foregroundStyle(HMColor.textSecondary)
-                .frame(width: 44, height: 44)
-                .contentShape(Rectangle())
         }
-        .menuStyle(.button)
-        .buttonStyle(.plain)
-        .accessibilityLabel("\(group.title) 的工作区操作")
+    }
+
+    @ViewBuilder
+    private func remoteWorkspaceAccessory(for group: RemoteWorkspaceGroup) -> some View {
+        if state.isWritePending(workspaceID: group.id) {
+            ProgressView()
+                .controlSize(.small)
+                .tint(HMColor.textSecondary)
+                .frame(width: 44, height: 44)
+                .allowsHitTesting(false)
+                .accessibilityLabel("正在处理工作区操作")
+        } else if dispatchAllowed {
+            Button {
+                HMHaptics.tap()
+                Task {
+                    if let row = await state.createSession(workspaceID: group.id, profile: profile) {
+                        onOpenRow(row)
+                    }
+                }
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(HMColor.textSecondary)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(remoteConnectionWriteBlocked)
+            .opacity(remoteConnectionWriteBlocked ? 0.45 : 1)
+            .accessibilityLabel("在 \(group.title) 新建会话")
+            .accessibilityHint(remoteConnectionWriteBlocked ? "远程电脑当前离线或正在读取，暂时无法新建" : "在电脑端此工作区新建会话并打开")
+        }
     }
 
     @ViewBuilder
@@ -761,51 +766,20 @@ private struct HMRootRemoteWorkspaceList: View {
                                     canUnarchive: archived && filesWriteAllowed,
                                     isRemote: true,
                                     remoteWritesDisabled: writeDisabled)
-        ZStack(alignment: .trailing) {
-            HMDrawerRowView(row: drawerRow,
-                            onSelect: {
-                                if archived {
-                                    showLocalNotice("已归档对话暂时无法查看，请取消归档后查看")
-                                    return
-                                }
-                                HMHaptics.select()
-                                onOpenRow(row)
-                            },
-                            onAction: { action, _ in
-                                handleRemoteAction(action, row: row)
-                            },
-                            titleLeadingInset: 34,
-                            trailingAccessoryWidth: 44)
-            remoteSessionAccessory(menuRow: drawerRow, row: row)
-                .frame(width: 44, height: 44)
-        }
-    }
-
-    @ViewBuilder
-    private func remoteSessionAccessory(menuRow: HMDrawerRow, row: RemoteSessionRow) -> some View {
-        if state.isWritePending(sessionID: row.id) {
-            ProgressView()
-                .controlSize(.small)
-                .tint(HMColor.textSecondary)
-                .frame(width: 44, height: 44)
-                .allowsHitTesting(false)
-                .accessibilityLabel("正在处理远程会话操作")
-        } else {
-            Menu {
-                hmDrawerMenuItems(for: menuRow, perform: { action, _ in
-                    handleRemoteAction(action, row: row)
-                })
-            } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 18, weight: .medium))
-                    .foregroundStyle(HMColor.textSecondary)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .menuStyle(.button)
-            .buttonStyle(.plain)
-            .accessibilityLabel("\(row.title) 的远程会话操作")
-        }
+        // 远程会话不再显示行尾 `…`：全部操作只走长按（及 VoiceOver 自定义动作），状态环/橙点仍占右侧。
+        HMDrawerRowView(row: drawerRow,
+                        onSelect: {
+                            if archived {
+                                showLocalNotice("已归档对话暂时无法查看，请取消归档后查看")
+                                return
+                            }
+                            HMHaptics.select()
+                            onOpenRow(row)
+                        },
+                        onAction: { action, _ in
+                            handleRemoteAction(action, row: row)
+                        },
+                        titleLeadingInset: 34)
     }
 
     private func remoteSessionWriteAllowed(permission: String, sessionID: String) -> Bool {

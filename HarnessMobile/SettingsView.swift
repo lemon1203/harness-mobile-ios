@@ -37,26 +37,54 @@ struct SettingsView: View {
         return "\(chat.models.count) 个模型"
     }
 
-    /// Fish 设置页顶部引擎状态卡：浅灰大圆角、绿色状态点、无假按钮。
+    private var chatFailureText: String? {
+        guard !chat.isReady else { return nil }
+        let trimmed = chat.errorText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// 设置页顶部引擎状态卡：真实连接错误 + 重试按钮（仅本机引擎未就绪时可见），不重启 Node。
     private var engineStatusCard: some View {
-        HStack(spacing: 12) {
+        HStack(alignment: .top, spacing: 12) {
             Circle()
                 .fill(chat.isReady ? HMColor.success : HMColor.warning)
                 .frame(width: 8, height: 8)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(chat.isReady ? "引擎运行中" : "正在连接引擎")
+                .padding(.top, 6)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(chat.isReady ? "引擎运行中" : (chatFailureText == nil ? "正在连接引擎" : "连接本机引擎失败"))
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(HMColor.textPrimary)
-                Text(chat.isReady ? "本机 DSH 服务可用" : "等待本机引擎就绪")
-                    .font(.system(size: 13, weight: .regular))
-                    .foregroundStyle(HMColor.textSecondary)
+                if let failure = chatFailureText {
+                    Text(failure)
+                        .font(.system(size: 12.5, weight: .regular))
+                        .foregroundStyle(HMColor.textSecondary)
+                        .lineLimit(4)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text(chat.isReady ? "本机 DSH 服务可用" : "等待本机引擎就绪")
+                        .font(.system(size: 13, weight: .regular))
+                        .foregroundStyle(HMColor.textSecondary)
+                }
             }
             Spacer(minLength: 4)
+            if !chat.isReady {
+                Button("重试连接") {
+                    HMHaptics.tap()
+                    if let launchURL = NodeHost.shared.launchURL {
+                        chat.retryConfigure(launchURL: launchURL)
+                    }
+                }
+                .buttonStyle(HMButtonStyle(kind: .secondary, height: 36, fullWidth: false))
+                .disabled(NodeHost.shared.launchURL == nil)
+                .accessibilityLabel("重试连接本机引擎")
+            }
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 16)
         .background(HMColor.surface, in: RoundedRectangle(cornerRadius: HMMetrics.radiusL, style: .continuous))
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .contain)
     }
 
     var body: some View {

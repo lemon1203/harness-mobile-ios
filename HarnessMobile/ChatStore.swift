@@ -585,6 +585,7 @@ final class ConversationStore: ObservableObject {
     private var turnFiles: [Int: TurnFileAccumulator] = [:]
     private var turnPresentedFiles: [Int: [TurnPresentedFile]] = [:]
     private var didConfigure = false
+    private var configureTask: Task<Void, Never>?
     private var defaultWorkspaceId: String?
     private var didRunBlankCleanup = false
     /// 已移入回收站/彻底删除的会话 id：在本进程内禁止 task-8 helper 再把它们当作可复用 blank。
@@ -732,14 +733,41 @@ final class ConversationStore: ObservableObject {
     func configure(launchURL: String) {
         guard !didConfigure else { return }
         didConfigure = true
-        Task { [weak self] in
+        startConfigure(launchURL: launchURL)
+    }
+
+    /// 仅在本机引擎尚未就绪时重试握手/初始化；不重启 Node，不修改 localhost/ATS/端口。
+    func retryConfigure(launchURL: String) {
+        guard !isReady else { return }
+        configureTask?.cancel()
+        configureTask = nil
+        eventsTask?.cancel()
+        eventsTask = nil
+        workspaceTask?.cancel()
+        workspaceTask = nil
+        client = nil
+        mux = nil
+        didConfigure = false
+        errorText = nil
+        LocalConnectionDiagnostics.record("retry requested")
+        configure(launchURL: launchURL)
+    }
+
+    private func startConfigure(launchURL: String) {
+        configureTask?.cancel()
+        configureTask = Task { [weak self] in
             do {
                 guard let url = URL(string: launchURL) else { throw WebEngineError(message: "启动地址无效") }
                 let client = WebEngineClient(launchURL: url)
                 try await client.authenticate()
+                guard !Task.isCancelled else { return }
                 await self?.setUp(transport: client)
+            } catch is CancellationError {
+                return
             } catch {
-                self?.errorText = error.localizedDescription
+                guard !Task.isCancelled, let self else { return }
+                self.errorText = error.localizedDescription
+                LocalConnectionDiagnostics.recordHandshakeFailure(stage: "本机连接认证", error: error)
             }
         }
     }
@@ -789,6 +817,7 @@ final class ConversationStore: ObservableObject {
             await loadSessions()
         } catch {
             errorText = error.localizedDescription
+            LocalConnectionDiagnostics.recordHandshakeFailure(stage: "本机引擎初始化", error: error)
         }
     }
 

@@ -8,12 +8,16 @@ struct ModelPanelView<Store: ConversationStoreProtocol>: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showModelList = false
     @State private var previewIndex: Double = 0
+    @State private var selectionError: String?
 
     private var current: ModelChoice? { store.selectedModel }
     private var efforts: [String] { current?.efforts ?? [] }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
+            if let selectionError, !selectionError.isEmpty {
+                errorNotice(selectionError)
+            }
             if showModelList {
                 modelList
             } else {
@@ -46,6 +50,7 @@ struct ModelPanelView<Store: ConversationStoreProtocol>: View {
 
             Button {
                 HMHaptics.tap()
+                selectionError = nil
                 withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) { showModelList = true }
             } label: {
                 HStack(spacing: 11) {
@@ -80,33 +85,61 @@ struct ModelPanelView<Store: ConversationStoreProtocol>: View {
                 reasoningBox(current)
             }
 
-            HStack(spacing: 10) {
-                HMIconTile(systemName: "person.2.fill", tint: HMColor.textSecondary, size: 32, iconSize: 12)
-                Text("智能体团队协作")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(HMColor.textPrimary)
-                    .lineLimit(1)
-                Spacer(minLength: 4)
-                Text(store.teamEnabled ? "已开启" : "关闭")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(store.teamEnabled ? HMColor.accent : HMColor.textTertiary)
-                Toggle("", isOn: Binding(
-                    get: { store.teamEnabled },
-                    set: { value in
-                        HMHaptics.select()
-                        Task { await store.setTeamEnabled(value) }
-                    }
-                ))
-                .labelsHidden()
-                .tint(HMColor.accent)
-                .disabled(store.isSending || !store.isReady)
+            if store.capabilities.canManageTeam {
+                HStack(spacing: 10) {
+                    HMIconTile(systemName: "person.2.fill", tint: HMColor.textSecondary, size: 32, iconSize: 12)
+                    Text("智能体团队协作")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(HMColor.textPrimary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Text(store.teamEnabled ? "已开启" : "关闭")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(store.teamEnabled ? HMColor.accent : HMColor.textTertiary)
+                    Toggle("", isOn: Binding(
+                        get: { store.teamEnabled },
+                        set: { value in
+                            HMHaptics.select()
+                            Task { await store.setTeamEnabled(value) }
+                        }
+                    ))
+                    .labelsHidden()
+                    .tint(HMColor.accent)
+                    .disabled(store.isSending || !store.isReady)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 9)
+                .background(HMColor.fillSoft.opacity(0.6), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(HMColor.hairline, lineWidth: 0.8))
+                .opacity(store.isReady ? 1 : 0.6)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 9)
-            .background(HMColor.fillSoft.opacity(0.6), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(HMColor.hairline, lineWidth: 0.8))
-            .opacity(store.isReady ? 1 : 0.6)
         }
+    }
+
+    private func errorNotice(_ text: String) -> some View {
+        return HStack(alignment: .top, spacing: 7) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(HMColor.warning)
+                .padding(.top, 1)
+            Text(text)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(HMColor.textPrimary)
+                .lineSpacing(1.5)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(HMColor.warning.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .accessibilityElement(children: .combine)
+    }
+
+    private func normalizedErrorText() -> String? {
+        guard let text = store.errorText?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.isEmpty else { return nil }
+        return text
     }
 
     @ViewBuilder
@@ -140,8 +173,22 @@ struct ModelPanelView<Store: ConversationStoreProtocol>: View {
                     onCommit: { step in
                         let idx = min(max(step, 0), efforts.count - 1)
                         let effort = efforts[idx]
+                        if store.isSending {
+                            selectionError = "正在生成，停止后可切换推理等级。"
+                            return
+                        }
                         HMHaptics.select()
-                        Task { await store.selectModel(model, effort: effort) }
+                        selectionError = nil
+                        Task { @MainActor in
+                            await store.selectModel(model, effort: effort)
+                            if store.selectedEffort == effort {
+                                selectionError = nil
+                            } else if let errorAfter = normalizedErrorText() {
+                                selectionError = errorAfter
+                            } else {
+                                selectionError = "切换推理等级失败，请稍后重试。"
+                            }
+                        }
                     }
                 )
                 HStack {
@@ -248,8 +295,19 @@ struct ModelPanelView<Store: ConversationStoreProtocol>: View {
         let selected = current?.id == choice.id
         Button {
             HMHaptics.select()
-            Task {
+            selectionError = nil
+            let errorBefore = normalizedErrorText()
+            Task { @MainActor in
                 await store.selectModel(choice, effort: choice.defaultEffort)
+                let errorAfter = normalizedErrorText()
+                if let errorAfter, errorAfter != errorBefore {
+                    selectionError = errorAfter
+                    return
+                }
+                guard store.selectedModel?.id == choice.id else {
+                    selectionError = errorAfter ?? "切换模型失败，请稍后重试。"
+                    return
+                }
                 syncPreview(store.selectedModel ?? choice)
                 withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) { showModelList = false }
             }

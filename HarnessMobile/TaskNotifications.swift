@@ -229,6 +229,46 @@ final class TaskNotificationPreferences: ObservableObject {
         !overrideValues(scope: scope, target: target).isEmpty
     }
 
+    // MARK: 会话信息 Sheet 的静音 / 始终提醒便利入口（仅本地偏好，不写远程）
+
+    /// 静音 = 该会话覆盖三项全 false。
+    func isSessionMuted(scope: String, sessionID: String) -> Bool {
+        guard !sessionID.isEmpty else { return false }
+        let value = overrideValues(scope: scope, target: .session(sessionID))
+        return value.completion == false && value.failure == false && value.attention == false
+    }
+
+    /// 始终提醒 = 该会话覆盖三项全 true。
+    func isSessionAlwaysNotify(scope: String, sessionID: String) -> Bool {
+        guard !sessionID.isEmpty else { return false }
+        let value = overrideValues(scope: scope, target: .session(sessionID))
+        return value.completion == true && value.failure == true && value.attention == true
+    }
+
+    /// 静音：写入三项全 false 覆盖；取消静音：清除覆盖，跟随全局 / 工作区默认。
+    func setSessionMuted(_ muted: Bool, scope: String, sessionID: String) {
+        guard !sessionID.isEmpty else { return }
+        if muted {
+            saveOverride(TaskNotificationCategoryValues(completion: false, failure: false, attention: false),
+                         scope: scope,
+                         target: .session(sessionID))
+        } else {
+            clearOverride(scope: scope, target: .session(sessionID))
+        }
+    }
+
+    /// 始终提醒：写入三项全 true 覆盖；关闭：清除覆盖，跟随全局 / 工作区默认。
+    func setSessionAlwaysNotify(_ enabled: Bool, scope: String, sessionID: String) {
+        guard !sessionID.isEmpty else { return }
+        if enabled {
+            saveOverride(TaskNotificationCategoryValues(completion: true, failure: true, attention: true),
+                         scope: scope,
+                         target: .session(sessionID))
+        } else {
+            clearOverride(scope: scope, target: .session(sessionID))
+        }
+    }
+
     /// 解析优先级：会话覆盖 > 工作区覆盖 > 全局默认（不含总开关；总开关只在 shouldNotify/发送时门控）。
     func resolvedValues(scope: String, sessionID: String?, workspaceID: String?) -> TaskNotificationCategoryValues {
         let sessionOverride = sessionID.flatMap { id in

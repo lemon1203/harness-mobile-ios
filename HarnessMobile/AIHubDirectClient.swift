@@ -739,7 +739,7 @@ final class AIHubDirectClient {
                               requestId: requestId)
     }
 
-    /// POST `/api/mobile/v1/session/fork`（dispatch）`{sessionId}`；唯一非幂等写，重试必须复用同一 requestId。
+    /// POST `/api/mobile/v1/session/fork`（dispatch）`{sessionId}`；非幂等写，重试必须复用同一 requestId（插件按 requestId 幂等）。
     /// 不传 increaseTitle/atSeq；子会话 id 在成功响应的 `sessionId` 字段。
     func forkSession(sessionId: String, requestId: String = UUID().uuidString) async throws -> JSONObject {
         let trimmed = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -748,6 +748,55 @@ final class AIHubDirectClient {
                               path: "session/fork",
                               jsonBody: ["sessionId": trimmed],
                               requestId: requestId)
+    }
+
+    /// POST `/api/mobile/v1/session/new`（dispatch）`{workspaceId}`；只传 workspaceId（不传 isolate/cwd/agentPreset）。
+    /// 非幂等写，支持 `X-Dsh-Request-Id` 幂等（成功缓存 5 分钟）；成功响应 `{ok,sessionId,cwd?,...}`。
+    func newSession(workspaceId: String, requestId: String = UUID().uuidString) async throws -> JSONObject {
+        let trimmedWorkspaceID = workspaceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedWorkspaceID.isEmpty else { throw AIHubDirectError.invalidRequest("缺少 workspaceId。") }
+        return try await send(method: "POST",
+                              path: "session/new",
+                              jsonBody: ["workspaceId": trimmedWorkspaceID],
+                              requestId: requestId)
+    }
+
+    /// GET `/api/mobile/v1/session/models?sessionId=…[&fresh=1]`（view）。
+    /// 返回 `{ok,current,defaultModel?,routable?,routableProviders?,groups,options?,failures?,revision?,meta}` 原始 JSON。
+    func sessionModels(sessionId: String, fresh: Bool = false) async throws -> JSONObject {
+        let trimmedSessionID = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedSessionID.isEmpty else { throw AIHubDirectError.invalidRequest("缺少 sessionId。") }
+        var pairs: [(name: String, value: String)] = [("sessionId", trimmedSessionID)]
+        if fresh { pairs.append(("fresh", "1")) }
+        return try await send(method: "GET",
+                              path: "session/models",
+                              query: Self.queryString(pairs))
+    }
+
+    /// POST `/api/mobile/v1/session/select-model`（input）`{sessionId,provider,model,reasoningEffort?}`。
+    /// `reasoningEffort` 仅在去空白后非空时携带；只改当前会话模型，不改电脑默认。
+    func selectModel(sessionId: String,
+                     provider: String,
+                     model: String,
+                     reasoningEffort: String? = nil) async throws -> JSONObject {
+        let trimmedSessionID = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedSessionID.isEmpty else { throw AIHubDirectError.invalidRequest("缺少 sessionId。") }
+        let trimmedProvider = provider.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedProvider.isEmpty else { throw AIHubDirectError.invalidRequest("缺少 provider。") }
+        let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedModel.isEmpty else { throw AIHubDirectError.invalidRequest("缺少 model。") }
+        var body: JSONObject = [
+            "sessionId": trimmedSessionID,
+            "provider": trimmedProvider,
+            "model": trimmedModel,
+        ]
+        if let reasoningEffort {
+            let trimmedEffort = reasoningEffort.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedEffort.isEmpty { body["reasoningEffort"] = trimmedEffort }
+        }
+        return try await send(method: "POST",
+                              path: "session/select-model",
+                              jsonBody: body)
     }
 
     /// POST `/api/mobile/v1/workspace/pin-session`（files.write）`{sessionId}`；响应含完整 `pinnedSessionIds`。

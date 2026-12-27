@@ -188,6 +188,25 @@ struct ContentView: View {
         return groups.first(where: { !$0.isUngrouped && $0.sessions.contains(where: { $0.id == sessionID }) })?.id
     }
 
+    /// 远程会话信息头部用真实工作区 title/path；找不到真实工作区时返回 nil（由 RemoteChatView 回退真实 cwd）。
+    private func remoteWorkspaceLocation(profileID: UUID, sessionID: String) -> HMSessionInfoLocation? {
+        let state = registry.state(for: profileID)
+        let groups = state.combinedWorkspaceGroups.isEmpty ? state.workspaceGroups : state.combinedWorkspaceGroups
+        guard let group = groups.first(where: { !$0.isUngrouped && $0.sessions.contains(where: { $0.id == sessionID }) }) else {
+            return nil
+        }
+        let item = state.workspaceItems.first(where: { $0.id == group.id })
+        let title = (item?.title ?? group.title).trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawPath = (item?.path ?? group.path).trimmingCharacters(in: .whitespacesAndNewlines)
+        return HMSessionInfoLocation(title: title.isEmpty ? group.title : title,
+                                     detail: rawPath.isEmpty ? nil : rawPath)
+    }
+
+    private func retryLocalConnection() {
+        guard let launchURL = node.launchURL else { return }
+        chat.retryConfigure(launchURL: launchURL)
+    }
+
     private func refreshSelectedRemoteAfterForeground() async {
         guard case .remote(let id) = selectedSource,
               let profile = registry.profiles.first(where: { $0.id == id }) else { return }
@@ -224,7 +243,8 @@ struct ContentView: View {
                                          registry: registry,
                                          selectedSource: $selectedSource,
                                          search: rootSearch,
-                                         onOpenLines: { linesProfileID = $0 })
+                                         onOpenLines: { linesProfileID = $0 },
+                                         onRetryLocal: { retryLocalConnection() })
                         Divider().background(HMColor.hairline)
                         HMRootContentView(chat: chat,
                                           registry: registry,
@@ -347,6 +367,18 @@ struct ContentView: View {
                                        onOpenDrawer: { drawerPresented = true },
                                        workspaceIDProvider: {
                                            remoteWorkspaceID(profileID: profile.id, sessionID: row.id)
+                                       },
+                                       remoteStateProvider: {
+                                           registry.state(for: profile.id)
+                                       },
+                                       workspaceLocationProvider: {
+                                           remoteWorkspaceLocation(profileID: profile.id, sessionID: row.id)
+                                       },
+                                       modelInputAllowedProvider: {
+                                           registry.state(for: profile.id).permissionGranted("input") != false
+                                       },
+                                       onOpenRemoteSession: { child in
+                                           selectRemoteSession(profile: profile, row: child)
                                        })
                             .id("\(profile.id.uuidString)|\(sessionID)")
                     }
@@ -534,6 +566,7 @@ struct ChatDetailView: View {
     var onOpenDrawer: (() -> Void)? = nil
     var onSelectSession: ((String) -> Void)? = nil
     @EnvironmentObject private var settings: AppSettings
+    @EnvironmentObject private var taskNotificationPreferences: TaskNotificationPreferences
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dismiss) private var dismiss
     @State private var activeSheet: ChatDetailSheet?
@@ -553,23 +586,18 @@ struct ChatDetailView: View {
         case workbench
         case turnNavigation
         case sessionInfo
-        case stats(StatsDetailSection)
 
         var id: String {
             switch self {
             case .workbench: return "workbench"
             case .turnNavigation: return "turnNavigation"
             case .sessionInfo: return "sessionInfo"
-            case .stats(let section): return "stats.\(section.rawValue)"
             }
         }
     }
 
     private enum LocalSessionInfoFollowUp: Equatable {
         case model
-        case permission
-        case turnNavigation
-        case stats(StatsDetailSection)
     }
 
     private var presetTitle: String {
@@ -594,6 +622,7 @@ struct ChatDetailView: View {
     }
 
     var body: some View {
+        let _ = taskNotificationPreferences.masterEnabled
         ZStack(alignment: .top) {
             HMBackdrop()
             VStack(spacing: 0) {
@@ -780,7 +809,7 @@ struct ChatDetailView: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("\(chat.currentTitle)，\(statusText)，轻点打开会话信息")
-            .accessibilityHint("查看状态、模型、上下文、权限与会话操作")
+            .accessibilityHint("查看状态、模型、文件与会话操作")
             .frame(maxWidth: 300)
             .frame(maxWidth: .infinity, alignment: .center)
 
@@ -837,9 +866,6 @@ struct ChatDetailView: View {
             }
         case .sessionInfo:
             HMSessionInfoSheet(model: localSessionInfoModel, actions: localSessionInfoActions)
-        case .stats(let section):
-            StatsDetailSheet(store: chat, initialSection: section)
-                .environmentObject(settings)
         }
     }
 
@@ -853,25 +879,15 @@ struct ChatDetailView: View {
     private func handleSheetDismiss() {
         guard let followUp = pendingInfoFollowUp else { return }
         pendingInfoFollowUp = nil
-        switch followUp {
-        case .model:
-            openHeaderPanel(.model)
-        case .permission:
-            openHeaderPanel(.permission)
-        case .turnNavigation:
-            scheduleSheetPresentation(.turnNavigation)
-        case .stats(let section):
-            scheduleSheetPresentation(.stats(section))
-        }
-    }
-
-    /// 等当前 sheet 完全收起后再呈现下一张，避免 presenting-while-dismissing。
-    private func scheduleSheetPresentation(_ sheet: ChatDetailSheet) {
         infoFollowUpToken &+= 1
         let token = infoFollowUpToken
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-            guard token == infoFollowUpToken else { return }
-            activeSheet = sheet
+        switch followUp {
+        case .model:
+            // 等会话信息 Sheet 完全收起后再打开模型面板，避免 presenting-while-dismissing。
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                guard token == infoFollowUpToken else { return }
+                openHeaderPanel(.model)
+            }
         }
     }
 
@@ -895,8 +911,10 @@ struct ChatDetailView: View {
     private func localSessionLocation(row: SessionRow?, sessionID: String?) -> HMSessionInfoLocation {
         if let sessionID,
            let workspace = chat.workspaces.first(where: { $0.sessionIds.contains(sessionID) }) {
-            return HMSessionInfoLocation(title: workspace.title,
-                                         detail: workspace.path.isEmpty ? nil : workspace.path)
+            let workspacePath = workspace.path.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cwd = row?.cwd?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let detail = workspacePath.isEmpty ? (cwd.isEmpty ? nil : cwd) : workspacePath
+            return HMSessionInfoLocation(title: workspace.title, detail: detail)
         }
         if let raw = row?.cwd?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
             let name = URL(fileURLWithPath: raw).lastPathComponent
@@ -922,66 +940,66 @@ struct ChatDetailView: View {
             status = .idle
         }
 
-        let stats = chat.sessionStats
-        let hasContextData = HMSessionInfoContext.hasData(stats)
-        let selectedModel = chat.selectedModel
-        var detailParts: [String] = [presetTitle]
-        if let provider = selectedModel?.providerName, !provider.isEmpty {
-            detailParts.append(provider)
-        }
-        if let effort = chat.selectedEffort, !effort.isEmpty {
-            detailParts.append("推理 \(effort.uppercased())")
-        }
-        let permissionHint = hmPermissionHint(
-            value: chat.currentPermission,
-            fallback: chat.permissionOptions.first(where: { $0.value == chat.currentPermission })?.description
-        )
-        let isPinned = sessionID.map { chat.pinnedSessionIDs.contains($0) } ?? false
-        let trashBlockedReason: String?
-        if chat.isSending || (row?.running == true) {
-            trashBlockedReason = "该会话正在运行，请先停止后再删除。"
-        } else {
-            trashBlockedReason = nil
-        }
-        let forkBlockedReason: String? = chat.isSending ? "正在生成，停止后可分叉并打开新会话" : nil
         let hasSessionID = sessionID != nil
+        let running = chat.isSending || row?.running == true
+        let scope = SessionLocalScope.local
+        let isPinned = sessionID.map { chat.pinnedSessionIDs.contains($0) } ?? false
+        let isMuted = sessionID.map { taskNotificationPreferences.isSessionMuted(scope: scope, sessionID: $0) } ?? false
+        let alwaysNotify = sessionID.map { taskNotificationPreferences.isSessionAlwaysNotify(scope: scope, sessionID: $0) } ?? false
+
+        let canFork = hasSessionID && chat.capabilities.supportsSessionFork && !running
+        let forkBlockedReason: String?
+        if !hasSessionID {
+            forkBlockedReason = "新会话保存后可分叉"
+        } else if !chat.capabilities.supportsSessionFork {
+            forkBlockedReason = "当前引擎不支持分叉会话"
+        } else if running {
+            forkBlockedReason = "正在生成，停止后可分叉并打开新会话"
+        } else {
+            forkBlockedReason = nil
+        }
+
+        let modelBlockedReason: String?
+        if !chat.capabilities.canSelectModel {
+            modelBlockedReason = "当前引擎不支持切换模型"
+        } else if !chat.isReady {
+            modelBlockedReason = "本机引擎尚未就绪，暂时无法切换模型"
+        } else {
+            modelBlockedReason = nil
+        }
+
+        let canTrash = hasSessionID && chat.capabilities.supportsSessionDelete
+        let trashBlockedReason: String? = running ? "该会话正在运行，请先停止后再删除。" : nil
         let trimmedTitle = chat.currentTitle.trimmingCharacters(in: .whitespacesAndNewlines)
 
         return HMSessionInfoModel(
             title: trimmedTitle.isEmpty ? "未命名会话" : trimmedTitle,
             status: status,
             location: localSessionLocation(row: row, sessionID: sessionID),
-            sessionID: sessionID,
             isRemote: false,
-            modelTitle: selectedModel?.name ?? "尚未选择模型",
-            modelDetail: detailParts.joined(separator: " · "),
-            canOpenModel: chat.capabilities.canSelectModel,
-            hasContextData: hasContextData,
-            contextPercent: HMSessionInfoContext.percent(stats),
-            contextUsage: HMSessionInfoContext.usage(stats),
-            canOpenStats: true,
-            permissionName: chat.currentPermissionDisplayName,
-            permissionHint: permissionHint.isEmpty ? nil : permissionHint,
-            permissionValue: chat.currentPermission,
-            canOpenPermission: true,
-            canOpenTurnNavigation: true,
+            modelTitle: chat.selectedModel?.name ?? "尚未选择模型",
+            modelBlockedReason: modelBlockedReason,
+            canOpenModel: modelBlockedReason == nil,
             isPinned: isPinned,
             canPin: hasSessionID,
-            canFork: hasSessionID && chat.capabilities.supportsSessionFork,
-            forkBlockedReason: hasSessionID ? forkBlockedReason : nil,
-            canRename: hasSessionID && chat.capabilities.supportsSessionRename,
-            canTrash: hasSessionID && chat.capabilities.supportsSessionDelete,
-            trashBlockedReason: trashBlockedReason
+            pinBlockedReason: hasSessionID ? nil : "新会话保存后可置顶",
+            canFork: canFork,
+            forkBlockedReason: canFork ? nil : forkBlockedReason,
+            isMuted: isMuted,
+            alwaysNotify: alwaysNotify,
+            canChangeNotification: hasSessionID,
+            notificationMasterEnabled: taskNotificationPreferences.masterEnabled,
+            canTrash: canTrash,
+            trashBlockedReason: canTrash ? trashBlockedReason : nil,
+            media: SessionMediaSnapshot(messages: chat.messages, isRemote: false)
         )
     }
 
     private var localSessionInfoActions: HMSessionInfoActions {
         let sessionID = chat.currentSessionID
+        let scope = SessionLocalScope.local
         var actions = HMSessionInfoActions()
         actions.openModel = { pendingInfoFollowUp = .model }
-        actions.openStats = { pendingInfoFollowUp = .stats(.context) }
-        actions.openPermission = { pendingInfoFollowUp = .permission }
-        actions.openTurnNavigation = { pendingInfoFollowUp = .turnNavigation }
         if let sessionID {
             actions.togglePin = {
                 let target = !chat.pinnedSessionIDs.contains(sessionID)
@@ -994,7 +1012,8 @@ struct ChatDetailView: View {
                 return .failure(message.isEmpty ? "置顶操作失败" : message)
             }
             actions.fork = {
-                if chat.isSending {
+                let row = chat.sessions.first(where: { $0.id == sessionID })
+                if chat.isSending || row?.running == true {
                     return .failure("正在生成，请先停止后再分叉。")
                 }
                 guard let child = await chat.forkSession(id: sessionID) else {
@@ -1010,15 +1029,11 @@ struct ChatDetailView: View {
                 showInfoNotice("已分叉并打开新会话")
                 return .success(notice: nil, dismiss: true)
             }
-            actions.rename = { title in
-                let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmed.isEmpty else { return .failure("会话标题不能为空。") }
-                await chat.renameSession(id: sessionID, title: trimmed)
-                if chat.currentTitle == trimmed {
-                    return .success(notice: "已重命名会话", dismiss: false)
-                }
-                let message = chat.errorText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                return .failure(message.isEmpty ? "重命名失败" : message)
+            actions.setMuted = { muted in
+                taskNotificationPreferences.setSessionMuted(muted, scope: scope, sessionID: sessionID)
+            }
+            actions.setAlwaysNotify = { enabled in
+                taskNotificationPreferences.setSessionAlwaysNotify(enabled, scope: scope, sessionID: sessionID)
             }
             actions.trash = {
                 let row = chat.sessions.first(where: { $0.id == sessionID })
