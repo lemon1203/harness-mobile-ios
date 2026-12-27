@@ -264,9 +264,9 @@ struct HMRootHeaderView: View {
     }
 
     private func localAccessibilityLabel(failure: String?) -> String {
-        if chat.isReady { return "本机" }
-        if let failure { return "本机，连接失败：\(failure)" }
-        return "本机，连接中"
+        if chat.isReady { return "本机，运行中" }
+        if let failure { return "本机，异常：\(failure)" }
+        return "本机，启动中"
     }
 
     @ViewBuilder
@@ -283,12 +283,18 @@ struct HMRootHeaderView: View {
                         .font(.body.weight(selected ? .semibold : .regular))
                         .foregroundStyle(HMColor.textPrimary.opacity(selected ? 1 : quietPrimaryOpacity))
                     Spacer(minLength: 6)
-                    if !chat.isReady {
-                        Text(failure ?? "连接中")
+                    // 尾部状态：就绪=运行中（绿）；未就绪无错误=启动中（tertiary）；未就绪有错误=异常（红）；
+                    // 真实错误文本保留在 accessibilityLabel 与「重试」按钮的 hint 中，不再挤在行尾。
+                    if chat.isReady {
+                        Text("运行中")
                             .font(.footnote)
-                            .foregroundStyle(failure == nil ? HMColor.textTertiary : HMColor.warning)
+                            .foregroundStyle(HMColor.success)
                             .lineLimit(1)
-                            .truncationMode(.middle)
+                    } else {
+                        Text(failure == nil ? "启动中" : "异常")
+                            .font(.footnote)
+                            .foregroundStyle(failure == nil ? HMColor.textTertiary : HMColor.danger)
+                            .lineLimit(1)
                     }
                 }
                 .padding(.leading, 12)
@@ -298,6 +304,7 @@ struct HMRootHeaderView: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel(localAccessibilityLabel(failure: failure))
+            .accessibilityHint(failure ?? "")
             .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
 
             if !chat.isReady {
@@ -392,8 +399,8 @@ struct HMRootHeaderView: View {
         } else if state.status == .online {
             if !state.isAutoSelecting, let ms = state.rollingLatencyMS {
                 Text("\(ms) ms")
-                    .font(.footnote.monospacedDigit())
-                    .foregroundStyle(HMColor.textTertiary)
+                    .font(.footnote.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(latencyColor(for: ms))
                     .accessibilityLabel("线路延迟 \(ms) 毫秒")
             }
         } else {
@@ -401,6 +408,13 @@ struct HMRootHeaderView: View {
                 .font(.footnote)
                 .foregroundStyle(state.status == .offline ? HMColor.warning : HMColor.textTertiary)
         }
+    }
+
+    /// 根页在线延迟分档着色（仅根页数据源行；线路页不动）：≤80ms 绿、80–200ms 橙、>200ms 红。
+    private func latencyColor(for milliseconds: Int) -> Color {
+        if milliseconds <= 80 { return HMColor.success }
+        if milliseconds <= 200 { return HMColor.warning }
+        return HMColor.danger
     }
 
     private func remoteStatusText(_ state: RemoteConnectionState) -> String {

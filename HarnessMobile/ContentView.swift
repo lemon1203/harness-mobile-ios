@@ -1105,8 +1105,28 @@ struct ChatDetailView: View {
             notificationMasterEnabled: taskNotificationPreferences.masterEnabled,
             canTrash: canTrash,
             trashBlockedReason: canTrash ? trashBlockedReason : nil,
-            media: SessionMediaSnapshot(messages: chat.messages, isRemote: false)
+            media: SessionMediaSnapshot(messages: chat.messages, isRemote: false),
+            permissionValue: chat.currentPermission,
+            permissionName: chat.currentPermissionDisplayName,
+            permissionOptions: chat.permissionOptions,
+            defaultPermissionValue: chat.defaultPermission,
+            defaultPermissionName: localDefaultPermissionName,
+            defaultPermissionOptions: localDefaultPermissionOptions
         )
+    }
+
+    /// 新会话默认权限选项：官方 permission 设置优先，缺失时回退到会话权限目录（与设置→默认权限一致；都空则卡片隐藏该行）。
+    private var localDefaultPermissionOptions: [PermissionOption] {
+        if !chat.defaultPermissionOptions.isEmpty { return chat.defaultPermissionOptions }
+        if !chat.permissionOptions.isEmpty { return chat.permissionOptions }
+        return []
+    }
+
+    private var localDefaultPermissionName: String {
+        let value = chat.defaultPermission
+        if let hit = chat.defaultPermissionOptions.first(where: { $0.value == value }) { return hit.name }
+        if let hit = chat.permissionOptions.first(where: { $0.value == value }) { return hit.name }
+        return ConversationStore.permissionDisplayName(value: value, fallback: value)
     }
 
     private var localSessionInfoActions: HMSessionInfoActions {
@@ -1163,6 +1183,27 @@ struct ChatDetailView: View {
                 } catch {
                     return .failure(error.localizedDescription)
                 }
+            }
+        }
+        actions.setPermission = { value in
+            guard chat.isReady else { return .failure("本机引擎尚未就绪，暂时无法切换权限。") }
+            await chat.setPermission(value)
+            if chat.currentPermission == value {
+                let name = chat.permissionOptions.first(where: { $0.value == value })?.name ?? value
+                return .success(notice: "已切换到「\(name)」", dismiss: false)
+            }
+            let message = chat.errorText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return .failure(message.isEmpty ? "切换权限失败，请重试" : message)
+        }
+        actions.setDefaultPermission = { value in
+            do {
+                try await chat.setDefaultPermission(value)
+                let name = chat.defaultPermissionOptions.first(where: { $0.value == value })?.name
+                    ?? chat.permissionOptions.first(where: { $0.value == value })?.name
+                    ?? ConversationStore.permissionDisplayName(value: value, fallback: value)
+                return .success(notice: "已保存：新会话默认使用「\(name)」（当前会话的权限不变）", dismiss: false)
+            } catch {
+                return .failure("保存默认权限失败：\(error.localizedDescription)")
             }
         }
         return actions

@@ -226,7 +226,7 @@ struct HMRootContentView: View {
             Spacer(minLength: 8)
             GlassEffectContainer(spacing: 0) {
                 HStack(spacing: 0) {
-                    footerButton(icon: "plus",
+                    footerButton(icon: "desktopcomputer",
                                  label: "配对电脑",
                                  unionID: "rootBottomRight",
                                  namespace: footerRightGlass) {

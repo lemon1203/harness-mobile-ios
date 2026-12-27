@@ -175,8 +175,9 @@ final class HMDrawerMotionModel: ObservableObject {
 /// OpenCode 式抽屉：抽屉根页在下层（0.96→1 缩放），会话卡片在上层右移 0...drawerWidth。
 /// 结构隔离：
 /// - 根容器不再随 isPresented 切换 keyboard 忽略集合；
-/// - 抽屉内容托管在独立 `UIHostingController`（`safeAreaRegions = []`，见 `HMDrawerHost`），
-///   键盘/容器安全区与 SwiftUI 键盘避让都不进入抽屉子树：搜索/输入/取消期间列表只被键盘覆盖，顶部、底部胶囊不动；
+/// - 根 ZStack 用柔性 `Color.clear` 撑满 + 单个 `.ignoresSafeArea(.all, edges: .all)`：根高度随容器伸缩时
+///   键盘安全区才会真正被忽略（固定高度视图上的 ignoresSafeArea 不生效，build 82 根 ZStack 两子层都是固定高度）；
+///   键盘弹出/关闭不改变根原点与尺寸，搜索/输入/取消期间列表只被键盘覆盖，顶部、底部胶囊不动；
 /// - 卡片层关闭时由本层监听键盘 frame 手动底部避让（抽屉存在时不施加），聊天输入栏保持原行为；
 /// - 拖动帧只由 `HMDrawerMotionModel` 驱动两个小型图层观察者，不重算根 body / 抽屉与聊天页。
 struct HMHalfDrawerContainer<Content: View, Drawer: View>: View {
@@ -209,6 +210,9 @@ struct HMHalfDrawerContainer<Content: View, Drawer: View>: View {
     var body: some View {
         let width = drawerWidth
         return ZStack(alignment: .topLeading) {
+            // 柔性撑满：Color.clear 让根 ZStack 高度随容器伸缩，单个 ignoresSafeArea(.all) 才会把根固定在物理窗口；
+            // 根固定后两个固定尺寸图层（抽屉/卡片）原点恒为窗口左上角，键盘只盖住抽屉列表。
+            Color.clear
             HMDrawerLayer(motion: motion,
                           safeArea: safeArea,
                           width: width,
@@ -223,11 +227,9 @@ struct HMHalfDrawerContainer<Content: View, Drawer: View>: View {
                               onScrimTap: closeFromScrim,
                               content: content)
         }
-        // 根容器不再固定高度/裁切，并且始终忽略键盘安全区：SwiftUI 根不因键盘改变布局/原点，
-        // 抽屉搜索栏绝不被顶向状态栏/灵动岛。抽屉层固定物理全屏；聊天卡片的键盘避让由卡片层
-        // 自己监听键盘 frame 计算并只施加给卡片内容。
-        .ignoresSafeArea(.container, edges: .all)
-        .ignoresSafeArea(.keyboard, edges: .bottom)
+        // 容器 + 键盘安全区一次性忽略（SafeAreaRegions.all 含 container 与 keyboard）。
+        // 聊天卡片的键盘避让由卡片层自己监听键盘 frame 计算并只施加给卡片内容。
+        .ignoresSafeArea(.all, edges: .all)
         .simultaneousGesture(rootDrag(width: width))
         .onAppear {
             safeArea.refresh()
@@ -297,7 +299,8 @@ struct HMHalfDrawerContainer<Content: View, Drawer: View>: View {
     }
 }
 
-/// 固定全屏抽屉图层：只订阅 progress/activeDrag 做轻量缩放；内容由 `HMDrawerHost` 在 UIKit 层屏蔽键盘安全区。
+/// 固定全屏抽屉图层：只订阅 progress/activeDrag 做轻量缩放。键盘安全区由根容器统一忽略，图层本身不再各自忽略键盘
+/// （固定尺寸视图上的 ignoresSafeArea 对齐行为不可靠）。
 private struct HMDrawerLayer<Drawer: View>: View {
     @ObservedObject var motion: HMDrawerMotionModel
     @ObservedObject var safeArea: HMDrawerSafeAreaProvider
@@ -310,14 +313,7 @@ private struct HMDrawerLayer<Drawer: View>: View {
         let p = motion.progress
         return ZStack(alignment: .topLeading) {
             HMColor.canvas
-            // 抽屉子树交给独立 hosting controller（safeAreaRegions = []）：键盘安全区与键盘避让不再进入抽屉内容，
-            // 搜索栏/标题/底部胶囊的 y 坐标不随键盘变化，键盘只盖住列表。环境对象/主题在边界处显式注入。
-            HMDrawerHost(content: drawer
-                            .environmentObject(TaskNotificationPreferences.shared)
-                            .environmentObject(TaskNotificationCoordinator.shared)
-                            .tint(HMColor.accent),
-                         isInteractive: isPresented,
-                         isAccessibilityHidden: !isPresented)
+            drawer
                 .padding(EdgeInsets(top: safeArea.top,
                                     leading: safeArea.leading,
                                     bottom: safeArea.bottom,
@@ -325,42 +321,9 @@ private struct HMDrawerLayer<Drawer: View>: View {
                 .frame(width: width, height: safeArea.screenSize.height, alignment: .topLeading)
         }
         .frame(width: safeArea.screenSize.width, height: safeArea.screenSize.height, alignment: .topLeading)
-        // 抽屉层固定物理全屏。
-        .ignoresSafeArea(.keyboard, edges: .bottom)
         .scaleEffect(reducedMotion ? 1 : (0.96 + 0.04 * p), anchor: .center)
         .allowsHitTesting(isPresented && !motion.activeDrag)
         .accessibilityHidden(!isPresented)
-    }
-}
-
-/// 抽屉内容宿主：把抽屉 SwiftUI 树放进独立的 `UIHostingController` 并在 UIKit 层清空 `safeAreaRegions`
-/// （参考 OpenCode `SessionDrawerContainer`：抽屉 host 不吃键盘/容器安全区，顶部/底部由物理窗口 safeArea 手动内边距）。
-/// 键盘弹出时该子树收不到键盘安全区，SwiftUI 不会再对搜索栏所在抽屉做键盘避让，也不会把顶部顶到灵动岛。
-private struct HMDrawerHost<Content: View>: UIViewControllerRepresentable {
-    let content: Content
-    let isInteractive: Bool
-    let isAccessibilityHidden: Bool
-
-    func makeUIViewController(context: Context) -> UIHostingController<Content> {
-        let controller = UIHostingController(rootView: content)
-        controller.safeAreaRegions = []
-        controller.sizingOptions = []
-        controller.view.backgroundColor = .clear
-        controller.view.isOpaque = false
-        applyConfiguration(to: controller)
-        return controller
-    }
-
-    func updateUIViewController(_ controller: UIHostingController<Content>, context: Context) {
-        controller.rootView = content
-        applyConfiguration(to: controller)
-    }
-
-    private func applyConfiguration(to controller: UIHostingController<Content>) {
-        controller.safeAreaRegions = []
-        // 抽屉关闭时（卡片盖在上面）UIKit 层直接不响应触摸；拖动中的命中由外层 allowsHitTesting 处理。
-        controller.view.isUserInteractionEnabled = isInteractive
-        controller.view.accessibilityElementsHidden = isAccessibilityHidden
     }
 }
 

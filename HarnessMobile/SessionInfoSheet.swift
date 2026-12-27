@@ -46,6 +46,14 @@ struct HMSessionInfoModel: Equatable {
     var canTrash: Bool = false
     var trashBlockedReason: String? = nil
     var media: SessionMediaSnapshot = .empty
+    /// Agent 权限（仅本机；权限目录为空即隐藏该行；远端未接远程权限管理，保持默认空值隐藏）。
+    var permissionValue: String = ""
+    var permissionName: String = ""
+    var permissionOptions: [PermissionOption] = []
+    /// 新会话默认权限（仅本机；目录为空即隐藏）。
+    var defaultPermissionValue: String = ""
+    var defaultPermissionName: String = ""
+    var defaultPermissionOptions: [PermissionOption] = []
 }
 
 enum HMSessionInfoActionOutcome: Equatable {
@@ -60,8 +68,18 @@ struct HMSessionInfoActions {
     var setMuted: ((Bool) -> Void)?
     var setAlwaysNotify: ((Bool) -> Void)?
     var trash: (() async -> HMSessionInfoActionOutcome)?
+    /// 切换当前会话权限（本机 `permissionPresets/set` 经 ChatStore.setPermission）。
+    var setPermission: ((String) async -> HMSessionInfoActionOutcome)?
+    /// 修改新会话默认权限（本机 `settings/update permission.defaultPreset` 经 ChatStore.setDefaultPermission）。
+    var setDefaultPermission: ((String) async -> HMSessionInfoActionOutcome)?
     var remoteArtifactInfoLoader: ArtifactRemoteInfoLoader?
     var remoteArtifactDownloader: ArtifactRemoteDownloader?
+}
+
+/// 权限选择结果（Picker 收起后统一处理：危险值走二次确认，其余直接提交）。
+private struct HMSessionInfoPermissionChoice: Equatable {
+    let option: PermissionOption
+    let isDefault: Bool
 }
 
 /// 公共 sheet 真玻璃底：presentationBackground(.clear) + 超薄材质，透出下方聊天；浅/深色都保持通透与可读。
@@ -109,11 +127,21 @@ struct HMSessionInfoSheet: View {
     @State private var actionNoticeToken = 0
     @State private var showTrashConfirm = false
     @State private var showMedia = false
+    @State private var permissionPickerTarget: PermissionPickerTarget?
+    @State private var permissionChoiceBuffer: HMSessionInfoPermissionChoice?
+    @State private var pendingPermissionConfirm: HMSessionInfoPermissionChoice?
+    @State private var permissionBusy = false
 
     private enum BusyAction: String {
         case pin
         case fork
         case trash
+    }
+
+    private enum PermissionPickerTarget: String, Identifiable {
+        case current
+        case defaultPermission
+        var id: String { rawValue }
     }
 
     // MARK: - 材质与尺寸
@@ -170,6 +198,29 @@ struct HMSessionInfoSheet: View {
                 detailsCard
                 mediaCard
                 notificationCard
+                // Agent 权限 / 默认权限（仅本机且目录非空）：Picker 收起后统一处理；危险值走二次确认。
+                permissionRows
+                    .confirmationDialog(permissionConfirmTitle,
+                                        isPresented: Binding(get: { pendingPermissionConfirm != nil },
+                                                             set: { if !$0 { pendingPermissionConfirm = nil } }),
+                                        titleVisibility: .visible) {
+                        if let pending = pendingPermissionConfirm {
+                            Button(pending.isDefault ? "确认将「\(pending.option.name)」设为默认" : "确认切换到「\(pending.option.name)」") {
+                                let choice = pending
+                                pendingPermissionConfirm = nil
+                                HMHaptics.select()
+                                applyPermissionChoice(choice)
+                            }
+                            Button("取消", role: .cancel) { pendingPermissionConfirm = nil }
+                        }
+                    } message: {
+                        Text(pendingPermissionConfirm?.isDefault == true
+                             ? "只对之后新建的会话生效，当前会话的权限不变。更高权限可能允许模型修改工作区之外的文件或执行更多操作，请确认。"
+                             : "更高权限可能允许模型修改工作区之外的文件或执行更多操作，请确认。")
+                    }
+                    .sheet(item: $permissionPickerTarget, onDismiss: handlePermissionPickerDismiss) { target in
+                        permissionPickerSheet(for: target)
+                    }
                 if !model.isRemote && model.canTrash {
                     deleteRow
                 }
@@ -185,10 +236,8 @@ struct HMSessionInfoSheet: View {
         .scrollBounceBehavior(.basedOnSize)
         .scrollIndicators(.hidden)
         .scrollContentBackground(.hidden)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        // 原生液态玻璃卡片（与模型切换浮窗同一 `HMGlassContainerModifier`，同模式/权限 sheet 的 clear 背景 + 玻璃容器用法）；
-        // 不再用超薄材质 + 色罩叠出的伪玻璃，presentationBackground(.clear) 让玻璃透出底层聊天。
-        .modifier(HMGlassContainerModifier(cornerRadius: 32))
+        // 走原生 sheet 表面（同 ComposerAttachmentSheet：不设 presentationBackground(.clear)、不叠自绘 glassEffect 容器），
+        // 避免真机上“原生玻璃 + 自绘玻璃容器”两层背景叠加；仅保留系统拖拽指示与自适应 detent。
         .overlay(alignment: .bottom) {
             if let tileNotice, !tileNotice.isEmpty {
                 HMNotice(text: tileNotice, tone: .info, icon: "info.circle")
@@ -201,7 +250,6 @@ struct HMSessionInfoSheet: View {
         .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: tileNotice)
         .presentationDetents([.height(contentHeight), .large])
         .presentationDragIndicator(.visible)
-        .presentationBackground(.clear)
         .confirmationDialog("移入回收站？", isPresented: $showTrashConfirm, titleVisibility: .visible) {
             Button("移入回收站", role: .destructive) { performTrash() }
             Button("取消", role: .cancel) {}
@@ -529,6 +577,160 @@ struct HMSessionInfoSheet: View {
                 .multilineTextAlignment(.leading)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, 16)
+        }
+    }
+
+    // MARK: - Agent 权限 / 默认权限（仅本机且权限目录非空；远端隐藏不造假）
+
+    @ViewBuilder
+    private var permissionRows: some View {
+        if !model.isRemote, !model.permissionOptions.isEmpty {
+            permissionRow(key: "Agent 权限",
+                          value: model.permissionName,
+                          hint: "打开 Agent 权限选择，切换当前会话的权限") {
+                permissionPickerTarget = .current
+            }
+        }
+        if !model.isRemote, !model.defaultPermissionOptions.isEmpty {
+            permissionRow(key: "默认权限",
+                          value: model.defaultPermissionName,
+                          hint: "打开默认权限选择，设置新会话的默认权限") {
+                permissionPickerTarget = .defaultPermission
+            }
+        }
+    }
+
+    private func permissionRow(key: String,
+                               value: String,
+                               hint: String,
+                               action: @escaping () -> Void) -> some View {
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+            : AnyLayout(HStackLayout(spacing: 10))
+        return Button {
+            guard !permissionBusy else { return }
+            HMHaptics.tap()
+            actionError = nil
+            actionNotice = nil
+            action()
+        } label: {
+            layout {
+                Text(key)
+                    .foregroundStyle(HMColor.textSecondary)
+                    .layoutPriority(1)
+                if !dynamicTypeSize.isAccessibilitySize {
+                    Spacer(minLength: 8)
+                }
+                HStack(spacing: 7) {
+                    Text(value.isEmpty ? "—" : value)
+                        .foregroundStyle(HMColor.textSecondary)
+                        .lineLimit(1)
+                    Image(systemName: "chevron.right")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(HMColor.textTertiary)
+                        .accessibilityHidden(true)
+                }
+            }
+            .font(.callout)
+            .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+            .padding(.horizontal, 16)
+            .padding(.vertical, dynamicTypeSize.isAccessibilitySize ? 10 : 0)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(permissionBusy)
+        .background(cardFill, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(key)
+        .accessibilityValue(value.isEmpty ? "未设置" : value)
+        .accessibilityHint(hint)
+        .accessibilityAddTraits(permissionBusy ? [] : .isButton)
+    }
+
+    @ViewBuilder
+    private func permissionPickerSheet(for target: PermissionPickerTarget) -> some View {
+        switch target {
+        case .current:
+            PermissionPickerSheet(title: "Agent 权限",
+                                  subtitle: "当前会话的权限，切换后立即生效（当前：\(model.permissionName)）",
+                                  options: model.permissionOptions,
+                                  selectedValue: model.permissionValue,
+                                  footerNote: "仅影响当前会话；选择「完全访问」或「自动」前会再次确认，失败时保持原权限并提示真实错误。",
+                                  onChoose: { option in
+                                      permissionChoiceBuffer = HMSessionInfoPermissionChoice(option: option, isDefault: false)
+                                  })
+        case .defaultPermission:
+            PermissionPickerSheet(title: "默认权限",
+                                  subtitle: "新会话的默认权限（当前：\(model.defaultPermissionName)）",
+                                  options: model.defaultPermissionOptions,
+                                  selectedValue: model.defaultPermissionValue,
+                                  footerNote: "只对之后新建的会话生效，当前会话的权限不变；选择「完全访问」或「自动」前会再次确认。",
+                                  onChoose: { option in
+                                      permissionChoiceBuffer = HMSessionInfoPermissionChoice(option: option, isDefault: true)
+                                  })
+        }
+    }
+
+    private var permissionConfirmTitle: String {
+        pendingPermissionConfirm?.isDefault == true ? "设置新会话默认权限？" : "切换权限模式？"
+    }
+
+    /// Picker 已自行收起后再处理选择：危险值（完全访问 / 自动）进二次确认，其余直接提交。
+    private func handlePermissionPickerDismiss() {
+        guard let choice = permissionChoiceBuffer else { return }
+        permissionChoiceBuffer = nil
+        let currentValue = choice.isDefault ? model.defaultPermissionValue : model.permissionValue
+        guard choice.option.value != currentValue else { return }
+        if choice.option.value == "danger-full-access" || choice.option.value == "auto" {
+            pendingPermissionConfirm = choice
+        } else {
+            applyPermissionChoice(choice)
+        }
+    }
+
+    private func applyPermissionChoice(_ choice: HMSessionInfoPermissionChoice) {
+        guard !permissionBusy else { return }
+        if choice.isDefault {
+            guard let setDefaultPermission = actions.setDefaultPermission else {
+                HMHaptics.error()
+                actionError = "当前无法修改默认权限"
+                return
+            }
+            permissionBusy = true
+            actionError = nil
+            actionNotice = nil
+            Task { @MainActor in
+                let outcome = await setDefaultPermission(choice.option.value)
+                permissionBusy = false
+                finishPermissionOutcome(outcome)
+            }
+        } else {
+            guard let setPermission = actions.setPermission else {
+                HMHaptics.error()
+                actionError = "当前无法切换权限"
+                return
+            }
+            permissionBusy = true
+            actionError = nil
+            actionNotice = nil
+            Task { @MainActor in
+                let outcome = await setPermission(choice.option.value)
+                permissionBusy = false
+                finishPermissionOutcome(outcome)
+            }
+        }
+    }
+
+    private func finishPermissionOutcome(_ outcome: HMSessionInfoActionOutcome) {
+        switch outcome {
+        case .success(let notice, _):
+            if let notice, !notice.isEmpty {
+                actionNotice = notice
+                scheduleActionNoticeAutoClear(notice)
+            }
+        case .failure(let message):
+            HMHaptics.error()
+            actionError = message.isEmpty ? "操作失败" : message
         }
     }
 

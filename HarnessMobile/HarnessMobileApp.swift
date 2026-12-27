@@ -17,6 +17,9 @@ struct HarnessMobileApp: App {
                 .preferredColorScheme(settings.preferredColorScheme)
                 .background(HMWindowAppearance(style: settings.appearance.interfaceStyle))
                 .tint(HMColor.accent)
+                // 键盘避让只在最外层根声明一次：聊天卡片由 HMDrawerCardLayer 手动底部 padding 跟随键盘，
+                // 抽屉搜索栏/列表/底部胶囊不随键盘移动（与 HMHalfDrawerContainer 的柔性根 ignoresSafeArea 配合）。
+                .ignoresSafeArea(.keyboard, edges: .bottom)
         }
     }
 }

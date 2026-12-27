@@ -15,6 +15,7 @@ Payload/
 
 # Local handoff notes: keep out of the public repo
 HANDOFF.md
+HANDOFF-archive.md
 
 # Fetched third-party binaries and local reference checkouts
 vendor/
