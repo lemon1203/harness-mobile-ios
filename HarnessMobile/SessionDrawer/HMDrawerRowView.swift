@@ -116,6 +116,11 @@ struct HMDrawerRowView: View {
                 .contextMenu { hmDrawerMenuItems(for: row, perform: onAction) }
                 .accessibilityAction(named: Text("取消归档")) { onAction(.unarchive, row) }
                 .accessibilityAction(named: Text("复制会话 ID")) { onAction(.copyID, row) }
+        } else if row.hasContextMenu && !row.isCachedOnly && row.isRemoteReadOnly {
+            buttonBody
+                .contextMenu { hmDrawerMenuItems(for: row, perform: onAction) }
+                .accessibilityAction(named: Text("复制会话 ID")) { onAction(.copyID, row) }
+                .accessibilityAction(named: Text("刷新远程会话")) { onAction(.refresh, row) }
         } else if row.hasContextMenu && !row.isCachedOnly {
             buttonBody
                 .contextMenu { hmDrawerMenuItems(for: row, perform: onAction) }

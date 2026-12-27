@@ -86,6 +86,8 @@ struct HMDrawerRow: Equatable, Identifiable {
     /// 归档行：灰显、无状态指示、不可打开，长按仅可取消归档。
     var isArchived: Bool = false
     var canUnarchive: Bool = false
+    /// 远程只读行：仅提供复制 ID / 刷新等只读长按动作，不显示本机写菜单。
+    var isRemoteReadOnly: Bool = false
 
     var snapshotEntry: HMDrawerSnapshotEntry {
         HMDrawerSnapshotEntry(id: id, title: title, updatedAt: updatedAt, status: status, pinned: pinned, capturedAt: Date())

@@ -528,8 +528,13 @@ struct ChatDetailView: View {
         HStack(alignment: .center, spacing: 8) {
             HMGlassChromeButton(systemName: "line.3.horizontal",
                                 label: onOpenDrawer != nil ? "打开会话抽屉" : "返回侧边栏") {
-                HMHaptics.tap()
-                if let onOpenDrawer { onOpenDrawer() } else { dismiss() }
+                if let onOpenDrawer {
+                    HMHaptics.snap()
+                    onOpenDrawer()
+                } else {
+                    HMHaptics.tap()
+                    dismiss()
+                }
             }
 
             Button {
@@ -680,16 +685,31 @@ struct LocalSidebarPage: View {
 
     private func sessions(in workspace: WorkspaceRow) -> [SessionRow] {
         let ids = Set(workspace.sessionIds)
-        let pinned = Set(chat.pinnedSessionIDs)
+        let pinned = Set(pinnedRows.map(\.id))
         return visibleSessions.filter { ids.contains($0.id) && !pinned.contains($0.id) }
             .sorted { $0.updatedAt > $1.updatedAt }
     }
 
     private var orphanSessions: [SessionRow] {
         let known = Set(chat.workspaces.flatMap { $0.sessionIds })
-        let pinned = Set(chat.pinnedSessionIDs)
+        let pinned = Set(pinnedRows.map(\.id))
         return visibleSessions.filter { !known.contains($0.id) && !pinned.contains($0.id) }
             .sorted { $0.updatedAt > $1.updatedAt }
+    }
+
+    /// 仅显示已归档：只保留含归档行的工作区组，避免空壳文件夹。
+    private var displayedWorkspaces: [WorkspaceRow] {
+        guard archivedFilter == .onlyArchived else { return chat.workspaces }
+        return chat.workspaces.filter { !sessions(in: $0).isEmpty }
+    }
+
+    private var showsOrphanSection: Bool {
+        switch archivedFilter {
+        case .onlyArchived:
+            return !orphanSessions.isEmpty
+        case .hidden, .showAll:
+            return !orphanSessions.isEmpty || chat.workspaces.isEmpty
+        }
     }
 
     /// 全局「已置顶」：沿用 chat.pinnedSessionIDs 顺序；归档行不参与置顶，工作区组不重复。
@@ -716,12 +736,16 @@ struct LocalSidebarPage: View {
                         pinnedSection
                     }
 
-                    ForEach(chat.workspaces) { workspace in
+                    ForEach(displayedWorkspaces) { workspace in
                         workspaceSection(workspace)
                     }
 
-                    if !orphanSessions.isEmpty || chat.workspaces.isEmpty {
+                    if showsOrphanSection {
                         orphanSection
+                    }
+
+                    if archivedFilter == .onlyArchived && visibleSessions.isEmpty {
+                        emptyHint(isSearching ? "没有匹配的已归档会话" : "暂无已归档会话")
                     }
                 }
                 .padding(.horizontal, HMMetrics.pagePadding)
@@ -806,26 +830,33 @@ struct LocalSidebarPage: View {
     }
 
     private var orphanSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 7) {
-                Image(systemName: "tray.fill")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(HMColor.textSecondary)
-                Text(chat.workspaces.isEmpty ? "默认工作区" : "其他会话")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(HMColor.textSecondary)
-                Spacer(minLength: 0)
+        let rows = orphanSessions
+        let collapsed = isWorkspaceCollapsed(Self.orphanGroupID)
+        let title = chat.workspaces.isEmpty ? "默认工作区" : "其他会话"
+        return VStack(alignment: .leading, spacing: 6) {
+            HMSidebarWorkspaceHeader(
+                title: title,
+                count: rows.count,
+                collapsed: collapsed,
+                iconName: "tray",
+                accessibilityText: "\(title)，共 \(rows.count) 个会话，\(collapsed ? "已折叠，轻点展开" : "已展开，轻点折叠")",
+                onToggle: { toggleWorkspaceCollapsed(Self.orphanGroupID) }
+            ) {
+                EmptyView()
             }
-            .padding(.horizontal, 4)
-            .padding(.top, 2)
 
-            if orphanSessions.isEmpty {
-                emptyHint("暂无会话")
-            } else {
-                sessionGroup(orphanSessions)
+            if !collapsed {
+                if rows.isEmpty {
+                    emptyHint("暂无会话")
+                } else {
+                    sessionGroup(rows)
+                }
             }
         }
     }
+
+    /// 「未分组 / 其他会话」组的本地折叠键；与工作区 id 同存 collapsedWorkspaces。
+    private static let orphanGroupID = "__orphan__"
 
     /// 安静轻列表：行独立 44pt，无外框/无图标块，当前行浅灰底，运行中 18pt 开口环/等待橙点。
     private func sessionGroup(_ rows: [SessionRow]) -> some View {
@@ -931,6 +962,7 @@ struct LocalSidebarPage: View {
         case .exportLog: key = "exportLog"
         case .archive: key = "archive"
         case .unarchive: key = "unarchive"
+        case .refresh: key = "refresh"
         case .trash: key = "trash"
         case .permanentDelete: key = "permanent"
         }
@@ -996,6 +1028,8 @@ struct LocalSidebarPage: View {
                     showDeleteNotice("取消归档失败：\(error.localizedDescription)", isError: true)
                 }
             }
+        case "refresh":
+            Task { await chat.loadSessions() }
         case "trash":
             requestTrash(row)
         case "permanent":

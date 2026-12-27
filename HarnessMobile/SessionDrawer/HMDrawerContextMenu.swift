@@ -2,7 +2,7 @@ import Foundation
 import SwiftUI
 import UIKit
 
-/// 唯一抽屉的动作定义：本机沿用现有真实能力，远程 active 行本包无菜单。
+/// 唯一抽屉的动作定义：本机沿用现有真实能力；远程仅复制 ID / 刷新 / 归档行取消归档，不发写请求。
 enum HMDrawerAction: String, Equatable {
     case pin
     case rename
@@ -11,6 +11,7 @@ enum HMDrawerAction: String, Equatable {
     case exportLog
     case archive
     case unarchive
+    case refresh
     case trash
     case permanentDelete
 
@@ -23,6 +24,7 @@ enum HMDrawerAction: String, Equatable {
         case .exportLog: return "导出运行日志"
         case .archive: return "归档会话"
         case .unarchive: return "取消归档"
+        case .refresh: return "刷新远程会话"
         case .trash: return "移入回收站"
         case .permanentDelete: return "彻底删除…"
         }
@@ -37,6 +39,7 @@ enum HMDrawerAction: String, Equatable {
         case .exportLog: return "square.and.arrow.up"
         case .archive: return "archivebox"
         case .unarchive: return "arrow.up.bin"
+        case .refresh: return "arrow.clockwise"
         case .trash: return "trash"
         case .permanentDelete: return "trash.fill"
         }
@@ -54,6 +57,9 @@ func hmDrawerMenuItems(for row: HMDrawerRow,
             Divider()
         }
         Button { perform(.copyID, row) } label: { Label("复制会话 ID", systemImage: "doc.on.doc") }
+    } else if row.isRemoteReadOnly {
+        Button { perform(.copyID, row) } label: { Label("复制会话 ID", systemImage: "doc.on.doc") }
+        Button { perform(.refresh, row) } label: { Label("刷新远程会话", systemImage: "arrow.clockwise") }
     } else {
         if row.canPin {
             Button {
@@ -171,6 +177,8 @@ final class HMDrawerLocalActionCoordinator: ObservableObject {
                     showNotice("取消归档失败：\(error.localizedDescription)", isError: true)
                 }
             }
+        case .refresh:
+            Task { await chat.loadSessions() }
         case .trash:
             requestDelete(row, permanent: false)
         case .permanentDelete:

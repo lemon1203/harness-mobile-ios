@@ -3,8 +3,7 @@ import SwiftUI
 import UIKit
 
 /// 从当前前台 key window 读取真实 safeAreaInsets 与屏幕点尺寸。
-/// 抽屉根页与会话卡片使用显式全屏 frame，内部内容按 window 安全区避让；
-/// 不依赖 GeometryProxy.safeAreaInsets，也不引私有 API。
+/// 抽屉根页与会话卡片使用显式全屏 frame，内部内容按 window 安全区避让；不引私有 API。
 @MainActor
 final class HMDrawerSafeAreaProvider: ObservableObject {
     @Published var top: CGFloat = 0
@@ -39,9 +38,7 @@ final class HMDrawerSafeAreaProvider: ObservableObject {
     }
 }
 
-/// 无公开 API 可读取屏幕圆角；按参考 OpenCode Mobile `DrawerCorner`（MIT）的屏尺寸表映射，
-/// 参数用代数点尺寸（`min/max` 取 Int 后拼 key）；未列出且带 Home Indicator 回退 39pt，
-/// 无 Home Indicator 为 0。
+/// 无公开 API 可读取屏幕圆角；按参考 OpenCode Mobile `DrawerCorner`（MIT）的屏尺寸表映射。
 private enum HMDrawerScreenRadii {
     static func radius(screen: CGSize, hasHomeIndicator: Bool) -> CGFloat {
         guard hasHomeIndicator else { return 0 }
@@ -50,20 +47,13 @@ private enum HMDrawerScreenRadii {
     }
 
     private static let phoneRadii: [String: CGFloat] = [
-        "375x812": 39,     // X, XS, 11 Pro; 12 and 13 mini report 375×812 zoomed
-        "360x780": 44,     // 12 mini, 13 mini
-        "414x896": 41.5,   // XR, 11, XS Max, 11 Pro Max
-        "390x844": 47.33,  // 12, 13, 14, 16e
-        "428x926": 53.33,  // 12 and 13 Pro Max, 14 Plus
-        "393x852": 55,     // 14 Pro, 15, 15 Pro, 16
-        "430x932": 55,     // 14 Pro Max, 15 Plus, 15 Pro Max, 16 Plus
-        "402x874": 62,     // 16 Pro, 17, 17 Pro
-        "420x912": 62,     // Air
-        "440x956": 62,     // 16 Pro Max, 17 Pro Max
+        "375x812": 39, "360x780": 44, "414x896": 41.5, "390x844": 47.33,
+        "428x926": 53.33, "393x852": 55, "430x932": 55, "402x874": 62,
+        "420x912": 62, "440x956": 62,
     ]
 }
 
-/// 卡片变暗遮罩：浅色黑 0.32、深色白 0.24 α0.6，Increase Contrast 时加深（OpenCode DrawerScrim）。
+/// 卡片变暗遮罩：浅色黑 0.32、深色白 0.24 α0.6，Increase Contrast 时加深。
 private enum HMDrawerScrim {
     static let color = Color(uiColor: UIColor { traits in
         let highContrast = traits.accessibilityContrast == .high
@@ -74,56 +64,67 @@ private enum HMDrawerScrim {
     })
 }
 
-/// OpenCode 式抽屉：75% 屏宽的抽屉根页在下层（0.96→1 缩放），会话卡片在上层右移 0...drawerWidth；
-/// 1:1 跟手、临界阻尼释放弹簧、提交 `.snap` 触感；根容器不忽略安全区，以保住聊天页原有布局/键盘避让。
+/// OpenCode 式抽屉：抽屉根页在下层（0.96→1 缩放），会话卡片在上层右移 0...drawerWidth。
+/// 持久 `progress` 作为单源：拖动 1:1 禁用动画，松手/点击/外部置位统一走一条 release 弹簧，
+/// 彻底避免 @GestureState 归零造成的 snap 与双动画。
 struct HMHalfDrawerContainer<Content: View, Drawer: View>: View {
     @Binding var isPresented: Bool
     let reducedMotion: Bool
     @ViewBuilder let content: Content
     @ViewBuilder let drawer: Drawer
 
-    @GestureState private var dragProgress: CGFloat = 0
-    @GestureState private var isDragging = false
+    @State private var progress: CGFloat = 0
+    @State private var activeDrag = false
+    @State private var dragStartProgress: CGFloat = 0
+    @State private var lastTranslation: CGFloat = 0
+    @State private var lastPredicted: CGFloat = 0
+    @State private var skipPresentationSync = false
+    @GestureState private var dragActive = false
     @StateObject private var safeArea = HMDrawerSafeAreaProvider()
     @State private var isCardMoving = false
     @State private var moveResetTask: Task<Void, Never>?
-    @State private var didPrepareDrag = false
     @Environment(\.scenePhase) private var scenePhase
 
     private var releaseAnimation: Animation? {
         reducedMotion ? nil : .spring(response: 0.28, dampingFraction: 1.0, blendDuration: 0)
     }
 
-    private var progress: CGFloat {
-        isDragging ? dragProgress : (isPresented ? 1 : 0)
-    }
-
     private var cardCorner: CGFloat {
         let base = HMDrawerScreenRadii.radius(screen: safeArea.screenSize,
                                               hasHomeIndicator: safeArea.bottom > 0)
-        return (isPresented || isDragging || isCardMoving) ? base : 0
+        return (progress > 0.001 || isCardMoving) ? base : 0
     }
 
     var body: some View {
         let width = min(safeArea.screenSize.width * 0.75, 400)
         let p = progress
         let corner = cardCorner
+        let keyboardEdges: Edge.Set = (isPresented || activeDrag) ? .bottom : []
         return ZStack(alignment: .topLeading) {
             drawerLayer(width: width, progress: p)
             cardLayer(width: width, progress: p, corner: corner)
-            if !isPresented {
-                leadingOpenStrip(width: width)
-            }
         }
         .frame(width: safeArea.screenSize.width, height: safeArea.screenSize.height, alignment: .topLeading)
         .clipped()
-        // 根容器覆盖物理全屏（保留 keyboard 安全区），四边安全区由 key window insets 只加回给内容层。
+        // 根容器覆盖物理全屏（保留 keyboard 安全区）；打开/拖动时额外忽略键盘，页面不被顶起。
         .ignoresSafeArea(.container, edges: .all)
-        .animation(releaseAnimation, value: isPresented)
-        .simultaneousGesture(closeDrag(width: width))
-        .onAppear { safeArea.refresh() }
+        .ignoresSafeArea(.keyboard, edges: keyboardEdges)
+        .simultaneousGesture(rootDrag(width: width))
+        .onAppear {
+            safeArea.refresh()
+            progress = isPresented ? 1 : 0
+        }
         .task { @MainActor in safeArea.refresh() }
-        .onChange(of: isPresented) { _, _ in markCardMoving() }
+        .onChange(of: isPresented) { _, open in
+            guard !skipPresentationSync else { return }
+            Self.dismissKeyboard()
+            withAnimation(releaseAnimation) { progress = open ? 1 : 0 }
+            markCardMoving()
+        }
+        .onChange(of: dragActive) { _, active in
+            // 手势被系统取消时 @GestureState 自动复位：回到原状态，不提交、不震动、不卡半开。
+            if !active && activeDrag { cancelDrag() }
+        }
         .onChange(of: scenePhase) { phase in
             if phase == .active { safeArea.refresh() }
         }
@@ -135,11 +136,12 @@ struct HMHalfDrawerContainer<Content: View, Drawer: View>: View {
         }
         .onDisappear {
             moveResetTask?.cancel()
+            activeDrag = false
+            progress = 0
             isPresented = false
         }
     }
 
-    /// 底层抽屉根页：贴左固定，内容以 key window 安全区避让，随 progress 从 0.96 缩放到 1。
     private func drawerLayer(width: CGFloat, progress p: CGFloat) -> some View {
         return ZStack(alignment: .topLeading) {
             HMColor.canvas
@@ -151,13 +153,13 @@ struct HMHalfDrawerContainer<Content: View, Drawer: View>: View {
                 .frame(width: width, height: safeArea.screenSize.height, alignment: .topLeading)
         }
         .frame(width: safeArea.screenSize.width, height: safeArea.screenSize.height, alignment: .topLeading)
+        // 抽屉固定于全屏：搜索键盘弹出时不推动抽屉底部 [扩展][设置] 与列表。
+        .ignoresSafeArea(.keyboard, edges: .bottom)
         .scaleEffect(reducedMotion ? 1 : (0.96 + 0.04 * p), anchor: .center)
-        .allowsHitTesting(isPresented && !isDragging)
+        .allowsHitTesting(isPresented && !activeDrag)
         .accessibilityHidden(!isPresented)
     }
 
-    /// 上层会话卡片：关闭时 x=0 覆盖全屏，打开时 x=width 露出右侧 25% 卡片条；
-    /// 卡片内叠 scrim，打开时吞掉会话内容点击并点击关闭。
     private func cardLayer(width: CGFloat, progress p: CGFloat, corner: CGFloat) -> some View {
         return ZStack(alignment: .topLeading) {
             HMColor.canvas
@@ -166,9 +168,9 @@ struct HMHalfDrawerContainer<Content: View, Drawer: View>: View {
                                     leading: safeArea.leading,
                                     bottom: safeArea.bottom,
                                     trailing: safeArea.trailing))
-                .allowsHitTesting(!isPresented && !isDragging)
+                .allowsHitTesting(!isPresented && !activeDrag)
                 .accessibilityHidden(isPresented)
-            if isPresented || isDragging || isCardMoving {
+            if isPresented || activeDrag || isCardMoving {
                 HMDrawerScrim.color
                     .opacity(p)
                     .contentShape(Rectangle())
@@ -188,87 +190,44 @@ struct HMHalfDrawerContainer<Content: View, Drawer: View>: View {
         .offset(x: p * width)
     }
 
-    private func leadingOpenStrip(width: CGFloat) -> some View {
-        return Color.clear
-            .frame(width: 28)
-            .frame(height: safeArea.screenSize.height, alignment: .topLeading)
-            .contentShape(Rectangle())
-            .simultaneousGesture(openDrag(width: width))
-            .accessibilityHidden(true)
-    }
-
-    private func prepareDrag() {
-        guard !didPrepareDrag else { return }
-        didPrepareDrag = true
-        HMHaptics.prepare()
-    }
-
-    private func openDrag(width: CGFloat) -> some Gesture {
+    private func rootDrag(width: CGFloat) -> some Gesture {
         return DragGesture(minimumDistance: 8, coordinateSpace: .local)
-            .onChanged { _ in prepareDrag() }
-            .updating($isDragging) { value, state, _ in
-                guard abs(value.translation.height) < abs(value.translation.width) else { return }
-                state = true
+            .onChanged { value in
+                guard isPresented || value.startLocation.x <= 28,
+                      abs(value.translation.height) < abs(value.translation.width) else { return }
+                if !activeDrag {
+                    activeDrag = true
+                    dragStartProgress = progress
+                    HMHaptics.prepare()
+                }
+                lastTranslation = value.translation.width
+                lastPredicted = value.predictedEndTranslation.width
+                // 纯 1:1 更新持久 progress；此时没有动画事务，不做任何 snap。
+                progress = min(1, max(0, dragStartProgress + lastTranslation / max(width, 1)))
             }
-            .updating($dragProgress) { value, state, _ in
-                guard abs(value.translation.height) < abs(value.translation.width) else { return }
-                state = min(1, max(0, value.translation.width / max(width, 1)))
-            }
-            .onEnded { value in
-                didPrepareDrag = false
-                guard abs(value.translation.height) < abs(value.translation.width) else { return }
-                let current = min(1, max(0, value.translation.width / max(width, 1)))
-                let shouldOpen = shouldCommitOpen(currentProgress: current,
-                                                  predicted: value.predictedEndTranslation.width,
-                                                  width: width)
-                commit(shouldOpen: shouldOpen)
-            }
-    }
-
-    private func closeDrag(width: CGFloat) -> some Gesture {
-        return DragGesture(minimumDistance: 8, coordinateSpace: .local)
-            .onChanged { _ in if isPresented { prepareDrag() } }
-            .updating($isDragging) { value, state, _ in
-                guard isPresented,
+            .updating($dragActive) { value, state, _ in
+                guard isPresented || value.startLocation.x <= 28,
                       abs(value.translation.height) < abs(value.translation.width) else { return }
                 state = true
             }
-            .updating($dragProgress) { value, state, _ in
-                guard isPresented,
-                      abs(value.translation.height) < abs(value.translation.width) else { return }
-                state = min(1, max(0, 1 + value.translation.width / max(width, 1)))
-            }
-            .onEnded { value in
-                didPrepareDrag = false
-                guard isPresented,
-                      abs(value.translation.height) < abs(value.translation.width) else { return }
-                let current = min(1, max(0, 1 + value.translation.width / max(width, 1)))
-                let predictedOffset = width + value.predictedEndTranslation.width
-                let shouldOpen = shouldCommitClose(currentProgress: current,
-                                                   predictedOffset: predictedOffset,
-                                                   width: width)
-                commit(shouldOpen: shouldOpen)
-            }
+            .onEnded { _ in finishDrag(width: width) }
     }
 
-    /// OpenCode MotionRelease 语义：朝目标 flick 或过半提交，反向 flick 不提交。
+    /// 朝目标方向 flick（predicted 位移超过 0.8×width）或过半即提交；反向 flick 不提交。
     private func shouldCommitOpen(currentProgress: CGFloat, predicted: CGFloat, width: CGFloat) -> Bool {
         if predicted >= width * 0.8 { return true }
         if predicted <= -width * 0.8 { return false }
         return currentProgress >= 0.5
     }
 
-    private func shouldCommitClose(currentProgress: CGFloat, predictedOffset: CGFloat, width: CGFloat) -> Bool {
-        if predictedOffset >= width * 1.8 { return true }
-        if predictedOffset <= -width * 0.8 { return false }
-        return currentProgress >= 0.5
-    }
-
-    private func commit(shouldOpen: Bool) {
+    private func finishDrag(width: CGFloat) {
+        guard activeDrag else { return }
+        activeDrag = false
+        let w = max(width, 1)
+        let current = min(1, max(0, dragStartProgress + lastTranslation / w))
+        let shouldOpen = shouldCommitOpen(currentProgress: current, predicted: lastPredicted, width: w)
         let changed = shouldOpen != isPresented
-        withAnimation(releaseAnimation) {
-            isPresented = shouldOpen
-        }
+        applyPresentation(shouldOpen)
         if changed {
             HMHaptics.snap()
             markCardMoving()
@@ -277,11 +236,32 @@ struct HMHalfDrawerContainer<Content: View, Drawer: View>: View {
 
     private func closeFromScrim() {
         guard isPresented else { return }
-        withAnimation(releaseAnimation) {
-            isPresented = false
-        }
+        applyPresentation(false)
         HMHaptics.snap()
         markCardMoving()
+    }
+
+    /// 手势被系统取消：回到拖动前状态（不提交、不播 snap）。
+    private func cancelDrag() {
+        guard activeDrag else { return }
+        activeDrag = false
+        withAnimation(releaseAnimation) { progress = isPresented ? 1 : 0 }
+        markCardMoving()
+    }
+
+    /// 唯一的状态提交入口：同一 release 弹簧从当前 progress 过渡到目标，避免双动画。
+    private func applyPresentation(_ open: Bool) {
+        skipPresentationSync = true
+        if !open && isPresented { Self.dismissKeyboard() }
+        withAnimation(releaseAnimation) {
+            progress = open ? 1 : 0
+            isPresented = open
+        }
+        DispatchQueue.main.async { skipPresentationSync = false }
+    }
+
+    private static func dismissKeyboard() {
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
     }
 
     private func markCardMoving() {

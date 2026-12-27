@@ -280,6 +280,8 @@ final class RemoteConnectionState: ObservableObject {
     @Published private(set) var needsRepair = false
     /// 已归档会话（只读列表 + 恢复入口）；归档请求失败只降级提示，不阻塞活跃列表。
     @Published private(set) var archivedSessions: [RemoteSessionRow] = []
+    /// 活跃 + 已归档合并后按 `/workspaces` 的 sessionIds 分组：归档行留在原工作区原位，未归属才进「未分组」。
+    @Published private(set) var combinedWorkspaceGroups: [RemoteWorkspaceGroup] = []
     @Published private(set) var archivedGroupingNotice: String?
     @Published private(set) var isRestoringSessionID: String?
     @Published private(set) var archivedActionError: String?
@@ -318,6 +320,7 @@ final class RemoteConnectionState: ObservableObject {
         isLoading = false
         sessions = []
         workspaceGroups = []
+        combinedWorkspaceGroups = []
         workspaceGroupingNotice = nil
         archivedSessions = []
         archivedGroupingNotice = nil
@@ -505,6 +508,7 @@ final class RemoteConnectionState: ObservableObject {
             client = nil
             sessions = []
             workspaceGroups = []
+            combinedWorkspaceGroups = []
             workspaceGroupingNotice = nil
             archivedSessions = []
             archivedGroupingNotice = nil
@@ -518,6 +522,7 @@ final class RemoteConnectionState: ObservableObject {
             client = nil
             sessions = []
             workspaceGroups = []
+            combinedWorkspaceGroups = []
             workspaceGroupingNotice = nil
             archivedSessions = []
             archivedGroupingNotice = nil
@@ -551,7 +556,11 @@ final class RemoteConnectionState: ObservableObject {
             status = .online
             errorMessage = nil
             needsRepair = false
-            await loadArchivedSessions(client: client, token: token, activeIDs: Set(rows.map(\.id)))
+            await loadArchivedSessions(client: client,
+                                       token: token,
+                                       activeRows: rows,
+                                       workspacesReply: workspacesReply,
+                                       activeIDs: Set(rows.map(\.id)))
         } catch let error as AIHubDirectError {
             guard loadToken == token, !Task.isCancelled else { return }
             self.client = nil
@@ -559,6 +568,7 @@ final class RemoteConnectionState: ObservableObject {
             case .unauthorized, .invalidCredentials, .invalidBaseURL:
                 sessions = []
                 workspaceGroups = []
+                combinedWorkspaceGroups = []
                 workspaceGroupingNotice = nil
                 archivedSessions = []
                 archivedGroupingNotice = nil
@@ -582,17 +592,30 @@ final class RemoteConnectionState: ObservableObject {
     }
 
     /// 归档列表是只读增强：失败不影响活跃会话；过滤口径与活跃列表一致（subagent/parent/blank 跳过）。
-    private func loadArchivedSessions(client: AIHubDirectClient, token: UUID, activeIDs: Set<String>) async {
+    /// 归档行不建独立文件夹，而是按 `/workspaces` 的 sessionIds 留在原工作区原位（桌面 tree.ts 口径）。
+    private func loadArchivedSessions(client: AIHubDirectClient,
+                                      token: UUID,
+                                      activeRows: [RemoteSessionRow],
+                                      workspacesReply: JSONObject?,
+                                      activeIDs: Set<String>) async {
         do {
             let reply = try await client.listSessions(archived: true)
             guard loadToken == token, !Task.isCancelled else { return }
             let rows = try RemoteSessionRow.rows(from: reply)
             archivedSessions = rows.filter { !activeIDs.contains($0.id) }
             archivedGroupingNotice = nil
+            combinedWorkspaceGroups = RemoteWorkspaceGroup.groups(
+                sessions: activeRows + archivedSessions,
+                workspaceReply: workspacesReply
+            ).groups
         } catch {
             guard loadToken == token, !Task.isCancelled else { return }
             archivedSessions = []
             archivedGroupingNotice = "归档列表暂不可用，请稍后重试。"
+            combinedWorkspaceGroups = RemoteWorkspaceGroup.groups(
+                sessions: activeRows,
+                workspaceReply: workspacesReply
+            ).groups
         }
     }
 
@@ -609,6 +632,11 @@ final class RemoteConnectionState: ObservableObject {
             _ = try await client.unarchiveSession(sessionId: row.id)
             guard isRestoringSessionID == row.id, !Task.isCancelled else { return }
             archivedSessions.removeAll { $0.id == row.id }
+            combinedWorkspaceGroups = combinedWorkspaceGroups.compactMap { group in
+                let remaining = group.sessions.filter { $0.id != row.id }
+                guard !remaining.isEmpty else { return nil }
+                return RemoteWorkspaceGroup(id: group.id, title: group.title, path: group.path, sessions: remaining)
+            }
             await load(profile: profile)
             guard isRestoringSessionID == row.id, !Task.isCancelled else { return }
             archivedActionSuccess = "已恢复「\(row.title)」，现可在会话列表中打开。"

@@ -6,7 +6,15 @@
 
 ## 当前状态（2026-12-27 下午）
 
-- **最新版本：build 76（已推送；CI #76 / 真机待验收）**。修 build 75 CI 唯一编译错：`HMRootContent.swift:409/414/419` 文件级 `remoteArchivedNotices` 访问 `@MainActor` 的 `RemoteConnectionState` 属性，补 `@MainActor`；行为不变。本轮按 OpenCode Mobile 与 DSH 桌面客户端源码重做抽屉根页与会话头部：
+- **最新版本：build 77（已推送；CI #77 / 真机待验收）**。根据 build 76 真机反馈（root/session 滑动卡顿、文件夹折叠、长按卡片、归档散乱、搜索/键盘/底部按钮）修正：
+  - **滑动/键盘**：`HMHalfDrawerContainer` 改用持久 `progress` 单源；拖动 1:1 无动画；提交与回落都从当前位置走同一条 release spring，不再出现 `@GestureState` 归零硬弹；仅提交翻转时播一次 `.snap`，回落/取消不震；手势取消安全回位；抽屉打开或拖动时忽略键盘底部安全区，搜索键盘不顶起页面，抽屉关闭时聊天输入区仍正常避让键盘。
+  - **搜索/筛选玻璃控件**：根页「工作区」行右侧两枚 44×44 原生交互玻璃圆（20pt `magnifyingglass` / `slider.horizontal.3`，间距 8）；搜索圆用 `GlassEffectContainer` + `glassEffectID` + `.matchedGeometry` 展开为玻璃搜索胶囊（无 placeholder、自动聚焦），右侧独立 44×44 玻璃 `xmark` 取消圆；展开时「工作区」文字与滑杆隐藏；搜索聚焦时底部按钮淡出；取消恢复。滑杆玻璃圆放在 Menu label 内（`.menuStyle(.button)`），三态筛选绑定不变。
+  - **底部按钮**：改回两枚独立 50×50 原生交互玻璃圆形图标按钮：`puzzlepiece.extension.fill` 扩展、`gearshape.fill` 设置，无可见文字、仅无障碍标签。
+  - **归档回原工作区**：撤回单独「已归档」文件夹/玻璃「恢复」按钮；本机与远程归档行都留在所属工作区原位（灰色、无状态点、不可打开、不参与置顶），只有不被任何工作区 `sessionIds` 归属的才进「未分组」；远程通过 `/workspaces` 的 `sessionIds` 合并分组；`隐藏 / 全部对话（显示已归档）/ 仅显示已归档` 共用同一分组与行组件。
+  - **长按菜单**：归档/取消归档只在长按；本机活跃行保留原 8 项、归档行取消归档 + 复制 ID；远程归档行取消归档（真实 `restoreArchivedSession`）+ 复制 ID，远程活跃行只读：复制会话 ID + 刷新远程会话；不伪造远程写动作。
+  - **文件夹折叠**：远程所有工作区组 + 未分组、本机「其他会话」组补齐折叠箭头/计数/本地持久化（远程按 profile 隔离）；「已置顶」组不加箭头。
+  - 仍保留顶部融合胶囊 88×44、字号比例、本机/远程会话页 44×44 返回圆与 22pt 间距、扩展/设置左侧返回；标签、通知、置顶项目、会话信息 Sheet、远程写菜单/请求留到下一批（远程写协议已只读核对，端点/权限/幂等事实见 HANDOFF）。Windows 无 Swift 编译；`check.py`/两套回放/diff 检查通过，CI #77/真机待验收。
+  - 旧 build 76 = 修 build 75 CI 唯一编译错：`HMRootContent.swift:409/414/419` 文件级 `remoteArchivedNotices` 访问 `@MainActor` 的 `RemoteConnectionState` 属性，补 `@MainActor`；行为不变。本轮按 OpenCode Mobile 与 DSH 桌面客户端源码重做抽屉根页与会话头部：
   - **抽屉全屏 + 层级/跟手动画**：抽屉根页铺满物理全屏，固定在下层并随进度 0.96→1 缩放；会话卡片在上层，打开时右移一个抽屉宽度（0...`drawerWidth`，露出右侧 25% 会话卡片，带屏幕圆角与 `DrawerScrim` 变暗）；拖动 1:1 跟手、过半或朝目标轻扫提交、临界阻尼释放弹簧；提交时播 `.snap`（soft impact 0.7）；顶部按钮/scrim/选会话等路径统一弹簧动画；Reduce Motion 不滑动但保留触感；关闭静止卡片圆角归 0、盖满全屏。全屏容器 `.ignoresSafeArea(.container)` 保留键盘安全区，四边安全区只给内容层恢复一次。
   - **根页字号/比例（用户确认）**：`Harness Mobile` 22 semibold；数据源行 17（选中 semibold primary，未选 86% primary，Increase Contrast 100%）；「工作区」17 semibold secondary；文件夹分组/图标 14 semibold secondary + 计数 12 tertiary；会话行 17（空闲 86% primary regular、运行/等待 medium primary、选中 semibold primary、归档 tertiary）；搜索字段 17、高 44；搜索/滑杆/顶部胶囊/底部操作统一 20pt 图标、44/50pt 热区；底部 `[扩展]` 17 semibold 胶囊 + 设置 50pt 圆。
   - **顶部与会话页对齐**：根页右上原生融合胶囊 88×44（`folder.badge.plus` 新建工作区 / `+` 配对电脑，`GlassEffectContainer` + `glassEffectUnion`，无手绘分割线/自绘胶囊）；本机与远程会话页返回根页按钮均为 44×44 原生玻璃圆，中心 `safeTop+30`，左缘 `W+12`，与抽屉胶囊（右缘 `W-10`）同水平线、打开态间隙 22pt 不遮挡（远程根路径改自定义 header，旧调用保留原生 toolbar）。
@@ -42,7 +50,8 @@
 
 | build | 提交 | 内容 | 状态 |
 |---|---|---|---|
-| 76 | 本次提交 | 修 build 75 CI：`HMRootContent.swift` 文件级 `remoteArchivedNotices` 补 `@MainActor`（访问 main-actor 隔离的 archived 提示/错误/成功属性）；行为不变 | 已推送；CI #76/真机待验收 |
+| 77 | 本次提交 | build 76 真机反馈修复：滑动持久 progress/回落弹簧/单次 snap、键盘不顶页面、玻璃搜索 morph+无 placeholder+玻璃滑杆、底部两枚 50pt 图标圆、归档回原工作区+远端按 workspaces 分组、长按归档/取消归档与远程只读菜单、文件夹折叠箭头 | 已推送；CI #77/真机待验收 |
+| 76 | `bcd9fb1` | 修 build 75 CI：`HMRootContent.swift` 文件级 `remoteArchivedNotices` 补 `@MainActor`（访问 main-actor 隔离的 archived 提示/错误/成功属性）；行为不变 | 已推送；CI #76 成功并装机，真机反馈由 77 修 |
 | 75 | `9e1b2f9` | 抽屉全屏/层级倒置（会话卡片上层右移+圆角变暗、根页下层缩放）、1:1 跟手+`.snap` 触感+统一弹簧动画、三态归档筛选、长按归档/取消归档、18pt 运行环、根页字号比例与头部对齐（本机/远程返回 44pt 圆）、扩展/设置左侧返回、搜索不换行 | 已推送；CI #75 编译失败（`remoteArchivedNotices` 非 main actor），由 76 修 |
 | 74 | `abf26aa` | 修 build 73 CI：`handleProfileIDsChange` 正确解包 `activeChat` 双关联值 `(profileID, sessionID)`；行为不变 | 已推送，CI #74 成功并装机；真机反馈由 75 修 |
 | 73 | `583b7e2` | 修 build 72 CI：`scenePhase`/`selectedSource`/`profiles` 的 onChange 闭包提取为辅助方法，解除 `ContentView.swift:97` 类型检查超时；行为不变 | 已推送，CI #73 编译失败（`activeChat` 解包错误），由 74 修 |

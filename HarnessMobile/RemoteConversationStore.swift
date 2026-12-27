@@ -3510,7 +3510,7 @@ struct RemoteChatView: View {
     private var remoteRootHeader: some View {
         HStack(alignment: .center, spacing: 8) {
             HMGlassChromeButton(systemName: "line.3.horizontal", label: "打开会话抽屉") {
-                HMHaptics.tap()
+                HMHaptics.snap()
                 onOpenDrawer?()
             }
             sessionCapsule
