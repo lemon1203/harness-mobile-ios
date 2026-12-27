@@ -286,10 +286,23 @@ final class RemoteConnectionState: ObservableObject {
     @Published private(set) var archivedActionSuccess: String?
     /// 当前线路最近一次公开 /health 延迟探测结果。
     @Published private(set) var currentLineProbe: RemoteLineProbeState = .idle
+    /// 最近 3 次真实应答延迟的滚动平均（OpenCode ConnectionCard 口径）；不推断业务在线。
+    @Published private(set) var recentLatencies: [Int] = []
     /// 自动选线状态与最佳可达延迟。
     @Published private(set) var isAutoSelecting = false
     @Published private(set) var bestAutoProbe: RemoteLineProbeState = .idle
     @Published private(set) var autoSelectionNotice: String?
+
+    private static let latencyWindow = 3
+
+    var rollingLatencyMS: Int? {
+        guard !recentLatencies.isEmpty else { return nil }
+        return Int(recentLatencies.reduce(0, +) / recentLatencies.count)
+    }
+
+    func recordLatency(_ ms: Int) {
+        recentLatencies = Array((recentLatencies + [ms]).suffix(Self.latencyWindow))
+    }
 
     private var client: AIHubDirectClient?
     private var loadToken = UUID()
@@ -314,6 +327,7 @@ final class RemoteConnectionState: ObservableObject {
         currentLineProbe = .idle
         isAutoSelecting = false
         bestAutoProbe = .idle
+        recentLatencies = []
         autoSelectionNotice = nil
         autoSelectGeneration = UUID()
         errorMessage = nil
@@ -347,6 +361,7 @@ final class RemoteConnectionState: ObservableObject {
         switch await AIHubDirectClient.probeHealth(baseURL: url, instanceId: instanceId) {
         case .success(let ms):
             currentLineProbe = .ok(ms)
+            recordLatency(ms)
         case .failure(let error):
             currentLineProbe = .failed(Self.shortProbeFailure(error))
         }
@@ -420,6 +435,7 @@ final class RemoteConnectionState: ObservableObject {
             return
         }
         bestAutoProbe = .ok(best.ms)
+        recordLatency(best.ms)
 
         let currentURL = profile.resolvedBaseURL?.absoluteString
         var currentMS: Int?
@@ -779,6 +795,14 @@ final class ConnectionRegistry: ObservableObject {
         save()
     }
 
+    /// 只改用户起的电脑显示名，不触碰地址、线路或凭据。
+    func rename(profileID: UUID, to rawName: String) {
+        let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, let index = profiles.firstIndex(where: { $0.id == profileID }) else { return }
+        profiles[index].name = name
+        save()
+    }
+
     private func load() {
         guard let data = UserDefaults.standard.data(forKey: defaultsKey),
               let decoded = try? JSONDecoder().decode([ConnectionProfile].self, from: data) else { return }
@@ -918,7 +942,7 @@ private struct RemoteProfileRow: View {
 }
 
 /// 配对流程：扫码或粘贴 dshpair 数据 → 解析确认 → 加密配对 → Keychain 保存 → 更新档案。
-private struct AIHubPairingSheet: View {
+struct AIHubPairingSheet: View {
     @ObservedObject var registry: ConnectionRegistry
     var repairProfileID: UUID? = nil
     @Environment(\.dismiss) private var dismiss
@@ -1930,8 +1954,7 @@ private struct RemoteSessionRowView: View {
         return NavigationLink {
             RemoteChatView(profile: profile,
                            session: row,
-                           drafts: remoteDrafts,
-                           onSwitchToLocal: onSwitchToLocal)
+                           drafts: remoteDrafts)
                 .id(row.id)
         } label: {
             HMSidebarSessionRowContent(title: row.title) {
@@ -1969,7 +1992,7 @@ private struct RemoteSessionRowView: View {
 }
 
 /// 同一台电脑的直连/自建中转/Cloudflare 候选线路测速与手动切换；仅 /health 匿名探测与本机地址切换。
-private struct RemoteNetworkLinesSheet: View {
+struct RemoteNetworkLinesSheet: View {
     let profile: ConnectionProfile
     let registry: ConnectionRegistry
     @ObservedObject var state: RemoteConnectionState

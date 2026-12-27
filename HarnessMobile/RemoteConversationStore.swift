@@ -3410,8 +3410,7 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
 struct RemoteChatView: View {
     @StateObject private var store: RemoteConversationStore
     @StateObject private var turnLoader: RemoteTurnOutlineLoader
-    /// 会话菜单里的「切换到手机」入口：只切到本机 Tab，保留两边 NavigationStack 原路径。
-    private let onSwitchToLocal: (() -> Void)?
+    var onOpenDrawer: (() -> Void)? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var activeHeaderMenu: RemoteHeaderMenu?
     @State private var showTurnNavigation = false
@@ -3420,17 +3419,16 @@ struct RemoteChatView: View {
     @State private var turnJumpError: String?
 
     private enum RemoteHeaderMenu: Equatable {
-        case session
         case more
     }
 
     init(profile: ConnectionProfile,
          session: RemoteSessionRow,
          drafts: RemoteChatDraftStore,
-         onSwitchToLocal: (() -> Void)? = nil) {
+         onOpenDrawer: (() -> Void)? = nil) {
         _store = StateObject(wrappedValue: RemoteConversationStore(profile: profile, session: session, drafts: drafts))
         _turnLoader = StateObject(wrappedValue: RemoteTurnOutlineLoader(profile: profile, sessionID: session.id))
-        self.onSwitchToLocal = onSwitchToLocal
+        self.onOpenDrawer = onOpenDrawer
     }
 
     var body: some View {
@@ -3446,8 +3444,8 @@ struct RemoteChatView: View {
                     remoteMenuCard(activeHeaderMenu)
                 }
                 .frame(maxWidth: .infinity,
-                       alignment: activeHeaderMenu == .session ? .center : .trailing)
-                .padding(.horizontal, activeHeaderMenu == .more ? 10 : 12)
+                       alignment: .trailing)
+                .padding(.horizontal, 10)
                 .padding(.top, 6)
                 .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
                 .zIndex(11)
@@ -3455,10 +3453,23 @@ struct RemoteChatView: View {
         }
         .navigationTitle(store.currentTitle)
         .navigationBarTitleDisplayMode(.inline)
-        .hmEnableInteractivePop()
-        // 远程聊天页隐藏底部 Tab；返回远程列表/侧栏时系统自动恢复。
-        .toolbar(.hidden, for: .tabBar)
+        .navigationBarBackButtonHidden(onOpenDrawer != nil)
         .toolbar {
+            if let onOpenDrawer {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        HMHaptics.tap()
+                        onOpenDrawer()
+                    } label: {
+                        Image(systemName: "line.3.horizontal")
+                            .font(.system(size: 16, weight: .medium))
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("打开会话抽屉")
+                }
+            }
             ToolbarItem(placement: .principal) {
                 sessionCapsule
             }
@@ -3499,27 +3510,13 @@ struct RemoteChatView: View {
         }
     }
 
-    /// 会话胶囊：菜单仅放「切换到手机」；无切换回调时不伪装成可点菜单。
+    /// 会话胶囊：只显示标题与状态，不再承担设备切换入口。
     @ViewBuilder
     private var sessionCapsule: some View {
-        if let onSwitchToLocal {
-            Button {
-                HMHaptics.tap()
-                toggleRemoteMenu(.session)
-            } label: {
-                capsuleLabel(showsChevron: true)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("\(store.currentTitle)，\(remoteStatusText)，会话菜单")
-            .accessibilityHint("轻点打开远程会话菜单")
-            .accessibilityAddTraits(.isButton)
+        capsuleLabel(showsChevron: false)
             .frame(maxWidth: 300)
-        } else {
-            capsuleLabel(showsChevron: false)
-                .frame(maxWidth: 300)
-                .accessibilityElement(children: .combine)
-                .accessibilityLabel("\(store.currentTitle)，\(remoteStatusText)")
-        }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("\(store.currentTitle)，\(remoteStatusText)")
     }
 
     /// 第二行状态：生成中只显示「正在生成」；空闲时为「模式 · 模型」，缺失项自然省略。
@@ -3579,18 +3576,6 @@ struct RemoteChatView: View {
     @ViewBuilder
     private func remoteMenuCard(_ menu: RemoteHeaderMenu) -> some View {
         switch menu {
-        case .session:
-            HMChatMenuCard(width: 236) {
-                if let onSwitchToLocal {
-                    HMChatMenuRow(icon: "iphone",
-                                  title: "切换到手机",
-                                  hint: "只切换底部标签，保留两边页面的当前位置") {
-                        HMHaptics.tap()
-                        closeRemoteMenu()
-                        onSwitchToLocal()
-                    }
-                }
-            }
         case .more:
             HMChatMenuCard(width: 220) {
                 HMChatMenuRow(icon: "list.bullet",

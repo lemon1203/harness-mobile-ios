@@ -4,10 +4,11 @@
 
 > 唯一详细交接文档是工作区根目录本地 `HANDOFF.md`（gitignored，不提交）：包含当前构建/提交/CI 状态、固定团队与协作铁律、环境命令（推送 443 wrapper、CI annotations 查询）、完整架构、远程协议事实、已知限制、下一步路线和常见坑。新会话先读它。
 
-## 当前状态（2026-12-27 上午）
+## 当前状态（2026-12-27 中午）
 
-- **最新版本：build 69（本次提交，SHA 以 `git log -1` 为准）**。**修 build 68 真机反馈：删除本机/远程两个占位首页，恢复真实根页与工作区能力（添加工作区、每工作区 `+` 新建会话、分组折叠、全局已置顶、搜索、全部真实动作），聊天恢复标准返回；`HMDrawerOverlay` 不再挂载但保留左上对齐/裁剪修复。** 未混聊天/输入区或远程写能力。Windows 无本地 Swift 编译，静态/回放通过，待 CI/真机验收。
-- build 69 = 真机反馈返工（未提交候选，等“推送”）：build 68 把抽屉错误做成全局 overlay，导致本机/远程 Tab 根变成空壳占位页（“本机会话”/“远程电脑”）且工作区入口全部丢失。现在 `MainTabView` 恢复四 Tab 真实根：本机 `LocalRootView → LocalSidebarPage`（恢复工作区筛选/折叠/header `+`/右上 `folder.badge.plus` 新建工作区/底部新建会话/搜索/回收站与归档；行复用 `HMDrawerRowView` 安静 44pt 样式，顶部全局「已置顶」按 `pinnedSessionIDs` 顺序且工作区组不重复，工作区筛选时置顶只显示该工作区，chip 计数含置顶）；远程恢复 `RemoteConnectionsView` 档案管理根页、详情工作区列表与归档恢复；`RemoteChatView`/`ChatDetailView` 恢复标准返回。`HMDrawerOverlay` 保留但不挂载，保留 `.frame(... alignment: .topLeading)` + `.clipped()` 修复。远程 `pinned`/`pendingInteraction` 真实字段解析保留。
+- **最新版本：build 70（本地候选，未提交、未推送，等用户“推送”授权）**。**OpenCode 式半页抽屉 + 启动恢复上次会话**：根 = 真实会话页（本机 `ChatDetailView` / 远程 `RemoteChatView`），左侧半页抽屉覆盖其上（右侧留会话卡片边，公开手势 + Reduce Motion，关闭态无残片）；取消底部四 TabView。启动按非敏感记录恢复上次查看的本机或远程会话（本机真正 `switchSession`；远程单 owner 等待加载、只恢复 active 会话）；无记录/失效/归档/离线/401 时默认展开抽屉并显示真实状态。抽屉顶部 `Harness Mobile` + 同一枚玻璃胶囊两个 44pt 按钮：`folder.badge.plus` 新建工作区（`AddWorkspaceView`）、`+` 配对电脑（`AIHubPairingSheet`）；本机状态行；已配对电脑行（友好名、真实延迟/状态、独立箭头进线路页、长按重命名/重新配对/删除）。分隔线下「工作区/已归档」+ 44pt 搜索；本机完整工作区/折叠/计数/全局已置顶/每工作区 `+` 新建会话/全部真实动作/回收站与归档；远程只读工作区与归档恢复；底部仅 `[扩展] [设置]`（无通用新建会话、无配对按钮）。聊天胶囊彻底移除本机/远程设备切换，只留标题+状态与会话级动作。延迟采用真实 `/health` 探测最近 3 次应答滚动平均，只在 `status == .online` 显示；需重新配对/离线/连接中/未连接分开显示，不把 health 成功当业务在线，不在根页自动选线或后台轮询。未读/已读本批未接（本机 `sessionStatus/follow+mark` 与远程 `/session/read` 需 INPUT/full，只读/approve 会 403），不画假蓝点；远程 `/session/search` 未接，仅本地过滤；持久化转录磁盘缓存首帧留后续。Windows 无本地 Swift 编译，`check.py`（82 Swift）/两套回放/`git diff --check`/敏感扫描通过，待 CI/真机验收。
+- build 70 = 当前本地候选（未提交、未推送）：新增 `HarnessMobile/Root/{HMRootTypes,HMRootHeader,HMRootContent,HMHalfDrawerContainer,HMRootLastChatStore}.swift`；修改 `ContentView.swift`（半页根壳/启动恢复/前导按钮开抽屉/胶囊去设备切换）、`RemoteConnectionsView.swift`（延迟最近 3 次滚动平均、`ConnectionRegistry.rename/remove(profileID:)`、线路/配对页提升 internal）、`RemoteConversationStore.swift`（`RemoteChatView.onOpenDrawer`、移除设备切换菜单与交互式返回）；`HMDrawerOverlay` 旧文件保留但不挂载。已审并修复冷启动本机恢复、远程恢复并发 `load`、抽屉手势取消复位、`RemoteChatView` 残留 `.session` 枚举引用等。
+- build 69 = 已推送 `70719ab`，CI #69 成功并产出 IPA，**用户真机确认“#69 没问题了”**（保留为四 Tab 旧布局的安全回退基线）：删除 build 68 本机/远程占位首页，恢复真实根页与工作区能力（添加工作区、每工作区 `+` 新建、折叠/计数、全局已置顶、搜索、全部真实动作）、恢复标准 push/pop；`HMDrawerOverlay` 不再挂载但保留左上对齐/裁剪修复。
 - build 68 = 修 build 67 CI 的两处 Swift 编译错（按 GitHub Actions annotations）：`HMDrawerSnapshotCache.save` 先声明 `var all: [String: [HMDrawerSnapshotEntry]]` 再 `if let` 合并旧缓存，消除 guard-else 作用域/`all` 解析错；`ContentView.swift` 的 `ChatRoute` 由 private 改 internal，使 `LocalRootView` 的 `@Binding var path: [ChatRoute]` 合法。CI #68 编译/打包/上传成功并产出 IPA；真机发现抽屉左侧残片，由 69 修。
 - build 67 = M2 第一包原型：新增 `SessionDrawer` 模型/轻量 scope 缓存/单行/本机动作协调器/唯一 overlay，接入本机与远程根及远程会话抽屉入口；远程仅解析真实 `pinned`、`pendingInteraction`、`running`，不画本地伪置顶、蓝色未读或远程写动作/新建。保留本机现有真实动作与正文搜索、远程归档恢复与电脑管理。CI 编译失败由 68 修。
 - build 66 = M1 平台基线：仅将 XcodeGen `project.yml` 的 `deploymentTarget.iOS` 升到 26.0（不钉 27）；保留现有 iOS 18/26 availability fallback 与 warning，不混 M2、不用私有 API。CI #66 编译/打包/上传成功并产出 IPA；**用户真机确认“没问题”，M1 验证通过**。
@@ -30,7 +31,8 @@
 
 | build | 提交 | 内容 | 状态 |
 |---|---|---|---|
-| 69 | 本地候选 | 真机返工：删除本机/远程占位首页，恢复真实根页与工作区能力、标准返回；保留 overlay 残片修复但不再挂载 | 待“推送”授权，待 CI/真机复验 |
+| 70 | 本地候选 | OpenCode 式半页抽屉覆盖在真实会话页上 + 启动恢复上次会话；取消底部 Tab；顶部双按钮胶囊（新建工作区/配对电脑）；本机完整工作区/归档、远程只读与归档恢复；底部仅扩展/设置；真实延迟滚动平均；胶囊去设备切换；未读不造假 | 未提交未推送，等“推送”授权；静态/回放通过，待 CI/真机验收 |
+| 69 | `70719ab` | 真机返工：删除本机/远程占位首页，恢复真实根页与工作区能力、标准返回；保留 overlay 残片修复但不再挂载 | 已推送，CI #69 成功并产出 IPA；用户真机确认“#69 没问题了” |
 | 68 | `1c06a01` | 修 build 67 CI：`HMDrawerSnapshotCache.save` 作用域/类型、`ChatRoute` 访问级别；行为不变 | 已推送，CI 编译成功并产出 IPA；真机发现抽屉残片由 69 修 |
 | 67 | `927abc7` | M2 第一包：唯一共享会话抽屉、Pinned→Recents、真实状态/搜索、缓存首帧、本机原生动作；远程不造写入口 | 已推送，CI 两处编译错由 68 修 |
 | 66 | `7257520` | M1 平台基线：最低部署目标升 iOS 26.0（不钉 27），不混 UI/协议/后端 | 已推送，CI 编译/打包/上传成功并产出 IPA；真机确认通过 |

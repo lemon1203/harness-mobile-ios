@@ -2,33 +2,24 @@ import SwiftUI
 import UIKit
 import Combine
 
-enum ChatRoute: Hashable {
-    case conversation
-}
-
-private struct SidebarDeletePrompt: Identifiable {
-    let id = UUID()
-    let session: SessionRow
-}
-
-private struct SidebarNotice: Identifiable, Equatable {
-    let id = UUID()
-    let text: String
-    let isError: Bool
-}
-
-private struct PendingSessionMenuAction {
-    let session: SessionRow
-    let action: String
-}
-
 struct ContentView: View {
     @StateObject private var node = NodeHost.shared
     @StateObject private var chat = ConversationStore()
-    /// 远程会话草稿由 App 根级持有（仅内存）：返回远程列表、切 Tab、重进会话都按 profile.id + sessionID 恢复。
+    @StateObject private var registry = ConnectionRegistry()
     @StateObject private var remoteDrafts = RemoteChatDraftStore()
-    @State private var tab = 0
+    @State private var selectedSource: HMRootSource = .local
+    @State private var drawerPresented = true
+    @State private var activeChat: HMActiveChat?
+    @State private var activeRemoteRow: RemoteSessionRow?
+    @State private var showPairing = false
+    @State private var showAddWorkspace = false
+    @State private var linesProfileID: UUID?
+    @State private var repairProfileID: UUID?
+    @State private var utilitySheet: HMRootUtilitySheet?
+    @State private var didAttemptRestore = false
+    @State private var localRestoreInFlight = false
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var engineReady: Bool {
         if case .running(let record) = node.phase, record.engine?.state == "ready", node.launchURL != nil {
@@ -39,90 +30,313 @@ struct ContentView: View {
 
     var body: some View {
         Group {
-            // 封面/启动占位：官方 web 引擎就绪前不展示底部 Tab，避免切到尚未可用的页面。
             if engineReady {
-                MainTabView(node: node, chat: chat, remoteDrafts: remoteDrafts, tab: $tab)
+                ZStack(alignment: .leading) {
+                    baseSessionPage
+                    HMHalfDrawerContainer(isPresented: $drawerPresented, reducedMotion: reduceMotion) {
+                        VStack(spacing: 0) {
+                            HMRootHeaderView(chat: chat,
+                                             registry: registry,
+                                             selectedSource: $selectedSource,
+                                             onOpenAddWorkspace: { showAddWorkspace = true },
+                                             onOpenPairing: { showPairing = true },
+                                             onOpenLines: { linesProfileID = $0 })
+                            Divider().background(HMColor.hairline)
+                            HMRootContentView(chat: chat,
+                                              registry: registry,
+                                              source: selectedSource,
+                                              onSelectLocalSession: { selectLocalSession($0) },
+                                              onOpenExtensions: { utilitySheet = .extensions },
+                                              onOpenSettings: { utilitySheet = .settings },
+                                              onOpenRowRemote: { profile, row in selectRemoteSession(profile: profile, row: row) },
+                                              onOpenRepair: { repairProfileID = $0 },
+                                              onRetryRemote: {
+                                                  if case .remote(let id) = selectedSource,
+                                                     let profile = registry.profiles.first(where: { $0.id == id }) {
+                                                      Task { await loadAndProbe(profile: profile) }
+                                                  }
+                                              })
+                        }
+                    }
+                }
             } else {
                 LaunchStatusView(phase: node.phase)
             }
         }
-        .onAppear { node.start() }
+        .onAppear {
+            node.start()
+            selectedSource = HMRootSourcePersistence.load(validProfileIDs: Set(registry.profiles.map(\.id)))
+            prepareRestoreIfNeeded()
+        }
         .onChange(of: node.launchURL) { value in
             if let value { chat.configure(launchURL: value) }
         }
+        .onChange(of: chat.isReady) { _, ready in
+            if ready { prepareRestoreIfNeeded() }
+        }
+        .onChange(of: chat.sessions) { _, _ in
+            if !didAttemptRestore { prepareRestoreIfNeeded() }
+        }
         .onChange(of: scenePhase) { phase in
             guard phase == .active, engineReady else { return }
-            // iOS 可能收回监听 socket：先让 Node 插件探测/原端口重听，再重建 Swift 侧 WebSocket 流。
             node.requestListenerCheck()
             Task {
                 try? await Task.sleep(for: .milliseconds(700))
                 await chat.reconnectAfterForeground()
+                if case .remote(let id) = selectedSource,
+                   let profile = registry.profiles.first(where: { $0.id == id }) {
+                    await loadAndProbe(profile: profile)
+                }
+            }
+        }
+        .onChange(of: selectedSource) { _, source in
+            HMRootSourcePersistence.save(source)
+            if case .remote(let id) = source,
+               let profile = registry.profiles.first(where: { $0.id == id }) {
+                Task { await loadAndProbe(profile: profile) }
+            }
+        }
+        .onChange(of: registry.profiles.map(\.id)) { _, ids in
+            if case .remote(let id) = selectedSource, !ids.contains(id) {
+                selectedSource = .local
+            }
+            if case .remote(let id) = activeChat, !ids.contains(id) {
+                activeChat = nil
+                activeRemoteRow = nil
+                HMRootLastChatStore.save(nil)
+                drawerPresented = true
+            }
+        }
+        .sheet(isPresented: $showPairing) {
+            AIHubPairingSheet(registry: registry)
+        }
+        .sheet(isPresented: Binding(get: { repairProfileID != nil },
+                                   set: { if !$0 { repairProfileID = nil } })) {
+            if let repairProfileID {
+                AIHubPairingSheet(registry: registry, repairProfileID: repairProfileID)
+            }
+        }
+        .sheet(isPresented: $showAddWorkspace) {
+            AddWorkspaceView(chat: chat)
+        }
+        .sheet(isPresented: Binding(get: { linesProfileID != nil },
+                                   set: { if !$0 { linesProfileID = nil } })) {
+            if let id = linesProfileID,
+               let profile = registry.profiles.first(where: { $0.id == id }) {
+                RemoteNetworkLinesSheet(profile: profile,
+                                        registry: registry,
+                                        state: registry.state(for: profile.id))
+            }
+        }
+        .fullScreenCover(item: $utilitySheet) { item in
+            ZStack(alignment: .topTrailing) {
+                item.page(chat: chat)
+                Button {
+                    utilitySheet = nil
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(HMColor.textPrimary)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Circle())
+                }
+                .modifier(HMGlassCapsuleModifier())
+                .buttonStyle(.plain)
+                .padding(.trailing, 12)
+                .padding(.top, 8)
+                .accessibilityLabel("关闭")
             }
         }
     }
-}
 
-struct MainTabView: View {
-    @ObservedObject var node: NodeHost
-    @ObservedObject var chat: ConversationStore
-    let remoteDrafts: RemoteChatDraftStore
-    @Binding var tab: Int
-    @State private var hidesSolidTabBar = false  // 兼容 LocalRootView 绑定；始终原生 Tab
-
-    var body: some View {
-        TabView(selection: $tab) {
-            LocalRootView(node: node,
-                          chat: chat,
-                          hidesSolidTabBar: $hidesSolidTabBar,
-                          onSwitchToRemote: { selectTab(1) })
-                .tabItem { Label("本机", systemImage: "iphone") }
-                .tag(0)
-            RemoteConnectionsView(remoteDrafts: remoteDrafts,
-                                  onSwitchToLocal: { selectTab(0) })
-                .tabItem { Label("远程", systemImage: "desktopcomputer") }
-                .tag(1)
-            ExtensionsView(chat: chat)
-                .tabItem { Label("扩展", systemImage: "puzzlepiece.extension") }
-                .tag(2)
-            SettingsView(chat: chat)
-                .tabItem { Label("设置", systemImage: "gearshape") }
-                .tag(3)
-        }
-        .tint(HMColor.accent)
-    }
-
-    /// 纯 Tab 切换：只改选中标签，不触碰两边 NavigationStack 的路径（对方在聊天就回聊天，在列表就回列表）。
-    private func selectTab(_ target: Int) {
-        guard tab != target else { return }
-        tab = target
-    }
-}
-
-/// 本机 Tab 的根就是整页工作区/会话列表；设置由底部原生 Tab 提供，选中会话后 push 到聊天详情。
-struct LocalRootView: View {
-    @ObservedObject var node: NodeHost
-    @ObservedObject var chat: ConversationStore
-    @Binding var hidesSolidTabBar: Bool
-    var onSwitchToRemote: (() -> Void)? = nil
-    @State private var path: [ChatRoute] = []
-
-    var body: some View {
-        NavigationStack(path: $path) {
-            LocalSidebarPage(chat: chat, onOpenChat: { path.append(.conversation) })
-                .hmEnableInteractivePop()
-                .navigationDestination(for: ChatRoute.self) { _ in
-                    ChatDetailView(chat: chat,
-                                   hidesSolidTabBar: $hidesSolidTabBar,
-                                   onSwitchToRemote: onSwitchToRemote)
+    @ViewBuilder
+    private var baseSessionPage: some View {
+        if let activeChat {
+            switch activeChat {
+            case .local:
+                ChatDetailView(chat: chat, onOpenDrawer: { drawerPresented = true })
+            case .remote(let profileID, let sessionID):
+                if let profile = registry.profiles.first(where: { $0.id == profileID }),
+                   let row = activeRemoteRow, row.id == sessionID {
+                    NavigationStack {
+                        RemoteChatView(profile: profile,
+                                       session: row,
+                                       drafts: remoteDrafts,
+                                       onOpenDrawer: { drawerPresented = true })
+                            .id("\(profile.id.uuidString)|\(sessionID)")
+                    }
+                } else {
+                    neutralBase
                 }
+            }
+        } else {
+            neutralBase
+        }
+    }
+
+    private var neutralBase: some View {
+        ZStack(alignment: .topLeading) {
+            HMBackdrop()
+            Button {
+                HMHaptics.tap()
+                drawerPresented = true
+            } label: {
+                Image(systemName: "line.3.horizontal")
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(HMColor.textPrimary)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .modifier(HMGlassCapsuleModifier())
+            .buttonStyle(.plain)
+            .padding(.top, 8)
+            .padding(.leading, 12)
+            .accessibilityLabel("打开会话抽屉")
+        }
+    }
+
+    @MainActor
+    private func prepareRestoreIfNeeded() {
+        guard !didAttemptRestore else { return }
+        guard let record = HMRootLastChatStore.load() else {
+            didAttemptRestore = true
+            drawerPresented = true
+            return
+        }
+        switch record {
+        case .local(let sessionID):
+            guard chat.isReady, !localRestoreInFlight else { return }
+            localRestoreInFlight = true
+            Task { @MainActor in
+                defer { localRestoreInFlight = false }
+                await finishLocalRestore(sessionID: sessionID)
+            }
+        case .remote(let profileID, let sessionID):
+            didAttemptRestore = true
+            guard let profile = registry.profiles.first(where: { $0.id == profileID }) else {
+                drawerPresented = true
+                return
+            }
+            selectedSource = .remote(profileID: profileID)
+            Task { await restoreRemote(profile: profile, sessionID: sessionID) }
+        }
+    }
+
+    @MainActor
+    private func finishLocalRestore(sessionID: String) async {
+        guard !didAttemptRestore else { return }
+        guard chat.isReady else { return }
+        await chat.loadSessions()
+        guard !Task.isCancelled,
+              chat.sessions.contains(where: { $0.id == sessionID && !chat.archivedSessionIDs.contains($0.id) }) else {
+            didAttemptRestore = true
+            HMRootLastChatStore.save(nil)
+            drawerPresented = true
+            return
+        }
+        await chat.switchSession(sessionID)
+        guard !Task.isCancelled, chat.currentSessionID == sessionID else {
+            didAttemptRestore = true
+            drawerPresented = true
+            return
+        }
+        didAttemptRestore = true
+        activeChat = .local(sessionID: sessionID)
+        selectedSource = .local
+        drawerPresented = false
+    }
+
+    @MainActor
+    private func restoreRemote(profile: ConnectionProfile, sessionID: String) async {
+        await ensureLoaded(profile: profile)
+        let state = registry.state(for: profile.id)
+        guard !Task.isCancelled else { return }
+        if state.status == .online, !state.needsRepair,
+           !state.sessions.contains(where: { $0.id == sessionID }) {
+            HMRootLastChatStore.save(nil)
+        }
+        guard !Task.isCancelled, state.status == .online, !state.needsRepair,
+              let row = state.sessions.first(where: { $0.id == sessionID }) else {
+            drawerPresented = true
+            return
+        }
+        activeRemoteRow = row
+        activeChat = .remote(profileID: profile.id, sessionID: sessionID)
+        drawerPresented = false
+    }
+
+    /// 单一等待入口：若已有 load 在途则等待结束，避免 guard !isLoading 静默丢弃导致误判离线。
+    @MainActor
+    private func ensureLoaded(profile: ConnectionProfile) async {
+        let state = registry.state(for: profile.id)
+        if !state.isLoading && state.status != .connecting {
+            await state.load(profile: profile)
+        }
+        if state.isLoading || state.status == .connecting {
+            for _ in 0..<120 {
+                try? await Task.sleep(for: .milliseconds(250))
+                guard !Task.isCancelled else { return }
+                if !state.isLoading && state.status != .connecting { break }
+            }
+        }
+    }
+
+    @MainActor
+    private func loadAndProbe(profile: ConnectionProfile) async {
+        await ensureLoaded(profile: profile)
+        let state = registry.state(for: profile.id)
+        guard state.status == .online else { return }
+        await state.probeCurrentLine(profile: profile)
+    }
+
+    private func selectLocalSession(_ id: String) {
+        guard !id.isEmpty else { return }
+        didAttemptRestore = true
+        Task { @MainActor in
+            await chat.switchSession(id)
+            guard !Task.isCancelled, chat.currentSessionID == id else {
+                drawerPresented = true
+                return
+            }
+            activeChat = .local(sessionID: id)
+            selectedSource = .local
+            HMRootLastChatStore.save(.local(sessionID: id))
+            drawerPresented = false
+        }
+    }
+
+    private func selectRemoteSession(profile: ConnectionProfile, row: RemoteSessionRow) {
+        didAttemptRestore = true
+        activeRemoteRow = row
+        activeChat = .remote(profileID: profile.id, sessionID: row.id)
+        selectedSource = .remote(profileID: profile.id)
+        HMRootLastChatStore.save(.remote(profileID: profile.id, sessionID: row.id))
+        drawerPresented = false
+    }
+}
+
+enum HMRootUtilitySheet: Identifiable {
+    case extensions
+    case settings
+
+    var id: Int {
+        switch self {
+        case .extensions: return 1
+        case .settings: return 2
+        }
+    }
+
+    @ViewBuilder
+    func page(chat: ConversationStore) -> some View {
+        switch self {
+        case .extensions: ExtensionsView(chat: chat)
+        case .settings: SettingsView(chat: chat)
         }
     }
 }
 struct ChatDetailView: View {
     @ObservedObject var chat: ConversationStore
-    @Binding var hidesSolidTabBar: Bool
-    /// 标题菜单里的「切换到电脑」入口：只切到远程 Tab，保留本机/远程各自 NavigationStack 原有路径。
-    var onSwitchToRemote: (() -> Void)? = nil
+    var onOpenDrawer: (() -> Void)? = nil
     @EnvironmentObject private var settings: AppSettings
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dismiss) private var dismiss
@@ -190,15 +404,7 @@ struct ChatDetailView: View {
         }
         .navigationBarBackButtonHidden(true)
         .toolbar(.hidden, for: .navigationBar)
-        // ON 态根不注入 `.automatic` 后，由这里的 pushed `.hidden` 隐藏原生 Liquid Glass Tab；
-        // OFF 态由 MainTabView 的根级隐藏覆盖原生条，并由 hidesSolidTabBar 隐藏实底自定义 Tab。
-        .toolbar(.hidden, for: .tabBar)
-        // 隐藏原生 navigationBar 后 UIKit 会重置 interactivePopGestureRecognizer.delegate；
-        // 在详情页再挂一次桥接（与侧栏根同一 coordinator，幂等）确保左缘右滑返回始终可用。
-        .hmEnableInteractivePop()
-        .onAppear { hidesSolidTabBar = true }
         .onDisappear {
-            hidesSolidTabBar = false
             headerPanel = nil
             localTurnJumpTask?.cancel()
             localTurnJumpTask = nil
@@ -306,9 +512,10 @@ struct ChatDetailView: View {
     /// 三列对称：左圆形返回 / 中真正居中玻璃胶囊 / 右圆形工作台；点胶囊弹单层玻璃操作卡片。
     private var chatHeader: some View {
         HStack(alignment: .center, spacing: 8) {
-            HMGlassChromeButton(systemName: "chevron.left", label: "返回侧边栏") {
+            HMGlassChromeButton(systemName: "line.3.horizontal",
+                                label: onOpenDrawer != nil ? "打开会话抽屉" : "返回侧边栏") {
                 HMHaptics.tap()
-                dismiss()
+                if let onOpenDrawer { onOpenDrawer() } else { dismiss() }
             }
             .frame(width: 48)
 
@@ -369,16 +576,6 @@ struct ChatDetailView: View {
                     openHeaderPanel(.permission)
                 }
             }
-            if let onSwitchToRemote {
-                HMDivider(leadingInset: 14)
-                HMChatMenuRow(icon: "desktopcomputer",
-                              title: "切换到电脑",
-                              hint: "只切换底部标签，保留两边页面的当前位置") {
-                    HMHaptics.tap()
-                    closeHeaderPanel()
-                    onSwitchToRemote()
-                }
-            }
             HMDivider(leadingInset: 14)
             HMChatMenuRow(icon: "list.bullet",
                           title: "轮次导航",
@@ -416,19 +613,17 @@ struct ChatDetailView: View {
 
 struct LocalSidebarPage: View {
     @ObservedObject var chat: ConversationStore
-    let onOpenChat: () -> Void
+    let onOpenChat: (String) -> Void
+    @Binding var query: String
+    @Binding var searchIDs: Set<String>?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var searchText = ""
-    @State private var searchIDs: Set<String>?
     @State private var renameTarget: SessionRow?
     @State private var renameText = ""
-    @State private var showAddWorkspace = false
     @State private var selectedWorkspaceFilter: String?
     @State private var deletePrompt: SidebarDeletePrompt?
     @State private var deleteNotice: SidebarNotice?
     @State private var deleteInProgressID: String?
     @State private var deleteNoticeToken = 0
-    @State private var showSessionManagement = false
     @State private var pendingSessionMenuAction: PendingSessionMenuAction?
     @State private var sessionMenuActionToken = 0
     @State private var collapsedWorkspaceIDs: Set<String> = Set(
@@ -436,7 +631,7 @@ struct LocalSidebarPage: View {
     )
 
     private var isSearching: Bool {
-        searchIDs != nil || !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        searchIDs != nil || !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private func isWorkspaceCollapsed(_ id: String) -> Bool {
@@ -455,8 +650,8 @@ struct LocalSidebarPage: View {
         chat.sessions.filter { row in
             if chat.archivedSessionIDs.contains(row.id) { return false }
             if let searchIDs { return searchIDs.contains(row.id) }
-            let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-            return query.isEmpty || row.title.localizedCaseInsensitiveContains(query)
+            let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            return q.isEmpty || row.title.localizedCaseInsensitiveContains(q)
         }
     }
 
@@ -512,7 +707,6 @@ struct LocalSidebarPage: View {
                         deleteNoticeBanner(deleteNotice)
                     }
                     engineStatusRow
-                    searchField
                     workspaceFilterChips
 
                     if !pinnedRows.isEmpty {
@@ -526,8 +720,6 @@ struct LocalSidebarPage: View {
                     if selectedWorkspaceFilter == nil, !orphanSessions.isEmpty || chat.workspaces.isEmpty {
                         orphanSection
                     }
-
-                    footer
                 }
                 .padding(.horizontal, HMMetrics.pagePadding)
                 .padding(.top, 6)
@@ -536,20 +728,6 @@ struct LocalSidebarPage: View {
                 .frame(maxWidth: .infinity)
             }
             .scrollDismissesKeyboard(.interactively)
-            .refreshable { await chat.loadSessions() }
-        }
-        .navigationTitle("会话")
-        .navigationBarTitleDisplayMode(.large)
-        .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                Button {
-                    HMHaptics.tap()
-                    showAddWorkspace = true
-                } label: {
-                    Image(systemName: "folder.badge.plus")
-                }
-                .accessibilityLabel("新建工作区")
-            }
         }
         .onAppear { Task { await chat.loadSessions() } }
         .onChange(of: chat.workspaces) { _ in
@@ -557,8 +735,6 @@ struct LocalSidebarPage: View {
                 selectedWorkspaceFilter = nil
             }
         }
-        .sheet(isPresented: $showAddWorkspace) { AddWorkspaceView(chat: chat) }
-        .sheet(isPresented: $showSessionManagement) { SessionManagementView(chat: chat) }
         .sheet(item: $deletePrompt) { prompt in
             SessionDeleteConfirmSheet(title: prompt.session.title,
                                       isCurrent: prompt.session.id == chat.currentSessionID,
@@ -615,15 +791,6 @@ struct LocalSidebarPage: View {
         }
     }
 
-    private var searchField: some View {
-        return HMSidebarSearchField(placeholder: "搜索会话", text: $searchText, onSubmit: {
-            HMHaptics.tap()
-            Task { searchIDs = searchText.isEmpty ? nil : Set(await chat.searchSessions(searchText)) }
-        }, onClear: {
-            searchIDs = nil
-        })
-    }
-
     // MARK: 工作区与会话
 
     @ViewBuilder
@@ -642,7 +809,7 @@ struct LocalSidebarPage: View {
                     HMHaptics.tap()
                     Task {
                         await chat.startNewSession(in: workspace)
-                        onOpenChat()
+                        if let id = chat.currentSessionID { onOpenChat(id) }
                     }
                 } label: {
                     Image(systemName: "plus")
@@ -750,7 +917,7 @@ struct LocalSidebarPage: View {
                                 HMHaptics.select()
                                 Task {
                                     await chat.switchSession(row.id)
-                                    onOpenChat()
+                                    onOpenChat(row.id)
                                 }
                             },
                             onAction: { action, _ in queueDrawerAction(action, row: row) })
@@ -935,55 +1102,5 @@ struct LocalSidebarPage: View {
         )
         .transition(.opacity.combined(with: .move(edge: .top)))
         .accessibilityElement(children: .contain)
-    }
-
-    private var footer: some View {
-        VStack(spacing: 2) {
-            Button {
-                HMHaptics.tap()
-                Task {
-                    await chat.startNewSession()
-                    onOpenChat()
-                }
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "square.and.pencil")
-                        .font(.system(size: 14, weight: .regular))
-                        .foregroundStyle(HMColor.textSecondary)
-                        .frame(width: 20)
-                    Text("新建会话")
-                        .font(.system(size: 15, weight: .regular))
-                        .foregroundStyle(HMColor.textPrimary)
-                    Spacer(minLength: 6)
-                }
-                .padding(.horizontal, 12)
-                .frame(height: 44)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(HMScaleButtonStyle())
-            .accessibilityLabel("新建会话")
-
-            Button {
-                HMHaptics.tap()
-                showSessionManagement = true
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "archivebox")
-                        .font(.system(size: 14, weight: .regular))
-                        .foregroundStyle(HMColor.textSecondary)
-                        .frame(width: 20)
-                    Text("回收站与归档")
-                        .font(.system(size: 15, weight: .regular))
-                        .foregroundStyle(HMColor.textPrimary)
-                    Spacer(minLength: 6)
-                }
-                .padding(.horizontal, 12)
-                .frame(height: 44)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(HMScaleButtonStyle())
-            .accessibilityLabel("回收站与归档")
-        }
-        .padding(.top, 8)
     }
 }
