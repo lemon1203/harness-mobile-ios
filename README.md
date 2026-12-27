@@ -6,8 +6,9 @@
 
 ## 当前状态（2026-12-27 上午）
 
-- **最新版本：build 67（本次提交，SHA 以 `git log -1` 为准）**。**M2 第一包：唯一共享会话抽屉（本机/远程只换数据源）、Pinned→Recents 安静行、真实状态与搜索、缓存首帧、原生动作与抽屉手势。** 四 Tab 仅作过渡壳；未混聊天/输入区或远程写能力。Windows 无本地 Swift 编译，静态/回放通过，待 CI/真机验收。
-- build 67 = M2 第一包原型：新增 `SessionDrawer` 模型/轻量 scope 缓存/单行/本机动作协调器/唯一 overlay，接入本机与远程根及远程会话抽屉入口；远程仅解析真实 `pinned`、`pendingInteraction`、`running`，不画本地伪置顶、蓝色未读或远程写动作/新建。保留本机现有真实动作与正文搜索、远程归档恢复与电脑管理。
+- **最新版本：build 68（本次提交，SHA 以 `git log -1` 为准）**。**M2 第一包：唯一共享会话抽屉（本机/远程只换数据源）、Pinned→Recents 安静行、真实状态与搜索、缓存首帧、原生动作与抽屉手势。** 四 Tab 仅作过渡壳；未混聊天/输入区或远程写能力。Windows 无本地 Swift 编译，静态/回放通过，待 CI/真机验收。
+- build 68 = 修 build 67 CI 的两处 Swift 编译错（按 GitHub Actions annotations）：`HMDrawerSnapshotCache.save` 先声明 `var all: [String: [HMDrawerSnapshotEntry]]` 再 `if let` 合并旧缓存，消除 guard-else 作用域/`all` 解析错；`ContentView.swift` 的 `ChatRoute` 由 private 改 internal，使 `LocalRootView` 的 `@Binding var path: [ChatRoute]` 合法。行为不变，不混功能。
+- build 67 = M2 第一包原型：新增 `SessionDrawer` 模型/轻量 scope 缓存/单行/本机动作协调器/唯一 overlay，接入本机与远程根及远程会话抽屉入口；远程仅解析真实 `pinned`、`pendingInteraction`、`running`，不画本地伪置顶、蓝色未读或远程写动作/新建。保留本机现有真实动作与正文搜索、远程归档恢复与电脑管理。CI 编译失败由 68 修。
 - build 66 = M1 平台基线：仅将 XcodeGen `project.yml` 的 `deploymentTarget.iOS` 升到 26.0（不钉 27）；保留现有 iOS 18/26 availability fallback 与 warning，不混 M2、不用私有 API。CI #66 编译/打包/上传成功并产出 IPA；**用户真机确认“没问题”，M1 验证通过**。
 - build 65 = 修 build 64 CI 唯一 Swift 独占访问编译错：远程工具步骤追加前先读 `order` 并构造局部 record/entry，再单独 append，行为不变。CI #65 成功并产出 IPA。
 - build 64 = 修 build 63 CI 三处 Swift 编译错：远程 store 补等价 `officialToolResultText`；思考正文改用实际组件 `HMMarkdownText`；官方过程组排序拆成显式类型循环/排序，解除 `OfficialProcessPresentation.swift:726` 类型检查超时。官方过程规则不变。
@@ -28,7 +29,8 @@
 
 | build | 提交 | 内容 | 状态 |
 |---|---|---|---|
-| 67 | 本次提交 | M2 第一包：唯一共享会话抽屉、Pinned→Recents、真实状态/搜索、缓存首帧、本机原生动作；远程不造写入口 | 已推送，待 CI/真机原型验收 |
+| 68 | 本次提交 | 修 build 67 CI：`HMDrawerSnapshotCache.save` 作用域/类型、`ChatRoute` 访问级别；行为不变 | 已推送，待 CI/真机原型验收 |
+| 67 | `927abc7` | M2 第一包：唯一共享会话抽屉、Pinned→Recents、真实状态/搜索、缓存首帧、本机原生动作；远程不造写入口 | 已推送，CI 两处编译错由 68 修 |
 | 66 | `7257520` | M1 平台基线：最低部署目标升 iOS 26.0（不钉 27），不混 UI/协议/后端 | 已推送，CI 编译/打包/上传成功并产出 IPA；真机确认通过 |
 | 65 | `5cd1001` | 修 build 64 CI：拆开 `officialLiveTimeline` append 与参数重读，消除 Swift exclusivity violation | 已推送，CI 编译成功、IPA 已产出 |
 | 64 | `5ed5c1f` | 修 build 63 CI：补 `officialToolResultText`、思考用 `HMMarkdownText`、拆显式排序消除类型检查超时 | 已推送，CI 独占访问错由 65 修 |
@@ -130,7 +132,7 @@ Remove-Item "$repo\tools\dev_checks\__pycache__" -Recurse -Force -ErrorAction Si
 | Target / Scheme | HarnessMobile |
 | Bundle ID | com.lemon1203.harnessmobile |
 | URL Scheme | harnessmobile |
-| 版本 | MARKETING_VERSION `1.0.0`；CURRENT_PROJECT_VERSION 以 `project.yml` 为准（当前 build 67，M2 第一包唯一共享会话抽屉，待 CI/真机原型验收） |
+| 版本 | MARKETING_VERSION `1.0.0`；CURRENT_PROJECT_VERSION 以 `project.yml` 为准（当前 build 68，M2 第一包唯一共享会话抽屉，待 CI/真机原型验收） |
 
 ## 产品定位与固定分工（长期约束）
 

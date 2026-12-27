@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 import Combine
 
-private enum ChatRoute: Hashable {
+enum ChatRoute: Hashable {
     case conversation
 }
 

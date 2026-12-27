@@ -31,9 +31,10 @@ enum HMDrawerSnapshotCache {
 
     /// 用权威快照覆盖该 scope：被删除/归档的 id 自然剔除。
     static func save(scope: String, entries: [HMDrawerSnapshotEntry], store: UserDefaults = HMDrawerSnapshotCache.defaultStore()) {
-        guard let data = store.data(forKey: storageKey),
-              var all = try? JSONDecoder().decode([String: [HMDrawerSnapshotEntry]].self, from: data) else {
-            all = [:]
+        var all: [String: [HMDrawerSnapshotEntry]] = [:]
+        if let data = store.data(forKey: storageKey),
+           let decoded = try? JSONDecoder().decode([String: [HMDrawerSnapshotEntry]].self, from: data) {
+            all = decoded
         }
         all[scope] = Array(entries.prefix(maxRowsPerScope))
         guard let encoded = try? JSONEncoder().encode(all) else { return }
