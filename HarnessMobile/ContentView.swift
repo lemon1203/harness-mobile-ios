@@ -66,12 +66,7 @@ struct ContentView: View {
                                               onOpenSettings: { utilitySheet = .settings },
                                               onOpenRowRemote: { profile, row in selectRemoteSession(profile: profile, row: row) },
                                               onOpenRepair: { repairProfileID = $0 },
-                                              onRetryRemote: {
-                                                  if case .remote(let id) = selectedSource,
-                                                     let profile = registry.profiles.first(where: { $0.id == id }) {
-                                                      Task { await loadAndProbe(profile: profile) }
-                                                  }
-                                              })
+                                              onRetryRemote: { retrySelectedRemote() })
                         }
                     }
                 }
@@ -303,6 +298,12 @@ struct ContentView: View {
         let state = registry.state(for: profile.id)
         guard state.status == .online else { return }
         await state.probeCurrentLine(profile: profile)
+    }
+
+    private func retrySelectedRemote() {
+        guard case .remote(let id) = selectedSource,
+              let profile = registry.profiles.first(where: { $0.id == id }) else { return }
+        Task { await loadAndProbe(profile: profile) }
     }
 
     private func selectLocalSession(_ id: String) {
@@ -993,7 +994,7 @@ struct LocalSidebarPage: View {
             Task {
                 if let child = await chat.forkSession(id: row.id) {
                     await chat.switchSession(child)
-                    onOpenChat()
+                    onOpenChat(child)
                 }
             }
         case "copyID":
