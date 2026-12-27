@@ -44,6 +44,41 @@ struct ContentView: View {
         return false
     }
 
+    private func handleScenePhaseChange(_ phase: ScenePhase) {
+        guard phase == .active, engineReady else { return }
+        node.requestListenerCheck()
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(700))
+            await chat.reconnectAfterForeground()
+            await refreshSelectedRemoteAfterForeground()
+        }
+    }
+
+    private func refreshSelectedRemoteAfterForeground() async {
+        guard case .remote(let id) = selectedSource,
+              let profile = registry.profiles.first(where: { $0.id == id }) else { return }
+        await loadAndProbe(profile: profile)
+    }
+
+    private func handleSelectedSourceChange(_ source: HMRootSource) {
+        HMRootSourcePersistence.save(source)
+        guard case .remote(let id) = source,
+              let profile = registry.profiles.first(where: { $0.id == id }) else { return }
+        Task { await loadAndProbe(profile: profile) }
+    }
+
+    private func handleProfileIDsChange(_ ids: [UUID]) {
+        if case .remote(let id) = selectedSource, !ids.contains(id) {
+            selectedSource = .local
+        }
+        if case .remote(let id) = activeChat, !ids.contains(id) {
+            activeChat = nil
+            activeRemoteRow = nil
+            HMRootLastChatStore.save(nil)
+            drawerPresented = true
+        }
+    }
+
     var body: some View {
         Group {
             if engineReady {
@@ -89,34 +124,13 @@ struct ContentView: View {
             if !didAttemptRestore { prepareRestoreIfNeeded() }
         }
         .onChange(of: scenePhase) { phase in
-            guard phase == .active, engineReady else { return }
-            node.requestListenerCheck()
-            Task {
-                try? await Task.sleep(for: .milliseconds(700))
-                await chat.reconnectAfterForeground()
-                if case .remote(let id) = selectedSource,
-                   let profile = registry.profiles.first(where: { $0.id == id }) {
-                    await loadAndProbe(profile: profile)
-                }
-            }
+            handleScenePhaseChange(phase)
         }
         .onChange(of: selectedSource) { _, source in
-            HMRootSourcePersistence.save(source)
-            if case .remote(let id) = source,
-               let profile = registry.profiles.first(where: { $0.id == id }) {
-                Task { await loadAndProbe(profile: profile) }
-            }
+            handleSelectedSourceChange(source)
         }
         .onChange(of: registry.profiles.map(\.id)) { _, ids in
-            if case .remote(let id) = selectedSource, !ids.contains(id) {
-                selectedSource = .local
-            }
-            if case .remote(let id) = activeChat, !ids.contains(id) {
-                activeChat = nil
-                activeRemoteRow = nil
-                HMRootLastChatStore.save(nil)
-                drawerPresented = true
-            }
+            handleProfileIDsChange(ids)
         }
         .sheet(isPresented: $showPairing) {
             AIHubPairingSheet(registry: registry)
