@@ -727,6 +727,11 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         return result
     }
 
+    /// 远程会话信息/媒体 Sheet：只来自真实已加载历史项，不伪造图片像素。
+    var remoteMediaSnapshot: SessionMediaSnapshot {
+        SessionMediaSnapshot(remoteHistoryItems: history.items)
+    }
+
     // MARK: - 远程历史基线映射（保留 task-22 口径）
 
     private func stableMessageID(for rawID: String) -> UUID {
@@ -4125,7 +4130,7 @@ struct RemoteChatView: View {
             notificationMasterEnabled: taskNotificationPreferences.masterEnabled,
             canTrash: false,
             trashBlockedReason: nil,
-            media: SessionMediaSnapshot(remoteHistoryItems: history.items)
+            media: store.remoteMediaSnapshot
         )
     }
 
