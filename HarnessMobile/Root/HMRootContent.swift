@@ -27,8 +27,8 @@ struct HMRootContentView: View {
     @Namespace private var footerRightGlass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    /// 底部两枚胶囊固定占位（44 + 上下 8+8），改为 overlay 后列表高度不随搜索聚焦/键盘变化跳动。
-    private static let bottomBarReservedHeight: CGFloat = 60
+    /// 底部两枚胶囊固定占位（48 + 上下 8+8），改为 overlay 后列表高度不随搜索聚焦/键盘变化跳动。
+    private static let bottomBarReservedHeight: CGFloat = 64
 
     private var remoteProfile: ConnectionProfile? {
         guard case .remote(let id) = source else { return nil }
@@ -201,7 +201,7 @@ struct HMRootContentView: View {
         )
     }
 
-    // MARK: - 底部：两枚原生融合玻璃胶囊（左 88×44：新建工作区+筛选；右 132×44：连接+扩展+设置）
+    // MARK: - 底部：两枚原生融合玻璃胶囊（每格 48×48、图标 22pt，与顶部搜索圆同量级；左 96：新建工作区+筛选；右 144：连接+扩展+设置）
 
     private var bottomBar: some View {
         HStack(spacing: 0) {
@@ -223,7 +223,7 @@ struct HMRootContentView: View {
                     }
                 }
             }
-            Spacer(minLength: 12)
+            Spacer(minLength: 8)
             GlassEffectContainer(spacing: 0) {
                 HStack(spacing: 0) {
                     footerButton(icon: "plus",
@@ -263,9 +263,9 @@ struct HMRootContentView: View {
                               action: @escaping () -> Void) -> some View {
         return Button(action: action) {
             Image(systemName: icon)
-                .font(.system(size: 20, weight: .medium))
+                .font(.system(size: 22, weight: .medium))
                 .foregroundStyle(HMColor.textPrimary)
-                .frame(width: 44, height: 44)
+                .frame(width: 48, height: 48)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

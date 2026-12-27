@@ -4,9 +4,16 @@
 
 > 唯一详细交接文档是工作区根目录本地 `HANDOFF.md`（gitignored，不提交）：包含当前构建/提交/CI 状态、固定团队与协作铁律、环境命令（推送 443 wrapper、CI annotations 查询）、完整架构、远程协议事实、已知限制、下一步路线和常见坑。新会话先读它。
 
-## 当前状态（2026-12-27 深夜）
+## 当前状态（2026-12-28 凌晨）
 
-- **最新版本：build 83（本次提交；CI #83 / 真机待验收）**。修 build 82 CI 唯一编译错：`RemoteConversationStore.swift:4128` 在 `RemoteChatView.remoteSessionInfoModel` 中访问了视图不可见的 `history.items`（`history` 是 `RemoteConversationStore` 的 private 属性）；改为 `RemoteConversationStore` 新增 internal 只读 `remoteMediaSnapshot`（内部仍为 `SessionMediaSnapshot(remoteHistoryItems: history.items)`，远程媒体快照的诚实空态统计不变），视图改用 `store.remoteMediaSnapshot`，行为不变。build 83 包含 build 82 的全部整改：
+- **最新版本：build 84（本次提交；CI #84 / 真机待验收）**。build 83 已推送、**CI #83 编译通过**，用户真机反馈 4 项（另附 OpenCode 会话卡片对比），build 84 逐项修复：
+  - **根页搜索键盘不再顶起**：抽屉内容改由 `HMDrawerHost`（独立 `UIHostingController`，`safeAreaRegions = []`、`sizingOptions = []`、透明背景、交互/无障碍随抽屉开合）托管，从 UIKit 层屏蔽键盘/容器安全区传播；顶部/底部仍用物理窗口 `safeArea.top/bottom` 手动内边距。外层 ignoresSafeArea、聊天卡片手动 keyboard overlap、抽屉打开收键盘均保持。搜索/输入期间搜索栏 y 不变，键盘只盖住列表。
+  - **标题不再截断**：`Harness Mobile` 加 `.layoutPriority(1)`，折叠态 `GlassEffectContainer` `.fixedSize(horizontal: true)`（只占 44pt 搜索圆），展开态输入胶囊仍撑满。
+  - **会话信息卡片对齐 OpenCode（原生玻璃 + 自适应高度 + 字号/图标/胶囊）**：去掉 `HMSheetGlassBackground`，改 `.modifier(HMGlassContainerModifier(cornerRadius: 32))` + `.presentationBackground(.clear)`。`detent` 改内容实测高度：ScrollView 内 VStack 用 `onGeometryChange` 回传 `contentHeight`（初始 420），`.presentationDetents([.height(contentHeight), .large])`，不再固定 54% 屏高（底部大片空白消失）；上拉 `.large`、内容超高滚动、拖拽指示保持。排版按 OpenCode `SessionSheetView`：VStack spacing 16、外距 18·28·24；标题 `.title2.weight(.bold)`；位置行 `.subheadline` + `.footnote`（路径头截断）；状态点 `@ScaledMetric(.title2)` 22 基准 firstTextBaseline 对齐；六图标 icon 22（`.caption` 基准）frame 26、spacing 6、`.caption` semibold/regular、tile minHeight 44 + top8/bottom6、grid spacing 4 / `-6` 缩进、a11y3 起 2 列；模型/媒体/删除行统一 `.callout`、radius 20、minHeight 48（删除 46）、h16，a11y 时竖排；任务提醒改 `Toggle("任务提醒")` 独立胶囊 + 说明移出卡外做 `.footnote` 两行；删除行去图标。占位 0.42/dimmed 0.55 与真实数据逻辑不变。
+  - **底部五键放大对齐**：`footerButton` 每格 44→48pt、图标 20→22pt，底部占位 60→64pt，两枚胶囊间距 min 12→8pt（左 96、右 144；295pt 抽屉可用 263 内放得下）。
+  - **验证**：`check.py` PASS（92 Swift）、两套 replay ALL PASS、`git diff --check` 0；Windows 无 swiftc，未本地编译；CI #84/真机待验收。
+- build 83（历史，`403133e`）：修 build 82 CI 唯一编译错（`RemoteConversationStore.swift:4128` `history` 不在作用域）：`RemoteConversationStore` 新增 internal 只读 `remoteMediaSnapshot`（内部仍为 `SessionMediaSnapshot(remoteHistoryItems: history.items)`），`RemoteChatView.remoteSessionInfoModel` 改用 `store.remoteMediaSnapshot`；已推送，**CI #83 编译通过**。
+- **build 82/83 功能基线（build 84 保持）**：build 82 完成 build 81 真机反馈整批整改：
   - **扩展/设置全屏页左缘右滑返回**：新增 `hmInteractiveDismissOnSwipe()`（`InteractivePopGesture.swift`）；在所属 `UINavigationController.view` 安装 `UIScreenEdgePanGestureRecognizer(.left)`，仅 `viewControllers.count == 1` 的全屏根页启用，跟手平移整页，过阈值/快速右滑动画滑出后调用 SwiftUI `dismiss()` 关闭 fullScreenCover；未过阈值/取消弹簧回弹；push 子页后自动禁用、让系统原生 interactive pop 先回设置/扩展根页，回根页后重新启用。接入 `ExtensionsView`、`SettingsView`、`RootProvidersPage`（模型与供应商直达）；保留顶部返回按钮与其他 pushed 页行为。
   - **根页搜索键盘隔离 + 聊天输入键盘恢复**：`HMHalfDrawerContainer` 根容器始终忽略键盘安全区并移除固定全屏 frame/clipped；抽屉层固定窗口 `safeArea.top`/全屏并始终忽略键盘（搜索栏/标题/列表/底部胶囊不被键盘顶起）；聊天卡片关闭时自己监听键盘 frame，把 `max(0, 停靠键盘重叠高度 - window safeArea.bottom)` 作为额外底部 padding 只加给聊天内容，抽屉打开/拖动/搜索时不施加、也不记录抽屉自己的搜索键盘（关闭抽屉时聊天栏不会先跳一下）。本机/远程聊天输入栏、发送栏、pending 控件随键盘上浮；拖抽屉一半取消仍保留聊天键盘避让。
   - **会话信息 Sheet 改固定紧凑半屏真玻璃**：默认 detent 约屏高 54%（上拉 `.large`），内容超长在卡片内滚动；`.presentationBackground(.clear)` + `HMSheetGlassBackground`（`.ultraThinMaterial` + 低 alpha tint）和低 alpha 半透明卡片底，透出底层聊天。只保留头部状态点 + 23pt 粗体标题（最多 3 行）+ 一行工作区/真实路径、六个固定图标位（置顶 / 未读占位 / 静音 / 压缩占位 / 分叉 / 分享占位，占位点击 2 秒轻提示并 VoiceOver 播报）、模型行、媒体行、任务提醒 Toggle + 极短单行说明（总开关关闭时也有明确提示）、仅本机的红色「移入回收站」（远程隐藏）；无顶部标题/X/Context/成本/统计/轮次导航。成功提示约 4 秒自动消失，错误保留。
@@ -16,8 +23,8 @@
   - **本机工作区菜单补齐**：本机工作区长按为置顶/取消置顶、任务提醒、重命名工作区、添加目录、删除工作区；`ChatStore` 新增真实 `workspace/rename`、`workspace/delete`（仅删登记、保留目录与会话并刷新归属）；本机 DSH 0.3 无多目录工作区 API，「添加目录」保留菜单并明确提示「当前本机引擎不支持多目录工作区」；本机侧栏会话重命名、运行中归档确认、工作区重命名/添加目录/删除统一到一个 alert 调度，成功/失败走现有 banner。
   - **远程根页左下「新建工作区」走远程专用流程 + 空远程工作区显示**：按 `selectedSource` 分流，本机仍 `AddWorkspaceView`；远程打开新 `RemoteAddWorkspaceSheet`（`profile` + `registry.state(for:)`），只调用远程目录/工作区接口，绝不调用本机 `ConversationStore`、不建本地目录、不回落本机。`directory/roots`（单根自动进入、多根选择）→ `directory/list`（面包屑、上一级、主目录、根目录、刷新、隐藏文件夹开关、`truncated` 提示、空目录、真实错误与重试）→ `directory/create` 新建单段文件夹（空/`.`/`..`/分隔符本地校验，失败显示真实中文错误，成功后刷新列表）→ `workspace/create` 登记并可选 `workspace/rename`（名称预填目录名、可清空沿用远端自动标题）。`files.write` 已知缺失时仍可浏览但禁用新建/创建并提示；离线/需重新配对显示真实状态与重试；`isCreatingWorkspace` 覆盖创建+改名+刷新全程 loading/防重复；创建成功但改名/刷新不完整时保留根页真实提示、不误报创建失败。远程列表以真实 `/workspaces` `workspaceItems` 为权威，显示 0 会话空工作区（计数 0、可折叠、长按菜单、右侧 `+` 新建会话），搜索或仅归档筛选时隐藏空壳，`workspaceItems` 为空时保留旧分组降级。
   - **远程目录/工作区协议与状态层**：`AIHubDirectClient` 新增 `directoryRoots()`、`listDirectory(path:)`、`createDirectory(path:name:)`、`createWorkspace(path:)` 与 `directory-picker/*`、`workspace/invalid-path` 中文错误映射；`RemoteConnectionState` 新增 `RemoteDirectoryRoot/Entry/Listing`、`fetchDirectoryRoots(profile:)`、`fetchDirectoryListing(path:profile:)`、`createRemoteDirectory(parentPath:name:profile:)`、`createWorkspace(path:title:profile:)`、`RemoteWriteKey.newWorkspace`、`isCreatingWorkspace`、`clearActionSuccess()`；`RemoteWorkspaceItem.item(from:fallbackPath:)` 统一解析。
-  - **验证与边界**：`check.py` PASS（92 个 Swift 文件、JS/JSON/YAML 通过）；`official_process_replay.py` / `remote_terminal_replay.py` ALL PASS；`git diff --check` 通过；Windows 无 `swiftc`/Xcode，**未本地编译/未真机**；CI #82 build 失败（上述唯一编译错），由 build 83 修；CI #83 与真机待验收。仍未接：APNs/后台推送、真实未读/已读、远程删除/回收站、远程审批/提问交互、附件上传、远程图片像素加载（当前诚实空态）、Compact/完整导出、本机多目录工作区（DSH 0.3 不支持）。
-- build 82（历史，`cb2d2f6`）：build 81 真机反馈整批整改（内容即上方 build 83 包含的功能清单：扩展/设置全屏页左缘右滑、根页搜索键盘隔离+聊天输入键盘恢复、会话信息固定紧凑半屏真玻璃、媒体 Sheet 重做、切换会话先挂载再关抽屉、菜单去 `…` 与提示生命周期、本机工作区菜单补齐、远程新建工作区专用流程 + 空远程工作区显示）；CI #82 编译失败（`RemoteConversationStore.swift:4128` cannot find 'history' in scope），由 build 83 修。
+  - **历史验证（build 82/83）**：`check.py` PASS（92 个 Swift 文件、JS/JSON/YAML 通过）；两套 replay ALL PASS；`git diff --check` 通过；Windows 无 `swiftc`/Xcode，未本地编译；CI #82 build 失败（`history` 不在作用域）由 build 83 修，CI #83 编译通过；build 83 真机反馈即上述 4 项。仍未接：APNs/后台推送、真实未读/已读、远程删除/回收站、远程审批/提问交互、附件上传、远程图片像素加载（当前诚实空态）、Compact/完整导出、本机多目录工作区（DSH 0.3 不支持）。
+- build 82（历史，`cb2d2f6`）：build 81 真机反馈整批整改（即上方功能基线：扩展/设置全屏页左缘右滑、会话信息固定紧凑半屏、媒体 Sheet 重做、切换会话先挂载再关抽屉、菜单去 `…` 与提示生命周期、本机工作区菜单补齐、远程新建工作区专用流程 + 空远程工作区显示）；CI #82 编译失败，由 build 83 修。
 - build 81（历史，`3b44c98`）：修 build 80 CI 唯一编译错：`RemoteConversationStore.remoteStatePublisher` 对 `remoteStateProvider?()` 结果再解包一层；行为不变。
 - build 80（历史，`4b36834`）：修复 SideStore 原生新装后无官方 Key/无模型时被误判“未就绪”而卡在「正在连接引擎/本机连接中」：
   - `ChatStore.setUp` 不再因 `selectedModel == nil` 提前返回；`models/catalog` 读取改为 best-effort；握手/事件通道/工作区 follow 就绪后，无论模型目录/官方 Key 是否存在都落默认工作区、置 `isReady = true`、清空 `errorText` 并 `loadSessions()`；无模型时仅不绑定模型/不发送，抽屉、会话列表、设置、扩展正常可用。
@@ -71,7 +78,8 @@
 
 | build | 提交 | 内容 | 状态 |
 |---|---|---|---|
-| 83 | 本次提交 | 修 build 82 CI 唯一编译错：`RemoteConversationStore` 新增 internal 只读 `remoteMediaSnapshot`（`SessionMediaSnapshot(remoteHistoryItems: history.items)`），`RemoteChatView.remoteSessionInfoModel` 改用 `store.remoteMediaSnapshot`；行为不变 | 随本次提交推送；CI #83/真机待验收 |
+| 84 | 本次提交 | build 83 真机反馈 4 项 + 会话卡片对齐 OpenCode：抽屉改 `HMDrawerHost`（独立 UIHostingController `safeAreaRegions=[]`）屏蔽键盘安全区；标题 `layoutPriority(1)` + 折叠态玻璃容器 `fixedSize` 不再截断；会话信息 Sheet 改原生 `HMGlassContainerModifier` 玻璃卡片、detent 改内容实测高度自适应、字号/图标/行胶囊/任务提醒说明按 OpenCode 对齐；底部五键 44→48pt、图标 20→22pt、占位 60→64 | 随本次提交推送；CI #84/真机待验收 |
+| 83 | `403133e` | 修 build 82 CI 唯一编译错：`RemoteConversationStore` 新增 internal 只读 `remoteMediaSnapshot`（`SessionMediaSnapshot(remoteHistoryItems: history.items)`），`RemoteChatView.remoteSessionInfoModel` 改用 `store.remoteMediaSnapshot`；行为不变 | 已推送；CI #83 编译通过；真机反馈 4 项由 84 修 |
 | 82 | `cb2d2f6` | 扩展/设置全屏页左缘右滑交互返回；根页搜索键盘隔离+聊天输入键盘恢复；会话信息固定紧凑半屏真玻璃；媒体 Sheet 按 OpenCode 重做（布局切换/三 Tab/真实图片·文件·链接/尾注）；切换会话先挂载后关抽屉；菜单去 `…`、远程新建会话无残留绿条、成功提示 4s 自动消失；本机工作区菜单补齐（真实 rename/delete + 添加目录能力说明）；远程新建工作区专用流程 + 空远程工作区显示 | 已推送；CI #82 编译失败（`history` 不在作用域），由 83 修 |
 | 81 | `3b44c98` | 修 build 80 CI：`RemoteConversationStore.remoteStatePublisher` 对 `remoteStateProvider?()` 结果再解包一层；行为不变 | 已推送并编译通过；真机反馈由 82 修 |
 | 80 | `4b36834` | 无官方 Key/无模型不再阻塞启动：isReady 照常就绪、清空陈旧模型、根页配置引导直达模型与供应商、配置后自动恢复；保留真实握手失败诊断/重试 | 已推送；CI #80 编译失败（可选 provider 未解包），由 81 修 |
@@ -192,7 +200,7 @@ Remove-Item "$repo\tools\dev_checks\__pycache__" -Recurse -Force -ErrorAction Si
 | Target / Scheme | HarnessMobile |
 | Bundle ID | com.lemon1203.harnessmobile |
 | URL Scheme | harnessmobile |
-| 版本 | MARKETING_VERSION `1.0.0`；CURRENT_PROJECT_VERSION 以 `project.yml` 为准（当前 build 83：修 build 82 CI 编译错，待推送后 CI/真机验收） |
+| 版本 | MARKETING_VERSION `1.0.0`；CURRENT_PROJECT_VERSION 以 `project.yml` 为准（当前 build 84：build 83 真机 4 项整改，待推送后 CI/真机验收） |
 
 ## 产品定位与固定分工（长期约束）
 

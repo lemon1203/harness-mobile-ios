@@ -119,6 +119,8 @@ struct HMRootHeaderView: View {
                     .font(.title2.weight(.semibold))
                     .foregroundStyle(HMColor.textPrimary)
                     .lineLimit(1)
+                    // 标题优先拿足理想宽度；折叠态搜索玻璃容器只占自身 44pt，不再把标题挤成 "Harness M..."。
+                    .layoutPriority(1)
                 Spacer(minLength: 8)
             }
             GlassEffectContainer(spacing: 4) {
@@ -130,6 +132,8 @@ struct HMRootHeaderView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: search.expanded ? .leading : .trailing)
             }
+            // 折叠态让玻璃圆按内容取宽（44pt），把剩余宽度留给标题与 Spacer；展开态仍撑满供输入框使用。
+            .fixedSize(horizontal: !search.expanded, vertical: false)
         }
         .padding(.horizontal, HMMetrics.pagePadding)
         .padding(.top, 8)
