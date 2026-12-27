@@ -2,6 +2,22 @@ import SwiftUI
 import UIKit
 import Combine
 
+private struct SidebarDeletePrompt: Identifiable {
+    let id = UUID()
+    let session: SessionRow
+}
+
+private struct SidebarNotice: Identifiable, Equatable {
+    let id = UUID()
+    let text: String
+    let isError: Bool
+}
+
+private struct PendingSessionMenuAction {
+    let session: SessionRow
+    let action: String
+}
+
 struct ContentView: View {
     @StateObject private var node = NodeHost.shared
     @StateObject private var chat = ConversationStore()
