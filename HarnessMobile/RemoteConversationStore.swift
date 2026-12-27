@@ -3671,7 +3671,7 @@ struct RemoteChatView: View {
     }
 
     private var remoteStatePublisher: AnyPublisher<Void, Never> {
-        remoteStateProvider?().objectWillChange.eraseToAnyPublisher()
+        remoteStateProvider?()?.objectWillChange.eraseToAnyPublisher()
             ?? Empty<Void, Never>().eraseToAnyPublisher()
     }
 

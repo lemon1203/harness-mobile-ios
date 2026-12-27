@@ -6,7 +6,8 @@
 
 ## 当前状态（2026-12-27 下午）
 
-- **最新版本：build 80（本次提交；CI #80 / 真机待验收）**。修复 SideStore 原生新装后无官方 Key/无模型时被误判“未就绪”而卡在「正在连接引擎/本机连接中」：
+- **最新版本：build 81（本次提交；CI #81 / 真机待验收）**。修 build 80 CI 唯一编译错：`RemoteConversationStore.swift:3674` `remoteStateProvider?()` 返回 `RemoteConnectionState?`，需再解包一层 `remoteStateProvider?()?.objectWillChange` 才能取 `objectWillChange`；行为不变。
+- build 80（历史，`4b36834`）：修复 SideStore 原生新装后无官方 Key/无模型时被误判“未就绪”而卡在「正在连接引擎/本机连接中」：
   - `ChatStore.setUp` 不再因 `selectedModel == nil` 提前返回；`models/catalog` 读取改为 best-effort；握手/事件通道/工作区 follow 就绪后，无论模型目录/官方 Key 是否存在都落默认工作区、置 `isReady = true`、清空 `errorText` 并 `loadSessions()`；无模型时仅不绑定模型/不发送，抽屉、会话列表、设置、扩展正常可用。
   - `parseCatalog` 过滤空 provider/model，目录为空时清空陈旧 `selectedModel/selectedEffort`；默认不匹配但原选择仍在目录中时保留（effort 仍有效才沿用）。
   - `refreshAfterProviderChange` 在无模型/删供应商后不再把 `isReady` 置回 false；无模型清空 error 且不调用 `applyModel`，新配置出现模型后再按真实逻辑应用并显示错误。
@@ -58,7 +59,8 @@
 
 | build | 提交 | 内容 | 状态 |
 |---|---|---|---|
-| 80 | 本次提交 | 无官方 Key/无模型不再阻塞启动：isReady 照常就绪、清空陈旧模型、根页配置引导直达模型与供应商、配置后自动恢复；保留真实握手失败诊断/重试 | 已推送；CI #80/真机待验收 |
+| 81 | 本次提交 | 修 build 80 CI：`RemoteConversationStore.remoteStatePublisher` 对 `remoteStateProvider?()` 结果再解包一层；行为不变 | 已推送；CI #81/真机待验收 |
+| 80 | `4b36834` | 无官方 Key/无模型不再阻塞启动：isReady 照常就绪、清空陈旧模型、根页配置引导直达模型与供应商、配置后自动恢复；保留真实握手失败诊断/重试 | 已推送；CI #80 编译失败（可选 provider 未解包），由 81 修 |
 | 79 | `04e5d3c` | 键盘不顶抽屉、左下真融合胶囊、冷启动首滑轻量化；远程去可见 `…` 回归长按 + 工作区 `+` 真实新建会话；会话信息改紧凑半高玻璃卡（占位/模型切换/媒体/任务提醒/本机删除）；SideStore 本机连接错误显示/重试/诊断 | 已推送并编译通过；真机反馈无 Key 卡启动由 80 修 |
 | 78 | `21b5757` | 根页方案 1 布局与 16pt 外轨、右滑常驻遮罩修复灰闪、本地标签与置顶工作区、远程真实写动作与权限错误/`fresh=1` 刷新、会话信息 Sheet、本地任务通知与设置 | 已推送并编译通过；真机反馈由 79 修 |
 | 77 | `75de658` | build 76 真机反馈修复：滑动持久 progress/回落弹簧/单次 snap、键盘不顶页面、玻璃搜索 morph+无 placeholder+玻璃滑杆、底部两枚 50pt 图标圆、归档回原工作区+远端按 workspaces 分组、长按归档/取消归档与远程只读菜单、文件夹折叠箭头 | 已推送；CI #77/真机待验收 |
