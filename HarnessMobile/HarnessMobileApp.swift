@@ -3,12 +3,17 @@ import UIKit
 
 @main
 struct HarnessMobileApp: App {
+    @UIApplicationDelegateAdaptor(TaskNotificationAppDelegate.self) private var taskNotificationDelegate
     @StateObject private var settings = AppSettings()
+    @StateObject private var taskNotificationPreferences = TaskNotificationPreferences.shared
+    @StateObject private var taskNotifications = TaskNotificationCoordinator.shared
 
     var body: some Scene {
         WindowGroup {
             ContentView()
                 .environmentObject(settings)
+                .environmentObject(taskNotificationPreferences)
+                .environmentObject(taskNotifications)
                 .preferredColorScheme(settings.preferredColorScheme)
                 .background(HMWindowAppearance(style: settings.appearance.interfaceStyle))
                 .tint(HMColor.accent)

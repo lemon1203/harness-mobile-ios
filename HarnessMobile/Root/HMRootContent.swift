@@ -1,14 +1,19 @@
 import SwiftUI
 import UIKit
 
-/// 统一根内容区：工作区标题 + 玻璃搜索/筛选图标 + 本机/远程列表 + 固定底部操作区。
-/// query 只由本视图与搜索胶囊持有，不重建顶部数据源行。
+/// 统一根内容区：「工作区」纯文字行 + 本机/远程列表 + 固定底部两枚融合玻璃胶囊。
+/// 搜索 query/searchIDs/展开/聚焦状态提升到 ContentView 的 HMRootSearchState（标题行与底部协同），
+/// 避免敲字重建聊天根页。
 struct HMRootContentView: View {
     @ObservedObject var chat: ConversationStore
     @ObservedObject var registry: ConnectionRegistry
     let source: HMRootSource
+    @ObservedObject var search: HMRootSearchState
+    @ObservedObject var metadata: SessionLocalMetadataStore
     let onSelectLocalSession: (String) -> Void
 
+    let onOpenAddWorkspace: () -> Void
+    let onOpenPairing: () -> Void
     let onOpenExtensions: () -> Void
     let onOpenSettings: () -> Void
     let onOpenRowRemote: (ConnectionProfile, RemoteSessionRow) -> Void
@@ -16,11 +21,8 @@ struct HMRootContentView: View {
     let onRetryRemote: () -> Void
 
     @State private var archivedFilter: HMRootArchivedFilter = .load()
-    @State private var query = ""
-    @State private var searchIDs: Set<String>?
-    @State private var searchExpanded = false
-    @Namespace private var searchGlass
-    @FocusState private var searchFieldFocused: Bool
+    @Namespace private var footerLeftGlass
+    @Namespace private var footerRightGlass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var remoteProfile: ConnectionProfile? {
@@ -38,13 +40,18 @@ struct HMRootContentView: View {
     }
 
     private var bottomBarHidden: Bool {
-        searchExpanded && searchFieldFocused
+        search.expanded && search.focused
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            modeSearchBar
-            Divider().background(HMColor.hairline)
+            Text("工作区")
+                .font(.headline)
+                .foregroundStyle(HMColor.textSecondary)
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, HMMetrics.pagePadding)
+                .padding(.vertical, 6)
             contentBody
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -58,10 +65,8 @@ struct HMRootContentView: View {
             await refreshCurrentSource()
         }
         .onChange(of: source) { _, _ in
-            query = ""
-            searchIDs = nil
-            searchFieldFocused = false
-            withAnimation(searchAnimation) { searchExpanded = false }
+            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+            withAnimation(searchAnimation) { search.reset() }
         }
         .onChange(of: archivedFilter) { _, newValue in
             HMRootArchivedFilter.save(newValue)
@@ -82,106 +87,113 @@ struct HMRootContentView: View {
         }
     }
 
-    // MARK: - 工作区行：搜索 / 筛选
+    // MARK: - 列表内容
 
-    private var modeSearchBar: some View {
-        HStack(spacing: 8) {
-            if !searchExpanded {
-                Text("工作区")
-                    .font(.headline)
-                    .foregroundStyle(HMColor.textSecondary)
-                    .lineLimit(1)
-                Spacer(minLength: 8)
+    @ViewBuilder
+    private var contentBody: some View {
+        switch source {
+        case .local:
+            LocalSidebarPage(chat: chat,
+                             onOpenChat: onSelectLocalSession,
+                             query: $search.query,
+                             searchIDs: $search.searchIDs,
+                             metadata: metadata,
+                             metadataScope: SessionLocalScope.local,
+                             archivedFilter: archivedFilter)
+        case .remote:
+            if let profile = remoteProfile, let state = remoteState {
+                HMRootRemoteWorkspaceList(state: state,
+                                          profile: profile,
+                                          metadata: metadata,
+                                          metadataScope: SessionLocalScope.remote(profileID: profile.id),
+                                          query: search.query,
+                                          archivedFilter: archivedFilter,
+                                          onOpenRow: { row in onOpenRowRemote(profile, row) },
+                                          onOpenRepair: { onOpenRepair(profile.id) },
+                                          onRetry: onRetryRemote,
+                                          onRefresh: onRetryRemote)
+            } else {
+                VStack(spacing: 8) {
+                    Text("尚未配对远程电脑")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(HMColor.textSecondary)
+                    Text("点击底部「+」连接电脑添加。")
+                        .font(.footnote)
+                        .foregroundStyle(HMColor.textTertiary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            GlassEffectContainer(spacing: 4) {
-                HStack(spacing: 8) {
-                    searchPill
-                    if searchExpanded {
-                        searchCancelButton
-                    } else {
-                        filterMenuButton
+        }
+    }
+
+    // MARK: - 底部：两枚原生融合玻璃胶囊（左 88×44：新建工作区+筛选；右 132×44：连接+扩展+设置）
+
+    private var bottomBar: some View {
+        HStack(spacing: 0) {
+            GlassEffectContainer(spacing: 0) {
+                HStack(spacing: 0) {
+                    footerButton(icon: "folder.badge.plus",
+                                 label: "新建工作区",
+                                 unionID: "rootBottomLeft",
+                                 namespace: footerLeftGlass) {
+                        HMHaptics.tap()
+                        onOpenAddWorkspace()
+                    }
+                    footerFilterMenu
+                }
+            }
+            Spacer(minLength: 12)
+            GlassEffectContainer(spacing: 0) {
+                HStack(spacing: 0) {
+                    footerButton(icon: "plus",
+                                 label: "配对电脑",
+                                 unionID: "rootBottomRight",
+                                 namespace: footerRightGlass) {
+                        HMHaptics.tap()
+                        onOpenPairing()
+                    }
+                    footerButton(icon: "puzzlepiece.extension.fill",
+                                 label: "扩展",
+                                 unionID: "rootBottomRight",
+                                 namespace: footerRightGlass) {
+                        HMHaptics.tap()
+                        onOpenExtensions()
+                    }
+                    footerButton(icon: "gearshape.fill",
+                                 label: "设置",
+                                 unionID: "rootBottomRight",
+                                 namespace: footerRightGlass) {
+                        HMHaptics.tap()
+                        onOpenSettings()
                     }
                 }
-                .frame(maxWidth: .infinity, alignment: searchExpanded ? .leading : .trailing)
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 6)
-        .task(id: searchExpanded) { @MainActor in
-            guard searchExpanded else {
-                searchFieldFocused = false
-                return
-            }
-            searchFieldFocused = true
-            await Task.yield()
-            guard !Task.isCancelled, searchExpanded else { return }
-            try? await Task.sleep(for: .milliseconds(60))
-            guard !Task.isCancelled, searchExpanded, !searchFieldFocused else { return }
-            searchFieldFocused = true
-        }
+        .padding(.horizontal, HMMetrics.pagePadding)
+        .padding(.top, 8)
+        .padding(.bottom, 8)
+        .background(Color.clear.contentShape(Rectangle()))
     }
 
-    /// 同一玻璃视图在 44pt 搜索圆与展开胶囊间 morph（OpenCode DrawerSearchPill 口径），无 placeholder。
-    private var searchPill: some View {
-        HStack(spacing: 0) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 20, weight: .medium))
-                .foregroundStyle(searchExpanded ? HMColor.textTertiary : HMColor.textPrimary)
-                .frame(width: 20, height: 44)
-                .padding(.leading, searchExpanded ? 14 : 12)
-                .padding(.trailing, searchExpanded ? 8 : 12)
-                .accessibilityHidden(true)
-            if searchExpanded {
-                TextField("", text: $query)
-                    .font(.system(size: 17, weight: .regular))
-                    .foregroundStyle(HMColor.textPrimary)
-                    .tint(HMColor.accent)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .submitLabel(.search)
-                    .focused($searchFieldFocused)
-                    .onSubmit { submitSearch() }
-                    .padding(.trailing, 14)
-                    .frame(maxWidth: .infinity)
-                    .accessibilityLabel("搜索会话")
-                    .transition(.opacity)
-            }
-        }
-        .frame(height: 44)
-        .frame(maxWidth: searchExpanded ? .infinity : nil, alignment: .leading)
-        .clipShape(Capsule())
-        .glassEffect(.regular.interactive(), in: .capsule)
-        .glassEffectID("rootSearchPill", in: searchGlass)
-        .glassEffectTransition(reduceMotion ? .materialize : .matchedGeometry)
-        .contentShape(Capsule())
-        .onTapGesture {
-            if !searchExpanded { beginSearch() }
-        }
-        .accessibilityElement(children: searchExpanded ? .contain : .ignore)
-        .accessibilityLabel("搜索会话")
-        .accessibilityAddTraits(searchExpanded ? AccessibilityTraits() : .isButton)
-        .accessibilityAction { if !searchExpanded { beginSearch() } }
-    }
-
-    private var searchCancelButton: some View {
-        Button {
-            endSearch()
-        } label: {
-            Image(systemName: "xmark")
+    private func footerButton(icon: String,
+                              label: String,
+                              unionID: String,
+                              namespace: Namespace.ID,
+                              action: @escaping () -> Void) -> some View {
+        return Button(action: action) {
+            Image(systemName: icon)
                 .font(.system(size: 20, weight: .medium))
                 .foregroundStyle(HMColor.textPrimary)
-                .frame(width: 20, height: 20)
-                .padding(12)
-                .contentShape(Circle())
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .glassEffect(.regular.interactive(), in: .circle)
-        .glassEffectID("rootSearchCancel", in: searchGlass)
-        .glassEffectTransition(reduceMotion ? .materialize : .matchedGeometry)
-        .accessibilityLabel("关闭搜索")
+        .glassEffect(.regular.interactive(), in: .capsule)
+        .glassEffectUnion(id: unionID, namespace: namespace)
+        .accessibilityLabel(label)
     }
 
-    private var filterMenuButton: some View {
+    private var footerFilterMenu: some View {
         Menu {
             Picker("筛选会话", selection: $archivedFilter) {
                 ForEach(HMRootArchivedFilter.allCases) { filter in
@@ -193,89 +205,13 @@ struct HMRootContentView: View {
                 .font(.system(size: 20, weight: .medium))
                 .foregroundStyle(HMColor.textPrimary)
                 .frame(width: 44, height: 44)
-                .contentShape(Circle())
-                .glassEffect(.regular.interactive(), in: .circle)
+                .contentShape(Rectangle())
+                .glassEffect(.regular.interactive(), in: .capsule)
+                .glassEffectUnion(id: "rootBottomLeft", namespace: footerLeftGlass)
         }
         .menuStyle(.button)
         .buttonStyle(.plain)
         .accessibilityLabel("视图选项，筛选会话")
-    }
-
-    private func beginSearch() {
-        HMHaptics.tap()
-        withAnimation(searchAnimation) { searchExpanded = true }
-        searchFieldFocused = true
-    }
-
-    private func endSearch() {
-        HMHaptics.tap()
-        searchFieldFocused = false
-        query = ""
-        searchIDs = nil
-        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-        withAnimation(searchAnimation) { searchExpanded = false }
-    }
-
-    private func submitSearch() {
-        HMHaptics.tap()
-        if case .local = source {
-            Task { searchIDs = query.isEmpty ? nil : Set(await chat.searchSessions(query)) }
-        }
-    }
-
-    // MARK: - 列表内容
-
-    @ViewBuilder
-    private var contentBody: some View {
-        switch source {
-        case .local:
-            LocalSidebarPage(chat: chat,
-                             onOpenChat: onSelectLocalSession,
-                             query: $query,
-                             searchIDs: $searchIDs,
-                             archivedFilter: archivedFilter)
-        case .remote:
-            if let profile = remoteProfile, let state = remoteState {
-                HMRootRemoteWorkspaceList(state: state,
-                                          profile: profile,
-                                          query: query,
-                                          archivedFilter: archivedFilter,
-                                          onOpenRow: { row in onOpenRowRemote(profile, row) },
-                                          onOpenRepair: { onOpenRepair(profile.id) },
-                                          onRetry: onRetryRemote,
-                                          onRefresh: onRetryRemote)
-            } else {
-                VStack(spacing: 8) {
-                    Text("尚未配对远程电脑")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(HMColor.textSecondary)
-                    Text("点击右上角「+」→「配对电脑」添加。")
-                        .font(.footnote)
-                        .foregroundStyle(HMColor.textTertiary)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-        }
-    }
-
-    // MARK: - 底部：两枚独立 50pt 玻璃圆图标按钮
-
-    private var bottomBar: some View {
-        HStack(spacing: 8) {
-            Spacer(minLength: 8)
-            HMGlassChromeButton(systemName: "puzzlepiece.extension.fill", label: "扩展", size: 50) {
-                HMHaptics.tap()
-                onOpenExtensions()
-            }
-            HMGlassChromeButton(systemName: "gearshape.fill", label: "设置", size: 50) {
-                HMHaptics.tap()
-                onOpenSettings()
-            }
-        }
-        .padding(.horizontal, 16)
-        .padding(.top, 8)
-        .padding(.bottom, 8)
-        .background(Color.clear.contentShape(Rectangle()))
     }
 }
 
@@ -287,9 +223,39 @@ private struct RemoteVisibleGroup: Identifiable {
     var id: String { group.id }
 }
 
+private enum RemotePromptKind: Equatable {
+    case renameSession(sessionID: String, title: String)
+    case archiveRunningSession(sessionID: String, title: String)
+    case sessionActive(RemoteSessionActivePrompt)
+    case renameWorkspace(workspaceID: String, title: String)
+    case addWorkspaceDirectory(workspaceID: String, title: String, directories: [String])
+    case deleteWorkspace(workspaceID: String, title: String)
+}
+
+private struct RemotePrompt: Identifiable, Equatable {
+    let id = UUID()
+    let kind: RemotePromptKind
+}
+
+private enum RemoteRootSheet: Identifiable {
+    case tags(SessionTagEditorTarget)
+    case taskNotifications(TaskNotificationTargetContext)
+
+    var id: String {
+        switch self {
+        case .tags(let target):
+            return "tags-\(target.id.uuidString)"
+        case .taskNotifications(let context):
+            return "task-notifications-\(context.id.uuidString)"
+        }
+    }
+}
+
 private struct HMRootRemoteWorkspaceList: View {
     @ObservedObject var state: RemoteConnectionState
     let profile: ConnectionProfile
+    @ObservedObject var metadata: SessionLocalMetadataStore
+    let metadataScope: String
     let query: String
     let archivedFilter: HMRootArchivedFilter
     let onOpenRow: (RemoteSessionRow) -> Void
@@ -297,9 +263,20 @@ private struct HMRootRemoteWorkspaceList: View {
     let onRetry: () -> Void
     let onRefresh: () -> Void
 
+    @EnvironmentObject private var taskNotifications: TaskNotificationCoordinator
+    @EnvironmentObject private var taskNotificationPreferences: TaskNotificationPreferences
+
     @State private var collapsedGroupIDs: Set<String> = []
     @State private var localNotice: String?
     @State private var localNoticeToken = 0
+    @State private var activeRootSheet: RemoteRootSheet?
+    @State private var rootSheetRequestToken = 0
+    @State private var remotePrompt: RemotePrompt?
+    @State private var remotePromptText = ""
+    @State private var queuedPromptKind: RemotePromptKind?
+    @State private var promptToken = 0
+    @State private var remotePendingBaseline: [String: String] = [:]
+    @State private var remotePendingBaselineReady = false
 
     private var collapsedStorageKey: String {
         "harness-mobile.root.remote.collapsed.\(profile.id.uuidString).v1"
@@ -325,26 +302,32 @@ private struct HMRootRemoteWorkspaceList: View {
         return titles
     }
 
-    private func matches(_ row: RemoteSessionRow, q: String, groupTitle: String) -> Bool {
-        guard !q.isEmpty else { return true }
-        return row.title.localizedCaseInsensitiveContains(q)
-            || (row.preview ?? "").localizedCaseInsensitiveContains(q)
-            || groupTitle.localizedCaseInsensitiveContains(q)
+    private var parsedSearch: SessionSearchQuery {
+        SessionSearchQuery(rawQuery: query)
+    }
+
+    private func matches(_ row: RemoteSessionRow, query parsed: SessionSearchQuery, groupTitle: String) -> Bool {
+        guard !parsed.isEmpty else { return true }
+        let tags = metadata.tags(scope: metadataScope, sessionID: row.id)
+        return parsed.matches(title: row.title,
+                              preview: row.preview,
+                              workspaceTitle: groupTitle,
+                              tags: tags)
     }
 
     private var pinnedRows: [RemoteSessionRow] {
         guard archivedFilter != .onlyArchived else { return [] }
-        let q = normalizedQuery
+        let parsed = parsedSearch
         let titles = groupTitleBySessionID
         let archived = archivedIDs
         return state.sessions.filter { row in
             guard row.pinned, !archived.contains(row.id) else { return false }
-            return matches(row, q: q, groupTitle: titles[row.id] ?? "")
+            return matches(row, query: parsed, groupTitle: titles[row.id] ?? "")
         }
     }
 
     private func visibleGroups() -> [RemoteVisibleGroup] {
-        let q = normalizedQuery
+        let parsed = parsedSearch
         let pinned = Set(pinnedRows.map(\.id))
         let archived = archivedIDs
         var result: [RemoteVisibleGroup] = []
@@ -360,37 +343,90 @@ private struct HMRootRemoteWorkspaceList: View {
                     if !isArchived { return false }
                 }
                 if pinned.contains(row.id) { return false }
-                return matches(row, q: q, groupTitle: group.title)
+                return matches(row, query: parsed, groupTitle: group.title)
             }
             if !rows.isEmpty {
                 result.append(RemoteVisibleGroup(group: group, rows: rows))
             }
         }
-        return result
+        return orderedVisibleGroups(result)
+    }
+
+    /// 置顶工作区按置顶顺序排前，其余保持 `/workspaces` 原顺序；`__ungrouped__` 永远最后且不参与置顶。
+    private func orderedVisibleGroups(_ items: [RemoteVisibleGroup]) -> [RemoteVisibleGroup] {
+        guard !items.isEmpty else { return [] }
+        let pinnedIDs = metadata.pinnedWorkspaceIDs(scope: metadataScope)
+        guard !pinnedIDs.isEmpty else { return items }
+        let byID = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var ordered: [RemoteVisibleGroup] = []
+        var used = Set<String>()
+        for workspaceID in pinnedIDs where SessionLocalScope.isPinnableWorkspaceID(workspaceID) {
+            guard let item = byID[workspaceID], !item.group.isUngrouped,
+                  used.insert(workspaceID).inserted else { continue }
+            ordered.append(item)
+        }
+        for item in items where !item.group.isUngrouped {
+            if used.insert(item.id).inserted { ordered.append(item) }
+        }
+        for item in items where item.group.isUngrouped {
+            ordered.append(item)
+        }
+        return ordered
+    }
+
+    private func isWorkspacePinned(_ id: String) -> Bool {
+        metadata.isPinned(workspaceID: id, scope: metadataScope)
+    }
+
+    /// 离线 / 需重新配对 / 正在读取时禁用远程写项；本地标签、复制 ID、刷新仍可用。
+    private var remoteConnectionWriteBlocked: Bool {
+        state.isLoading || state.status != .online || state.needsRepair
+    }
+
+    private var filesWriteAllowed: Bool {
+        state.permissionGranted("files.write") != false
+    }
+
+    private var inputAllowed: Bool {
+        state.permissionGranted("input") != false
+    }
+
+    private var dispatchAllowed: Bool {
+        state.permissionGranted("dispatch") != false
+    }
+
+    private func workspaceItem(for workspaceID: String) -> RemoteWorkspaceItem? {
+        state.workspaceItems.first(where: { $0.id == workspaceID })
     }
 
     var body: some View {
         let groups = visibleGroups()
         let pinned = pinnedRows
         return ScrollView {
-            LazyVStack(alignment: .leading, spacing: 2) {
+            LazyVStack(alignment: .leading, spacing: 12) {
                 remoteArchivedNotices(state)
                 if let localNotice {
                     HMNotice(text: localNotice, tone: .warning, icon: "archivebox")
-                        .padding(.horizontal, 10)
-                        .padding(.bottom, 8)
                 }
                 if !pinned.isEmpty {
-                    remotePlainHeader("已置顶", count: pinned.count)
-                    ForEach(pinned) { row in
-                        remoteRow(row, archived: false)
+                    VStack(alignment: .leading, spacing: 6) {
+                        remotePlainHeader("已置顶", count: pinned.count)
+                        VStack(spacing: 2) {
+                            ForEach(pinned) { row in
+                                remoteRow(row, archived: false)
+                            }
+                        }
                     }
                 }
                 ForEach(groups) { item in
-                    remoteGroupHeader(item.group, count: item.rows.count)
-                    if !collapsedGroupIDs.contains(item.group.id) {
-                        ForEach(item.rows) { row in
-                            remoteRow(row, archived: archivedIDs.contains(row.id))
+                    VStack(alignment: .leading, spacing: 6) {
+                        remoteGroupHeader(item.group, count: item.rows.count)
+                        if !collapsedGroupIDs.contains(item.group.id) {
+                            VStack(spacing: 2) {
+                                ForEach(item.rows) { row in
+                                    remoteRow(row, archived: archivedIDs.contains(row.id))
+                                }
+                            }
                         }
                     }
                 }
@@ -398,15 +434,61 @@ private struct HMRootRemoteWorkspaceList: View {
                     remoteEmptyState
                 }
             }
-            .padding(.horizontal, 10)
+            .padding(.horizontal, HMMetrics.pagePadding)
             .padding(.top, 6)
-            .padding(.bottom, 20)
+            .padding(.bottom, 28)
         }
         .onAppear {
             collapsedGroupIDs = Set(UserDefaults.standard.stringArray(forKey: collapsedStorageKey) ?? [])
+            primeRemotePendingBaseline()
+            if let prompt = state.sessionActivePrompt {
+                queueRemotePrompt(.sessionActive(prompt), delay: 0.35)
+            }
         }
         .onChange(of: profile.id) { _, _ in
             collapsedGroupIDs = Set(UserDefaults.standard.stringArray(forKey: collapsedStorageKey) ?? [])
+            rootSheetRequestToken &+= 1
+            activeRootSheet = nil
+            promptToken &+= 1
+            remotePrompt = nil
+            queuedPromptKind = nil
+            remotePendingBaseline = [:]
+            remotePendingBaselineReady = false
+            DispatchQueue.main.async {
+                primeRemotePendingBaseline()
+            }
+        }
+        .onChange(of: state.sessionActivePrompt) { _, prompt in
+            guard let prompt else { return }
+            queueRemotePrompt(.sessionActive(prompt), delay: 0.35)
+        }
+        .onChange(of: state.sessions) { _, rows in
+            handleRemoteSessionsChange(rows)
+        }
+        .onChange(of: state.status) { _, _ in
+            markRemotePendingBaselineReadyIfNeeded()
+        }
+        .onChange(of: state.isLoading) { _, _ in
+            markRemotePendingBaselineReadyIfNeeded()
+        }
+        .onDisappear {
+            promptToken &+= 1
+            remotePrompt = nil
+            queuedPromptKind = nil
+            rootSheetRequestToken &+= 1
+            activeRootSheet = nil
+            remotePendingBaseline = [:]
+            remotePendingBaselineReady = false
+        }
+        .sheet(item: $activeRootSheet, onDismiss: { presentQueuedPromptAfterSheet() }) { sheet in
+            remoteRootSheetContent(sheet)
+        }
+        .alert(remotePromptTitle(remotePrompt),
+               isPresented: remotePromptBinding,
+               presenting: remotePrompt) { prompt in
+            remotePromptActions(prompt)
+        } message: { prompt in
+            Text(remotePromptMessage(prompt.kind))
         }
     }
 
@@ -468,25 +550,30 @@ private struct HMRootRemoteWorkspaceList: View {
                     .font(.system(size: 13))
                     .foregroundStyle(HMColor.textTertiary)
             }
-            .padding(.horizontal, 14)
+            .padding(.horizontal, 12)
             .padding(.vertical, 20)
         } else if archivedFilter == .onlyArchived {
             Text(normalizedQuery.isEmpty ? "暂无已归档会话" : "没有匹配的已归档会话")
                 .font(.system(size: 13))
                 .foregroundStyle(HMColor.textTertiary)
-                .padding(.horizontal, 14)
+                .padding(.horizontal, 12)
                 .padding(.vertical, 20)
         } else {
             Text(normalizedQuery.isEmpty ? "还没有可显示的会话" : "没有匹配的会话")
                 .font(.system(size: 13))
                 .foregroundStyle(HMColor.textTertiary)
-                .padding(.horizontal, 14)
+                .padding(.horizontal, 12)
                 .padding(.vertical, 20)
         }
     }
 
+    /// 「已置顶」不是文件夹：无折叠箭头，pin 图标 14pt 在 12pt 处、文字从 34pt 起，与组内行对齐。
     private func remotePlainHeader(_ title: String, count: Int) -> some View {
-        return HStack(spacing: 6) {
+        return HStack(spacing: 8) {
+            Image(systemName: "pin.fill")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(HMColor.textSecondary)
+                .frame(width: 14, height: 14)
             Text(title)
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(HMColor.textSecondary)
@@ -496,26 +583,65 @@ private struct HMRootRemoteWorkspaceList: View {
                 .foregroundStyle(HMColor.textTertiary)
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 12)
+        .padding(.leading, 12)
+        .padding(.trailing, 12)
         .padding(.top, 12)
         .padding(.bottom, 4)
     }
 
+    /// 远程文件夹行：无 chevron；整行 44pt 可点折叠；真实工作区按 files.write 权限在行尾显示 44pt 菜单或进行中指示。
     @ViewBuilder
     private func remoteGroupHeader(_ group: RemoteWorkspaceGroup, count: Int) -> some View {
+        let pinned = !group.isUngrouped && isWorkspacePinned(group.id)
+        let showsAccessory = !group.isUngrouped && filesWriteAllowed
+        HStack(spacing: 0) {
+            if group.isUngrouped {
+                remoteGroupHeaderButton(group, count: count, pinned: false, trailingInset: 12)
+            } else {
+                remoteGroupHeaderButton(group,
+                                        count: count,
+                                        pinned: pinned,
+                                        trailingInset: showsAccessory ? 0 : 12)
+                    .contextMenu {
+                        Button {
+                            HMHaptics.tap()
+                            metadata.togglePinned(workspaceID: group.id, scope: metadataScope)
+                        } label: {
+                            Label(pinned ? "取消置顶" : "置顶项目",
+                                  systemImage: pinned ? "pin.slash" : "pin")
+                        }
+                        Divider()
+                        Button {
+                            HMHaptics.tap()
+                            queueTaskNotificationSheet(taskNotificationWorkspaceContext(for: group))
+                        } label: {
+                            Label("任务提醒…", systemImage: "bell")
+                        }
+                    }
+            }
+            if showsAccessory {
+                remoteWorkspaceAccessory(for: group)
+                    .frame(width: 44, height: 44)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func remoteGroupHeaderButton(_ group: RemoteWorkspaceGroup,
+                                         count: Int,
+                                         pinned: Bool,
+                                         trailingInset: CGFloat) -> some View {
         let collapsed = collapsedGroupIDs.contains(group.id)
-        return Button {
+        let baseIcon = group.isUngrouped ? "tray" : "folder"
+        let icon = collapsed ? baseIcon : baseIcon + ".fill"
+        Button {
             toggleGroup(group.id)
         } label: {
-            HStack(spacing: 4) {
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(HMColor.textTertiary)
-                    .rotationEffect(.degrees(collapsed ? -90 : 0))
-                    .frame(width: 14)
-                Image(systemName: group.isUngrouped ? "tray" : "folder")
+            HStack(spacing: 8) {
+                Image(systemName: icon)
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(HMColor.textSecondary)
+                    .frame(width: 14, height: 14)
                 Text(group.title)
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(HMColor.textSecondary)
@@ -523,15 +649,89 @@ private struct HMRootRemoteWorkspaceList: View {
                 Text("\(count)")
                     .font(.system(size: 12, weight: .regular))
                     .foregroundStyle(HMColor.textTertiary)
-                Spacer(minLength: 0)
+                if pinned {
+                    Image(systemName: "pin.fill")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(HMColor.textSecondary)
+                        .frame(width: 14, height: 14)
+                        .accessibilityHidden(true)
+                }
+                Spacer(minLength: 4)
             }
-            .padding(.horizontal, 12)
-            .padding(.top, 12)
-            .padding(.bottom, 4)
+            .padding(.leading, 12)
+            .padding(.trailing, trailingInset)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(height: 44)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("\(group.title)，共 \(count) 个会话，\(collapsed ? "已折叠，轻点展开" : "已展开，轻点折叠")")
+        .accessibilityLabel("\(group.title)，\(pinned ? "已置顶，" : "")共 \(count) 个会话，\(collapsed ? "已折叠，轻点展开" : "已展开，轻点折叠")")
+    }
+
+    @ViewBuilder
+    private func remoteWorkspaceAccessory(for group: RemoteWorkspaceGroup) -> some View {
+        if state.isWritePending(workspaceID: group.id) {
+            ProgressView()
+                .controlSize(.small)
+                .tint(HMColor.textSecondary)
+                .frame(width: 44, height: 44)
+                .allowsHitTesting(false)
+                .accessibilityLabel("正在处理工作区操作")
+        } else {
+            remoteWorkspaceMenu(for: group)
+        }
+    }
+
+    @ViewBuilder
+    private func remoteWorkspaceMenu(for group: RemoteWorkspaceGroup) -> some View {
+        let blocked = remoteConnectionWriteBlocked
+        Menu {
+            Button {
+                HMHaptics.tap()
+                queueTaskNotificationSheet(taskNotificationWorkspaceContext(for: group))
+            } label: {
+                Label("任务提醒…", systemImage: "bell")
+            }
+            Divider()
+            Button {
+                HMHaptics.tap()
+                let item = workspaceItem(for: group.id)
+                queueRemotePrompt(.renameWorkspace(workspaceID: group.id,
+                                                   title: item?.title ?? group.title))
+            } label: {
+                Label("重命名工作区…", systemImage: "pencil")
+            }
+            .disabled(blocked)
+            Button {
+                HMHaptics.tap()
+                let item = workspaceItem(for: group.id)
+                queueRemotePrompt(.addWorkspaceDirectory(workspaceID: group.id,
+                                                         title: item?.title ?? group.title,
+                                                         directories: item?.directories ?? []))
+            } label: {
+                Label("添加目录…", systemImage: "folder.badge.plus")
+            }
+            .disabled(blocked)
+            Divider()
+            Button(role: .destructive) {
+                HMHaptics.tap()
+                let item = workspaceItem(for: group.id)
+                queueRemotePrompt(.deleteWorkspace(workspaceID: group.id,
+                                                   title: item?.title ?? group.title))
+            } label: {
+                Label("删除工作区…", systemImage: "trash")
+            }
+            .disabled(blocked)
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 18, weight: .medium))
+                .foregroundStyle(HMColor.textSecondary)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(group.title) 的工作区操作")
     }
 
     @ViewBuilder
@@ -540,6 +740,8 @@ private struct HMRootRemoteWorkspaceList: View {
             row.pendingInteraction == nil ? .none : .attention,
             row.running ? .running : .none
         )
+        let pending = state.isWritePending(sessionID: row.id)
+        let writeDisabled = remoteConnectionWriteBlocked || pending
         let drawerRow = HMDrawerRow(id: row.id,
                                     title: row.title,
                                     status: status,
@@ -548,16 +750,17 @@ private struct HMRootRemoteWorkspaceList: View {
                                     isCurrent: false,
                                     preview: row.preview,
                                     hasContextMenu: true,
-                                    canPin: false,
-                                    canRename: false,
-                                    canFork: false,
-                                    canArchive: false,
+                                    canPin: !archived && filesWriteAllowed,
+                                    canRename: !archived && inputAllowed,
+                                    canFork: !archived && dispatchAllowed,
+                                    canArchive: !archived && filesWriteAllowed,
                                     canTrash: false,
                                     canPermanentDelete: false,
                                     deleteDisabled: archived,
                                     isArchived: archived,
-                                    canUnarchive: archived,
-                                    isRemoteReadOnly: true)
+                                    canUnarchive: archived && filesWriteAllowed,
+                                    isRemote: true,
+                                    remoteWritesDisabled: writeDisabled)
         ZStack(alignment: .trailing) {
             HMDrawerRowView(row: drawerRow,
                             onSelect: {
@@ -570,30 +773,368 @@ private struct HMRootRemoteWorkspaceList: View {
                             },
                             onAction: { action, _ in
                                 handleRemoteAction(action, row: row)
-                            })
-            if state.isRestoringSessionID == row.id {
-                ProgressView()
-                    .controlSize(.small)
-                    .padding(.trailing, 10)
-                    .accessibilityHidden(true)
-            }
+                            },
+                            titleLeadingInset: 34,
+                            trailingAccessoryWidth: 44)
+            remoteSessionAccessory(menuRow: drawerRow, row: row)
+                .frame(width: 44, height: 44)
         }
+    }
+
+    @ViewBuilder
+    private func remoteSessionAccessory(menuRow: HMDrawerRow, row: RemoteSessionRow) -> some View {
+        if state.isWritePending(sessionID: row.id) {
+            ProgressView()
+                .controlSize(.small)
+                .tint(HMColor.textSecondary)
+                .frame(width: 44, height: 44)
+                .allowsHitTesting(false)
+                .accessibilityLabel("正在处理远程会话操作")
+        } else {
+            Menu {
+                hmDrawerMenuItems(for: menuRow, perform: { action, _ in
+                    handleRemoteAction(action, row: row)
+                })
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 18, weight: .medium))
+                    .foregroundStyle(HMColor.textSecondary)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .menuStyle(.button)
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(row.title) 的远程会话操作")
+        }
+    }
+
+    private func remoteSessionWriteAllowed(permission: String, sessionID: String) -> Bool {
+        guard !state.isWritePending(sessionID: sessionID) else { return false }
+        return state.permissionGranted(permission) != false
     }
 
     private func handleRemoteAction(_ action: HMDrawerAction, row: RemoteSessionRow) {
         switch action {
-        case .unarchive:
+        case .tags:
+            queueTagEditor(for: row)
+        case .alerts:
+            queueTaskNotificationSheet(taskNotificationSessionContext(for: row))
+        case .pin:
+            guard remoteSessionWriteAllowed(permission: "files.write", sessionID: row.id) else { return }
             HMHaptics.tap()
-            Task { await state.restoreArchivedSession(row, profile: profile) }
+            Task { await state.setSessionPinned(!row.pinned, sessionID: row.id, profile: profile) }
+        case .rename:
+            guard remoteSessionWriteAllowed(permission: "input", sessionID: row.id) else { return }
+            queueRemotePrompt(.renameSession(sessionID: row.id, title: row.title))
+        case .fork:
+            guard remoteSessionWriteAllowed(permission: "dispatch", sessionID: row.id) else { return }
+            HMHaptics.tap()
+            Task {
+                if let childID = await state.forkSession(sessionID: row.id, profile: profile),
+                   let child = state.sessions.first(where: { $0.id == childID }) {
+                    onOpenRow(child)
+                }
+            }
         case .copyID:
             UIPasteboard.general.string = row.id
             HMHaptics.success()
         case .refresh:
             HMHaptics.tap()
             onRefresh()
+        case .archive:
+            guard remoteSessionWriteAllowed(permission: "files.write", sessionID: row.id) else { return }
+            if row.running {
+                queueRemotePrompt(.archiveRunningSession(sessionID: row.id, title: row.title))
+            } else {
+                HMHaptics.tap()
+                Task { await state.archiveSession(sessionID: row.id, stopActivity: false, profile: profile) }
+            }
+        case .unarchive:
+            guard remoteSessionWriteAllowed(permission: "files.write", sessionID: row.id) else { return }
+            HMHaptics.tap()
+            Task { await state.restoreArchivedSession(row, profile: profile) }
         default:
             break
         }
+    }
+
+    // MARK: - 远程动作弹窗（统一单一 alert，0.35s 避开菜单收起）
+
+    private var remotePromptBinding: Binding<Bool> {
+        Binding(get: { remotePrompt != nil },
+                set: { presented in
+                    if !presented { dismissRemotePrompt() }
+                })
+    }
+
+    private func queueRemotePrompt(_ kind: RemotePromptKind, delay: TimeInterval = 0.35) {
+        promptToken &+= 1
+        let token = promptToken
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+            guard token == promptToken else { return }
+            presentRemotePrompt(RemotePrompt(kind: kind))
+        }
+    }
+
+    private func presentRemotePrompt(_ prompt: RemotePrompt) {
+        if case .sessionActive(let active) = prompt.kind {
+            guard state.sessionActivePrompt?.id == active.id else { return }
+        }
+        guard remotePrompt == nil, activeRootSheet == nil else {
+            queuedPromptKind = prompt.kind
+            return
+        }
+        switch prompt.kind {
+        case .renameSession(_, let title):
+            remotePromptText = title
+        case .renameWorkspace(_, let title):
+            remotePromptText = title
+        default:
+            remotePromptText = ""
+        }
+        remotePrompt = prompt
+    }
+
+    private func presentQueuedPromptAfterSheet() {
+        guard let next = queuedPromptKind else { return }
+        queuedPromptKind = nil
+        queueRemotePrompt(next, delay: 0.35)
+    }
+
+    private func dismissRemotePrompt() {
+        guard let current = remotePrompt else { return }
+        remotePrompt = nil
+        if case .sessionActive(let active) = current.kind,
+           state.sessionActivePrompt?.id == active.id {
+            state.clearSessionActivePrompt()
+        }
+        guard let next = queuedPromptKind else { return }
+        queuedPromptKind = nil
+        queueRemotePrompt(next, delay: 0.35)
+    }
+
+    private func remotePromptTitle(_ prompt: RemotePrompt?) -> String {
+        guard let prompt else { return "远程操作" }
+        switch prompt.kind {
+        case .renameSession:
+            return "重命名会话"
+        case .archiveRunningSession, .sessionActive:
+            return "停止并归档此会话？"
+        case .renameWorkspace:
+            return "重命名工作区"
+        case .addWorkspaceDirectory:
+            return "添加目录"
+        case .deleteWorkspace:
+            return "删除工作区？"
+        }
+    }
+
+    private func remotePromptMessage(_ kind: RemotePromptKind) -> String {
+        switch kind {
+        case .renameSession(_, let title):
+            let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty
+                ? "输入新的会话标题，保存后同步到远程电脑。"
+                : "为「\(trimmed)」输入新的会话标题，保存后同步到远程电脑。"
+        case .archiveRunningSession(_, let title):
+            return "「\(title)」仍有正在进行的工作。归档会先停止这些工作；之后可在筛选菜单中查看并取消归档，被停止的工作不会自动继续。"
+        case .sessionActive(let active):
+            var lines: [String] = []
+            if let raw = active.message?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+                lines.append(raw)
+            }
+            let summary = active.activity.map(\.summaryText).joined(separator: "、")
+            if !summary.isEmpty {
+                lines.append("电脑端仍在运行：\(summary)。")
+            }
+            lines.append("「\(active.title)」需先停止这些活动才能归档；确认后将停止并归档，取消会保留会话。")
+            return lines.joined(separator: "\n")
+        case .renameWorkspace(_, let title):
+            return "为工作区「\(title)」输入新名称；只修改电脑端工作区登记，不移动目录或会话。"
+        case .addWorkspaceDirectory(_, let title, let directories):
+            var text = "向「\(title)」添加电脑上的目录。请输入电脑上的绝对路径，且位于电脑允许访问的范围内。"
+            let dirs = directories.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            if !dirs.isEmpty {
+                text += "\n当前目录：\(dirs.joined(separator: "、"))"
+            }
+            return text
+        case .deleteWorkspace(_, let title):
+            return "将把「\(title)」从工作区列表中移除。目录和会话记录会保留，其会话将显示在「未分组」下。"
+        }
+    }
+
+    @ViewBuilder
+    private func remotePromptActions(_ prompt: RemotePrompt) -> some View {
+        switch prompt.kind {
+        case .renameSession(let sessionID, _):
+            TextField("会话标题", text: $remotePromptText)
+            Button("取消", role: .cancel) { dismissRemotePrompt() }
+            Button("保存") {
+                let title = remotePromptText
+                dismissRemotePrompt()
+                HMHaptics.tap()
+                Task { await state.renameSession(sessionID: sessionID, title: title, profile: profile) }
+            }
+        case .renameWorkspace(let workspaceID, _):
+            TextField("工作区名称", text: $remotePromptText)
+            Button("取消", role: .cancel) { dismissRemotePrompt() }
+            Button("保存") {
+                let title = remotePromptText
+                dismissRemotePrompt()
+                HMHaptics.tap()
+                Task { await state.renameWorkspace(workspaceID: workspaceID, title: title, profile: profile) }
+            }
+        case .addWorkspaceDirectory(let workspaceID, _, _):
+            TextField("例如：/Users/name/project 或 D:\\project", text: $remotePromptText)
+            Button("取消", role: .cancel) { dismissRemotePrompt() }
+            Button("添加") {
+                let path = remotePromptText
+                dismissRemotePrompt()
+                HMHaptics.tap()
+                Task { await state.addWorkspaceDirectory(workspaceID: workspaceID, path: path, profile: profile) }
+            }
+        case .deleteWorkspace(let workspaceID, _):
+            Button("取消", role: .cancel) { dismissRemotePrompt() }
+            Button("删除工作区", role: .destructive) {
+                dismissRemotePrompt()
+                HMHaptics.tap()
+                Task { await state.deleteWorkspace(workspaceID: workspaceID, profile: profile) }
+            }
+        case .archiveRunningSession(let sessionID, _):
+            Button("取消", role: .cancel) { dismissRemotePrompt() }
+            Button("停止并归档", role: .destructive) {
+                dismissRemotePrompt()
+                HMHaptics.tap()
+                Task { await state.archiveSession(sessionID: sessionID, stopActivity: true, profile: profile) }
+            }
+        case .sessionActive(let active):
+            Button("取消", role: .cancel) {
+                state.clearSessionActivePrompt()
+                dismissRemotePrompt()
+            }
+            Button("停止并归档", role: .destructive) {
+                let sessionID = active.id
+                state.clearSessionActivePrompt()
+                dismissRemotePrompt()
+                HMHaptics.tap()
+                Task { await state.archiveSession(sessionID: sessionID, stopActivity: true, profile: profile) }
+            }
+        }
+    }
+
+    // MARK: - 远程根列表 sheet（标签编辑 / 任务提醒统一为一个 activeRootSheet）
+
+    @ViewBuilder
+    private func remoteRootSheetContent(_ sheet: RemoteRootSheet) -> some View {
+        switch sheet {
+        case .tags(let target):
+            SessionTagEditorSheet(target: target,
+                                  initialTags: metadata.tags(scope: target.scope, sessionID: target.sessionID),
+                                  onSave: { tags in
+                metadata.setTags(tags, scope: target.scope, sessionID: target.sessionID)
+            })
+        case .taskNotifications(let context):
+            TaskNotificationSettingsSheet(context: context,
+                                          preferences: taskNotificationPreferences,
+                                          initialValues: taskNotificationPreferences.resolvedValues(for: context))
+        }
+    }
+
+    private func taskNotificationSessionContext(for row: RemoteSessionRow) -> TaskNotificationTargetContext {
+        let workspaceID = groupedAll.first(where: { group in
+            !group.isUngrouped && group.sessions.contains(where: { $0.id == row.id })
+        })?.id
+        return TaskNotificationTargetContext(scope: metadataScope,
+                                             target: .session(row.id),
+                                             title: row.title,
+                                             workspaceID: workspaceID)
+    }
+
+    private func taskNotificationWorkspaceContext(for group: RemoteWorkspaceGroup) -> TaskNotificationTargetContext {
+        let item = workspaceItem(for: group.id)
+        return TaskNotificationTargetContext(scope: metadataScope,
+                                             target: .workspace(group.id),
+                                             title: item?.title ?? group.title,
+                                             workspaceID: nil)
+    }
+
+    private func queueTaskNotificationSheet(_ context: TaskNotificationTargetContext) {
+        rootSheetRequestToken &+= 1
+        let token = rootSheetRequestToken
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            guard token == rootSheetRequestToken else { return }
+            activeRootSheet = .taskNotifications(context)
+        }
+    }
+
+    /// 等原生 contextMenu 收起后再呈现 sheet；本地标签只写本机 store，不发远程写请求。
+    private func queueTagEditor(for row: RemoteSessionRow) {
+        rootSheetRequestToken &+= 1
+        let token = rootSheetRequestToken
+        let target = SessionTagEditorTarget(sessionID: row.id, title: row.title, scope: metadataScope)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            guard token == rootSheetRequestToken else { return }
+            activeRootSheet = .tags(target)
+        }
+    }
+
+    // MARK: - 远程列表 pendingInteraction 观察（初始 load 不补发，仅真实刷新 nil→非 nil 提醒）
+
+    private func pendingInteractionMap(_ rows: [RemoteSessionRow]) -> [String: String] {
+        var map: [String: String] = [:]
+        for row in rows {
+            if let raw = row.pendingInteraction?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !raw.isEmpty {
+                map[row.id] = raw
+            }
+        }
+        return map
+    }
+
+    private func primeRemotePendingBaseline() {
+        remotePendingBaseline = pendingInteractionMap(state.sessions)
+        remotePendingBaselineReady = !state.sessions.isEmpty
+            || (state.status == .online && !state.isLoading)
+    }
+
+    private func markRemotePendingBaselineReadyIfNeeded() {
+        guard !remotePendingBaselineReady else { return }
+        guard state.status == .online, !state.isLoading else { return }
+        remotePendingBaseline = pendingInteractionMap(state.sessions)
+        remotePendingBaselineReady = true
+    }
+
+    private func handleRemoteSessionsChange(_ rows: [RemoteSessionRow]) {
+        let snapshot = pendingInteractionMap(rows)
+        guard remotePendingBaselineReady else {
+            if !rows.isEmpty || (state.status == .online && !state.isLoading) {
+                remotePendingBaseline = snapshot
+                remotePendingBaselineReady = true
+            }
+            return
+        }
+        for row in rows {
+            guard let pending = snapshot[row.id], !pending.isEmpty else { continue }
+            let previous = remotePendingBaseline[row.id] ?? ""
+            if previous.isEmpty {
+                notifyRemoteAttention(for: row, pending: pending)
+            }
+        }
+        remotePendingBaseline = snapshot
+    }
+
+    private func notifyRemoteAttention(for row: RemoteSessionRow, pending: String) {
+        let workspaceID = groupedAll.first(where: { group in
+            !group.isUngrouped && group.sessions.contains(where: { $0.id == row.id })
+        })?.id
+        // 远程列表只下发 pendingInteraction 类型（approval / plan-review / question），无请求 ID；
+        // 用本次 nil→非 nil 跃迁时间作为事件键，确保通知标识唯一且同一快照不会重复提醒。
+        let transitionKey = "remote|\(profile.id.uuidString)|\(row.id)|attention|\(pending)|\(Date().timeIntervalSince1970)"
+        taskNotifications.notify(category: .attention,
+                                 destination: .remote(profileID: profile.id, sessionID: row.id),
+                                 title: row.title,
+                                 workspaceID: workspaceID,
+                                 eventKey: transitionKey)
     }
 
     private func showLocalNotice(_ text: String) {
@@ -612,17 +1153,11 @@ private struct HMRootRemoteWorkspaceList: View {
 private func remoteArchivedNotices(_ state: RemoteConnectionState) -> some View {
     if let notice = state.archivedGroupingNotice {
         HMNotice(text: notice, tone: .warning, icon: "exclamationmark.triangle.fill")
-            .padding(.horizontal, 10)
-            .padding(.bottom, 8)
     }
     if let error = state.archivedActionError {
         HMNotice(text: error, tone: .error, icon: "exclamationmark.triangle.fill")
-            .padding(.horizontal, 10)
-            .padding(.bottom, 8)
     }
     if let success = state.archivedActionSuccess {
         HMNotice(text: success, tone: .success, icon: "checkmark.circle.fill")
-            .padding(.horizontal, 10)
-            .padding(.bottom, 8)
     }
 }

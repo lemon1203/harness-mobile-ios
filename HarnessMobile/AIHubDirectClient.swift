@@ -66,6 +66,29 @@ struct AIHubPairedCredentials: Codable, Equatable, CustomStringConvertible, Cust
     }
 }
 
+/// 服务端 `workspace/session-active` 的活动明细（`details.activity[]`）；只保留可展示的 kind/items。
+struct AIHubSessionActivityItem: Equatable {
+    let id: String
+    let label: String?
+}
+
+struct AIHubSessionActivity: Equatable {
+    let kind: String
+    let items: [AIHubSessionActivityItem]
+
+    /// 给 UI/错误文案用的简短中文摘要（不推断未知 family，原样显示 protocol kind）。
+    var summaryText: String {
+        let count = items.isEmpty ? 1 : items.count
+        switch kind {
+        case "turn": return "\(count) 个运行中的回合"
+        case "subagent": return "\(count) 个子代理"
+        case "job": return "\(count) 个后台任务"
+        case "schedule": return "\(count) 个定时任务"
+        default: return "\(count) 个 \(kind) 活动"
+        }
+    }
+}
+
 enum AIHubDirectError: Error, LocalizedError, Equatable {
     case invalidBaseURL
     case invalidTicket
@@ -78,6 +101,12 @@ enum AIHubDirectError: Error, LocalizedError, Equatable {
     case invalidResponse
     case decryptionFailed
     case unsupportedCompression
+    /// 403 明文 `permission-denied`：设备已登录但缺少该操作所需权限（不等于凭据失效）。
+    case permissionDenied(required: String?, granted: [String]?, message: String?)
+    /// 403 明文 `outside-allowed`：路径不在电脑允许区内。
+    case outsideAllowed(message: String?)
+    /// 400 `workspace/session-active`：会话仍有运行中活动；`activity`/`sessionId` 来自 `error.details`。
+    case sessionActive(message: String?, sessionId: String?, activity: [AIHubSessionActivity])
 
     var errorDescription: String? {
         switch self {
@@ -122,6 +151,28 @@ enum AIHubDirectError: Error, LocalizedError, Equatable {
             }
             if let code, !code.isEmpty { return "AI Hub 请求失败（\(code)）" }
             return "AI Hub 请求失败（HTTP \(statusCode)）"
+        case .permissionDenied(let required, _, _):
+            let need = required?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let need, !need.isEmpty {
+                return "当前配对权限不足（需要 \(need) 权限）。请在电脑端插件把本设备调到「完整」档或重新配对。"
+            }
+            return "当前配对权限不足，无法执行该操作。请在电脑端插件把本设备调到「完整」档或重新配对。"
+        case .outsideAllowed(let message):
+            if let message {
+                let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { return "路径受限：\(trimmed)" }
+            }
+            return "该路径不在电脑允许访问的目录范围内。"
+        case .sessionActive(let message, _, let activity):
+            let summary = activity.map(\.summaryText).joined(separator: "、")
+            if !summary.isEmpty {
+                return "这个会话仍有任务在运行（\(summary)），请先停止运行中的任务后再归档。"
+            }
+            if let message {
+                let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { return "这个会话仍有任务在运行：\(trimmed)" }
+            }
+            return "这个会话仍有任务在运行，请先停止运行中的任务后再归档。"
         case .unauthorized(let reason):
             switch reason {
             case "device-revoked":
@@ -151,6 +202,73 @@ enum AIHubDirectError: Error, LocalizedError, Equatable {
             return "AI Hub 返回了当前版本不支持的压缩响应。"
         }
     }
+
+    // MARK: - 只读分类访问（供 RemoteConnectionState/UI 判定，不依赖字符串猜测）
+
+    var httpStatusCode: Int? {
+        switch self {
+        case .http(let statusCode, _, _, _): return statusCode
+        case .permissionDenied, .outsideAllowed: return 403
+        case .sessionActive: return 400
+        default: return nil
+        }
+    }
+
+    var failureCode: String? {
+        switch self {
+        case .http(_, let code, _, _): return code
+        case .permissionDenied: return "permission-denied"
+        case .outsideAllowed: return "outside-allowed"
+        case .sessionActive: return "workspace/session-active"
+        case .unauthorized(let reason): return reason
+        default: return nil
+        }
+    }
+
+    var requiredPermission: String? {
+        if case .permissionDenied(let required, _, _) = self { return required }
+        return nil
+    }
+
+    var grantedPermissions: [String]? {
+        if case .permissionDenied(_, let granted, _) = self { return granted }
+        return nil
+    }
+
+    var sessionActivity: [AIHubSessionActivity] {
+        if case .sessionActive(_, _, let activity) = self { return activity }
+        return []
+    }
+
+    var activitySessionID: String? {
+        if case .sessionActive(_, let sessionId, _) = self { return sessionId }
+        return nil
+    }
+
+    var isPermissionDenied: Bool {
+        if case .permissionDenied = self { return true }
+        return false
+    }
+
+    var isOutsideAllowed: Bool {
+        if case .outsideAllowed = self { return true }
+        return false
+    }
+
+    var isSessionActive: Bool {
+        if case .sessionActive = self { return true }
+        return false
+    }
+
+    /// 401 类 / 本机凭据不可用：远程状态应转为 needsRepair、请用户重新配对。
+    var requiresRepair: Bool {
+        switch self {
+        case .unauthorized, .invalidCredentials, .invalidBaseURL:
+            return true
+        default:
+            return false
+        }
+    }
 }
 
 /// 单次 HTTP 失败的服务端信息（不进入任何日志）；时钟偏差校准与错误映射在这里统一处理。
@@ -161,6 +279,9 @@ private struct AIHubServerFailure: Error {
     let retryAfter: Int?
     let serverTime: Double?
     let required: String?
+    let granted: [String]?
+    let activity: [AIHubSessionActivity]
+    let activitySessionId: String?
 }
 
 /// AI Hub 直连客户端（协议 v2）：一次性票据加密配对、E2EE 请求/响应信封与只读会话接口。
@@ -329,12 +450,18 @@ final class AIHubDirectClient {
     // MARK: - 普通 E2EE 请求
 
     /// 通用 v2 E2EE 请求。path 可为 `sessions` 或含 `/api/mobile/v1/` 的路径；query 须已编码且保留实际顺序。
-    func send(method: String, path: String, query: String = "", jsonBody: JSONObject? = nil) async throws -> JSONObject {
+    /// `requestId`（可选）写入 `X-Dsh-Request-Id`；时钟偏差自动重发沿用同一值，供写端点幂等/重放使用。
+    func send(method: String,
+              path: String,
+              query: String = "",
+              jsonBody: JSONObject? = nil,
+              requestId: String? = nil) async throws -> JSONObject {
         let normalizedBase = try Self.normalizedBaseURL(baseURL)
         let httpMethod = method.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         guard !httpMethod.isEmpty else { throw AIHubDirectError.invalidRequest("HTTP 方法不能为空。") }
         let signedPath = try Self.signedPath(for: path)
         let actualQuery = try Self.normalizedQuery(query)
+        let normalizedRequestID = try Self.normalizedRequestID(requestId)
 
         guard !paired.instanceId.isEmpty, !paired.deviceId.isEmpty, !paired.deviceCredential.isEmpty,
               Self.isValidDeviceKey(paired.deviceKeyBase64URL),
@@ -375,7 +502,8 @@ final class AIHubDirectClient {
                                           query: actualQuery,
                                           plaintext: plaintext,
                                           normalizedBase: normalizedBase,
-                                          keys: keys)
+                                          keys: keys,
+                                          requestId: normalizedRequestID)
             } catch let failure as AIHubServerFailure {
                 if failure.code == "e2ee-clock-skew", !retriedClockSkew,
                    let serverTime = failure.serverTime, serverTime.isFinite {
@@ -393,7 +521,8 @@ final class AIHubDirectClient {
                           query: String,
                           plaintext: Data?,
                           normalizedBase: URL,
-                          keys: AIHubE2EE.SessionKeys) async throws -> JSONObject {
+                          keys: AIHubE2EE.SessionKeys,
+                          requestId: String?) async throws -> JSONObject {
         let ts = currentTimestampMillis()
         let nonceHeader = AIHubE2EE.base64URLEncode(AIHubE2EE.randomNonce())
         var bodyBytes: Data?
@@ -437,6 +566,9 @@ final class AIHubDirectClient {
         request.setValue(paired.instanceId, forHTTPHeaderField: "X-Dsh-Instance")
         request.setValue("Harness Mobile", forHTTPHeaderField: "X-Dsh-Device-Name")
         request.setValue("ios", forHTTPHeaderField: "X-Dsh-Platform")
+        if let requestId {
+            request.setValue(requestId, forHTTPHeaderField: "X-Dsh-Request-Id")
+        }
 
         let (data, response) = try await Self.perform(request, session: session)
         let retryAfter = Self.retryAfterSeconds(response.value(forHTTPHeaderField: "Retry-After"))
@@ -591,6 +723,110 @@ final class AIHubDirectClient {
         let trimmedRequestID = requestId.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedRequestID.isEmpty { body["requestId"] = trimmedRequestID }
         return try await send(method: "POST", path: "workspace/unarchive-session", jsonBody: body)
+    }
+
+    // MARK: - 远程写接口（均走现有 v2 E2EE `send`；成功返回原始 JSONObject）
+
+    /// POST `/api/mobile/v1/session/rename`（input）`{sessionId,title}`；支持 requestId 幂等。
+    func renameSession(sessionId: String, title: String, requestId: String = UUID().uuidString) async throws -> JSONObject {
+        let trimmedSessionID = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedSessionID.isEmpty else { throw AIHubDirectError.invalidRequest("缺少 sessionId。") }
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTitle.isEmpty else { throw AIHubDirectError.invalidRequest("会话标题不能为空。") }
+        return try await send(method: "POST",
+                              path: "session/rename",
+                              jsonBody: ["sessionId": trimmedSessionID, "title": trimmedTitle],
+                              requestId: requestId)
+    }
+
+    /// POST `/api/mobile/v1/session/fork`（dispatch）`{sessionId}`；唯一非幂等写，重试必须复用同一 requestId。
+    /// 不传 increaseTitle/atSeq；子会话 id 在成功响应的 `sessionId` 字段。
+    func forkSession(sessionId: String, requestId: String = UUID().uuidString) async throws -> JSONObject {
+        let trimmed = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw AIHubDirectError.invalidRequest("缺少 sessionId。") }
+        return try await send(method: "POST",
+                              path: "session/fork",
+                              jsonBody: ["sessionId": trimmed],
+                              requestId: requestId)
+    }
+
+    /// POST `/api/mobile/v1/workspace/pin-session`（files.write）`{sessionId}`；响应含完整 `pinnedSessionIds`。
+    func pinSession(sessionId: String, requestId: String = UUID().uuidString) async throws -> JSONObject {
+        try await sessionFlagWrite(path: "workspace/pin-session", sessionId: sessionId, requestId: requestId)
+    }
+
+    /// POST `/api/mobile/v1/workspace/unpin-session`（files.write）`{sessionId}`；响应含完整 `pinnedSessionIds`。
+    func unpinSession(sessionId: String, requestId: String = UUID().uuidString) async throws -> JSONObject {
+        try await sessionFlagWrite(path: "workspace/unpin-session", sessionId: sessionId, requestId: requestId)
+    }
+
+    private func sessionFlagWrite(path: String, sessionId: String, requestId: String) async throws -> JSONObject {
+        let trimmed = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw AIHubDirectError.invalidRequest("缺少 sessionId。") }
+        return try await send(method: "POST",
+                              path: path,
+                              jsonBody: ["sessionId": trimmed],
+                              requestId: requestId)
+    }
+
+    /// POST `/api/mobile/v1/workspace/archive-session`（files.write）`{sessionId,stopActivity?}`。
+    /// 仅 `stopActivity == true` 时携带该字段；运行中未带会以 `workspace/session-active` 拒绝。
+    func archiveSession(sessionId: String, stopActivity: Bool = false, requestId: String = UUID().uuidString) async throws -> JSONObject {
+        let trimmed = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw AIHubDirectError.invalidRequest("缺少 sessionId。") }
+        var body: JSONObject = ["sessionId": trimmed]
+        if stopActivity { body["stopActivity"] = true }
+        return try await send(method: "POST",
+                              path: "workspace/archive-session",
+                              jsonBody: body,
+                              requestId: requestId)
+    }
+
+    /// POST `/api/mobile/v1/workspace/rename`（files.write）`{workspaceId,title}`；插件无幂等，返回 `workspace`。
+    func renameWorkspace(workspaceId: String, title: String) async throws -> JSONObject {
+        let trimmedWorkspaceID = workspaceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedWorkspaceID.isEmpty else { throw AIHubDirectError.invalidRequest("缺少 workspaceId。") }
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTitle.isEmpty else { throw AIHubDirectError.invalidRequest("工作区名称不能为空。") }
+        return try await send(method: "POST",
+                              path: "workspace/rename",
+                              jsonBody: ["workspaceId": trimmedWorkspaceID, "title": trimmedTitle])
+    }
+
+    /// POST `/api/mobile/v1/workspace/delete`（files.write）`{workspaceId}`；删除登记，保留目录与会话/归档集合。
+    func deleteWorkspace(workspaceId: String) async throws -> JSONObject {
+        let trimmedWorkspaceID = workspaceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedWorkspaceID.isEmpty else { throw AIHubDirectError.invalidRequest("缺少 workspaceId。") }
+        return try await send(method: "POST",
+                              path: "workspace/delete",
+                              jsonBody: ["workspaceId": trimmedWorkspaceID])
+    }
+
+    /// POST `/api/mobile/v1/workspace/add-directory`（files.write）`{workspaceId,path}`；path 必须为绝对路径。
+    /// 有效结果以响应的 `directories` 为准（`workspace` 字段可能为空），写后应 `fresh=1` 重读。
+    func addWorkspaceDirectory(workspaceId: String, path: String) async throws -> JSONObject {
+        let trimmedWorkspaceID = workspaceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedWorkspaceID.isEmpty else { throw AIHubDirectError.invalidRequest("缺少 workspaceId。") }
+        guard !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw AIHubDirectError.invalidRequest("缺少目录 path。")
+        }
+        guard Self.isAbsoluteRemotePath(path) else {
+            throw AIHubDirectError.invalidRequest("目录 path 必须是绝对路径。")
+        }
+        return try await send(method: "POST",
+                              path: "workspace/add-directory",
+                              jsonBody: ["workspaceId": trimmedWorkspaceID, "path": path])
+    }
+
+    /// 远端绝对路径：POSIX `/...`、UNC/Windows `\\...` 或盘符 `C:\...` / `C:/...`。
+    private static func isAbsoluteRemotePath(_ path: String) -> Bool {
+        guard !path.isEmpty else { return false }
+        if path.hasPrefix("/") || path.hasPrefix("\\") { return true }
+        let scalars = Array(path.unicodeScalars)
+        guard scalars.count >= 3 else { return false }
+        let first = scalars[0].value
+        let isDriveLetter = (first >= 65 && first <= 90) || (first >= 97 && first <= 122)
+        return isDriveLetter && scalars[1].value == 58 && (scalars[2].value == 47 || scalars[2].value == 92)
     }
 
     /// GET `/api/mobile/v1/session/messages`：普通会话按 sessionId 读取；子代理必须同时提供 parentSessionId 与有效 mode。
@@ -1002,6 +1238,16 @@ final class AIHubDirectClient {
         (raw["ok"] as? Bool) == false
     }
 
+    private static func normalizedRequestID(_ raw: String?) throws -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        guard trimmed.count <= 128 else {
+            throw AIHubDirectError.invalidRequest("requestId 过长（最多 128 个字符）。")
+        }
+        return trimmed
+    }
+
     private static func retryAfterSeconds(_ header: String?) -> Int? {
         guard let header else { return nil }
         return Int(header.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -1011,30 +1257,80 @@ final class AIHubDirectClient {
         parseServerFailure(raw: jsonObject(data), statusCode: statusCode, retryAfter: retryAfter)
     }
 
+    private static func stringArray(_ value: Any?) -> [String]? {
+        guard let raw = value as? [Any] else { return nil }
+        return raw.compactMap { $0 as? String }
+    }
+
+    private static func parseActivity(_ details: JSONObject?, activity value: Any?) -> ([AIHubSessionActivity], String?) {
+        var activityList: [AIHubSessionActivity] = []
+        if let rawActivity = value as? [JSONObject] {
+            for entry in rawActivity {
+                guard let kind = (entry["kind"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !kind.isEmpty else { continue }
+                var items: [AIHubSessionActivityItem] = []
+                if let rawItems = entry["items"] as? [JSONObject] {
+                    for rawItem in rawItems {
+                        guard let id = rawItem["id"] as? String, !id.isEmpty else { continue }
+                        let rawLabel = (rawItem["label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let label = (rawLabel?.isEmpty == false) ? rawLabel : nil
+                        items.append(AIHubSessionActivityItem(id: id, label: label))
+                    }
+                }
+                activityList.append(AIHubSessionActivity(kind: kind, items: items))
+            }
+        } else if let single = value as? JSONObject {
+            // 兼容单条活动对象（仍要求有 protocol kind）。
+            if let kind = (single["kind"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !kind.isEmpty {
+                activityList.append(AIHubSessionActivity(kind: kind, items: []))
+            }
+        }
+        let sessionId = (details?["sessionId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (activityList, (sessionId?.isEmpty == false) ? sessionId : nil)
+    }
+
     private static func parseServerFailure(raw: JSONObject?, statusCode: Int, retryAfter: Int?) -> AIHubServerFailure {
         var code: String?
         var message: String?
         var serverTime: Double?
         var required: String?
+        var granted: [String]?
+        var activity: [AIHubSessionActivity] = []
+        var activitySessionId: String?
         if let raw {
-            if let nested = raw["error"] as? JSONObject {
+            let nested = raw["error"] as? JSONObject
+            if let nested {
                 code = nested["code"] as? String
                 message = nested["message"] as? String
                 serverTime = numberValue(nested["serverTime"])
                 required = nested["required"] as? String
+                granted = stringArray(nested["granted"])
             } else if let text = raw["error"] as? String {
                 message = text
             }
             if code == nil { code = raw["code"] as? String }
             if message == nil { message = raw["message"] as? String }
             if serverTime == nil { serverTime = numberValue(raw["serverTime"]) }
+            if required == nil { required = raw["required"] as? String }
+            if granted == nil { granted = stringArray(raw["granted"]) }
+            // details 通常在 error.details；同时兼容顶层 details。activity 在 details.activity。
+            let nestedDetails = nested?["details"] as? JSONObject
+            let topDetails = raw["details"] as? JSONObject
+            let details = nestedDetails ?? topDetails
+            let rawActivity = details?["activity"] ?? raw["activity"]
+            let parsed = parseActivity(details, activity: rawActivity)
+            activity = parsed.0
+            activitySessionId = parsed.1
         }
         return AIHubServerFailure(statusCode: statusCode,
                                   code: code,
                                   message: message,
                                   retryAfter: retryAfter,
                                   serverTime: serverTime,
-                                  required: required)
+                                  required: required,
+                                  granted: granted,
+                                  activity: activity,
+                                  activitySessionId: activitySessionId)
     }
 
     private static func mapFailure(_ failure: AIHubServerFailure) -> AIHubDirectError {
@@ -1044,6 +1340,20 @@ final class AIHubDirectClient {
         if failure.statusCode == 401 {
             let reason = failure.code ?? failure.message ?? "unauthorized"
             return .unauthorized(reason: reason)
+        }
+        // 协议业务码优先于状态码归类：403 permission-denied 不够权限，不等于凭据失效。
+        if failure.code == "permission-denied" {
+            return .permissionDenied(required: failure.required,
+                                     granted: failure.granted,
+                                     message: failure.message)
+        }
+        if failure.code == "outside-allowed" {
+            return .outsideAllowed(message: failure.message)
+        }
+        if failure.code == "workspace/session-active" {
+            return .sessionActive(message: failure.message,
+                                  sessionId: failure.activitySessionId,
+                                  activity: failure.activity)
         }
         if failure.statusCode == 403 {
             let code = failure.code ?? "forbidden"

@@ -192,6 +192,17 @@ struct RemoteSessionRow: Identifiable, Equatable {
         }
         return rows
     }
+
+    /// 写成功后本地乐观更新用（随后仍会 `fresh=1` 重读权威列表）。
+    func with(title: String? = nil, pinned: Bool? = nil) -> RemoteSessionRow {
+        RemoteSessionRow(id: id,
+                         title: title ?? self.title,
+                         running: running,
+                         updatedAt: updatedAt,
+                         preview: preview,
+                         pinned: pinned ?? self.pinned,
+                         pendingInteraction: pendingInteraction)
+    }
 }
 
 /// 远程侧栏的工作区分组；仅含至少一条可见会话的工作区，未归属会话归入末尾 `__ungrouped__`。
@@ -204,6 +215,14 @@ struct RemoteWorkspaceGroup: Identifiable, Equatable {
     let sessions: [RemoteSessionRow]
 
     var isUngrouped: Bool { id == Self.ungroupedID }
+
+    func replacingSessions(_ sessions: [RemoteSessionRow]) -> RemoteWorkspaceGroup {
+        RemoteWorkspaceGroup(id: id, title: title, path: path, sessions: sessions)
+    }
+
+    func replacingTitle(_ title: String) -> RemoteWorkspaceGroup {
+        RemoteWorkspaceGroup(id: id, title: title, path: path, sessions: sessions)
+    }
 
     /// 按工作区返回顺序分组，保持 sessions 原始顺序；同一会话只归属第一个命中的工作区。
     /// workspaces 响应缺失/形状无效时降级为末尾单个「未分组」，不影响已成功取得的 sessions。
@@ -259,12 +278,81 @@ struct RemoteWorkspaceGroup: Identifiable, Equatable {
         RemoteWorkspaceGroup(id: ungroupedID, title: "未分组", path: "", sessions: sessions)
     }
 
-    private static func fallbackWorkspaceTitle(_ path: String) -> String {
+    static func fallbackWorkspaceTitle(_ path: String) -> String {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
         let parts = trimmed.split(whereSeparator: { $0 == "/" || $0 == "\\" })
         if let last = parts.last, !last.isEmpty { return String(last) }
         return "未命名工作区"
     }
+}
+
+/// `/api/mobile/v1/workspaces` 的权威工作区项（不要求含会话）；供工作区重命名/添加目录/删除与空工作区菜单使用。
+struct RemoteWorkspaceItem: Identifiable, Equatable {
+    let id: String
+    let title: String
+    let path: String
+    let sessionIds: [String]
+    let directories: [String]
+
+    func with(title: String? = nil, directories: [String]? = nil) -> RemoteWorkspaceItem {
+        RemoteWorkspaceItem(id: id,
+                            title: title ?? self.title,
+                            path: path,
+                            sessionIds: sessionIds,
+                            directories: directories ?? self.directories)
+    }
+
+    /// 解析失败（没有 items 数组）返回 nil，由调用方保留降级提示；空数组表示电脑端确实没有工作区。
+    static func items(from reply: JSONObject) -> [RemoteWorkspaceItem]? {
+        guard let rawItems = reply["items"] as? [JSONObject] else { return nil }
+        var result: [RemoteWorkspaceItem] = []
+        var seen = Set<String>()
+        for item in rawItems {
+            guard let workspaceID = (item["workspaceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !workspaceID.isEmpty, seen.insert(workspaceID).inserted else { continue }
+            let path = (item["path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let rawTitle = (item["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let title = rawTitle.isEmpty ? RemoteWorkspaceGroup.fallbackWorkspaceTitle(path) : rawTitle
+            let sessionIds: [String]
+            if let typed = item["sessionIds"] as? [String] {
+                sessionIds = typed
+            } else if let raw = item["sessionIds"] as? [Any] {
+                sessionIds = raw.compactMap { $0 as? String }
+            } else {
+                sessionIds = []
+            }
+            let rawDirectories: [String]
+            if let typed = item["directories"] as? [String] {
+                rawDirectories = typed.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            } else if let raw = item["directories"] as? [Any] {
+                rawDirectories = raw.compactMap { $0 as? String }
+                    .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            } else {
+                rawDirectories = []
+            }
+            let directories = rawDirectories.isEmpty ? (path.isEmpty ? [] : [path]) : rawDirectories
+            result.append(RemoteWorkspaceItem(id: workspaceID,
+                                              title: title,
+                                              path: path,
+                                              sessionIds: sessionIds,
+                                              directories: directories))
+        }
+        return result
+    }
+}
+
+/// 统一远程写动作的进行中键：按会话或工作区查询。
+enum RemoteWriteKey: Hashable {
+    case session(String)
+    case workspace(String)
+}
+
+/// 归档被 `workspace/session-active` 拒绝时的确认提示数据（供 UI 弹一次「停止并归档」确认后带 stopActivity:true 重试）。
+struct RemoteSessionActivePrompt: Identifiable, Equatable {
+    let id: String          // sessionID
+    let title: String
+    let message: String?    // 服务端 message 可空
+    let activity: [AIHubSessionActivity]
 }
 
 /// 每个远程档案独立的前端状态：连接状态、只读会话列表与最近一次错误。不含任何密钥/token。
@@ -283,7 +371,16 @@ final class RemoteConnectionState: ObservableObject {
     /// 活跃 + 已归档合并后按 `/workspaces` 的 sessionIds 分组：归档行留在原工作区原位，未归属才进「未分组」。
     @Published private(set) var combinedWorkspaceGroups: [RemoteWorkspaceGroup] = []
     @Published private(set) var archivedGroupingNotice: String?
+    /// `/workspaces` 的权威工作区项（含无会话工作区、sessionIds 与可用目录）；由每次 listWorkspaces 结果更新。
+    @Published private(set) var workspaceItems: [RemoteWorkspaceItem] = []
+    /// 已保存凭据的权限位；nil 表示未知（旧宿主/旧凭据无 permissions 字段），不得据此画假能力；不写日志。
+    @Published private(set) var grantedPermissions: Set<String>?
+    /// 统一远程写动作进行中状态；可用 `isWritePending(sessionID:)` / `isWritePending(workspaceID:)` 查询。
+    @Published private(set) var pendingWriteKeys: Set<RemoteWriteKey> = []
+    /// 最近一次归档因 `workspace/session-active` 被拒绝时的结构化确认信息；nil 表示无需确认。
+    @Published private(set) var sessionActivePrompt: RemoteSessionActivePrompt?
     @Published private(set) var isRestoringSessionID: String?
+    /// 统一远程动作提示（保留 archivedAction* 名称兼容根页 `remoteArchivedNotices`；现在覆盖全部写动作与恢复）。
     @Published private(set) var archivedActionError: String?
     @Published private(set) var archivedActionSuccess: String?
     /// 当前线路最近一次公开 /health 延迟探测结果。
@@ -302,23 +399,98 @@ final class RemoteConnectionState: ObservableObject {
         return Int(recentLatencies.reduce(0, +) / recentLatencies.count)
     }
 
+    /// 统一提示别名（与 archivedAction* 同源，便于新调用方使用；不破坏现有根页读取旧名）。
+    var actionError: String? { archivedActionError }
+    var actionSuccess: String? { archivedActionSuccess }
+    var isPerformingWrite: Bool { !pendingWriteKeys.isEmpty }
+
+    /// 查询某会话是否有远程写动作在途。
+    func isWritePending(sessionID: String) -> Bool {
+        pendingWriteKeys.contains(.session(sessionID))
+    }
+
+    /// 查询某工作区是否有远程写动作在途。
+    func isWritePending(workspaceID: String) -> Bool {
+        pendingWriteKeys.contains(.workspace(workspaceID))
+    }
+
+    /// 某项权限是否已知具备；nil 表示未知（旧凭据/未载入），调用方应保守处理。
+    func permissionGranted(_ permission: String) -> Bool? {
+        guard let grantedPermissions else { return nil }
+        return grantedPermissions.contains(permission)
+    }
+
+    /// 清除「会话运行中，停止并归档确认」提示（弹窗关闭/取消/重试或切换状态后调用）。
+    func clearSessionActivePrompt() {
+        sessionActivePrompt = nil
+    }
+
     func recordLatency(_ ms: Int) {
         recentLatencies = Array((recentLatencies + [ms]).suffix(Self.latencyWindow))
     }
 
     private var client: AIHubDirectClient?
     private var loadToken = UUID()
+    /// 仅在重新配对/移除/断开时轮换；写后刷新不因普通 loadToken 变化被误判为过期。
+    private var sessionGeneration = UUID()
     private var autoSelectGeneration = UUID()
 
-    init(hasCredential: Bool) {
-        self.status = hasCredential ? .disconnected : .unpaired
+    private enum RemoteRefreshMode {
+        case load(priorWasOnline: Bool)
+        case writeRefresh
     }
 
-    func markPaired() {
+    private enum RemoteRefreshOutcome {
+        case success
+        case partial(String)
+        case needsRepair
+        case permissionDenied(String)
+        case failed(String)
+        case stale
+    }
+
+    private enum RefreshValidity {
+        case load(UUID)
+        case write(UUID)
+    }
+
+    private struct ForkRetryToken {
+        let requestID: String
+        let createdAt: Date
+    }
+
+    /// 写后/显式刷新的串行队列尾：每次请求都排在当前尾之后，保证并发刷新不互相吞且写后刷新一定在写成功之后开始。
+    private var refreshTail: (id: UUID, task: Task<RemoteRefreshOutcome, Never>)?
+    private var forkRetryTokens: [String: ForkRetryToken] = [:]
+    /// 插件幂等缓存 5 分钟；这里保守 4 分钟内重试 fork 复用同一 requestId。
+    private static let forkRetryTTL: TimeInterval = 240
+
+    init(hasCredential: Bool, grantedPermissions: Set<String>? = nil) {
+        self.status = hasCredential ? .disconnected : .unpaired
+        self.grantedPermissions = grantedPermissions
+    }
+
+    static func permissionSet(from permissions: [String]?) -> Set<String>? {
+        guard let permissions else { return nil }
+        return Set(permissions)
+    }
+
+    private static func permissions(in credentials: AIHubPairedCredentials?) -> Set<String>? {
+        guard let credentials else { return nil }
+        return permissionSet(from: credentials.permissions)
+    }
+
+    func markPaired(profileID: UUID? = nil) {
         loadToken = UUID()
+        sessionGeneration = UUID()
+        refreshTail = nil
         client = nil
         isLoading = false
+        pendingWriteKeys = []
+        sessionActivePrompt = nil
+        forkRetryTokens = [:]
         sessions = []
+        workspaceItems = []
         workspaceGroups = []
         combinedWorkspaceGroups = []
         workspaceGroupingNotice = nil
@@ -327,6 +499,11 @@ final class RemoteConnectionState: ObservableObject {
         isRestoringSessionID = nil
         archivedActionError = nil
         archivedActionSuccess = nil
+        if let profileID {
+            grantedPermissions = Self.permissions(in: AIHubPairedCredentials.load(profileID: profileID.uuidString))
+        } else {
+            grantedPermissions = nil
+        }
         currentLineProbe = .idle
         isAutoSelecting = false
         bestAutoProbe = .idle
@@ -341,8 +518,12 @@ final class RemoteConnectionState: ObservableObject {
     /// 离开详情页时释放客户端引用；无持久连接，但保留上次 `.online` 与列表作为“上次在线”展示，下次进入重新读取。
     func disconnect() {
         loadToken = UUID()
+        sessionGeneration = UUID()
+        refreshTail = nil
         client = nil
         isLoading = false
+        pendingWriteKeys = []
+        sessionActivePrompt = nil
         isRestoringSessionID = nil
         archivedActionError = nil
         archivedActionSuccess = nil
@@ -491,8 +672,10 @@ final class RemoteConnectionState: ObservableObject {
     func load(profile: ConnectionProfile) async {
         guard !isLoading else { return }
         let token = UUID()
+        let priorWasOnline = status == .online
         loadToken = token
         isLoading = true
+        sessionActivePrompt = nil
         errorMessage = nil
         needsRepair = false
         archivedActionError = nil
@@ -505,169 +688,731 @@ final class RemoteConnectionState: ObservableObject {
         }
 
         guard let baseURL = profile.resolvedBaseURL else {
-            client = nil
-            sessions = []
-            workspaceGroups = []
-            combinedWorkspaceGroups = []
-            workspaceGroupingNotice = nil
-            archivedSessions = []
-            archivedGroupingNotice = nil
-            isRestoringSessionID = nil
-            status = .unpaired
-            needsRepair = true
-            errorMessage = "远程电脑地址无效，请重新配对。"
+            applyLocalCredentialFailure(message: "远程电脑地址无效，请重新配对。")
             return
         }
         guard let credentials = AIHubPairedCredentials.load(profileID: profile.id.uuidString) else {
-            client = nil
-            sessions = []
-            workspaceGroups = []
-            combinedWorkspaceGroups = []
-            workspaceGroupingNotice = nil
-            archivedSessions = []
-            archivedGroupingNotice = nil
-            isRestoringSessionID = nil
-            status = .unpaired
-            needsRepair = true
-            errorMessage = nil
+            applyLocalCredentialFailure(message: nil)
             return
         }
 
         let client = AIHubDirectClient(baseURL: baseURL, credentials: credentials)
         self.client = client
+        grantedPermissions = Self.permissionSet(from: credentials.permissions)
         status = .connecting
-        do {
-            let sessionsReply = try await client.listSessions()
-            guard loadToken == token, !Task.isCancelled else { return }
-            let workspacesReply: JSONObject?
-            do {
-                workspacesReply = try await client.listWorkspaces()
-            } catch {
-                // 工作区接口失败只降级为未分组，不影响已成功取得的会话列表。
-                workspacesReply = nil
+        _ = await enqueueRefresh(profile: profile,
+                                 validity: .load(token),
+                                 fresh: false,
+                                 mode: .load(priorWasOnline: priorWasOnline))
+    }
+
+    private func applyLocalCredentialFailure(message: String?) {
+        client = nil
+        sessions = []
+        workspaceItems = []
+        workspaceGroups = []
+        combinedWorkspaceGroups = []
+        workspaceGroupingNotice = nil
+        archivedSessions = []
+        archivedGroupingNotice = nil
+        isRestoringSessionID = nil
+        grantedPermissions = nil
+        status = .unpaired
+        needsRepair = true
+        errorMessage = message
+    }
+
+    private func applyUnrepairableCredentialFailure(_ error: AIHubDirectError) {
+        client = nil
+        sessions = []
+        workspaceItems = []
+        workspaceGroups = []
+        combinedWorkspaceGroups = []
+        workspaceGroupingNotice = nil
+        archivedSessions = []
+        archivedGroupingNotice = nil
+        isRestoringSessionID = nil
+        grantedPermissions = nil
+        sessionActivePrompt = nil
+        status = .unpaired
+        needsRepair = true
+        errorMessage = error.localizedDescription
+    }
+
+    private func isRefreshValid(_ validity: RefreshValidity) -> Bool {
+        switch validity {
+        case .load(let token):
+            return loadToken == token
+        case .write(let generation):
+            return sessionGeneration == generation
+        }
+    }
+
+    /// 串行 single-flight 队列：后到的刷新排在已有刷新之后执行，既不丢请求也不互相吞；
+    /// 写后刷新在调用时（即写成功后）入队，保证其数据一定在写成功之后才读取。
+    private func enqueueRefresh(profile: ConnectionProfile,
+                                validity: RefreshValidity,
+                                fresh: Bool,
+                                mode: RemoteRefreshMode) async -> RemoteRefreshOutcome {
+        let previous = refreshTail
+        let id = UUID()
+        let task = Task<RemoteRefreshOutcome, Never> { @MainActor [weak self] in
+            if let previous {
+                _ = await previous.task.value
             }
-            guard loadToken == token, !Task.isCancelled else { return }
+            guard let self else { return .stale }
+            guard self.isRefreshValid(validity), !Task.isCancelled else { return .stale }
+            return await self.runRefreshPass(profile: profile, fresh: fresh, mode: mode, validity: validity)
+        }
+        refreshTail = (id: id, task: task)
+        let outcome = await task.value
+        if let tail = refreshTail, tail.id == id { refreshTail = nil }
+        return outcome
+    }
+
+    /// 一次权威重读：活跃会话、工作区清单、归档会话（fresh 时三者都带 fresh=1）。
+    /// 不设置 `.connecting`，写后刷新不会闪回连接中；失败时按类别保留/更新状态。
+    private func runRefreshPass(profile: ConnectionProfile,
+                                fresh: Bool,
+                                mode: RemoteRefreshMode,
+                                validity: RefreshValidity) async -> RemoteRefreshOutcome {
+        guard isRefreshValid(validity), !Task.isCancelled else { return .stale }
+        guard let client = self.client else {
+            let message = "尚未连接电脑。"
+            switch mode {
+            case .writeRefresh:
+                break
+            case .load(_):
+                status = .offline
+                errorMessage = "读取远程会话失败：\(message)"
+            }
+            return .failed(message)
+        }
+
+        do {
+            let sessionsReply = try await client.listSessions(fresh: fresh)
+            guard isRefreshValid(validity), !Task.isCancelled else { return .stale }
             let rows = try RemoteSessionRow.rows(from: sessionsReply)
+            guard isRefreshValid(validity), !Task.isCancelled else { return .stale }
+
+            var workspacesReply: JSONObject?
+            var workspaceFailure: String?
+            do {
+                workspacesReply = try await client.listWorkspaces(fresh: fresh)
+            } catch let error as AIHubDirectError {
+                if error.requiresRepair { throw error }
+                guard isRefreshValid(validity), !Task.isCancelled else { return .stale }
+                if case .permissionDenied(let required, let granted, let message) = error {
+                    if let granted { grantedPermissions = Set(granted) }
+                    workspaceFailure = Self.permissionDeniedText(required: required, message: message)
+                } else {
+                    workspaceFailure = "工作区列表暂不可用，已按「未分组」显示会话。"
+                }
+            } catch {
+                guard isRefreshValid(validity), !Task.isCancelled else { return .stale }
+                workspaceFailure = "工作区列表暂不可用，已按「未分组」显示会话。"
+            }
+            guard isRefreshValid(validity), !Task.isCancelled else { return .stale }
+
+            var archivedRows: [RemoteSessionRow] = []
+            var archivedFailure: String?
+            do {
+                let archivedReply = try await client.listSessions(archived: true, fresh: fresh)
+                guard isRefreshValid(validity), !Task.isCancelled else { return .stale }
+                let parsed = try RemoteSessionRow.rows(from: archivedReply)
+                let activeIDs = Set(rows.map(\.id))
+                archivedRows = parsed.filter { !activeIDs.contains($0.id) }
+            } catch let error as AIHubDirectError {
+                if error.requiresRepair { throw error }
+                guard isRefreshValid(validity), !Task.isCancelled else { return .stale }
+                if case .permissionDenied(let required, _, let message) = error {
+                    archivedFailure = "归档列表暂不可用：\(Self.permissionDeniedText(required: required, message: message))"
+                } else {
+                    archivedFailure = "归档列表暂不可用，请稍后重试。"
+                }
+            } catch {
+                guard isRefreshValid(validity), !Task.isCancelled else { return .stale }
+                archivedFailure = "归档列表暂不可用，请稍后重试。"
+            }
+            guard isRefreshValid(validity), !Task.isCancelled else { return .stale }
+
             let grouping = RemoteWorkspaceGroup.groups(sessions: rows, workspaceReply: workspacesReply)
-            guard loadToken == token, !Task.isCancelled else { return }
+            let parsedItems = workspacesReply.flatMap { RemoteWorkspaceItem.items(from: $0) } ?? []
+            let combined = RemoteWorkspaceGroup.groups(sessions: rows + archivedRows, workspaceReply: workspacesReply)
+            guard isRefreshValid(validity), !Task.isCancelled else { return .stale }
+
             sessions = rows
+            workspaceItems = parsedItems
             workspaceGroups = grouping.groups
-            workspaceGroupingNotice = grouping.degraded ? "工作区列表暂不可用，已按「未分组」显示会话。" : nil
+            if let workspaceFailure {
+                workspaceGroupingNotice = workspaceFailure
+            } else if grouping.degraded {
+                workspaceGroupingNotice = "工作区列表暂不可用，已按「未分组」显示会话。"
+            } else {
+                workspaceGroupingNotice = nil
+            }
+            archivedSessions = archivedRows
+            archivedGroupingNotice = archivedFailure
+            combinedWorkspaceGroups = combined.groups
             status = .online
             errorMessage = nil
             needsRepair = false
-            await loadArchivedSessions(client: client,
-                                       token: token,
-                                       activeRows: rows,
-                                       workspacesReply: workspacesReply,
-                                       activeIDs: Set(rows.map(\.id)))
-        } catch let error as AIHubDirectError {
-            guard loadToken == token, !Task.isCancelled else { return }
-            self.client = nil
-            switch error {
-            case .unauthorized, .invalidCredentials, .invalidBaseURL:
-                sessions = []
-                workspaceGroups = []
-                combinedWorkspaceGroups = []
-                workspaceGroupingNotice = nil
-                archivedSessions = []
-                archivedGroupingNotice = nil
-                isRestoringSessionID = nil
-                status = .unpaired
-                needsRepair = true
-                errorMessage = error.localizedDescription
-            case .network:
-                status = .offline
-                errorMessage = error.localizedDescription
-            default:
-                status = .offline
-                errorMessage = error.localizedDescription
+
+            if let workspaceFailure {
+                return .partial(workspaceFailure)
             }
+            if grouping.degraded {
+                return .partial("工作区列表暂不可用，已按「未分组」显示会话。")
+            }
+            if let archivedFailure {
+                return .partial(archivedFailure)
+            }
+            return .success
+        } catch let hub as AIHubDirectError {
+            guard isRefreshValid(validity), !Task.isCancelled else { return .stale }
+            if hub.requiresRepair {
+                applyUnrepairableCredentialFailure(hub)
+                return .needsRepair
+            }
+            if case .permissionDenied(let required, let granted, let message) = hub {
+                if let granted { grantedPermissions = Set(granted) }
+                let friendly = Self.permissionDeniedText(required: required, message: message)
+                needsRepair = false
+                switch mode {
+                case .writeRefresh:
+                    // 保留 online 与现有列表/错误文案，只把权限不足作为刷新失败提示返回。
+                    break
+                case .load(let priorWasOnline):
+                    status = priorWasOnline ? .online : .offline
+                    errorMessage = friendly
+                    archivedActionSuccess = nil
+                    archivedActionError = friendly
+                }
+                return .permissionDenied(friendly)
+            }
+            let friendly = Self.refreshFailureText(hub)
+            switch mode {
+            case .writeRefresh:
+                break
+            case .load(_):
+                status = .offline
+                errorMessage = hub.localizedDescription
+            }
+            return .failed(friendly)
         } catch {
-            guard loadToken == token, !Task.isCancelled else { return }
-            self.client = nil
-            status = .offline
-            errorMessage = "读取远程会话失败：\(error.localizedDescription)"
+            guard isRefreshValid(validity), !Task.isCancelled else { return .stale }
+            let friendly = "刷新远程会话失败：\(error.localizedDescription)"
+            switch mode {
+            case .writeRefresh:
+                break
+            case .load(_):
+                status = .offline
+                errorMessage = friendly
+            }
+            return .failed(friendly)
         }
     }
 
-    /// 归档列表是只读增强：失败不影响活跃会话；过滤口径与活跃列表一致（subagent/parent/blank 跳过）。
-    /// 归档行不建独立文件夹，而是按 `/workspaces` 的 sessionIds 留在原工作区原位（桌面 tree.ts 口径）。
-    private func loadArchivedSessions(client: AIHubDirectClient,
-                                      token: UUID,
-                                      activeRows: [RemoteSessionRow],
-                                      workspacesReply: JSONObject?,
-                                      activeIDs: Set<String>) async {
-        do {
-            let reply = try await client.listSessions(archived: true)
-            guard loadToken == token, !Task.isCancelled else { return }
-            let rows = try RemoteSessionRow.rows(from: reply)
-            archivedSessions = rows.filter { !activeIDs.contains($0.id) }
-            archivedGroupingNotice = nil
-            combinedWorkspaceGroups = RemoteWorkspaceGroup.groups(
-                sessions: activeRows + archivedSessions,
-                workspaceReply: workspacesReply
-            ).groups
-        } catch {
-            guard loadToken == token, !Task.isCancelled else { return }
-            archivedSessions = []
-            archivedGroupingNotice = "归档列表暂不可用，请稍后重试。"
-            combinedWorkspaceGroups = RemoteWorkspaceGroup.groups(
-                sessions: activeRows,
-                workspaceReply: workspacesReply
-            ).groups
-        }
-    }
+    // MARK: - 统一远程写动作
 
-    /// 恢复单个归档会话；成功后立即移除该行并重载活跃+归档，失败给中文可操作提示。
-    func restoreArchivedSession(_ row: RemoteSessionRow, profile: ConnectionProfile) async {
-        guard isRestoringSessionID == nil, !isLoading, let client else { return }
-        isRestoringSessionID = row.id
+    @discardableResult
+    private func prepareWrite(key: RemoteWriteKey) -> Bool {
+        guard !pendingWriteKeys.contains(key) else { return false }
+        pendingWriteKeys.insert(key)
+        sessionActivePrompt = nil
         archivedActionError = nil
         archivedActionSuccess = nil
-        defer {
-            if isRestoringSessionID == row.id { isRestoringSessionID = nil }
+        return true
+    }
+
+    private func endWrite(_ key: RemoteWriteKey) {
+        pendingWriteKeys.remove(key)
+    }
+
+    private func writeClientOrReportUnavailable() -> AIHubDirectClient? {
+        if isLoading || status == .connecting {
+            archivedActionSuccess = nil
+            archivedActionError = "正在读取远程会话，请稍后再试。"
+            return nil
         }
-        do {
-            _ = try await client.unarchiveSession(sessionId: row.id)
-            guard isRestoringSessionID == row.id, !Task.isCancelled else { return }
-            archivedSessions.removeAll { $0.id == row.id }
-            combinedWorkspaceGroups = combinedWorkspaceGroups.compactMap { group in
-                let remaining = group.sessions.filter { $0.id != row.id }
-                guard !remaining.isEmpty else { return nil }
-                return RemoteWorkspaceGroup(id: group.id, title: group.title, path: group.path, sessions: remaining)
-            }
-            await load(profile: profile)
-            guard isRestoringSessionID == row.id, !Task.isCancelled else { return }
-            archivedActionSuccess = "已恢复「\(row.title)」，现可在会话列表中打开。"
-        } catch {
-            guard isRestoringSessionID == row.id, !Task.isCancelled else { return }
-            archivedActionError = Self.friendlyRestoreError(error)
+        guard status == .online, !needsRepair, let client else {
+            archivedActionSuccess = nil
+            archivedActionError = (needsRepair || status == .unpaired)
+                ? "设备凭据已失效，请重新配对后再操作。"
+                : "当前未连接电脑，无法执行该操作。请先刷新或重试连接。"
+            return nil
+        }
+        return client
+    }
+
+    /// 写成功后的统一收尾：保留成功提示；再以 fresh=1 串行重读。刷新失败不反写为操作失败/回滚。
+    private func finishSuccessfulWrite(profile: ConnectionProfile,
+                                       generation: UUID,
+                                       successText: String) async {
+        guard sessionGeneration == generation, !Task.isCancelled else { return }
+        sessionActivePrompt = nil
+        archivedActionSuccess = successText
+        archivedActionError = nil
+        let outcome = await enqueueRefresh(profile: profile,
+                                           validity: .write(generation),
+                                           fresh: true,
+                                           mode: .writeRefresh)
+        guard sessionGeneration == generation, !Task.isCancelled else { return }
+        switch outcome {
+        case .success, .stale:
+            break
+        case .partial(let message):
+            archivedActionError = "操作已在电脑端完成，但刷新远程列表不完整：\(message) 请稍后刷新查看最新状态。"
+        case .needsRepair:
+            archivedActionError = "操作已在电脑端完成，但重新读取列表时发现凭据已失效，请重新配对后查看最新状态。"
+        case .permissionDenied(let message):
+            archivedActionError = "操作已在电脑端完成，但刷新远程列表失败：\(message)"
+        case .failed(let message):
+            archivedActionError = "操作已在电脑端完成，但刷新远程列表失败：\(message) 当前列表可能不是最新，请稍后刷新。"
         }
     }
 
-    private static func friendlyRestoreError(_ error: Error) -> String {
-        guard let hubError = error as? AIHubDirectError else {
-            return "恢复归档会话失败：\(error.localizedDescription)"
+    private func handleWriteFailure(_ error: Error) {
+        // 任何新失败先清掉旧确认提示；archive 收到 sessionActive 时由调用方在提示文案落地后重新设置。
+        sessionActivePrompt = nil
+        guard let hub = error as? AIHubDirectError else {
+            archivedActionError = "操作失败：\(error.localizedDescription)"
+            return
         }
-        switch hubError {
-        case .http(let status, let code, _, _):
-            if status == 403 || code == "forbidden" {
-                return "当前配对权限不足，无法在手机上恢复归档会话（需要电脑端完整权限 files.write）。请在电脑端取消归档，或重新以完整权限配对。"
-            }
-            if status == 404 || code == "session-not-found" {
-                return "该会话已不存在或已被删除，无法恢复。"
-            }
-            if status >= 500 {
-                return "电脑端暂时无法恢复该会话（HTTP \(status)），请稍后重试。"
-            }
-            return hubError.localizedDescription
-        case .unauthorized, .invalidCredentials:
-            return "设备凭据已失效，请返回远程列表重新扫码配对后再试。"
+        if hub.requiresRepair {
+            applyUnrepairableCredentialFailure(hub)
+            archivedActionError = hub.localizedDescription
+            return
+        }
+        switch hub {
+        case .permissionDenied(let required, let granted, let message):
+            if let granted { grantedPermissions = Set(granted) }
+            archivedActionError = Self.permissionDeniedText(required: required, message: message)
+        case .outsideAllowed(let message):
+            archivedActionError = Self.outsideAllowedText(message)
+        case .sessionActive(let message, _, let activity):
+            archivedActionError = Self.sessionActiveText(message: message, activity: activity)
+        case .http(let status, let code, let message, _):
+            archivedActionError = Self.friendlyHTTPError(status: status, code: code, message: message)
+        case .rateLimited:
+            archivedActionError = hub.localizedDescription
         case .network:
-            return "无法连接电脑：\(hubError.localizedDescription) 请确认电脑在线后重试。"
+            archivedActionError = "操作结果未确认：\(hub.localizedDescription) 请刷新列表确认电脑端状态后再决定是否重试。"
+        case .invalidResponse, .decryptionFailed, .unsupportedCompression:
+            archivedActionError = "电脑端响应无法确认操作结果：\(hub.localizedDescription) 请刷新列表确认后再决定是否重试。"
         default:
-            return "恢复归档会话失败：\(hubError.localizedDescription)"
+            archivedActionError = hub.localizedDescription
+        }
+    }
+
+    private static func permissionDeniedText(required: String?, message: String?) -> String {
+        let need = required?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !need.isEmpty {
+            return "当前配对权限不足，缺少 \(need) 权限。请在电脑端插件把本设备调到「完整」档（或重新以完整权限配对）后再试；已有列表仍保留。"
+        }
+        if let message {
+            let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return "当前配对权限不足：\(trimmed)" }
+        }
+        return "当前配对权限不足。请在电脑端插件把本设备调到「完整」档（或重新以完整权限配对）后再试。"
+    }
+
+    private static func outsideAllowedText(_ message: String?) -> String {
+        if let message {
+            let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return "路径受限：\(trimmed) 请选择电脑允许区内的目录。" }
+        }
+        return "路径受限：该目录不在电脑允许访问的范围内，请选择允许区内的目录。"
+    }
+
+    private static func sessionActiveText(message: String?, activity: [AIHubSessionActivity]) -> String {
+        let summary = activity.map(\.summaryText).joined(separator: "、")
+        if !summary.isEmpty {
+            return "这个会话仍在运行（\(summary)），无法直接归档。请确认后使用「停止并归档」。"
+        }
+        if let message {
+            let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return "这个会话仍在运行：\(trimmed) 请确认后使用「停止并归档」。" }
+        }
+        return "这个会话仍在运行，无法直接归档。请确认后使用「停止并归档」。"
+    }
+
+    private static func friendlyHTTPError(status: Int, code: String?, message: String?) -> String {
+        let normalized = (code ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let trimmedMessage = message?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if status == 404 || normalized.contains("not-found") {
+            if normalized.hasPrefix("workspace") {
+                return "工作区不存在，可能已在电脑端删除，请刷新后重试。"
+            }
+            if normalized.hasPrefix("session") || normalized == "not-found" {
+                return "会话不存在，可能已在电脑端删除，请刷新后重试。"
+            }
+            return "目标不存在，可能已在电脑端删除，请刷新后重试。"
+        }
+        if normalized == "gateway/bad-request" || normalized == "bad-request" {
+            return "请求无效，电脑端拒绝了该操作。" + (trimmedMessage.isEmpty ? "" : "（\(trimmedMessage)）")
+        }
+        if normalized == "workspace/environment-unsupported" {
+            return "当前电脑端宿主不支持多目录工作区，无法添加目录。"
+        }
+        if normalized == "workspace-update-failed" || normalized == "workspace-update" {
+            return "电脑端更新工作区目录失败。" + (trimmedMessage.isEmpty ? "" : "（\(trimmedMessage)）")
+        }
+        if normalized == "session/title-invalid" {
+            return "会话标题无效，请修改后重试。"
+        }
+        if normalized == "session/fork-unavailable" {
+            return "当前会话暂时无法分叉，请稍后重试。"
+        }
+        if normalized == "session/migration-required" {
+            return "这个会话需要先在电脑端升级后才能分叉。"
+        }
+        if normalized == "session/workspace-attach-failed" {
+            return "电脑端无法把分叉出的会话挂到原工作区，请稍后重试或检查电脑端状态。"
+        }
+        if status == 403 {
+            return "电脑端拒绝了该操作（403）。" + (trimmedMessage.isEmpty ? "" : "（\(trimmedMessage)）")
+        }
+        if status >= 500 {
+            return "电脑端暂时无法完成该操作（HTTP \(status)），请稍后重试。"
+        }
+        if !trimmedMessage.isEmpty { return trimmedMessage }
+        if !normalized.isEmpty { return "请求失败（\(normalized)）。" }
+        return "请求失败（HTTP \(status)）。"
+    }
+
+    private static func refreshFailureText(_ error: AIHubDirectError) -> String {
+        switch error {
+        case .http(let status, let code, let message, _):
+            return friendlyHTTPError(status: status, code: code, message: message)
+        default:
+            return error.localizedDescription
+        }
+    }
+
+    private static func isAmbiguousWriteFailure(_ error: AIHubDirectError) -> Bool {
+        switch error {
+        case .network, .invalidResponse, .decryptionFailed, .unsupportedCompression, .rateLimited:
+            return true
+        case .http(let status, _, _, _):
+            return status >= 500
+        default:
+            return false
+        }
+    }
+
+    private func sessionTitle(for sessionID: String) -> String? {
+        if let row = sessions.first(where: { $0.id == sessionID }) { return row.title }
+        if let row = archivedSessions.first(where: { $0.id == sessionID }) { return row.title }
+        return nil
+    }
+
+    private func mapAllSessionRows(_ transform: (RemoteSessionRow) -> RemoteSessionRow) {
+        sessions = sessions.map(transform)
+        archivedSessions = archivedSessions.map(transform)
+        workspaceGroups = workspaceGroups.map { $0.replacingSessions($0.sessions.map(transform)) }
+        combinedWorkspaceGroups = combinedWorkspaceGroups.map { $0.replacingSessions($0.sessions.map(transform)) }
+    }
+
+    private func applyLocalSessionTitle(sessionID: String, title: String) {
+        mapAllSessionRows { row in
+            row.id == sessionID ? row.with(title: title) : row
+        }
+    }
+
+    private func applyLocalPinned(_ pinnedIDs: [String]) {
+        let pinnedSet = Set(pinnedIDs)
+        mapAllSessionRows { row in
+            row.with(pinned: pinnedSet.contains(row.id))
+        }
+    }
+
+    private func applyLocalArchivedRemoval(sessionID: String) {
+        sessions.removeAll { $0.id == sessionID }
+        workspaceGroups = workspaceGroups.compactMap { group in
+            let remaining = group.sessions.filter { $0.id != sessionID }
+            return remaining.isEmpty ? nil : group.replacingSessions(remaining)
+        }
+        combinedWorkspaceGroups = combinedWorkspaceGroups.compactMap { group in
+            let remaining = group.sessions.filter { $0.id != sessionID }
+            return remaining.isEmpty ? nil : group.replacingSessions(remaining)
+        }
+    }
+
+    private func applyLocalUnarchivedRemoval(sessionID: String) {
+        archivedSessions.removeAll { $0.id == sessionID }
+        combinedWorkspaceGroups = combinedWorkspaceGroups.compactMap { group in
+            let remaining = group.sessions.filter { $0.id != sessionID }
+            return remaining.isEmpty ? nil : group.replacingSessions(remaining)
+        }
+    }
+
+    private func applyLocalWorkspaceTitle(workspaceID: String, title: String) {
+        if let index = workspaceItems.firstIndex(where: { $0.id == workspaceID }) {
+            workspaceItems[index] = workspaceItems[index].with(title: title)
+        }
+        workspaceGroups = workspaceGroups.map { $0.id == workspaceID ? $0.replacingTitle(title) : $0 }
+        combinedWorkspaceGroups = combinedWorkspaceGroups.map { $0.id == workspaceID ? $0.replacingTitle(title) : $0 }
+    }
+
+    /// 重命名会话（input）。成功返回 true；失败保留 online/列表并给中文提示。
+    @discardableResult
+    func renameSession(sessionID: String, title: String, profile: ConnectionProfile) async -> Bool {
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTitle.isEmpty else {
+            archivedActionSuccess = nil
+            archivedActionError = "会话标题不能为空。"
+            return false
+        }
+        let key = RemoteWriteKey.session(sessionID)
+        guard prepareWrite(key: key) else { return false }
+        defer { endWrite(key) }
+        guard let client = writeClientOrReportUnavailable() else { return false }
+        let generation = sessionGeneration
+        do {
+            let reply = try await client.renameSession(sessionId: sessionID, title: trimmedTitle)
+            guard sessionGeneration == generation, !Task.isCancelled else { return false }
+            let replyTitle = (reply["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalized: String
+            if let replyTitle, !replyTitle.isEmpty { normalized = replyTitle } else { normalized = trimmedTitle }
+            applyLocalSessionTitle(sessionID: sessionID, title: normalized)
+            await finishSuccessfulWrite(profile: profile,
+                                        generation: generation,
+                                        successText: "已将会话重命名为「\(normalized)」。")
+            return true
+        } catch {
+            guard sessionGeneration == generation, !Task.isCancelled else { return false }
+            handleWriteFailure(error)
+            return false
+        }
+    }
+
+    /// 分叉会话（dispatch，唯一非幂等写）。成功返回子会话 id；失败/刷新失败不产生子 id。
+    /// 同一源会话的未确认/失败重试在 4 分钟内复用同一 requestId（插件幂等缓存 5 分钟），避免重复创建子会话。
+    @discardableResult
+    func forkSession(sessionID: String, profile: ConnectionProfile) async -> String? {
+        let key = RemoteWriteKey.session(sessionID)
+        guard prepareWrite(key: key) else { return nil }
+        defer { endWrite(key) }
+        guard let client = writeClientOrReportUnavailable() else { return nil }
+        let generation = sessionGeneration
+        let now = Date()
+        let requestID: String
+        if let token = forkRetryTokens[sessionID], now.timeIntervalSince(token.createdAt) < Self.forkRetryTTL {
+            requestID = token.requestID
+        } else {
+            requestID = UUID().uuidString
+            forkRetryTokens[sessionID] = ForkRetryToken(requestID: requestID, createdAt: now)
+        }
+        do {
+            let reply = try await client.forkSession(sessionId: sessionID, requestId: requestID)
+            guard sessionGeneration == generation, !Task.isCancelled else { return nil }
+            guard let rawChild = reply["sessionId"] as? String,
+                  !rawChild.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                // 保留同一 requestId，重试拿回同一结果，不会重复创建子会话。
+                archivedActionSuccess = nil
+                archivedActionError = "电脑端已返回分叉结果，但缺少新会话 ID。请稍后重试（会复用同一请求编号，不会重复分叉）。"
+                return nil
+            }
+            let childID = rawChild.trimmingCharacters(in: .whitespacesAndNewlines)
+            forkRetryTokens.removeValue(forKey: sessionID)
+            await finishSuccessfulWrite(profile: profile,
+                                        generation: generation,
+                                        successText: "已分叉出新会话（\(childID)）。")
+            return childID
+        } catch {
+            guard sessionGeneration == generation, !Task.isCancelled else { return nil }
+            if let hub = error as? AIHubDirectError, !Self.isAmbiguousWriteFailure(hub) {
+                forkRetryTokens.removeValue(forKey: sessionID)
+            }
+            handleWriteFailure(error)
+            return nil
+        }
+    }
+
+    /// 置顶/取消置顶会话（files.write）。成功返回 true；回复中的完整 pinnedSessionIds 先本地应用再 fresh 重读。
+    @discardableResult
+    func setSessionPinned(_ pinned: Bool, sessionID: String, profile: ConnectionProfile) async -> Bool {
+        let key = RemoteWriteKey.session(sessionID)
+        guard prepareWrite(key: key) else { return false }
+        defer { endWrite(key) }
+        guard let client = writeClientOrReportUnavailable() else { return false }
+        let generation = sessionGeneration
+        do {
+            let reply: JSONObject
+            if pinned {
+                reply = try await client.pinSession(sessionId: sessionID)
+            } else {
+                reply = try await client.unpinSession(sessionId: sessionID)
+            }
+            guard sessionGeneration == generation, !Task.isCancelled else { return false }
+            if let pinnedIDs = reply["pinnedSessionIds"] as? [String] {
+                applyLocalPinned(pinnedIDs)
+            }
+            let title = sessionTitle(for: sessionID) ?? "会话"
+            await finishSuccessfulWrite(profile: profile,
+                                        generation: generation,
+                                        successText: pinned ? "已置顶「\(title)」。" : "已取消置顶「\(title)」。")
+            return true
+        } catch {
+            guard sessionGeneration == generation, !Task.isCancelled else { return false }
+            handleWriteFailure(error)
+            return false
+        }
+    }
+
+    /// 归档会话（files.write）。`stopActivity` 仅 true 时发送；运行中未带会收到 sessionActive 提示，由 UI 先确认后再带 true 重试。
+    @discardableResult
+    func archiveSession(sessionID: String,
+                        stopActivity: Bool = false,
+                        profile: ConnectionProfile) async -> Bool {
+        let key = RemoteWriteKey.session(sessionID)
+        guard prepareWrite(key: key) else { return false }
+        defer { endWrite(key) }
+        guard let client = writeClientOrReportUnavailable() else { return false }
+        let generation = sessionGeneration
+        let title = sessionTitle(for: sessionID) ?? "会话"
+        do {
+            _ = try await client.archiveSession(sessionId: sessionID, stopActivity: stopActivity)
+            guard sessionGeneration == generation, !Task.isCancelled else { return false }
+            applyLocalArchivedRemoval(sessionID: sessionID)
+            await finishSuccessfulWrite(profile: profile,
+                                        generation: generation,
+                                        successText: stopActivity
+                                            ? "已停止运行中的任务并归档「\(title)」。"
+                                            : "已归档「\(title)」。")
+            return true
+        } catch {
+            guard sessionGeneration == generation, !Task.isCancelled else { return false }
+            handleWriteFailure(error)
+            if let hub = error as? AIHubDirectError,
+               case .sessionActive(let message, _, let activity) = hub {
+                sessionActivePrompt = RemoteSessionActivePrompt(id: sessionID,
+                                                                  title: title,
+                                                                  message: message,
+                                                                  activity: activity)
+            }
+            return false
+        }
+    }
+
+    /// 恢复单个归档会话（files.write，复用现有入口签名）；成功后本地移除该归档行并 fresh 重读活跃+归档。
+    func restoreArchivedSession(_ row: RemoteSessionRow, profile: ConnectionProfile) async {
+        guard isRestoringSessionID == nil else { return }
+        let key = RemoteWriteKey.session(row.id)
+        guard prepareWrite(key: key) else { return }
+        isRestoringSessionID = row.id
+        defer {
+            endWrite(key)
+            if isRestoringSessionID == row.id { isRestoringSessionID = nil }
+        }
+        guard let client = writeClientOrReportUnavailable() else { return }
+        let generation = sessionGeneration
+        do {
+            _ = try await client.unarchiveSession(sessionId: row.id)
+            guard sessionGeneration == generation, !Task.isCancelled else { return }
+            applyLocalUnarchivedRemoval(sessionID: row.id)
+            await finishSuccessfulWrite(profile: profile,
+                                        generation: generation,
+                                        successText: "已恢复「\(row.title)」，现可在会话列表中打开。")
+        } catch {
+            guard sessionGeneration == generation, !Task.isCancelled else { return }
+            handleWriteFailure(error)
+        }
+    }
+
+    /// 重命名工作区（files.write）。成功返回 true。
+    @discardableResult
+    func renameWorkspace(workspaceID: String,
+                         title: String,
+                         profile: ConnectionProfile) async -> Bool {
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTitle.isEmpty else {
+            archivedActionSuccess = nil
+            archivedActionError = "工作区名称不能为空。"
+            return false
+        }
+        let key = RemoteWriteKey.workspace(workspaceID)
+        guard prepareWrite(key: key) else { return false }
+        defer { endWrite(key) }
+        guard let client = writeClientOrReportUnavailable() else { return false }
+        let generation = sessionGeneration
+        let oldTitle = workspaceItems.first(where: { $0.id == workspaceID })?.title ?? "工作区"
+        do {
+            let reply = try await client.renameWorkspace(workspaceId: workspaceID, title: trimmedTitle)
+            guard sessionGeneration == generation, !Task.isCancelled else { return false }
+            let replyTitle = ((reply["workspace"] as? JSONObject)?["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalized: String
+            if let replyTitle, !replyTitle.isEmpty { normalized = replyTitle } else { normalized = trimmedTitle }
+            applyLocalWorkspaceTitle(workspaceID: workspaceID, title: normalized)
+            await finishSuccessfulWrite(profile: profile,
+                                        generation: generation,
+                                        successText: "已将工作区「\(oldTitle)」重命名为「\(normalized)」。")
+            return true
+        } catch {
+            guard sessionGeneration == generation, !Task.isCancelled else { return false }
+            handleWriteFailure(error)
+            return false
+        }
+    }
+
+    /// 删除工作区登记（files.write）；只删工作区记录，目录/会话/归档集合保留，会话按 fresh 结果落「未分组」。
+    @discardableResult
+    func deleteWorkspace(workspaceID: String, profile: ConnectionProfile) async -> Bool {
+        let key = RemoteWriteKey.workspace(workspaceID)
+        guard prepareWrite(key: key) else { return false }
+        defer { endWrite(key) }
+        guard let client = writeClientOrReportUnavailable() else { return false }
+        let generation = sessionGeneration
+        let title = workspaceItems.first(where: { $0.id == workspaceID })?.title ?? "工作区"
+        do {
+            _ = try await client.deleteWorkspace(workspaceId: workspaceID)
+            guard sessionGeneration == generation, !Task.isCancelled else { return false }
+            workspaceItems.removeAll { $0.id == workspaceID }
+            await finishSuccessfulWrite(profile: profile,
+                                        generation: generation,
+                                        successText: "已删除工作区「\(title)」，目录和会话仍保留。")
+            return true
+        } catch {
+            guard sessionGeneration == generation, !Task.isCancelled else { return false }
+            handleWriteFailure(error)
+            return false
+        }
+    }
+
+    /// 给工作区添加目录（files.write，path 必须绝对路径）。结果以响应的 `directories` 为准（不依赖可能为空的 `workspace`）。
+    @discardableResult
+    func addWorkspaceDirectory(workspaceID: String,
+                               path: String,
+                               profile: ConnectionProfile) async -> Bool {
+        let trimmedPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPath.isEmpty else {
+            archivedActionSuccess = nil
+            archivedActionError = "目录路径不能为空。"
+            return false
+        }
+        let key = RemoteWriteKey.workspace(workspaceID)
+        guard prepareWrite(key: key) else { return false }
+        defer { endWrite(key) }
+        guard let client = writeClientOrReportUnavailable() else { return false }
+        let generation = sessionGeneration
+        do {
+            let reply = try await client.addWorkspaceDirectory(workspaceId: workspaceID, path: path)
+            guard sessionGeneration == generation, !Task.isCancelled else { return false }
+            if let raw = reply["directories"] as? [Any] {
+                let directories = raw.compactMap { $0 as? String }
+                if let index = workspaceItems.firstIndex(where: { $0.id == workspaceID }) {
+                    workspaceItems[index] = workspaceItems[index].with(directories: directories)
+                }
+            }
+            await finishSuccessfulWrite(profile: profile,
+                                        generation: generation,
+                                        successText: "已将目录「\(trimmedPath)」添加到工作区。")
+            return true
+        } catch {
+            guard sessionGeneration == generation, !Task.isCancelled else { return false }
+            handleWriteFailure(error)
+            return false
         }
     }
 }
@@ -682,8 +1427,9 @@ final class ConnectionRegistry: ObservableObject {
 
     func state(for id: UUID) -> RemoteConnectionState {
         if let existing = states[id] { return existing }
-        let hasCredential = AIHubPairedCredentials.load(profileID: id.uuidString) != nil
-        let created = RemoteConnectionState(hasCredential: hasCredential)
+        let credentials = AIHubPairedCredentials.load(profileID: id.uuidString)
+        let created = RemoteConnectionState(hasCredential: credentials != nil,
+                                            grantedPermissions: RemoteConnectionState.permissionSet(from: credentials?.permissions))
         states[id] = created
         return created
     }
@@ -730,7 +1476,7 @@ final class ConnectionRegistry: ObservableObject {
             profiles[index].pairedAt = pairedAt
             profiles[index].candidateLines = lines
             save()
-            state(for: profileID).markPaired()
+            state(for: profileID).markPaired(profileID: profileID)
             return profiles[index]
         }
 
@@ -744,7 +1490,7 @@ final class ConnectionRegistry: ObservableObject {
                                         candidateLines: lines)
         profiles.append(profile)
         save()
-        state(for: profileID).markPaired()
+        state(for: profileID).markPaired(profileID: profileID)
         return profile
     }
 

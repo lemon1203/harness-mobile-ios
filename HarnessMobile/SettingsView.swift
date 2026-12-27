@@ -4,8 +4,19 @@ import SwiftUI
 struct SettingsView: View {
     @ObservedObject var chat: ConversationStore
     @EnvironmentObject private var settings: AppSettings
+    @EnvironmentObject private var taskNotificationPreferences: TaskNotificationPreferences
+    @EnvironmentObject private var taskNotifications: TaskNotificationCoordinator
     @Environment(\.dismiss) private var dismiss
     @State private var teaRoomEnabled = UserDefaults.standard.bool(forKey: "harness-mobile.tea-room.enabled.v1")
+
+    private var notificationSummary: String {
+        guard taskNotificationPreferences.masterEnabled else { return "未开启" }
+        switch taskNotifications.permission {
+        case .denied: return "系统已关闭"
+        case .notDetermined: return "待授权"
+        case .authorized, .provisional, .ephemeral: return "已开启"
+        }
+    }
 
     private var versionText: String {
         let info = Bundle.main.infoDictionary
@@ -120,6 +131,14 @@ struct SettingsView: View {
                     }
 
                     HMSettingsGroup(header: "系统", footer: "偏好保存在本机；会话与权限相关项以官方 DSH 设置为准。") {
+                        hubLink(title: "通知",
+                                value: notificationSummary,
+                                icon: "bell") {
+                            SettingsNotificationsPage()
+                                .environmentObject(taskNotificationPreferences)
+                                .environmentObject(taskNotifications)
+                        }
+                        HMDivider(leadingInset: 46)
                         hubLink(title: "诊断与关于",
                                 value: versionText,
                                 icon: "info.circle") {
@@ -146,6 +165,7 @@ struct SettingsView: View {
         }
         .onAppear {
             Task { await chat.refreshBusyEnterSetting() }
+            Task { @MainActor in await taskNotifications.refreshPermission() }
             teaRoomEnabled = UserDefaults.standard.bool(forKey: "harness-mobile.tea-room.enabled.v1")
         }
     }

@@ -707,11 +707,18 @@ private struct ArtifactFileRow: View {
     private func recheckAfterDownloadFailure(_ error: Error) async {
         let preservedError = downloadError
         var shouldRecheck = error is AIHubFileTransferError
-        if let hub = error as? AIHubDirectError, case .http(let status, let code, _, _) = hub {
-            let normalizedCode = (code ?? "").lowercased()
-            if status == 403 || status == 404
-                || ["denied", "missing", "permission-denied", "not-presented", "session-not-found"].contains(normalizedCode) {
+        if let hub = error as? AIHubDirectError {
+            switch hub {
+            case .http(let status, let code, _, _):
+                let normalizedCode = (code ?? "").lowercased()
+                if status == 403 || status == 404
+                    || ["denied", "missing", "permission-denied", "not-presented", "session-not-found"].contains(normalizedCode) {
+                    shouldRecheck = true
+                }
+            case .permissionDenied, .outsideAllowed:
                 shouldRecheck = true
+            default:
+                break
             }
         }
         guard shouldRecheck else { return }

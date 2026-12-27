@@ -1,16 +1,54 @@
+import Combine
 import SwiftUI
+import UIKit
 
-/// 统一根顶部：标题 + 一枚原生融合胶囊（新建工作区 / 配对电脑）+ 本机/已配对电脑数据源行。
+/// 根级搜索状态：标题行（搜索圆/展开胶囊/取消圆）与内容/底部显隐共享，避免敲字重建聊天根页。
+@MainActor
+final class HMRootSearchState: ObservableObject {
+    @Published var query = "" {
+        didSet {
+            guard query != oldValue else { return }
+            queryGeneration &+= 1
+            // 带 # 标签筛选时只走本地精确筛选，不清旧 searchIDs；其余输入变化立即失效旧服务端结果。
+            if !SessionSearchQuery(rawQuery: query).hasTagFilter, searchIDs != nil {
+                searchIDs = nil
+            }
+        }
+    }
+    @Published var searchIDs: Set<String>?
+    @Published var expanded = false
+    @Published var focused = false
+    private(set) var queryGeneration = 0
+
+    /// 仅当查询未再变化时写入服务端全文搜索结果，避免旧异步结果收窄新查询。
+    func applySearchIDs(_ ids: Set<String>, for submittedQuery: String, generation: Int) {
+        guard generation == queryGeneration, query == submittedQuery else { return }
+        searchIDs = ids
+    }
+
+    func reset() {
+        queryGeneration &+= 1
+        if !query.isEmpty {
+            query = ""
+        }
+        searchIDs = nil
+        expanded = false
+        focused = false
+    }
+}
+
+/// 统一根顶部：标题 + 44pt 玻璃搜索圆（展开为玻璃搜索胶囊 + 取消圆，OpenCode DrawerSearchPill 口径）
+/// + 本机/已配对电脑数据源行。
 struct HMRootHeaderView: View {
     @ObservedObject var chat: ConversationStore
     @ObservedObject var registry: ConnectionRegistry
     @Binding var selectedSource: HMRootSource
+    @ObservedObject var search: HMRootSearchState
 
-    let onOpenAddWorkspace: () -> Void
-    let onOpenPairing: () -> Void
     let onOpenLines: (UUID) -> Void
 
-    @Namespace private var topActionsGlass
+    @Namespace private var searchGlass
+    @FocusState private var searchFieldFocused: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorSchemeContrast) private var contrast
     @State private var renameTarget: ConnectionProfile?
@@ -23,51 +61,13 @@ struct HMRootHeaderView: View {
         contrast == .increased ? 1 : 0.86
     }
 
+    private var searchAnimation: Animation? {
+        reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.85)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-            HStack(alignment: .center, spacing: 8) {
-                Text("Harness Mobile")
-                    .font(.title2.weight(.semibold))
-                    .foregroundStyle(HMColor.textPrimary)
-                Spacer(minLength: 8)
-                GlassEffectContainer(spacing: 0) {
-                    HStack(spacing: 0) {
-                        Button {
-                            HMHaptics.tap()
-                            onOpenAddWorkspace()
-                        } label: {
-                            Image(systemName: "folder.badge.plus")
-                                .font(.system(size: 20, weight: .medium))
-                                .foregroundStyle(HMColor.textPrimary)
-                                .frame(width: 44, height: 44)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .glassEffect(.regular.interactive(), in: .capsule)
-                        .glassEffectUnion(id: "rootTopActions", namespace: topActionsGlass)
-                        .accessibilityLabel("新建工作区")
-
-                        Button {
-                            HMHaptics.tap()
-                            onOpenPairing()
-                        } label: {
-                            Image(systemName: "plus")
-                                .font(.system(size: 20, weight: .medium))
-                                .foregroundStyle(HMColor.textPrimary)
-                                .frame(width: 44, height: 44)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .glassEffect(.regular.interactive(), in: .capsule)
-                        .glassEffectUnion(id: "rootTopActions", namespace: topActionsGlass)
-                        .accessibilityLabel("配对电脑")
-                    }
-                }
-            }
-            .padding(.leading, 16)
-            .padding(.trailing, 10)
-            .padding(.top, 8)
-            .padding(.bottom, 8)
+            rootSearchRow
 
             localSourceRow
 
@@ -106,6 +106,149 @@ struct HMRootHeaderView: View {
             if let repairProfileID {
                 AIHubPairingSheet(registry: registry, repairProfileID: repairProfileID)
             }
+        }
+    }
+
+    // MARK: - 标题行 + 玻璃搜索
+
+    private var rootSearchRow: some View {
+        HStack(spacing: 8) {
+            if !search.expanded {
+                Text("Harness Mobile")
+                    .font(.title2.weight(.semibold))
+                    .foregroundStyle(HMColor.textPrimary)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+            }
+            GlassEffectContainer(spacing: 4) {
+                HStack(spacing: 8) {
+                    searchPill
+                    if search.expanded {
+                        searchCancelButton
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: search.expanded ? .leading : .trailing)
+            }
+        }
+        .padding(.horizontal, HMMetrics.pagePadding)
+        .padding(.top, 8)
+        .padding(.bottom, 8)
+        .task(id: search.expanded) { @MainActor in
+            guard search.expanded else {
+                searchFieldFocused = false
+                if search.focused { search.focused = false }
+                return
+            }
+            searchFieldFocused = true
+            if !search.focused { search.focused = true }
+            await Task.yield()
+            guard !Task.isCancelled, search.expanded else { return }
+            try? await Task.sleep(for: .milliseconds(60))
+            guard !Task.isCancelled, search.expanded, !searchFieldFocused else { return }
+            searchFieldFocused = true
+            if !search.focused { search.focused = true }
+        }
+        .onChange(of: searchFieldFocused) { _, focused in
+            if search.focused != focused { search.focused = focused }
+        }
+    }
+
+    private var searchPill: some View {
+        HStack(spacing: 0) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 20, weight: .medium))
+                .foregroundStyle(search.expanded ? HMColor.textTertiary : HMColor.textPrimary)
+                .frame(width: 20, height: 44)
+                .padding(.leading, search.expanded ? 14 : 12)
+                .padding(.trailing, search.expanded ? 8 : 12)
+                .accessibilityHidden(true)
+            if search.expanded {
+                TextField("", text: $search.query)
+                    .font(.system(size: 17, weight: .regular))
+                    .foregroundStyle(HMColor.textPrimary)
+                    .tint(HMColor.accent)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .submitLabel(.search)
+                    .focused($searchFieldFocused)
+                    .onSubmit { submitSearch() }
+                    .padding(.trailing, 14)
+                    .frame(maxWidth: .infinity)
+                    .accessibilityLabel("搜索会话")
+                    .transition(.opacity)
+            }
+        }
+        .frame(height: 44)
+        .frame(maxWidth: search.expanded ? .infinity : nil, alignment: .leading)
+        .clipShape(Capsule())
+        .glassEffect(.regular.interactive(), in: .capsule)
+        .glassEffectID("rootSearchPill", in: searchGlass)
+        .glassEffectTransition(reduceMotion ? .materialize : .matchedGeometry)
+        .contentShape(Capsule())
+        .onTapGesture {
+            if !search.expanded { beginSearch() }
+        }
+        .accessibilityElement(children: search.expanded ? .contain : .ignore)
+        .accessibilityLabel("搜索会话")
+        .accessibilityAddTraits(search.expanded ? AccessibilityTraits() : .isButton)
+        .accessibilityAction { if !search.expanded { beginSearch() } }
+    }
+
+    private var searchCancelButton: some View {
+        Button {
+            endSearch()
+        } label: {
+            Image(systemName: "xmark")
+                .font(.system(size: 20, weight: .medium))
+                .foregroundStyle(HMColor.textPrimary)
+                .frame(width: 20, height: 20)
+                .padding(12)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .glassEffect(.regular.interactive(), in: .circle)
+        .glassEffectID("rootSearchCancel", in: searchGlass)
+        .glassEffectTransition(reduceMotion ? .materialize : .matchedGeometry)
+        .accessibilityLabel("关闭搜索")
+    }
+
+    @MainActor
+    private func beginSearch() {
+        HMHaptics.tap()
+        withAnimation(searchAnimation) { search.expanded = true }
+        searchFieldFocused = true
+        search.focused = true
+    }
+
+    @MainActor
+    private func endSearch() {
+        HMHaptics.tap()
+        searchFieldFocused = false
+        search.focused = false
+        search.query = ""
+        search.searchIDs = nil
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        withAnimation(searchAnimation) { search.expanded = false }
+    }
+
+    @MainActor
+    private func submitSearch() {
+        HMHaptics.tap()
+        guard case .local = selectedSource else { return }
+        let text = search.query
+        let parsed = SessionSearchQuery(rawQuery: text)
+        // 有 # 标签筛选时只做本地标签/标题过滤：不发服务端全文搜索，也不清旧 searchIDs。
+        guard !parsed.hasTagFilter else { return }
+        guard !parsed.isEmpty else {
+            if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                search.searchIDs = nil
+            }
+            return
+        }
+        let generation = search.queryGeneration
+        Task { @MainActor in
+            let ids = Set(await chat.searchSessions(text))
+            search.applySearchIDs(ids, for: text, generation: generation)
         }
     }
 

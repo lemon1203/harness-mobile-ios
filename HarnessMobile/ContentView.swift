@@ -23,6 +23,8 @@ struct ContentView: View {
     @StateObject private var chat = ConversationStore()
     @StateObject private var registry = ConnectionRegistry()
     @StateObject private var remoteDrafts = RemoteChatDraftStore()
+    @StateObject private var rootSearch = HMRootSearchState()
+    @StateObject private var metadata = SessionLocalMetadataStore()
     @State private var selectedSource: HMRootSource = .local
     @State private var drawerPresented = true
     @State private var activeChat: HMActiveChat?
@@ -36,6 +38,7 @@ struct ContentView: View {
     @State private var localRestoreInFlight = false
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @EnvironmentObject private var taskNotifications: TaskNotificationCoordinator
 
     private var engineReady: Bool {
         if case .running(let record) = node.phase, record.engine?.state == "ready", node.launchURL != nil {
@@ -45,6 +48,9 @@ struct ContentView: View {
     }
 
     private func handleScenePhaseChange(_ phase: ScenePhase) {
+        if phase == .active {
+            Task { @MainActor in await taskNotifications.refreshPermission() }
+        }
         guard phase == .active, engineReady else { return }
         node.requestListenerCheck()
         Task { @MainActor in
@@ -52,6 +58,134 @@ struct ContentView: View {
             await chat.reconnectAfterForeground()
             await refreshSelectedRemoteAfterForeground()
         }
+    }
+
+    /// 仅 App 在前台、无抽屉/全屏工具页/配对等覆盖层、且真正显示的就是该会话时抑制本地通知；
+    /// 后台、锁屏、抽屉打开、其他会话/其他远程档案都照常提醒。
+    private var visibleNotificationDestination: TaskNotificationDestination? {
+        guard scenePhase == .active,
+              !drawerPresented,
+              utilitySheet == nil,
+              !showPairing,
+              repairProfileID == nil,
+              !showAddWorkspace,
+              linesProfileID == nil else { return nil }
+        switch activeChat {
+        case .local(let sessionID):
+            guard chat.currentSessionID == sessionID else { return nil }
+            return .local(sessionID: sessionID)
+        case .remote(let profileID, let sessionID):
+            guard registry.profiles.contains(where: { $0.id == profileID }),
+                  activeRemoteRow?.id == sessionID else { return nil }
+            return .remote(profileID: profileID, sessionID: sessionID)
+        case nil:
+            return nil
+        }
+    }
+
+    private func syncVisibleNotificationDestination() {
+        taskNotifications.updateVisibleDestination(visibleNotificationDestination)
+    }
+
+    @discardableResult
+    @MainActor
+    private func handlePendingNotificationTapIfNeeded() -> Bool {
+        guard engineReady, let request = taskNotifications.consumePendingTapRequest() else { return false }
+        didAttemptRestore = true
+        switch request.destination {
+        case .local(let sessionID):
+            openLocalNotificationDestination(sessionID)
+        case .remote(let profileID, let sessionID):
+            openRemoteNotificationDestination(profileID: profileID, sessionID: sessionID)
+        }
+        return true
+    }
+
+    @MainActor
+    private func openLocalNotificationDestination(_ sessionID: String) {
+        didAttemptRestore = true
+        selectedSource = .local
+        Task { @MainActor in
+            if !chat.isReady {
+                for _ in 0..<50 {
+                    try? await Task.sleep(for: .milliseconds(100))
+                    if Task.isCancelled { return }
+                    if chat.isReady { break }
+                }
+            }
+            guard chat.isReady else {
+                drawerPresented = true
+                return
+            }
+            await chat.loadSessions()
+            guard !Task.isCancelled else { return }
+            guard chat.sessions.contains(where: { $0.id == sessionID && !chat.archivedSessionIDs.contains($0.id) }) else {
+                drawerPresented = true
+                return
+            }
+            selectLocalSession(sessionID)
+        }
+    }
+
+    @MainActor
+    private func openRemoteNotificationDestination(profileID: UUID, sessionID: String) {
+        didAttemptRestore = true
+        guard let profile = registry.profiles.first(where: { $0.id == profileID }) else {
+            selectedSource = .local
+            drawerPresented = true
+            return
+        }
+        selectedSource = .remote(profileID: profileID)
+        let state = registry.state(for: profileID)
+        Task { @MainActor in
+            await ensureLoaded(profile: profile)
+            guard !Task.isCancelled else { return }
+            guard state.status == .online, !state.needsRepair,
+                  let row = state.sessions.first(where: { $0.id == sessionID }) else {
+                drawerPresented = true
+                return
+            }
+            selectRemoteSession(profile: profile, row: row)
+        }
+    }
+
+    private func handleLocalSendingChange(from oldValue: Bool, to newValue: Bool) {
+        guard oldValue, !newValue, let sessionID = chat.currentSessionID else { return }
+        let title = chat.currentTitle
+        let workspaceID = chat.workspaces.first(where: { $0.sessionIds.contains(sessionID) })?.id
+        Task { @MainActor in
+            await Task.yield()
+            try? await Task.sleep(for: .milliseconds(80))
+            guard !Task.isCancelled, chat.currentSessionID == sessionID else { return }
+            // 只有真正落定的一轮（turnEndedAt 已写入）才提醒；切换/重置导致的空结束不补发。
+            guard let endedDate = chat.turnEndedAt else { return }
+            let category: TaskNotificationCategory = chat.lastTurnFailed ? .failure : .completion
+            let endedAt = endedDate.timeIntervalSince1970
+            let eventKey = "local|\(sessionID)|\(category.rawValue)|\(endedAt)"
+            taskNotifications.notify(category: category,
+                                     destination: .local(sessionID: sessionID),
+                                     title: title,
+                                     workspaceID: workspaceID,
+                                     eventKey: eventKey)
+        }
+    }
+
+    private func handleLocalApprovalChange(from oldValue: String?, to newValue: String?) {
+        guard oldValue == nil, let requestID = newValue, !requestID.isEmpty else { return }
+        guard let sessionID = chat.currentSessionID else { return }
+        let title = chat.currentTitle
+        let workspaceID = chat.workspaces.first(where: { $0.sessionIds.contains(sessionID) })?.id
+        taskNotifications.notify(category: .attention,
+                                 destination: .local(sessionID: sessionID),
+                                 title: title,
+                                 workspaceID: workspaceID,
+                                 eventKey: "local|\(sessionID)|attention|\(requestID)")
+    }
+
+    private func remoteWorkspaceID(profileID: UUID, sessionID: String) -> String? {
+        let state = registry.state(for: profileID)
+        let groups = state.combinedWorkspaceGroups.isEmpty ? state.workspaceGroups : state.combinedWorkspaceGroups
+        return groups.first(where: { !$0.isUngrouped && $0.sessions.contains(where: { $0.id == sessionID }) })?.id
     }
 
     private func refreshSelectedRemoteAfterForeground() async {
@@ -89,14 +223,17 @@ struct ContentView: View {
                         HMRootHeaderView(chat: chat,
                                          registry: registry,
                                          selectedSource: $selectedSource,
-                                         onOpenAddWorkspace: { showAddWorkspace = true },
-                                         onOpenPairing: { showPairing = true },
+                                         search: rootSearch,
                                          onOpenLines: { linesProfileID = $0 })
                         Divider().background(HMColor.hairline)
                         HMRootContentView(chat: chat,
                                           registry: registry,
                                           source: selectedSource,
+                                          search: rootSearch,
+                                          metadata: metadata,
                                           onSelectLocalSession: { selectLocalSession($0) },
+                                          onOpenAddWorkspace: { showAddWorkspace = true },
+                                          onOpenPairing: { showPairing = true },
                                           onOpenExtensions: { utilitySheet = .extensions },
                                           onOpenSettings: { utilitySheet = .settings },
                                           onOpenRowRemote: { profile, row in selectRemoteSession(profile: profile, row: row) },
@@ -111,19 +248,54 @@ struct ContentView: View {
         .onAppear {
             node.start()
             selectedSource = HMRootSourcePersistence.load(validProfileIDs: Set(registry.profiles.map(\.id)))
-            prepareRestoreIfNeeded()
+            Task { @MainActor in await taskNotifications.refreshPermission() }
+            syncVisibleNotificationDestination()
+            if taskNotifications.hasPendingTapRequest {
+                didAttemptRestore = true
+                _ = handlePendingNotificationTapIfNeeded()
+            } else {
+                prepareRestoreIfNeeded()
+            }
         }
         .onChange(of: node.launchURL) { value in
             if let value { chat.configure(launchURL: value) }
         }
         .onChange(of: chat.isReady) { _, ready in
-            if ready { prepareRestoreIfNeeded() }
+            if ready {
+                if !handlePendingNotificationTapIfNeeded() {
+                    prepareRestoreIfNeeded()
+                }
+            }
+        }
+        .onChange(of: engineReady) { _, ready in
+            if ready {
+                if taskNotifications.hasPendingTapRequest {
+                    didAttemptRestore = true
+                    _ = handlePendingNotificationTapIfNeeded()
+                } else if !didAttemptRestore {
+                    prepareRestoreIfNeeded()
+                }
+            }
         }
         .onChange(of: chat.sessions) { _, _ in
             if !didAttemptRestore { prepareRestoreIfNeeded() }
         }
+        .onChange(of: chat.isSending) { oldValue, newValue in
+            handleLocalSendingChange(from: oldValue, to: newValue)
+        }
+        .onChange(of: chat.pendingApproval?.requestId) { oldValue, newValue in
+            handleLocalApprovalChange(from: oldValue, to: newValue)
+        }
         .onChange(of: scenePhase) { phase in
             handleScenePhaseChange(phase)
+        }
+        .onChange(of: visibleNotificationDestination) { _, destination in
+            taskNotifications.updateVisibleDestination(destination)
+        }
+        .onChange(of: taskNotifications.pendingTapRequest) { _, request in
+            guard request != nil else { return }
+            didAttemptRestore = true
+            _ = handlePendingNotificationTapIfNeeded()
         }
         .onChange(of: selectedSource) { _, source in
             handleSelectedSourceChange(source)
@@ -162,7 +334,9 @@ struct ContentView: View {
         if let activeChat {
             switch activeChat {
             case .local:
-                ChatDetailView(chat: chat, onOpenDrawer: { drawerPresented = true })
+                ChatDetailView(chat: chat,
+                               onOpenDrawer: { drawerPresented = true },
+                               onSelectSession: { selectLocalSession($0) })
             case .remote(let profileID, let sessionID):
                 if let profile = registry.profiles.first(where: { $0.id == profileID }),
                    let row = activeRemoteRow, row.id == sessionID {
@@ -170,7 +344,10 @@ struct ContentView: View {
                         RemoteChatView(profile: profile,
                                        session: row,
                                        drafts: remoteDrafts,
-                                       onOpenDrawer: { drawerPresented = true })
+                                       onOpenDrawer: { drawerPresented = true },
+                                       workspaceIDProvider: {
+                                           remoteWorkspaceID(profileID: profile.id, sessionID: row.id)
+                                       })
                             .id("\(profile.id.uuidString)|\(sessionID)")
                     }
                 } else {
@@ -206,6 +383,10 @@ struct ContentView: View {
     @MainActor
     private func prepareRestoreIfNeeded() {
         guard !didAttemptRestore else { return }
+        if taskNotifications.hasPendingTapRequest {
+            didAttemptRestore = true
+            return
+        }
         guard let record = HMRootLastChatStore.load() else {
             didAttemptRestore = true
             drawerPresented = true
@@ -351,18 +532,45 @@ enum HMRootUtilitySheet: Identifiable {
 struct ChatDetailView: View {
     @ObservedObject var chat: ConversationStore
     var onOpenDrawer: (() -> Void)? = nil
+    var onSelectSession: ((String) -> Void)? = nil
     @EnvironmentObject private var settings: AppSettings
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dismiss) private var dismiss
-    @State private var showWorkbench = false
+    @State private var activeSheet: ChatDetailSheet?
     @State private var headerPanel: HMChatHeaderPanel?
     @State private var pendingPermissionChoice: PermissionOption?
     @State private var permissionActionToken = 0
     @State private var pendingPermission: PermissionOption?
-    @State private var showTurnNavigation = false
+    @State private var pendingInfoFollowUp: LocalSessionInfoFollowUp?
+    @State private var infoFollowUpToken = 0
+    @State private var infoNotice: String?
+    @State private var infoNoticeToken = 0
     @State private var pendingJumpMessageID: UUID?
     @State private var localTurnJumpTask: Task<Void, Never>?
     @State private var turnJumpError: String?
+
+    private enum ChatDetailSheet: Identifiable, Equatable {
+        case workbench
+        case turnNavigation
+        case sessionInfo
+        case stats(StatsDetailSection)
+
+        var id: String {
+            switch self {
+            case .workbench: return "workbench"
+            case .turnNavigation: return "turnNavigation"
+            case .sessionInfo: return "sessionInfo"
+            case .stats(let section): return "stats.\(section.rawValue)"
+            }
+        }
+    }
+
+    private enum LocalSessionInfoFollowUp: Equatable {
+        case model
+        case permission
+        case turnNavigation
+        case stats(StatsDetailSection)
+    }
 
     private var presetTitle: String {
         HMPresetDisplay.name(for: chat.selectedPreset,
@@ -398,6 +606,14 @@ struct ChatDetailView: View {
                 )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+            if let infoNotice {
+                HMNotice(text: infoNotice, tone: .success, icon: "checkmark.circle.fill")
+                    .padding(.horizontal, 16)
+                    .padding(.top, 58)
+                    .allowsHitTesting(false)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+                    .zIndex(9)
+            }
             if let panel = headerPanel {
                 Color.black.opacity(0.07)
                     .ignoresSafeArea()
@@ -420,16 +636,17 @@ struct ChatDetailView: View {
         .toolbar(.hidden, for: .navigationBar)
         .onDisappear {
             headerPanel = nil
+            pendingInfoFollowUp = nil
+            infoFollowUpToken &+= 1
+            activeSheet = nil
+            infoNotice = nil
             localTurnJumpTask?.cancel()
             localTurnJumpTask = nil
             pendingJumpMessageID = nil
             turnJumpError = nil
         }
-        .sheet(isPresented: $showWorkbench) { WorkbenchView(store: chat) }
-        .sheet(isPresented: $showTurnNavigation) {
-            TurnNavigationSheet(source: .local(chat.turnOutline)) { entry, _ in
-                beginLocalTurnJump(entry)
-            }
+        .sheet(item: $activeSheet, onDismiss: { handleSheetDismiss() }) { sheet in
+            chatDetailSheetContent(sheet)
         }
         .alert("无法跳转到该轮", isPresented: Binding(get: { turnJumpError != nil }, set: { if !$0 { turnJumpError = nil } })) {
             Button("好", role: .cancel) { turnJumpError = nil }
@@ -539,7 +756,7 @@ struct ChatDetailView: View {
 
             Button {
                 HMHaptics.tap()
-                toggleHeaderMenu()
+                presentSheet(.sessionInfo)
             } label: {
                 VStack(spacing: 1) {
                     HStack(spacing: 4) {
@@ -562,14 +779,15 @@ struct ChatDetailView: View {
                 .contentShape(Capsule())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("\(chat.currentTitle)，\(statusText)，轻点打开会话选项")
+            .accessibilityLabel("\(chat.currentTitle)，\(statusText)，轻点打开会话信息")
+            .accessibilityHint("查看状态、模型、上下文、权限与会话操作")
             .frame(maxWidth: 300)
             .frame(maxWidth: .infinity, alignment: .center)
 
             if chat.isReady && chat.capabilities.canOpenWorkbench {
                 HMGlassChromeButton(systemName: "rectangle.3.group", label: "控制台/工作台") {
                     HMHaptics.tap()
-                    showWorkbench = true
+                    presentSheet(.workbench)
                 }
             } else {
                 Color.clear
@@ -601,9 +819,224 @@ struct ChatDetailView: View {
                           hint: "搜索并跳转到指定轮次") {
                 HMHaptics.tap()
                 closeHeaderPanel()
-                showTurnNavigation = true
+                presentSheet(.turnNavigation)
             }
         }
+    }
+
+    // MARK: 会话信息 Sheet（标题胶囊点击）
+
+    @ViewBuilder
+    private func chatDetailSheetContent(_ sheet: ChatDetailSheet) -> some View {
+        switch sheet {
+        case .workbench:
+            WorkbenchView(store: chat)
+        case .turnNavigation:
+            TurnNavigationSheet(source: .local(chat.turnOutline)) { entry, _ in
+                beginLocalTurnJump(entry)
+            }
+        case .sessionInfo:
+            HMSessionInfoSheet(model: localSessionInfoModel, actions: localSessionInfoActions)
+        case .stats(let section):
+            StatsDetailSheet(store: chat, initialSection: section)
+                .environmentObject(settings)
+        }
+    }
+
+    private func presentSheet(_ sheet: ChatDetailSheet) {
+        infoFollowUpToken &+= 1
+        pendingInfoFollowUp = nil
+        headerPanel = nil
+        activeSheet = sheet
+    }
+
+    private func handleSheetDismiss() {
+        guard let followUp = pendingInfoFollowUp else { return }
+        pendingInfoFollowUp = nil
+        switch followUp {
+        case .model:
+            openHeaderPanel(.model)
+        case .permission:
+            openHeaderPanel(.permission)
+        case .turnNavigation:
+            scheduleSheetPresentation(.turnNavigation)
+        case .stats(let section):
+            scheduleSheetPresentation(.stats(section))
+        }
+    }
+
+    /// 等当前 sheet 完全收起后再呈现下一张，避免 presenting-while-dismissing。
+    private func scheduleSheetPresentation(_ sheet: ChatDetailSheet) {
+        infoFollowUpToken &+= 1
+        let token = infoFollowUpToken
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            guard token == infoFollowUpToken else { return }
+            activeSheet = sheet
+        }
+    }
+
+    private func showInfoNotice(_ text: String) {
+        infoNoticeToken &+= 1
+        let token = infoNoticeToken
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+            infoNotice = text
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
+            guard token == infoNoticeToken else { return }
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) { infoNotice = nil }
+        }
+    }
+
+    private var currentLocalSessionRow: SessionRow? {
+        guard let id = chat.currentSessionID else { return nil }
+        return chat.sessions.first(where: { $0.id == id })
+    }
+
+    private func localSessionLocation(row: SessionRow?, sessionID: String?) -> HMSessionInfoLocation {
+        if let sessionID,
+           let workspace = chat.workspaces.first(where: { $0.sessionIds.contains(sessionID) }) {
+            return HMSessionInfoLocation(title: workspace.title,
+                                         detail: workspace.path.isEmpty ? nil : workspace.path)
+        }
+        if let raw = row?.cwd?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            let name = URL(fileURLWithPath: raw).lastPathComponent
+            return HMSessionInfoLocation(title: name.isEmpty ? "本机" : name, detail: raw)
+        }
+        if let defaultID = chat.workspaceForNewSession,
+           let workspace = chat.workspaces.first(where: { $0.id == defaultID }) {
+            return HMSessionInfoLocation(title: workspace.title,
+                                         detail: workspace.path.isEmpty ? nil : workspace.path)
+        }
+        return HMSessionInfoLocation(title: "本机", detail: nil)
+    }
+
+    private var localSessionInfoModel: HMSessionInfoModel {
+        let sessionID = chat.currentSessionID
+        let row = currentLocalSessionRow
+        let status: HMSessionInfoStatus
+        if chat.pendingApproval != nil {
+            status = .attention
+        } else if chat.isSending || row?.running == true {
+            status = .running
+        } else {
+            status = .idle
+        }
+
+        let stats = chat.sessionStats
+        let hasContextData = HMSessionInfoContext.hasData(stats)
+        let selectedModel = chat.selectedModel
+        var detailParts: [String] = [presetTitle]
+        if let provider = selectedModel?.providerName, !provider.isEmpty {
+            detailParts.append(provider)
+        }
+        if let effort = chat.selectedEffort, !effort.isEmpty {
+            detailParts.append("推理 \(effort.uppercased())")
+        }
+        let permissionHint = hmPermissionHint(
+            value: chat.currentPermission,
+            fallback: chat.permissionOptions.first(where: { $0.value == chat.currentPermission })?.description
+        )
+        let isPinned = sessionID.map { chat.pinnedSessionIDs.contains($0) } ?? false
+        let trashBlockedReason: String?
+        if chat.isSending || (row?.running == true) {
+            trashBlockedReason = "该会话正在运行，请先停止后再删除。"
+        } else {
+            trashBlockedReason = nil
+        }
+        let forkBlockedReason: String? = chat.isSending ? "正在生成，停止后可分叉并打开新会话" : nil
+        let hasSessionID = sessionID != nil
+        let trimmedTitle = chat.currentTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        return HMSessionInfoModel(
+            title: trimmedTitle.isEmpty ? "未命名会话" : trimmedTitle,
+            status: status,
+            location: localSessionLocation(row: row, sessionID: sessionID),
+            sessionID: sessionID,
+            isRemote: false,
+            modelTitle: selectedModel?.name ?? "尚未选择模型",
+            modelDetail: detailParts.joined(separator: " · "),
+            canOpenModel: chat.capabilities.canSelectModel,
+            hasContextData: hasContextData,
+            contextPercent: HMSessionInfoContext.percent(stats),
+            contextUsage: HMSessionInfoContext.usage(stats),
+            canOpenStats: true,
+            permissionName: chat.currentPermissionDisplayName,
+            permissionHint: permissionHint.isEmpty ? nil : permissionHint,
+            permissionValue: chat.currentPermission,
+            canOpenPermission: true,
+            canOpenTurnNavigation: true,
+            isPinned: isPinned,
+            canPin: hasSessionID,
+            canFork: hasSessionID && chat.capabilities.supportsSessionFork,
+            forkBlockedReason: hasSessionID ? forkBlockedReason : nil,
+            canRename: hasSessionID && chat.capabilities.supportsSessionRename,
+            canTrash: hasSessionID && chat.capabilities.supportsSessionDelete,
+            trashBlockedReason: trashBlockedReason
+        )
+    }
+
+    private var localSessionInfoActions: HMSessionInfoActions {
+        let sessionID = chat.currentSessionID
+        var actions = HMSessionInfoActions()
+        actions.openModel = { pendingInfoFollowUp = .model }
+        actions.openStats = { pendingInfoFollowUp = .stats(.context) }
+        actions.openPermission = { pendingInfoFollowUp = .permission }
+        actions.openTurnNavigation = { pendingInfoFollowUp = .turnNavigation }
+        if let sessionID {
+            actions.togglePin = {
+                let target = !chat.pinnedSessionIDs.contains(sessionID)
+                await chat.setPinned(id: sessionID, pinned: target)
+                let achieved = chat.pinnedSessionIDs.contains(sessionID)
+                if achieved == target {
+                    return .success(notice: target ? "已置顶该会话" : "已取消置顶", dismiss: false)
+                }
+                let message = chat.errorText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                return .failure(message.isEmpty ? "置顶操作失败" : message)
+            }
+            actions.fork = {
+                if chat.isSending {
+                    return .failure("正在生成，请先停止后再分叉。")
+                }
+                guard let child = await chat.forkSession(id: sessionID) else {
+                    let message = chat.errorText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    return .failure(message.isEmpty ? "分叉失败" : message)
+                }
+                await chat.switchSession(child)
+                guard chat.currentSessionID == child else {
+                    let message = chat.errorText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    return .failure(message.isEmpty ? "分叉已创建，但切换新会话失败" : message)
+                }
+                onSelectSession?(child)
+                showInfoNotice("已分叉并打开新会话")
+                return .success(notice: nil, dismiss: true)
+            }
+            actions.rename = { title in
+                let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return .failure("会话标题不能为空。") }
+                await chat.renameSession(id: sessionID, title: trimmed)
+                if chat.currentTitle == trimmed {
+                    return .success(notice: "已重命名会话", dismiss: false)
+                }
+                let message = chat.errorText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                return .failure(message.isEmpty ? "重命名失败" : message)
+            }
+            actions.trash = {
+                let row = chat.sessions.first(where: { $0.id == sessionID })
+                if chat.isSending || row?.running == true {
+                    return .failure("该会话正在运行，请先停止后再删除。")
+                }
+                let fallbackTitle = row?.title ?? chat.currentTitle
+                do {
+                    let outcome = try await chat.moveSessionToTrash(id: sessionID)
+                    let resolvedTitle = outcome.title ?? fallbackTitle
+                    showInfoNotice("已将「\(resolvedTitle)」移入回收站（可恢复）。")
+                    return .success(notice: nil, dismiss: true)
+                } catch {
+                    return .failure(error.localizedDescription)
+                }
+            }
+        }
+        return actions
     }
 
     private func beginLocalTurnJump(_ entry: TurnOutlineEntry) {
@@ -635,8 +1068,11 @@ struct LocalSidebarPage: View {
     let onOpenChat: (String) -> Void
     @Binding var query: String
     @Binding var searchIDs: Set<String>?
+    @ObservedObject var metadata: SessionLocalMetadataStore
+    let metadataScope: String
     let archivedFilter: HMRootArchivedFilter
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @EnvironmentObject private var taskNotificationPreferences: TaskNotificationPreferences
     @State private var renameTarget: SessionRow?
     @State private var renameText = ""
     @State private var archiveConfirmTarget: SessionRow?
@@ -646,6 +1082,9 @@ struct LocalSidebarPage: View {
     @State private var deleteNoticeToken = 0
     @State private var pendingSessionMenuAction: PendingSessionMenuAction?
     @State private var sessionMenuActionToken = 0
+    @State private var tagEditorTarget: SessionTagEditorTarget?
+    @State private var taskNotificationTarget: TaskNotificationTargetContext?
+    @State private var taskNotificationRequestToken = 0
     @State private var collapsedWorkspaceIDs: Set<String> = Set(
         UserDefaults.standard.stringArray(forKey: "harness-mobile.sidebar.collapsed-workspaces.v1") ?? []
     )
@@ -667,7 +1106,10 @@ struct LocalSidebarPage: View {
     }
 
     private var visibleSessions: [SessionRow] {
-        chat.sessions.filter { row in
+        let parsed = SessionSearchQuery(rawQuery: query)
+        let hasSearch = !parsed.isEmpty || searchIDs != nil
+        let workspaceTitles = hasSearch ? workspaceTitleBySessionID : [:]
+        return chat.sessions.filter { row in
             let archived = chat.archivedSessionIDs.contains(row.id)
             switch archivedFilter {
             case .hidden:
@@ -677,10 +1119,39 @@ struct LocalSidebarPage: View {
             case .onlyArchived:
                 if !archived { return false }
             }
-            if let searchIDs { return searchIDs.contains(row.id) }
-            let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
-            return q.isEmpty || row.title.localizedCaseInsensitiveContains(q)
+            guard hasSearch else { return true }
+            // # 标签筛选只走本地精确标签 + 普通词匹配，不叠加/不等价于服务端 searchIDs。
+            if parsed.hasTagFilter {
+                let tags = metadata.tags(scope: metadataScope, sessionID: row.id)
+                return parsed.matches(title: row.title,
+                                      workspaceTitle: workspaceTitles[row.id],
+                                      tags: tags)
+            }
+            if parsed.isEmpty {
+                guard let searchIDs else { return true }
+                return searchIDs.contains(row.id)
+            }
+            let tags = metadata.tags(scope: metadataScope, sessionID: row.id)
+            let localMatch = parsed.matches(title: row.title,
+                                            workspaceTitle: workspaceTitles[row.id],
+                                            tags: tags)
+            // 服务端全文命中只作并集补充，不能隐藏标题/工作区/标签本地命中。
+            if let searchIDs {
+                return searchIDs.contains(row.id) || localMatch
+            }
+            return localMatch
         }
+    }
+
+    /// 搜索时把每个会话的真实工作区标题纳入普通词匹配（置顶/归档行仍按归属工作区）。
+    private var workspaceTitleBySessionID: [String: String] {
+        var titles: [String: String] = [:]
+        for workspace in chat.workspaces {
+            for sessionID in workspace.sessionIds where titles[sessionID] == nil {
+                titles[sessionID] = workspace.title
+            }
+        }
+        return titles
     }
 
     private func sessions(in workspace: WorkspaceRow) -> [SessionRow] {
@@ -697,10 +1168,31 @@ struct LocalSidebarPage: View {
             .sorted { $0.updatedAt > $1.updatedAt }
     }
 
-    /// 仅显示已归档：只保留含归档行的工作区组，避免空壳文件夹。
+    /// 仅显示已归档：只保留含归档行的工作区组，避免空壳文件夹；置顶工作区按置顶顺序排前，其余保持原顺序。
     private var displayedWorkspaces: [WorkspaceRow] {
-        guard archivedFilter == .onlyArchived else { return chat.workspaces }
-        return chat.workspaces.filter { !sessions(in: $0).isEmpty }
+        let filtered: [WorkspaceRow]
+        if archivedFilter == .onlyArchived {
+            filtered = chat.workspaces.filter { !sessions(in: $0).isEmpty }
+        } else {
+            filtered = chat.workspaces
+        }
+        let pinnedIDs = metadata.pinnedWorkspaceIDs(scope: metadataScope)
+        guard !pinnedIDs.isEmpty else { return filtered }
+        let byID = Dictionary(filtered.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var ordered: [WorkspaceRow] = []
+        var used = Set<String>()
+        for workspaceID in pinnedIDs where SessionLocalScope.isPinnableWorkspaceID(workspaceID) {
+            guard let workspace = byID[workspaceID], used.insert(workspaceID).inserted else { continue }
+            ordered.append(workspace)
+        }
+        for workspace in filtered where used.insert(workspace.id).inserted {
+            ordered.append(workspace)
+        }
+        return ordered
+    }
+
+    private func isWorkspacePinned(_ id: String) -> Bool {
+        metadata.isPinned(workspaceID: id, scope: metadataScope)
     }
 
     private var showsOrphanSection: Bool {
@@ -784,6 +1276,18 @@ struct LocalSidebarPage: View {
         } message: { row in
             Text("「\(row.title)」仍有正在进行的工作。归档会先停止这些工作；之后可在「全部对话（显示已归档）」或「仅显示已归档」中取消归档，被停止的工作不会自动继续。")
         }
+        .sheet(item: $tagEditorTarget) { target in
+            SessionTagEditorSheet(target: target,
+                                  initialTags: metadata.tags(scope: target.scope, sessionID: target.sessionID),
+                                  onSave: { tags in
+                metadata.setTags(tags, scope: target.scope, sessionID: target.sessionID)
+            })
+        }
+        .sheet(item: $taskNotificationTarget) { context in
+            TaskNotificationSettingsSheet(context: context,
+                                          preferences: taskNotificationPreferences,
+                                          initialValues: taskNotificationPreferences.resolvedValues(for: context))
+        }
     }
 
     // MARK: 工作区与会话
@@ -792,12 +1296,15 @@ struct LocalSidebarPage: View {
     private func workspaceSection(_ workspace: WorkspaceRow) -> some View {
         let rows = sessions(in: workspace)
         let collapsed = isWorkspaceCollapsed(workspace.id)
+        let isPinned = isWorkspacePinned(workspace.id)
         VStack(alignment: .leading, spacing: 6) {
             HMSidebarWorkspaceHeader(
                 title: workspace.title,
                 count: rows.count,
                 collapsed: collapsed,
-                accessibilityText: "\(workspace.title)，共 \(rows.count) 个会话，\(collapsed ? "已折叠，轻点展开" : "已展开，轻点折叠")",
+                iconName: "folder",
+                isPinned: isPinned,
+                accessibilityText: "\(workspace.title)，\(isPinned ? "已置顶，" : "")共 \(rows.count) 个会话，\(collapsed ? "已折叠，轻点展开" : "已展开，轻点折叠")",
                 onToggle: { toggleWorkspaceCollapsed(workspace.id) }
             ) {
                 Button {
@@ -809,14 +1316,28 @@ struct LocalSidebarPage: View {
                 } label: {
                     Image(systemName: "plus")
                         .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(HMColor.accent)
-                        .frame(width: 30, height: 30)
-                        .background(HMColor.accentSoft, in: Circle())
+                        .foregroundStyle(HMColor.textSecondary)
                         .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("在 \(workspace.title) 新建会话")
+            }
+            .contextMenu {
+                Button {
+                    HMHaptics.tap()
+                    metadata.togglePinned(workspaceID: workspace.id, scope: metadataScope)
+                } label: {
+                    Label(isPinned ? "取消置顶" : "置顶项目",
+                          systemImage: isPinned ? "pin.slash" : "pin")
+                }
+                Divider()
+                Button {
+                    HMHaptics.tap()
+                    queueTaskNotificationSheet(taskNotificationWorkspaceContext(for: workspace))
+                } label: {
+                    Label("任务提醒…", systemImage: "bell")
+                }
             }
 
             if collapsed {
@@ -865,12 +1386,14 @@ struct LocalSidebarPage: View {
         }
     }
 
+    /// 「已置顶」不是文件夹：无折叠箭头，pin 图标 14pt 在 12pt 处、文字从 34pt 起，与组内行对齐。
     private var pinnedSection: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
+            HStack(spacing: 8) {
                 Image(systemName: "pin.fill")
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(HMColor.textSecondary)
+                    .frame(width: 14, height: 14)
                 Text("已置顶")
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(HMColor.textSecondary)
@@ -879,8 +1402,10 @@ struct LocalSidebarPage: View {
                     .foregroundStyle(HMColor.textTertiary)
                 Spacer(minLength: 0)
             }
-            .padding(.horizontal, 4)
-            .padding(.top, 2)
+            .padding(.leading, 12)
+            .padding(.trailing, 12)
+            .padding(.top, 12)
+            .padding(.bottom, 4)
             sessionGroup(pinnedRows)
         }
     }
@@ -929,7 +1454,8 @@ struct LocalSidebarPage: View {
                                     onOpenChat(row.id)
                                 }
                             },
-                            onAction: { action, _ in queueDrawerAction(action, row: row) })
+                            onAction: { action, _ in queueDrawerAction(action, row: row) },
+                            titleLeadingInset: 34)
             if deleteInProgressID == row.id {
                 ProgressView()
                     .controlSize(.mini)
@@ -937,6 +1463,30 @@ struct LocalSidebarPage: View {
                     .padding(.trailing, 14)
                     .accessibilityHidden(true)
             }
+        }
+    }
+
+    private func taskNotificationSessionContext(for row: SessionRow) -> TaskNotificationTargetContext {
+        let workspaceID = chat.workspaces.first(where: { $0.sessionIds.contains(row.id) })?.id
+        return TaskNotificationTargetContext(scope: metadataScope,
+                                             target: .session(row.id),
+                                             title: row.title,
+                                             workspaceID: workspaceID)
+    }
+
+    private func taskNotificationWorkspaceContext(for workspace: WorkspaceRow) -> TaskNotificationTargetContext {
+        return TaskNotificationTargetContext(scope: metadataScope,
+                                             target: .workspace(workspace.id),
+                                             title: workspace.title,
+                                             workspaceID: nil)
+    }
+
+    private func queueTaskNotificationSheet(_ context: TaskNotificationTargetContext) {
+        taskNotificationRequestToken &+= 1
+        let token = taskNotificationRequestToken
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            guard token == taskNotificationRequestToken else { return }
+            taskNotificationTarget = context
         }
     }
 
@@ -957,6 +1507,8 @@ struct LocalSidebarPage: View {
         switch action {
         case .pin: key = "pin"
         case .rename: key = "rename"
+        case .tags: key = "tags"
+        case .alerts: key = "alerts"
         case .fork: key = "fork"
         case .copyID: key = "copyID"
         case .exportLog: key = "exportLog"
@@ -995,6 +1547,12 @@ struct LocalSidebarPage: View {
         case "rename":
             renameText = row.title
             renameTarget = row
+        case "tags":
+            tagEditorTarget = SessionTagEditorTarget(sessionID: row.id,
+                                                     title: row.title,
+                                                     scope: metadataScope)
+        case "alerts":
+            taskNotificationTarget = taskNotificationSessionContext(for: row)
         case "fork":
             HMHaptics.tap()
             Task {

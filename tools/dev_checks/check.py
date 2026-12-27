@@ -44,6 +44,7 @@ SWIFT_IMPORT_ALLOWLIST = {
     "UniformTypeIdentifiers",
     "NodeMobile",
     "OSLog",
+    "UserNotifications",
 }
 
 # 常见误写：C 里的 char 在 Swift 里是 c c har（或直接用 Int8/UInt8）；小写 char 不存在。

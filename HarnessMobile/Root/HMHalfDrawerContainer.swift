@@ -81,24 +81,22 @@ struct HMHalfDrawerContainer<Content: View, Drawer: View>: View {
     @State private var skipPresentationSync = false
     @GestureState private var dragActive = false
     @StateObject private var safeArea = HMDrawerSafeAreaProvider()
-    @State private var isCardMoving = false
-    @State private var moveResetTask: Task<Void, Never>?
     @Environment(\.scenePhase) private var scenePhase
 
     private var releaseAnimation: Animation? {
         reducedMotion ? nil : .spring(response: 0.28, dampingFraction: 1.0, blendDuration: 0)
     }
 
-    private var cardCorner: CGFloat {
-        let base = HMDrawerScreenRadii.radius(screen: safeArea.screenSize,
-                                              hasHomeIndicator: safeArea.bottom > 0)
-        return (progress > 0.001 || isCardMoving) ? base : 0
+    /// 圆角常驻为屏幕圆角（不再按 progress 切 0↔display，避免拖动首帧圆角/遮罩重建灰闪）。
+    private var screenCorner: CGFloat {
+        HMDrawerScreenRadii.radius(screen: safeArea.screenSize,
+                                   hasHomeIndicator: safeArea.bottom > 0)
     }
 
     var body: some View {
         let width = min(safeArea.screenSize.width * 0.75, 400)
         let p = progress
-        let corner = cardCorner
+        let corner = screenCorner
         let keyboardEdges: Edge.Set = (isPresented || activeDrag) ? .bottom : []
         return ZStack(alignment: .topLeading) {
             drawerLayer(width: width, progress: p)
@@ -119,7 +117,6 @@ struct HMHalfDrawerContainer<Content: View, Drawer: View>: View {
             guard !skipPresentationSync else { return }
             Self.dismissKeyboard()
             withAnimation(releaseAnimation) { progress = open ? 1 : 0 }
-            markCardMoving()
         }
         .onChange(of: dragActive) { _, active in
             // 手势被系统取消时 @GestureState 自动复位：回到原状态，不提交、不震动、不卡半开。
@@ -135,7 +132,6 @@ struct HMHalfDrawerContainer<Content: View, Drawer: View>: View {
             safeArea.refresh()
         }
         .onDisappear {
-            moveResetTask?.cancel()
             activeDrag = false
             progress = 0
             isPresented = false
@@ -170,16 +166,15 @@ struct HMHalfDrawerContainer<Content: View, Drawer: View>: View {
                                     trailing: safeArea.trailing))
                 .allowsHitTesting(!isPresented && !activeDrag)
                 .accessibilityHidden(isPresented)
-            if isPresented || activeDrag || isCardMoving {
-                HMDrawerScrim.color
-                    .opacity(p)
-                    .contentShape(Rectangle())
-                    .onTapGesture { closeFromScrim() }
-                    .allowsHitTesting(isPresented)
-                    .accessibilityLabel("关闭会话列表")
-                    .accessibilityAddTraits(.isButton)
-                    .accessibilityHidden(!isPresented)
-            }
+            // 遮罩常驻渲染、仅 opacity 随 progress 连续变化：不按开合/拖动插入移除，消除灰闪。
+            HMDrawerScrim.color
+                .opacity(p)
+                .contentShape(Rectangle())
+                .onTapGesture { closeFromScrim() }
+                .allowsHitTesting(isPresented)
+                .accessibilityLabel("关闭会话列表")
+                .accessibilityAddTraits(.isButton)
+                .accessibilityHidden(!isPresented)
         }
         .frame(width: safeArea.screenSize.width, height: safeArea.screenSize.height, alignment: .topLeading)
         .clipShape(UnevenRoundedRectangle(topLeadingRadius: corner,
@@ -230,7 +225,6 @@ struct HMHalfDrawerContainer<Content: View, Drawer: View>: View {
         applyPresentation(shouldOpen)
         if changed {
             HMHaptics.snap()
-            markCardMoving()
         }
     }
 
@@ -238,7 +232,6 @@ struct HMHalfDrawerContainer<Content: View, Drawer: View>: View {
         guard isPresented else { return }
         applyPresentation(false)
         HMHaptics.snap()
-        markCardMoving()
     }
 
     /// 手势被系统取消：回到拖动前状态（不提交、不播 snap）。
@@ -246,7 +239,6 @@ struct HMHalfDrawerContainer<Content: View, Drawer: View>: View {
         guard activeDrag else { return }
         activeDrag = false
         withAnimation(releaseAnimation) { progress = isPresented ? 1 : 0 }
-        markCardMoving()
     }
 
     /// 唯一的状态提交入口：同一 release 弹簧从当前 progress 过渡到目标，避免双动画。
@@ -262,19 +254,5 @@ struct HMHalfDrawerContainer<Content: View, Drawer: View>: View {
 
     private static func dismissKeyboard() {
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-    }
-
-    private func markCardMoving() {
-        isCardMoving = true
-        moveResetTask?.cancel()
-        guard !reducedMotion else {
-            isCardMoving = false
-            return
-        }
-        moveResetTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(340))
-            guard !Task.isCancelled else { return }
-            isCardMoving = false
-        }
     }
 }

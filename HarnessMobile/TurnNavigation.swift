@@ -288,6 +288,10 @@ final class RemoteTurnOutlineLoader: ObservableObject {
             return trimmed.isEmpty ? hub.localizedDescription : trimmed
         case .rateLimited(_):
             return hub.localizedDescription
+        case .permissionDenied, .outsideAllowed:
+            return "没有权限读取该会话的轮次记录，请检查电脑端权限或重新配对。"
+        case .sessionActive:
+            return hub.localizedDescription
         case .invalidResponse, .decryptionFailed, .unsupportedCompression:
             return "轮次列表响应无法解析，请重试；若持续出现请检查电脑端插件版本。"
         }

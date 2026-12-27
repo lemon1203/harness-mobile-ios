@@ -395,6 +395,10 @@ final class RemoteHistoryStore: ObservableObject {
                 return ("电脑端历史服务暂时不可用（HTTP \(status)），请稍后重试。", false)
             }
             return (hubError.localizedDescription, false)
+        case .permissionDenied:
+            return (hubError.localizedDescription, true)
+        case .outsideAllowed, .sessionActive:
+            return (hubError.localizedDescription, false)
         case .invalidTicket, .invalidRequest, .invalidResponse, .decryptionFailed, .unsupportedCompression:
             return ("远程历史响应无法解析，请重试或刷新；若持续出现请检查电脑端插件版本。", false)
         case .rateLimited:

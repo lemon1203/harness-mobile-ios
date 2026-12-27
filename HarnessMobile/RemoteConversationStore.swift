@@ -429,6 +429,9 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
             case .invalidCredentials: return "invalidCredentials"
             case .network: return "network"
             case .http(let status, let code, _, _): return "http:\(status):\(code ?? "-")"
+            case .permissionDenied: return "permissionDenied"
+            case .outsideAllowed: return "outsideAllowed"
+            case .sessionActive: return "sessionActive"
             case .unauthorized: return "unauthorized"
             case .rateLimited: return "rateLimited"
             case .invalidResponse: return "invalidResponse"
@@ -513,6 +516,8 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
 
     var currentSessionID: String? { history.sessionID }
     var currentTitle: String { history.title }
+    /// 只读展示：远程会话真实 cwd（来自 GET /session）；未取得时为 nil，不猜测路径。
+    var currentDirectory: String? { history.subtitle }
 
     /// 一键复制的精简诊断环：最多最近 200 条，仅事件类型/seq/turn/运行态字段，不含正文、路径、凭据或密钥。
     var diagnosticLogText: String {
@@ -1841,7 +1846,8 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
             return "\(fallback)：\(error.localizedDescription)"
         }
         switch hub {
-        case .invalidBaseURL, .invalidCredentials, .invalidTicket, .unauthorized(_), .rateLimited(_):
+        case .invalidBaseURL, .invalidCredentials, .invalidTicket, .unauthorized(_), .rateLimited(_),
+             .permissionDenied, .outsideAllowed, .sessionActive:
             return hub.localizedDescription
         case .invalidRequest(let message):
             return message.isEmpty ? "\(fallback)：请求参数无效。" : message
@@ -2296,6 +2302,17 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
                                 errorMessage: "发送失败：\(hub.localizedDescription)",
                                 keepRetryID: false)
             }
+        case .permissionDenied:
+            downgradeToReadOnly()
+            failPendingSend(clientMessageId: clientMessageId,
+                            restoreText: restoreText,
+                            errorMessage: "发送被拒绝：\(hub.localizedDescription)",
+                            keepRetryID: false)
+        case .outsideAllowed, .sessionActive:
+            failPendingSend(clientMessageId: clientMessageId,
+                            restoreText: restoreText,
+                            errorMessage: "发送失败：\(hub.localizedDescription)",
+                            keepRetryID: false)
         case .network, .invalidResponse, .invalidTicket:
             await resolveUncertainSend(error: hub,
                                        clientMessageId: clientMessageId,
@@ -2356,6 +2373,12 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
                                     errorMessage: "发送结果尚未确认（\(errorMessage(of: deliveryError))），已恢复草稿；可直接重试，将复用同一请求编号。",
                                     keepRetryID: true)
                 }
+            case .permissionDenied:
+                downgradeToReadOnly()
+                failPendingSend(clientMessageId: clientMessageId,
+                                restoreText: restoreText,
+                                errorMessage: "无法确认发送结果：\(deliveryError.localizedDescription)",
+                                keepRetryID: true)
             case .unauthorized, .invalidCredentials, .invalidBaseURL:
                 failPendingSend(clientMessageId: clientMessageId,
                                 restoreText: restoreText,
@@ -2423,6 +2446,8 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     private func handleStopFailure(_ error: Error) {
         if let hub = error as? AIHubDirectError {
             if case .http(let status, _, _, _) = hub, status == 403 {
+                downgradeToReadOnly()
+            } else if case .permissionDenied = hub {
                 downgradeToReadOnly()
             }
         }
@@ -2499,6 +2524,10 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
             setStreamNotice("实时连接鉴权失败：\(hub.localizedDescription)")
             return true
         case .http(let status, _, _, _) where status == 403:
+            downgradeToReadOnly()
+            setStreamNotice("实时连接被拒绝：\(hub.localizedDescription)")
+            return true
+        case .permissionDenied:
             downgradeToReadOnly()
             setStreamNotice("实时连接被拒绝：\(hub.localizedDescription)")
             return true
@@ -3410,10 +3439,17 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
 struct RemoteChatView: View {
     @StateObject private var store: RemoteConversationStore
     @StateObject private var turnLoader: RemoteTurnOutlineLoader
+    private let session: RemoteSessionRow
+    private let profileID: UUID
+    private let workspaceIDProvider: (() -> String?)?
     var onOpenDrawer: (() -> Void)? = nil
+    @EnvironmentObject private var settings: AppSettings
+    @EnvironmentObject private var taskNotifications: TaskNotificationCoordinator
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var activeHeaderMenu: RemoteHeaderMenu?
-    @State private var showTurnNavigation = false
+    @State private var activeSheet: RemoteChatSheet?
+    @State private var pendingInfoFollowUp: RemoteInfoFollowUp?
+    @State private var infoFollowUpToken = 0
     @State private var pendingJumpMessageID: UUID?
     @State private var turnJumpTask: Task<Void, Never>?
     @State private var turnJumpError: String?
@@ -3422,12 +3458,35 @@ struct RemoteChatView: View {
         case more
     }
 
+    private enum RemoteChatSheet: Identifiable, Equatable {
+        case sessionInfo
+        case turnNavigation
+        case stats(StatsDetailSection)
+
+        var id: String {
+            switch self {
+            case .sessionInfo: return "sessionInfo"
+            case .turnNavigation: return "turnNavigation"
+            case .stats(let section): return "stats.\(section.rawValue)"
+            }
+        }
+    }
+
+    private enum RemoteInfoFollowUp: Equatable {
+        case turnNavigation
+        case stats(StatsDetailSection)
+    }
+
     init(profile: ConnectionProfile,
          session: RemoteSessionRow,
          drafts: RemoteChatDraftStore,
-         onOpenDrawer: (() -> Void)? = nil) {
+         onOpenDrawer: (() -> Void)? = nil,
+         workspaceIDProvider: (() -> String?)? = nil) {
         _store = StateObject(wrappedValue: RemoteConversationStore(profile: profile, session: session, drafts: drafts))
         _turnLoader = StateObject(wrappedValue: RemoteTurnOutlineLoader(profile: profile, sessionID: session.id))
+        self.session = session
+        self.profileID = profile.id
+        self.workspaceIDProvider = workspaceIDProvider
         self.onOpenDrawer = onOpenDrawer
     }
 
@@ -3473,10 +3532,8 @@ struct RemoteChatView: View {
             }
         }
         .toolbar(onOpenDrawer != nil ? .hidden : .visible, for: .navigationBar)
-        .sheet(isPresented: $showTurnNavigation) {
-            TurnNavigationSheet(source: .remote(turnLoader)) { entry, nextSeq in
-                beginRemoteTurnJump(entry, nextSeq: nextSeq)
-            }
+        .sheet(item: $activeSheet, onDismiss: { handleRemoteSheetDismiss() }) { sheet in
+            remoteSheetContent(sheet)
         }
         .alert("无法跳转到该轮", isPresented: Binding(get: { turnJumpError != nil }, set: { if !$0 { turnJumpError = nil } })) {
             Button("好", role: .cancel) { turnJumpError = nil }
@@ -3494,8 +3551,14 @@ struct RemoteChatView: View {
             guard !Task.isCancelled else { return }
             store.startStreaming()
         }
+        .onChange(of: store.isSending) { oldValue, newValue in
+            handleRemoteSendingChange(from: oldValue, to: newValue)
+        }
         .onDisappear {
             activeHeaderMenu = nil
+            pendingInfoFollowUp = nil
+            infoFollowUpToken &+= 1
+            activeSheet = nil
             turnJumpTask?.cancel()
             turnJumpTask = nil
             pendingJumpMessageID = nil
@@ -3527,13 +3590,19 @@ struct RemoteChatView: View {
         .padding(.bottom, 4)
     }
 
-    /// 会话胶囊：只显示标题与状态，不再承担设备切换入口。
-    @ViewBuilder
+    /// 会话胶囊：只显示标题与状态；点击打开统一会话信息 Sheet（远程只读）。
     private var sessionCapsule: some View {
-        capsuleLabel(showsChevron: false)
-            .frame(maxWidth: 300)
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel("\(store.currentTitle)，\(remoteStatusText)")
+        Button {
+            HMHaptics.tap()
+            closeRemoteMenu()
+            presentRemoteSheet(.sessionInfo)
+        } label: {
+            capsuleLabel(showsChevron: false)
+        }
+        .buttonStyle(.plain)
+        .frame(maxWidth: 300)
+        .accessibilityLabel("\(store.currentTitle.isEmpty ? "远程会话" : store.currentTitle)，\(remoteStatusText)，轻点打开会话信息")
+        .accessibilityHint("查看会话状态、模型、上下文与只读操作")
     }
 
     /// 第二行状态：生成中只显示「正在生成」；空闲时为「模式 · 模型」，缺失项自然省略。
@@ -3600,7 +3669,7 @@ struct RemoteChatView: View {
                               hint: "搜索并跳转到指定轮次") {
                     HMHaptics.tap()
                     closeRemoteMenu()
-                    showTurnNavigation = true
+                    presentRemoteSheet(.turnNavigation)
                 }
                 HMDivider(leadingInset: 14)
                 HMChatMenuRow(icon: "arrow.clockwise",
@@ -3632,6 +3701,139 @@ struct RemoteChatView: View {
     private func closeRemoteMenu() {
         withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
             activeHeaderMenu = nil
+        }
+    }
+
+    // MARK: 会话信息 Sheet（标题胶囊点击，只读）
+
+    @ViewBuilder
+    private func remoteSheetContent(_ sheet: RemoteChatSheet) -> some View {
+        switch sheet {
+        case .sessionInfo:
+            HMSessionInfoSheet(model: remoteSessionInfoModel, actions: remoteSessionInfoActions)
+        case .turnNavigation:
+            TurnNavigationSheet(source: .remote(turnLoader)) { entry, nextSeq in
+                beginRemoteTurnJump(entry, nextSeq: nextSeq)
+            }
+        case .stats(let section):
+            StatsDetailSheet(store: store, initialSection: section)
+                .environmentObject(settings)
+        }
+    }
+
+    private func presentRemoteSheet(_ sheet: RemoteChatSheet) {
+        infoFollowUpToken &+= 1
+        pendingInfoFollowUp = nil
+        activeSheet = sheet
+    }
+
+    private func handleRemoteSheetDismiss() {
+        guard let followUp = pendingInfoFollowUp else { return }
+        pendingInfoFollowUp = nil
+        infoFollowUpToken &+= 1
+        let token = infoFollowUpToken
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            guard token == infoFollowUpToken else { return }
+            switch followUp {
+            case .turnNavigation:
+                activeSheet = .turnNavigation
+            case .stats(let section):
+                activeSheet = .stats(section)
+            }
+        }
+    }
+
+    private var remoteSessionInfoActions: HMSessionInfoActions {
+        var actions = HMSessionInfoActions()
+        actions.openStats = { pendingInfoFollowUp = .stats(.context) }
+        actions.openTurnNavigation = { pendingInfoFollowUp = .turnNavigation }
+        return actions
+    }
+
+    private var remoteSessionLocation: HMSessionInfoLocation {
+        if let raw = store.currentDirectory?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            let name = URL(fileURLWithPath: raw).lastPathComponent
+            return HMSessionInfoLocation(title: name.isEmpty ? "远程会话" : name, detail: raw)
+        }
+        return HMSessionInfoLocation(title: "远程会话", detail: nil)
+    }
+
+    private var remoteSessionInfoModel: HMSessionInfoModel {
+        let status: HMSessionInfoStatus
+        if let pending = session.pendingInteraction, !pending.isEmpty {
+            status = .attention
+        } else if store.isSending || session.running {
+            status = .running
+        } else {
+            status = .idle
+        }
+        let stats = store.sessionStats
+        let hasContextData = HMSessionInfoContext.hasData(stats)
+        let trimmedTitle = store.currentTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let preset = store.headerPresetDisplayName
+        let latestModel = store.latestModelDisplayName
+        let modelTitle: String
+        if let latestModel, !latestModel.isEmpty {
+            modelTitle = latestModel
+        } else if let preset, !preset.isEmpty {
+            modelTitle = preset
+        } else {
+            modelTitle = "暂无模型信息"
+        }
+        let modelDetail: String
+        if latestModel != nil, let preset, !preset.isEmpty {
+            modelDetail = "模式：\(preset) · 远程只读"
+        } else {
+            modelDetail = "远程只读，不支持在手机上切换"
+        }
+        return HMSessionInfoModel(
+            title: trimmedTitle.isEmpty ? "远程会话" : trimmedTitle,
+            status: status,
+            location: remoteSessionLocation,
+            sessionID: store.sessionID,
+            isRemote: true,
+            modelTitle: modelTitle,
+            modelDetail: modelDetail,
+            canOpenModel: false,
+            hasContextData: hasContextData,
+            contextPercent: HMSessionInfoContext.percent(stats),
+            contextUsage: HMSessionInfoContext.usage(stats),
+            canOpenStats: true,
+            permissionName: nil,
+            permissionHint: nil,
+            permissionValue: nil,
+            canOpenPermission: false,
+            canOpenTurnNavigation: true,
+            isPinned: false,
+            canPin: false,
+            canFork: false,
+            forkBlockedReason: nil,
+            canRename: false,
+            canTrash: false,
+            trashBlockedReason: nil
+        )
+    }
+
+    private func handleRemoteSendingChange(from oldValue: Bool, to newValue: Bool) {
+        guard oldValue, !newValue else { return }
+        let sessionID = session.id
+        let remoteProfileID = profileID
+        let workspaceID = workspaceIDProvider?()
+        Task { @MainActor in
+            await Task.yield()
+            try? await Task.sleep(for: .milliseconds(80))
+            guard !Task.isCancelled else { return }
+            // 只有收到真实 turn/end（turnEndedAt 已落定）才提醒；发送未被受理 / 命令受理等空结束不误报「已完成」。
+            guard let endedDate = store.turnEndedAt else { return }
+            let category: TaskNotificationCategory = store.lastTurnFailed ? .failure : .completion
+            let title = store.currentTitle
+            let endedAt = endedDate.timeIntervalSince1970
+            let eventKey = "remote|\(remoteProfileID.uuidString)|\(sessionID)|\(category.rawValue)|\(endedAt)"
+            taskNotifications.notify(category: category,
+                                     destination: .remote(profileID: remoteProfileID, sessionID: sessionID),
+                                     title: title,
+                                     workspaceID: workspaceID,
+                                     eventKey: eventKey)
         }
     }
 

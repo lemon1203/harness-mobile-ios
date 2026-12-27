@@ -88,6 +88,10 @@ struct HMDrawerRow: Equatable, Identifiable {
     var canUnarchive: Bool = false
     /// 远程只读行：仅提供复制 ID / 刷新等只读长按动作，不显示本机写菜单。
     var isRemoteReadOnly: Bool = false
+    /// 远程行：使用独立远程菜单（标签/置顶/重命名/分叉/复制 ID/刷新/归档），不复用本机独有动作。
+    var isRemote: Bool = false
+    /// 远程行：离线/需重新配对/读取中或该会话写动作 pending 时禁用写项（标签/复制/刷新不受影响）。
+    var remoteWritesDisabled: Bool = false
 
     var snapshotEntry: HMDrawerSnapshotEntry {
         HMDrawerSnapshotEntry(id: id, title: title, updatedAt: updatedAt, status: status, pinned: pinned, capturedAt: Date())

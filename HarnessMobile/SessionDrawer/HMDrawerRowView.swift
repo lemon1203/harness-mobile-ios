@@ -26,6 +26,10 @@ struct HMDrawerRowView: View {
     let row: HMDrawerRow
     let onSelect: () -> Void
     let onAction: (HMDrawerAction, HMDrawerRow) -> Void
+    /// 标题左缘：默认 12pt；工作区/未分组/归档组内行传 34pt（12 + 14 图标 + 8 gap），与文件夹名左对齐。
+    var titleLeadingInset: CGFloat = 12
+    /// 行尾附加操作槽宽：仅远程行传 44（覆盖在行尾的 Menu/ProgressView），让选择按钮右侧内容与状态指示左让。
+    var trailingAccessoryWidth: CGFloat = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorSchemeContrast) private var contrast
 
@@ -58,6 +62,12 @@ struct HMDrawerRowView: View {
     }
 
     private var accessibilityHint: String {
+        if row.isRemote {
+            if row.isArchived {
+                return row.hasContextMenu ? "已归档，取消归档后可查看，长按或点按更多操作打开菜单" : "已归档，取消归档后可查看"
+            }
+            return row.hasContextMenu ? "轻点打开会话，长按或点按更多操作打开菜单" : "轻点打开会话"
+        }
         if row.isArchived {
             return row.hasContextMenu ? "已归档，取消归档后可查看，长按打开操作菜单" : "已归档，取消归档后可查看"
         }
@@ -94,7 +104,8 @@ struct HMDrawerRowView: View {
                 indicator
                     .frame(width: 18, height: 18)
             }
-            .padding(.horizontal, 12)
+            .padding(.leading, titleLeadingInset)
+            .padding(.trailing, 12 + trailingAccessoryWidth)
             .frame(height: 44)
             .background(row.isArchived ? Color.clear
                         : (row.isCurrent ? HMColor.surfaceMuted : Color.clear),
@@ -110,20 +121,57 @@ struct HMDrawerRowView: View {
         .accessibilityHint(accessibilityHint)
     }
 
+    @ViewBuilder
+    private var remoteAccessibilityActions: some View {
+        let canWrite = !row.remoteWritesDisabled
+        if row.isArchived {
+            Button("标签…") { onAction(.tags, row) }
+            Button("任务提醒…") { onAction(.alerts, row) }
+            if row.canUnarchive && canWrite {
+                Button("取消归档") { onAction(.unarchive, row) }
+            }
+            Button("复制会话 ID") { onAction(.copyID, row) }
+        } else {
+            Button("标签…") { onAction(.tags, row) }
+            Button("任务提醒…") { onAction(.alerts, row) }
+            if row.canPin && canWrite {
+                Button(row.pinned ? "取消置顶" : "置顶会话") { onAction(.pin, row) }
+            }
+            if row.canRename && canWrite {
+                Button("重命名") { onAction(.rename, row) }
+            }
+            if row.canFork && canWrite {
+                Button("分叉会话") { onAction(.fork, row) }
+            }
+            Button("复制会话 ID") { onAction(.copyID, row) }
+            Button("刷新远程会话") { onAction(.refresh, row) }
+            if row.canArchive && canWrite {
+                Button("归档会话") { onAction(.archive, row) }
+            }
+        }
+    }
+
     var body: some View {
-        if row.hasContextMenu && !row.isCachedOnly && row.isArchived {
+        if row.hasContextMenu && !row.isCachedOnly && row.isRemote {
             buttonBody
                 .contextMenu { hmDrawerMenuItems(for: row, perform: onAction) }
+                .accessibilityActions { remoteAccessibilityActions }
+        } else if row.hasContextMenu && !row.isCachedOnly && row.isArchived {
+            buttonBody
+                .contextMenu { hmDrawerMenuItems(for: row, perform: onAction) }
+                .accessibilityAction(named: Text("任务提醒…")) { onAction(.alerts, row) }
                 .accessibilityAction(named: Text("取消归档")) { onAction(.unarchive, row) }
                 .accessibilityAction(named: Text("复制会话 ID")) { onAction(.copyID, row) }
         } else if row.hasContextMenu && !row.isCachedOnly && row.isRemoteReadOnly {
             buttonBody
                 .contextMenu { hmDrawerMenuItems(for: row, perform: onAction) }
+                .accessibilityAction(named: Text("任务提醒…")) { onAction(.alerts, row) }
                 .accessibilityAction(named: Text("复制会话 ID")) { onAction(.copyID, row) }
                 .accessibilityAction(named: Text("刷新远程会话")) { onAction(.refresh, row) }
         } else if row.hasContextMenu && !row.isCachedOnly {
             buttonBody
                 .contextMenu { hmDrawerMenuItems(for: row, perform: onAction) }
+                .accessibilityAction(named: Text("任务提醒…")) { onAction(.alerts, row) }
                 .accessibilityAction(named: Text(row.pinned ? "取消置顶" : "置顶会话")) { onAction(.pin, row) }
                 .accessibilityAction(named: Text("重命名")) { onAction(.rename, row) }
                 .accessibilityAction(named: Text("分叉会话")) { onAction(.fork, row) }
