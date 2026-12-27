@@ -4388,12 +4388,19 @@ final class ConversationStore: ObservableObject {
     }
 
     func loadSessions() async {
-        guard let client else { return }
+        _ = await reloadSessionsForDrawer()
+    }
+
+    /// 抽屉刷新专用：只有 `session/list` 成功解析才返回 true，供缓存首帧提交判断。
+    @discardableResult
+    func reloadSessionsForDrawer() async -> Bool {
+        guard let client else { return false }
         do {
             let args: JSONObject = ["_request": [:]]
             let value = try await client.call("session/list", args: args) as? JSONObject
+            guard let items = value?["items"] as? [JSONObject] else { return false }
             var rows: [SessionRow] = []
-            for item in value?["items"] as? [JSONObject] ?? [] {
+            for item in items {
                 guard let id = item["sessionId"] as? String else { continue }
                 var title = "新会话"
                 if let projections = item["projections"] as? JSONObject,
@@ -4407,7 +4414,11 @@ final class ConversationStore: ObservableObject {
             }
             sessions = rows
             if let sid = sessionId, let current = rows.first(where: { $0.id == sid }) { currentTitle = current.title }
-        } catch { errorText = error.localizedDescription }
+            return true
+        } catch {
+            errorText = error.localizedDescription
+            return false
+        }
     }
 
     func startNewSession(in workspace: WorkspaceRow? = nil) async {

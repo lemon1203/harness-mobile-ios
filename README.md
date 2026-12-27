@@ -4,11 +4,12 @@
 
 > 唯一详细交接文档是工作区根目录本地 `HANDOFF.md`（gitignored，不提交）：包含当前构建/提交/CI 状态、固定团队与协作铁律、环境命令（推送 443 wrapper、CI annotations 查询）、完整架构、远程协议事实、已知限制、下一步路线和常见坑。新会话先读它。
 
-## 当前状态（2026-12-27 凌晨）
+## 当前状态（2026-12-27 上午）
 
-- **最新版本：build 66（本次提交，SHA 以 `git log -1` 为准）**。**M1 平台基线：最低部署目标 iOS 17.0 → 26.0（不钉 27），本批不改 UI、协议或后端。** Windows 无本地 Swift 编译；以 GitHub Actions 与真机验收为最终证据。
-- build 66 = M1 平台基线：仅将 XcodeGen `project.yml` 的 `deploymentTarget.iOS` 升到 26.0；保留现有 iOS 18/26 availability fallback 与 warning，不混 M2、不用私有 API。静态/回放通过，待 CI/真机冒烟。
-- build 65 = 修 build 64 CI 唯一 Swift 独占访问编译错：远程工具步骤追加前先读 `order` 并构造局部 record/entry，再单独 append，行为不变。CI #65 成功并产出 IPA；真机反馈待补。
+- **最新版本：build 67（本次提交，SHA 以 `git log -1` 为准）**。**M2 第一包：唯一共享会话抽屉（本机/远程只换数据源）、Pinned→Recents 安静行、真实状态与搜索、缓存首帧、原生动作与抽屉手势。** 四 Tab 仅作过渡壳；未混聊天/输入区或远程写能力。Windows 无本地 Swift 编译，静态/回放通过，待 CI/真机验收。
+- build 67 = M2 第一包原型：新增 `SessionDrawer` 模型/轻量 scope 缓存/单行/本机动作协调器/唯一 overlay，接入本机与远程根及远程会话抽屉入口；远程仅解析真实 `pinned`、`pendingInteraction`、`running`，不画本地伪置顶、蓝色未读或远程写动作/新建。保留本机现有真实动作与正文搜索、远程归档恢复与电脑管理。
+- build 66 = M1 平台基线：仅将 XcodeGen `project.yml` 的 `deploymentTarget.iOS` 升到 26.0（不钉 27）；保留现有 iOS 18/26 availability fallback 与 warning，不混 M2、不用私有 API。CI #66 编译/打包/上传成功并产出 IPA；**用户真机确认“没问题”，M1 验证通过**。
+- build 65 = 修 build 64 CI 唯一 Swift 独占访问编译错：远程工具步骤追加前先读 `order` 并构造局部 record/entry，再单独 append，行为不变。CI #65 成功并产出 IPA。
 - build 64 = 修 build 63 CI 三处 Swift 编译错：远程 store 补等价 `officialToolResultText`；思考正文改用实际组件 `HMMarkdownText`；官方过程组排序拆成显式类型循环/排序，解除 `OfficialProcessPresentation.swift:726` 类型检查超时。官方过程规则不变。
 - build 63 = 修 build 62 CI 编译错：新增官方图标 `Assets.xcassets` 后，assetcatalog 要求名为 `AppIcon` 的图标集；补充不透明 1024×1024 AppIcon（深色底、终端提示符与青蓝点缀）及单尺寸 universal Contents.json。build 62 的官方过程/终态逻辑无改动。
 - build 62 = 官方过程语义对齐 + 远程结束态根治：去掉自创“执行过程 · N 步”汇总卡，按官方 DSH 源码重做轮次头（已完成/用时、已停止、处理失败、深度求索中）、过程组归纳、思考/工具/重试独立行、内联详情、失败原因/max-tokens 提示与官方图标资产；本机历史/实时和远程历史/实时映射，远程历史缺字段处明确降级；权威历史终态集合过滤重连 opening `live-steps` 缓存，修复完成后仍显示运行中；会话显示升级为官方四档并迁移旧设置，手机默认标准且折叠后仅最终回答。
@@ -27,8 +28,9 @@
 
 | build | 提交 | 内容 | 状态 |
 |---|---|---|---|
-| 66 | 本次提交 | M1 平台基线：最低部署目标升 iOS 26.0（不钉 27），不混 UI/协议/后端 | 已推送，待 CI/真机冒烟 |
-| 65 | `5cd1001` | 修 build 64 CI：拆开 `officialLiveTimeline` append 与参数重读，消除 Swift exclusivity violation | 已推送，CI 编译成功、IPA 已产出；待真机反馈 |
+| 67 | 本次提交 | M2 第一包：唯一共享会话抽屉、Pinned→Recents、真实状态/搜索、缓存首帧、本机原生动作；远程不造写入口 | 已推送，待 CI/真机原型验收 |
+| 66 | `7257520` | M1 平台基线：最低部署目标升 iOS 26.0（不钉 27），不混 UI/协议/后端 | 已推送，CI 编译/打包/上传成功并产出 IPA；真机确认通过 |
+| 65 | `5cd1001` | 修 build 64 CI：拆开 `officialLiveTimeline` append 与参数重读，消除 Swift exclusivity violation | 已推送，CI 编译成功、IPA 已产出 |
 | 64 | `5ed5c1f` | 修 build 63 CI：补 `officialToolResultText`、思考用 `HMMarkdownText`、拆显式排序消除类型检查超时 | 已推送，CI 独占访问错由 65 修 |
 | 63 | `aec710f` | 修 build 62 CI：补 1024×1024 AppIcon 及 appiconset，解决新增 Assets.xcassets 后缺少 AppIcon 的编译错 | 已推送，CI 编译错由 64 修 |
 | 62 | `3ac1af3` | 官方四级过程显示、重试/工具/思考行与官方图标；权威历史终态对账；官方四档会话显示设置 | 已推送，CI 缺 AppIcon 由 63 修 |
@@ -54,8 +56,9 @@
 
 ```
 ├── project.yml                              XcodeGen 工程（iOS 26.0，SWIFT_VERSION 5.0，CURRENT_PROJECT_VERSION 以它为准）
-├── HarnessMobile/                           SwiftUI 前端（72 个 Swift 文件；build 59 新增模型能力/过程/轮次/文件卡/菜单组件，详见 HANDOFF §4）
-│   ├── ContentView.swift                    4 Tab：本机 / 远程 / 扩展 / 设置；LocalSidebarPage；ChatDetailView
+├── HarnessMobile/                           SwiftUI 前端（77 个 Swift 文件；build 67 新增 SessionDrawer，详见 HANDOFF §4）
+│   ├── SessionDrawer/                       唯一共享会话抽屉：模型/缓存/单行/本机动作/overlay（本机与远程共用）
+│   ├── ContentView.swift                    过渡期四 Tab（本机 / 远程 / 扩展 / 设置）+ 全局唯一 SessionDrawer；旧 LocalSidebarPage 保留但不作导航根
 │   ├── ChatView.swift                       统一泛型 ChatView<Store: ConversationStoreProtocol>（本机与远程共用）+ ActivityBlock 等
 │   ├── ChatStore.swift                      ConversationStore：本机 DSH 官方 API 状态机（流式/分页/审批/模型/供应商/草稿/统计…）
 │   ├── ConversationStoreProtocol.swift      统一聊天状态协议 @MainActor ObservableObject（含 build 57 翻页/富行差异项）
@@ -127,7 +130,7 @@ Remove-Item "$repo\tools\dev_checks\__pycache__" -Recurse -Force -ErrorAction Si
 | Target / Scheme | HarnessMobile |
 | Bundle ID | com.lemon1203.harnessmobile |
 | URL Scheme | harnessmobile |
-| 版本 | MARKETING_VERSION `1.0.0`；CURRENT_PROJECT_VERSION 以 `project.yml` 为准（当前 build 66，M1 平台基线：最低 iOS 26.0，待 CI/真机冒烟；M2 原生质感对齐按路线推进） |
+| 版本 | MARKETING_VERSION `1.0.0`；CURRENT_PROJECT_VERSION 以 `project.yml` 为准（当前 build 67，M2 第一包唯一共享会话抽屉，待 CI/真机原型验收） |
 
 ## 产品定位与固定分工（长期约束）
 

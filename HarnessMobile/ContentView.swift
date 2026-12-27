@@ -24,11 +24,19 @@ private struct PendingSessionMenuAction {
 
 struct ContentView: View {
     @StateObject private var node = NodeHost.shared
-    @StateObject private var chat = ConversationStore()
+    @StateObject private var chat: ConversationStore
+    @StateObject private var registry = ConnectionRegistry()
+    @StateObject private var drawerActions: HMDrawerLocalActionCoordinator
     /// 远程会话草稿由 App 根级持有（仅内存）：返回远程列表、切 Tab、重进会话都按 profile.id + sessionID 恢复。
     @StateObject private var remoteDrafts = RemoteChatDraftStore()
     @State private var tab = 0
     @Environment(\.scenePhase) private var scenePhase
+
+    init() {
+        let store = ConversationStore()
+        _chat = StateObject(wrappedValue: store)
+        _drawerActions = StateObject(wrappedValue: HMDrawerLocalActionCoordinator(chat: store))
+    }
 
     private var engineReady: Bool {
         if case .running(let record) = node.phase, record.engine?.state == "ready", node.launchURL != nil {
@@ -41,7 +49,12 @@ struct ContentView: View {
         Group {
             // 封面/启动占位：官方 web 引擎就绪前不展示底部 Tab，避免切到尚未可用的页面。
             if engineReady {
-                MainTabView(node: node, chat: chat, remoteDrafts: remoteDrafts, tab: $tab)
+                MainTabView(node: node,
+                            chat: chat,
+                            registry: registry,
+                            drawerActions: drawerActions,
+                            remoteDrafts: remoteDrafts,
+                            tab: $tab)
             } else {
                 LaunchStatusView(phase: node.phase)
             }
@@ -65,20 +78,43 @@ struct ContentView: View {
 struct MainTabView: View {
     @ObservedObject var node: NodeHost
     @ObservedObject var chat: ConversationStore
+    @ObservedObject var registry: ConnectionRegistry
+    @ObservedObject var drawerActions: HMDrawerLocalActionCoordinator
     let remoteDrafts: RemoteChatDraftStore
     @Binding var tab: Int
     @State private var hidesSolidTabBar = false  // 兼容 LocalRootView 绑定；始终原生 Tab
+    @State private var localPath: [ChatRoute] = []
+    @State private var remotePath: [RemoteRootRoute] = []
+    @State private var drawerPresented = false
+    @State private var drawerBackend: HMDrawerBackend = .local
+    @State private var drawerRefreshToken = 0
+    @State private var activeRemoteProfileID: UUID?
+    @State private var activeRemoteSessionID: String?
+    @State private var activeRemoteRow: RemoteSessionRow?
+    @State private var showLocalArchive = false
+    @State private var showRemoteProfiles = false
+    @State private var showRemoteArchive = false
 
     var body: some View {
         TabView(selection: $tab) {
             LocalRootView(node: node,
                           chat: chat,
                           hidesSolidTabBar: $hidesSolidTabBar,
-                          onSwitchToRemote: { selectTab(1) })
+                          path: $localPath,
+                          onSwitchToRemote: { selectTab(1) },
+                          onOpenDrawer: { openDrawer(.local) },
+                          onNewSession: { startNewLocalSession() })
                 .tabItem { Label("本机", systemImage: "iphone") }
                 .tag(0)
-            RemoteConnectionsView(remoteDrafts: remoteDrafts,
-                                  onSwitchToLocal: { selectTab(0) })
+            RemoteRootView(registry: registry,
+                           remoteDrafts: remoteDrafts,
+                           path: $remotePath,
+                           activeProfileID: $activeRemoteProfileID,
+                           activeSessionID: $activeRemoteSessionID,
+                           activeSessionRow: $activeRemoteRow,
+                           onSwitchToLocal: { selectTab(0) },
+                           onOpenDrawer: { openRemoteDrawer() },
+                           onOpenProfiles: { showRemoteProfiles = true })
                 .tabItem { Label("远程", systemImage: "desktopcomputer") }
                 .tag(1)
             ExtensionsView(chat: chat)
@@ -89,12 +125,133 @@ struct MainTabView: View {
                 .tag(3)
         }
         .tint(HMColor.accent)
+        .onAppear {
+            drawerActions.onOpenChat = { _ in
+                tab = 0
+                localPath = [.conversation]
+            }
+            if activeRemoteProfileID == nil { activeRemoteProfileID = registry.profiles.first?.id }
+        }
+        .onChange(of: tab) { _, next in
+            if next == 0 { drawerBackend = .local }
+            if next == 1 {
+                if let id = activeRemoteProfileID ?? registry.profiles.first?.id {
+                    activeRemoteProfileID = id
+                    drawerBackend = .remote(profileID: id)
+                }
+            }
+            drawerRefreshToken &+= 1
+        }
+        .onChange(of: chat.currentSessionID) { _, sessionID in
+            if sessionID != nil && localPath.isEmpty { localPath = [.conversation] }
+        }
+        .onChange(of: registry.profiles.map(\.id)) { _, ids in
+            if let active = activeRemoteProfileID, !ids.contains(active) {
+                activeRemoteProfileID = ids.first
+                activeRemoteSessionID = nil
+                activeRemoteRow = nil
+                remotePath = []
+                if case .remote = drawerBackend {
+                    if let first = ids.first { drawerBackend = .remote(profileID: first) }
+                    else { drawerBackend = .local }
+                }
+            }
+        }
+        .overlay {
+            HMDrawerOverlay(chat: chat,
+                            registry: registry,
+                            actionCoordinator: drawerActions,
+                            isPresented: $drawerPresented,
+                            backend: $drawerBackend,
+                            refreshToken: $drawerRefreshToken,
+                            activeRemoteProfileID: $activeRemoteProfileID,
+                            activeRemoteSessionID: $activeRemoteSessionID,
+                            onSelectLocal: { id in
+                                selectLocalSession(id)
+                            },
+                            onSelectRemote: { profileID, sessionID in
+                                selectRemoteSession(profileID: profileID, sessionID: sessionID)
+                            },
+                            onNewLocalSession: { startNewLocalSession() },
+                            onOpenSettings: { tab = 3 },
+                            onOpenExtensions: { tab = 2 },
+                            onOpenLocalArchive: { showLocalArchive = true },
+                            onOpenRemoteArchive: { profileID in
+                                activeRemoteProfileID = profileID
+                                showRemoteArchive = true
+                            },
+                            onOpenRemoteProfiles: { showRemoteProfiles = true })
+        }
+        .sheet(isPresented: $showLocalArchive) { SessionManagementView(chat: chat) }
+        .sheet(isPresented: $showRemoteProfiles) {
+            RemoteConnectionsView(registry: registry,
+                                  remoteDrafts: remoteDrafts,
+                                  onSwitchToLocal: { showRemoteProfiles = false; selectTab(0) },
+                                  managementOnly: true)
+        }
+        .sheet(isPresented: $showRemoteArchive) {
+            if let profileID = activeRemoteProfileID ?? registry.profiles.first?.id,
+               let profile = registry.profiles.first(where: { $0.id == profileID }) {
+                NavigationStack {
+                    RemoteConnectionDetailView(profile: profile,
+                                               state: registry.state(for: profile.id),
+                                               registry: registry,
+                                               remoteDrafts: remoteDrafts,
+                                               onSwitchToLocal: { showRemoteArchive = false; selectTab(0) },
+                                               showsActiveSessions: false,
+                                               initialContentMode: .archived)
+                }
+            }
+        }
     }
 
     /// 纯 Tab 切换：只改选中标签，不触碰两边 NavigationStack 的路径（对方在聊天就回聊天，在列表就回列表）。
     private func selectTab(_ target: Int) {
         guard tab != target else { return }
         tab = target
+    }
+
+    private func openDrawer(_ backend: HMDrawerBackend) {
+        drawerBackend = backend
+        drawerPresented = true
+        drawerRefreshToken &+= 1
+    }
+
+    private func openRemoteDrawer() {
+        guard let id = activeRemoteProfileID ?? registry.profiles.first?.id else {
+            showRemoteProfiles = true
+            return
+        }
+        activeRemoteProfileID = id
+        openDrawer(.remote(profileID: id))
+    }
+
+    private func startNewLocalSession() {
+        tab = 0
+        Task {
+            await chat.startNewSession()
+            if chat.currentSessionID != nil { localPath = [.conversation] }
+        }
+    }
+
+    private func selectLocalSession(_ id: String) {
+        tab = 0
+        Task {
+            await chat.switchSession(id)
+            if chat.currentSessionID == id { localPath = [.conversation] }
+        }
+    }
+
+    private func selectRemoteSession(profileID: UUID, sessionID: String) {
+        guard let profile = registry.profiles.first(where: { $0.id == profileID }) else { return }
+        let state = registry.state(for: profile.id)
+        guard let row = state.sessions.first(where: { $0.id == sessionID })
+                ?? state.archivedSessions.first(where: { $0.id == sessionID }) else { return }
+        activeRemoteProfileID = profileID
+        activeRemoteSessionID = sessionID
+        activeRemoteRow = row
+        remotePath = [.chat]
+        tab = 1
     }
 }
 
@@ -103,19 +260,194 @@ struct LocalRootView: View {
     @ObservedObject var node: NodeHost
     @ObservedObject var chat: ConversationStore
     @Binding var hidesSolidTabBar: Bool
+    @Binding var path: [ChatRoute]
     var onSwitchToRemote: (() -> Void)? = nil
-    @State private var path: [ChatRoute] = []
+    var onOpenDrawer: (() -> Void)? = nil
+    var onNewSession: (() -> Void)? = nil
 
     var body: some View {
         NavigationStack(path: $path) {
-            LocalSidebarPage(chat: chat, onOpenChat: { path.append(.conversation) })
-                .hmEnableInteractivePop()
+            localHomeCard
                 .navigationDestination(for: ChatRoute.self) { _ in
                     ChatDetailView(chat: chat,
                                    hidesSolidTabBar: $hidesSolidTabBar,
-                                   onSwitchToRemote: onSwitchToRemote)
+                                   onSwitchToRemote: onSwitchToRemote,
+                                   onOpenDrawer: onOpenDrawer)
                 }
         }
+    }
+
+    /// M2 过渡期：本机 Tab 只展示当前会话卡，唯一会话列表在全局抽屉。
+    private var localHomeCard: some View {
+        ZStack {
+            HMBackdrop()
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(chat.isReady ? HMColor.success : HMColor.warning)
+                        .frame(width: 8, height: 8)
+                    Text(chat.isReady ? "本机引擎已就绪" : "正在连接本机引擎")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(HMColor.textSecondary)
+                    Spacer(minLength: 0)
+                }
+                Text("本机会话")
+                    .font(.title2.weight(.semibold))
+                    .foregroundStyle(HMColor.textPrimary)
+                Text("打开抽屉选择已有会话，或新建会话后继续与本机 Agent 对话。")
+                    .font(.footnote)
+                    .foregroundStyle(HMColor.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 10) {
+                    Button {
+                        HMHaptics.tap()
+                        onOpenDrawer?()
+                    } label: {
+                        Label("打开会话抽屉", systemImage: "line.3.horizontal")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(HMColor.textPrimary)
+                            .padding(.horizontal, 16)
+                            .frame(height: 44)
+                            .contentShape(Capsule())
+                    }
+                    .modifier(HMGlassCapsuleModifier())
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("打开会话抽屉")
+
+                    Button {
+                        HMHaptics.tap()
+                        onNewSession?()
+                    } label: {
+                        Label("新建会话", systemImage: "square.and.pencil")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(HMColor.textPrimary)
+                            .padding(.horizontal, 16)
+                            .frame(height: 44)
+                            .contentShape(Capsule())
+                    }
+                    .modifier(HMGlassCapsuleModifier())
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("新建会话")
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, HMMetrics.pagePadding)
+            .padding(.top, 24)
+            .padding(.bottom, 32)
+            .frame(maxWidth: 720)
+            .frame(maxWidth: .infinity)
+        }
+        .navigationTitle("本机")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+enum RemoteRootRoute: Hashable {
+    case chat
+}
+
+/// 远程 Tab 过渡期：只展示当前远程会话卡或设备卡，唯一会话列表在全局抽屉。
+struct RemoteRootView: View {
+    @ObservedObject var registry: ConnectionRegistry
+    let remoteDrafts: RemoteChatDraftStore
+    @Binding var path: [RemoteRootRoute]
+    @Binding var activeProfileID: UUID?
+    @Binding var activeSessionID: String?
+    @Binding var activeSessionRow: RemoteSessionRow?
+    var onSwitchToLocal: (() -> Void)? = nil
+    var onOpenDrawer: (() -> Void)? = nil
+    var onOpenProfiles: (() -> Void)? = nil
+
+    private var profile: ConnectionProfile? {
+        guard let activeProfileID else { return registry.profiles.first }
+        return registry.profiles.first(where: { $0.id == activeProfileID }) ?? registry.profiles.first
+    }
+
+    private var profileStatus: RemoteConnectionStatus? {
+        guard let profile else { return nil }
+        return registry.state(for: profile.id).status
+    }
+
+    var body: some View {
+        NavigationStack(path: $path) {
+            remoteHomeCard
+                .navigationDestination(for: RemoteRootRoute.self) { route in
+                    switch route {
+                    case .chat:
+                        if let profile, let activeSessionRow, let activeSessionID {
+                            RemoteChatView(profile: profile,
+                                           session: activeSessionRow,
+                                           drafts: remoteDrafts,
+                                           onSwitchToLocal: onSwitchToLocal,
+                                           onOpenDrawer: onOpenDrawer)
+                                .id("\(profile.id.uuidString)|\(activeSessionID)")
+                        }
+                    }
+                }
+        }
+    }
+
+    private var remoteHomeCard: some View {
+        ZStack {
+            HMBackdrop()
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(profileStatus == .online ? HMColor.success : HMColor.warning)
+                        .frame(width: 8, height: 8)
+                    Text(profile?.name ?? "尚未配对远程电脑")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(HMColor.textSecondary)
+                    Spacer(minLength: 0)
+                }
+                Text(profile?.name ?? "远程电脑")
+                    .font(.title2.weight(.semibold))
+                    .foregroundStyle(HMColor.textPrimary)
+                Text("打开抽屉选择电脑上的会话；配对、线路与归档恢复仍可在「电脑」中管理。")
+                    .font(.footnote)
+                    .foregroundStyle(HMColor.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 10) {
+                    Button {
+                        HMHaptics.tap()
+                        onOpenDrawer?()
+                    } label: {
+                        Label("打开会话抽屉", systemImage: "line.3.horizontal")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(HMColor.textPrimary)
+                            .padding(.horizontal, 16)
+                            .frame(height: 44)
+                            .contentShape(Capsule())
+                    }
+                    .modifier(HMGlassCapsuleModifier())
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("打开会话抽屉")
+
+                    Button {
+                        HMHaptics.tap()
+                        onOpenProfiles?()
+                    } label: {
+                        Label("电脑", systemImage: "desktopcomputer")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(HMColor.textPrimary)
+                            .padding(.horizontal, 16)
+                            .frame(height: 44)
+                            .contentShape(Capsule())
+                    }
+                    .modifier(HMGlassCapsuleModifier())
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("配对与管理远程电脑")
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, HMMetrics.pagePadding)
+            .padding(.top, 24)
+            .padding(.bottom, 32)
+            .frame(maxWidth: 720)
+            .frame(maxWidth: .infinity)
+        }
+        .navigationTitle("远程")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 
@@ -125,6 +457,7 @@ struct ChatDetailView: View {
     @Binding var hidesSolidTabBar: Bool
     /// 标题菜单里的「切换到电脑」入口：只切到远程 Tab，保留本机/远程各自 NavigationStack 原有路径。
     var onSwitchToRemote: (() -> Void)? = nil
+    var onOpenDrawer: (() -> Void)? = nil
     @EnvironmentObject private var settings: AppSettings
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dismiss) private var dismiss
@@ -308,9 +641,10 @@ struct ChatDetailView: View {
     /// 三列对称：左圆形返回 / 中真正居中玻璃胶囊 / 右圆形工作台；点胶囊弹单层玻璃操作卡片。
     private var chatHeader: some View {
         HStack(alignment: .center, spacing: 8) {
-            HMGlassChromeButton(systemName: "chevron.left", label: "返回侧边栏") {
+            HMGlassChromeButton(systemName: "chevron.left",
+                                label: onOpenDrawer != nil ? "打开会话抽屉" : "返回侧边栏") {
                 HMHaptics.tap()
-                dismiss()
+                if let onOpenDrawer { onOpenDrawer() } else { dismiss() }
             }
             .frame(width: 48)
 
