@@ -383,16 +383,18 @@ enum HMSheetMetrics {
 }
 
 /// 上述三张原生 Sheet 的行胶囊底色：与系统 sheet 材质叠加，仅用于区分可点行。
-struct HMSheetRowFill: View {
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.colorSchemeContrast) private var contrast
+/// 作为 ShapeStyle 使用，可直接传给 `.background(_:in:)`。
+struct HMSheetRowFill: ShapeStyle {
+    func resolve(in environment: EnvironmentValues) -> some ShapeStyle {
+        return rowColor(in: environment)
+    }
 
-    var body: some View {
-        switch (colorScheme, contrast) {
-        case (.dark, .increased): Color.white.opacity(0.16)
-        case (.dark, _): Color.white.opacity(0.085)
-        case (_, .increased): Color.black.opacity(0.11)
-        default: Color.black.opacity(0.055)
+    private func rowColor(in environment: EnvironmentValues) -> Color {
+        switch (environment.colorScheme, environment.colorSchemeContrast) {
+        case (.dark, .increased): return .white.opacity(0.16)
+        case (.dark, _): return .white.opacity(0.085)
+        case (_, .increased): return .black.opacity(0.11)
+        default: return .black.opacity(0.055)
         }
     }
 }
