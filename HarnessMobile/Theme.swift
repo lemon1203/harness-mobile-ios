@@ -370,6 +370,33 @@ struct HMGlassContainerModifier: ViewModifier {
     }
 }
 
+/// 原生底部 Sheet（会话信息卡 / Agent 权限卡 / 模型卡）统一排版指标。
+/// 三者共用原生 sheet 表面、宽度与行胶囊规格，不叠加自绘玻璃容器。
+enum HMSheetMetrics {
+    static let horizontalPadding: CGFloat = 18
+    static let topPadding: CGFloat = 28
+    static let bottomPadding: CGFloat = 24
+    static let maxWidth: CGFloat = 640
+    static let rowCornerRadius: CGFloat = 20
+    static let rowMinHeight: CGFloat = 48
+    static let rowHorizontalPadding: CGFloat = 16
+}
+
+/// 上述三张原生 Sheet 的行胶囊底色：与系统 sheet 材质叠加，仅用于区分可点行。
+struct HMSheetRowFill: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    var body: some View {
+        switch (colorScheme, contrast) {
+        case (.dark, .increased): Color.white.opacity(0.16)
+        case (.dark, _): Color.white.opacity(0.085)
+        case (_, .increased): Color.black.opacity(0.11)
+        default: Color.black.opacity(0.055)
+        }
+    }
+}
+
 private struct HMSolidSurface<S: InsettableShape>: ViewModifier {
     let shape: S
     var fill: Color = HMColor.surface

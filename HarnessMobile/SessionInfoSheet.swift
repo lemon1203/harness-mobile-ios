@@ -46,14 +46,12 @@ struct HMSessionInfoModel: Equatable {
     var canTrash: Bool = false
     var trashBlockedReason: String? = nil
     var media: SessionMediaSnapshot = .empty
-    /// Agent 权限（仅本机；权限目录为空即隐藏该行；远端未接远程权限管理，保持默认空值隐藏）。
+    /// Agent 权限（权限目录为空即隐藏；本机与远程共用同一行，远端由 RemotePermissionSupport 提供真实数据）。
     var permissionValue: String = ""
     var permissionName: String = ""
     var permissionOptions: [PermissionOption] = []
-    /// 新会话默认权限（仅本机；目录为空即隐藏）。
-    var defaultPermissionValue: String = ""
-    var defaultPermissionName: String = ""
-    var defaultPermissionOptions: [PermissionOption] = []
+    /// 权限异步加载/切换失败的真实原因（仅非空显示，不造假状态）。
+    var permissionError: String? = nil
 }
 
 enum HMSessionInfoActionOutcome: Equatable {
@@ -70,8 +68,6 @@ struct HMSessionInfoActions {
     var trash: (() async -> HMSessionInfoActionOutcome)?
     /// 切换当前会话权限（本机 `permissionPresets/set` 经 ChatStore.setPermission）。
     var setPermission: ((String) async -> HMSessionInfoActionOutcome)?
-    /// 修改新会话默认权限（本机 `settings/update permission.defaultPreset` 经 ChatStore.setDefaultPermission）。
-    var setDefaultPermission: ((String) async -> HMSessionInfoActionOutcome)?
     var remoteArtifactInfoLoader: ArtifactRemoteInfoLoader?
     var remoteArtifactDownloader: ArtifactRemoteDownloader?
 }
@@ -79,7 +75,6 @@ struct HMSessionInfoActions {
 /// 权限选择结果（Picker 收起后统一处理：危险值走二次确认，其余直接提交）。
 private struct HMSessionInfoPermissionChoice: Equatable {
     let option: PermissionOption
-    let isDefault: Bool
 }
 
 /// 公共 sheet 真玻璃底：presentationBackground(.clear) + 超薄材质，透出下方聊天；浅/深色都保持通透与可读。
@@ -112,8 +107,6 @@ struct HMSessionInfoSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @ScaledMetric(relativeTo: .title2) private var orbSize: CGFloat = 22
     @ScaledMetric(relativeTo: .title2) private var orbToBaseline: CGFloat = 8
 
@@ -127,7 +120,7 @@ struct HMSessionInfoSheet: View {
     @State private var actionNoticeToken = 0
     @State private var showTrashConfirm = false
     @State private var showMedia = false
-    @State private var permissionPickerTarget: PermissionPickerTarget?
+    @State private var showPermissionPicker = false
     @State private var permissionChoiceBuffer: HMSessionInfoPermissionChoice?
     @State private var pendingPermissionConfirm: HMSessionInfoPermissionChoice?
     @State private var permissionBusy = false
@@ -138,23 +131,7 @@ struct HMSessionInfoSheet: View {
         case trash
     }
 
-    private enum PermissionPickerTarget: String, Identifiable {
-        case current
-        case defaultPermission
-        var id: String { rawValue }
-    }
-
     // MARK: - 材质与尺寸
-
-    /// 低 alpha 半透明卡片底，与 sheet 真玻璃背景叠加，避免不透明实底。
-    private var cardFill: AnyShapeStyle {
-        switch (colorScheme, colorSchemeContrast) {
-        case (.dark, .increased): return AnyShapeStyle(Color.white.opacity(0.16))
-        case (.dark, _): return AnyShapeStyle(Color.white.opacity(0.085))
-        case (_, .increased): return AnyShapeStyle(Color.black.opacity(0.11))
-        default: return AnyShapeStyle(Color.black.opacity(0.055))
-        }
-    }
 
     private var canOpenModelRow: Bool {
         model.canOpenModel && actions.openModel != nil
@@ -192,43 +169,43 @@ struct HMSessionInfoSheet: View {
                 if let actionNotice, !actionNotice.isEmpty {
                     HMNotice(text: actionNotice, tone: .success, icon: "checkmark.circle.fill")
                 }
+                if let permissionError = model.permissionError, !permissionError.isEmpty {
+                    HMNotice(text: permissionError, tone: .error, icon: "exclamationmark.triangle.fill")
+                }
 
                 tiles
 
-                detailsCard
-                mediaCard
-                notificationCard
-                // Agent 权限 / 默认权限（仅本机且目录非空）：Picker 收起后统一处理；危险值走二次确认。
-                permissionRows
-                    .confirmationDialog(permissionConfirmTitle,
+                permissionRow
+                    .confirmationDialog("切换权限模式？",
                                         isPresented: Binding(get: { pendingPermissionConfirm != nil },
                                                              set: { if !$0 { pendingPermissionConfirm = nil } }),
                                         titleVisibility: .visible) {
                         if let pending = pendingPermissionConfirm {
-                            Button(pending.isDefault ? "确认将「\(pending.option.name)」设为默认" : "确认切换到「\(pending.option.name)」") {
-                                let choice = pending
+                            Button("确认切换到「\(pending.option.name)」") {
                                 pendingPermissionConfirm = nil
                                 HMHaptics.select()
-                                applyPermissionChoice(choice)
+                                applyPermissionChoice(pending)
                             }
                             Button("取消", role: .cancel) { pendingPermissionConfirm = nil }
                         }
                     } message: {
-                        Text(pendingPermissionConfirm?.isDefault == true
-                             ? "只对之后新建的会话生效，当前会话的权限不变。更高权限可能允许模型修改工作区之外的文件或执行更多操作，请确认。"
-                             : "更高权限可能允许模型修改工作区之外的文件或执行更多操作，请确认。")
+                        Text("更高权限可能允许模型修改工作区之外的文件或执行更多操作，请确认。")
                     }
-                    .sheet(item: $permissionPickerTarget, onDismiss: handlePermissionPickerDismiss) { target in
-                        permissionPickerSheet(for: target)
+                    .sheet(isPresented: $showPermissionPicker, onDismiss: handlePermissionPickerDismiss) {
+                        permissionPickerSheet
                     }
+
+                detailsCard
+                mediaCard
+                notificationCard
                 if !model.isRemote && model.canTrash {
                     deleteRow
                 }
             }
-            .padding(.horizontal, 18)
-            .padding(.top, 28)
-            .padding(.bottom, 24)
-            .frame(maxWidth: 640)
+            .padding(.horizontal, HMSheetMetrics.horizontalPadding)
+            .padding(.top, HMSheetMetrics.topPadding)
+            .padding(.bottom, HMSheetMetrics.bottomPadding)
+            .frame(maxWidth: HMSheetMetrics.maxWidth)
             .frame(maxWidth: .infinity)
             // 内容高度实时回传：detent 贴合内容（错误/成功提示/占位提示出现或消失时跟随），不再用固定屏高比例。
             .onGeometryChange(for: CGFloat.self) { $0.size.height.rounded() } action: { contentHeight = $0 }
@@ -484,7 +461,7 @@ struct HMSessionInfoSheet: View {
         }
         .buttonStyle(.plain)
         .disabled(!canOpenModelRow)
-        .background(cardFill, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .background(HMSheetRowFill(), in: RoundedRectangle(cornerRadius: HMSheetMetrics.rowCornerRadius, style: .continuous))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("模型")
         .accessibilityValue(modelAccessibilityValue)
@@ -526,7 +503,7 @@ struct HMSessionInfoSheet: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .background(cardFill, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .background(HMSheetRowFill(), in: RoundedRectangle(cornerRadius: HMSheetMetrics.rowCornerRadius, style: .continuous))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("媒体")
         .accessibilityValue(mediaAccessibilityValue)
@@ -569,7 +546,7 @@ struct HMSessionInfoSheet: View {
             .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
             .padding(.horizontal, 16)
             .padding(.vertical, dynamicTypeSize.isAccessibilitySize ? 10 : 0)
-            .background(cardFill, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .background(HMSheetRowFill(), in: RoundedRectangle(cornerRadius: HMSheetMetrics.rowCornerRadius, style: .continuous))
             // 说明在卡片外下方（同 OpenCode alwaysNotifyCard）：footnote secondary、可两行，随内容自适应高度。
             Text(notificationFootnote)
                 .font(.footnote)
@@ -580,107 +557,72 @@ struct HMSessionInfoSheet: View {
         }
     }
 
-    // MARK: - Agent 权限 / 默认权限（仅本机且权限目录非空；远端隐藏不造假）
+    // MARK: - Agent 权限（本机/远程同结构；目录非空才显示，不造假）
 
     @ViewBuilder
-    private var permissionRows: some View {
-        if !model.isRemote, !model.permissionOptions.isEmpty {
-            permissionRow(key: "Agent 权限",
-                          value: model.permissionName,
-                          hint: "打开 Agent 权限选择，切换当前会话的权限") {
-                permissionPickerTarget = .current
-            }
-        }
-        if !model.isRemote, !model.defaultPermissionOptions.isEmpty {
-            permissionRow(key: "默认权限",
-                          value: model.defaultPermissionName,
-                          hint: "打开默认权限选择，设置新会话的默认权限") {
-                permissionPickerTarget = .defaultPermission
-            }
-        }
-    }
-
-    private func permissionRow(key: String,
-                               value: String,
-                               hint: String,
-                               action: @escaping () -> Void) -> some View {
-        let layout = dynamicTypeSize.isAccessibilitySize
-            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
-            : AnyLayout(HStackLayout(spacing: 10))
-        return Button {
-            guard !permissionBusy else { return }
-            HMHaptics.tap()
-            actionError = nil
-            actionNotice = nil
-            action()
-        } label: {
-            layout {
-                Text(key)
-                    .foregroundStyle(HMColor.textSecondary)
-                    .layoutPriority(1)
-                if !dynamicTypeSize.isAccessibilitySize {
-                    Spacer(minLength: 8)
-                }
-                HStack(spacing: 7) {
-                    Text(value.isEmpty ? "—" : value)
+    private var permissionRow: some View {
+        if !model.permissionOptions.isEmpty {
+            Button {
+                guard !permissionBusy else { return }
+                HMHaptics.tap()
+                actionError = nil
+                actionNotice = nil
+                showPermissionPicker = true
+            } label: {
+                let layout = dynamicTypeSize.isAccessibilitySize
+                    ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+                    : AnyLayout(HStackLayout(spacing: 10))
+                layout {
+                    Text("Agent 权限")
                         .foregroundStyle(HMColor.textSecondary)
-                        .lineLimit(1)
-                    Image(systemName: "chevron.right")
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(HMColor.textTertiary)
-                        .accessibilityHidden(true)
+                        .layoutPriority(1)
+                    if !dynamicTypeSize.isAccessibilitySize {
+                        Spacer(minLength: 8)
+                    }
+                    HStack(spacing: 7) {
+                        Text(model.permissionName.isEmpty ? "—" : model.permissionName)
+                            .foregroundStyle(HMColor.textSecondary)
+                            .lineLimit(1)
+                        Image(systemName: "chevron.right")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(HMColor.textTertiary)
+                            .accessibilityHidden(true)
+                    }
                 }
+                .font(.callout)
+                .frame(maxWidth: .infinity, minHeight: HMSheetMetrics.rowMinHeight, alignment: .leading)
+                .padding(.horizontal, HMSheetMetrics.rowHorizontalPadding)
+                .padding(.vertical, dynamicTypeSize.isAccessibilitySize ? 10 : 0)
+                .contentShape(Rectangle())
             }
-            .font(.callout)
-            .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
-            .padding(.horizontal, 16)
-            .padding(.vertical, dynamicTypeSize.isAccessibilitySize ? 10 : 0)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(permissionBusy)
-        .background(cardFill, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(key)
-        .accessibilityValue(value.isEmpty ? "未设置" : value)
-        .accessibilityHint(hint)
-        .accessibilityAddTraits(permissionBusy ? [] : .isButton)
-    }
-
-    @ViewBuilder
-    private func permissionPickerSheet(for target: PermissionPickerTarget) -> some View {
-        switch target {
-        case .current:
-            PermissionPickerSheet(title: "Agent 权限",
-                                  subtitle: "当前会话的权限，切换后立即生效（当前：\(model.permissionName)）",
-                                  options: model.permissionOptions,
-                                  selectedValue: model.permissionValue,
-                                  footerNote: "仅影响当前会话；选择「完全访问」或「自动」前会再次确认，失败时保持原权限并提示真实错误。",
-                                  onChoose: { option in
-                                      permissionChoiceBuffer = HMSessionInfoPermissionChoice(option: option, isDefault: false)
-                                  })
-        case .defaultPermission:
-            PermissionPickerSheet(title: "默认权限",
-                                  subtitle: "新会话的默认权限（当前：\(model.defaultPermissionName)）",
-                                  options: model.defaultPermissionOptions,
-                                  selectedValue: model.defaultPermissionValue,
-                                  footerNote: "只对之后新建的会话生效，当前会话的权限不变；选择「完全访问」或「自动」前会再次确认。",
-                                  onChoose: { option in
-                                      permissionChoiceBuffer = HMSessionInfoPermissionChoice(option: option, isDefault: true)
-                                  })
+            .buttonStyle(.plain)
+            .disabled(permissionBusy)
+            .background(HMSheetRowFill(), in: RoundedRectangle(cornerRadius: HMSheetMetrics.rowCornerRadius, style: .continuous))
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Agent 权限")
+            .accessibilityValue(model.permissionName.isEmpty ? "未设置" : model.permissionName)
+            .accessibilityHint("打开 Agent 权限选择，切换当前会话的权限")
+            .accessibilityAddTraits(permissionBusy ? [] : .isButton)
         }
     }
 
-    private var permissionConfirmTitle: String {
-        pendingPermissionConfirm?.isDefault == true ? "设置新会话默认权限？" : "切换权限模式？"
+    private var permissionPickerSheet: some View {
+        PermissionPickerSheet(
+            subtitle: "当前会话的权限，切换后立即生效（当前：\(model.permissionName)）",
+            options: model.permissionOptions,
+            selectedValue: model.permissionValue,
+            footerNote: "仅影响当前会话；选择「完全访问」或「自动」前会再次确认，失败时保持原权限并提示真实错误。",
+            onChoose: { option in
+                permissionChoiceBuffer = HMSessionInfoPermissionChoice(option: option)
+            }
+        )
     }
 
     /// Picker 已自行收起后再处理选择：危险值（完全访问 / 自动）进二次确认，其余直接提交。
     private func handlePermissionPickerDismiss() {
         guard let choice = permissionChoiceBuffer else { return }
         permissionChoiceBuffer = nil
-        let currentValue = choice.isDefault ? model.defaultPermissionValue : model.permissionValue
-        guard choice.option.value != currentValue else { return }
+        guard choice.option.value != model.permissionValue else { return }
         if choice.option.value == "danger-full-access" || choice.option.value == "auto" {
             pendingPermissionConfirm = choice
         } else {
@@ -690,34 +632,18 @@ struct HMSessionInfoSheet: View {
 
     private func applyPermissionChoice(_ choice: HMSessionInfoPermissionChoice) {
         guard !permissionBusy else { return }
-        if choice.isDefault {
-            guard let setDefaultPermission = actions.setDefaultPermission else {
-                HMHaptics.error()
-                actionError = "当前无法修改默认权限"
-                return
-            }
-            permissionBusy = true
-            actionError = nil
-            actionNotice = nil
-            Task { @MainActor in
-                let outcome = await setDefaultPermission(choice.option.value)
-                permissionBusy = false
-                finishPermissionOutcome(outcome)
-            }
-        } else {
-            guard let setPermission = actions.setPermission else {
-                HMHaptics.error()
-                actionError = "当前无法切换权限"
-                return
-            }
-            permissionBusy = true
-            actionError = nil
-            actionNotice = nil
-            Task { @MainActor in
-                let outcome = await setPermission(choice.option.value)
-                permissionBusy = false
-                finishPermissionOutcome(outcome)
-            }
+        guard let setPermission = actions.setPermission else {
+            HMHaptics.error()
+            actionError = "当前无法切换权限"
+            return
+        }
+        permissionBusy = true
+        actionError = nil
+        actionNotice = nil
+        Task { @MainActor in
+            let outcome = await setPermission(choice.option.value)
+            permissionBusy = false
+            finishPermissionOutcome(outcome)
         }
     }
 
@@ -759,7 +685,7 @@ struct HMSessionInfoSheet: View {
         }
         .buttonStyle(.plain)
         .disabled(busyAction != nil)
-        .background(cardFill, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .background(HMSheetRowFill(), in: RoundedRectangle(cornerRadius: HMSheetMetrics.rowCornerRadius, style: .continuous))
         .accessibilityLabel("移入回收站")
         .accessibilityValue(model.trashBlockedReason ?? "可用")
         .accessibilityHint(model.trashBlockedReason ?? "移入本机回收站，可在会话管理中恢复")

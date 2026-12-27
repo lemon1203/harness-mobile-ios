@@ -465,24 +465,15 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
                 }
             }
 
-            if showModelPanel {
-                Color.black.opacity(0.12)
-                    .ignoresSafeArea()
-                    .transition(.opacity)
-                    .onTapGesture { closeModelPanel() }
-                    .zIndex(1)
-                ModelPanelView(store: store) {
-                    closeModelPanel()
-                }
-                .padding(.horizontal, 14)
-                .padding(.bottom, floatingPanelBottomPadding)
-                .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .bottom)))
-                .zIndex(2)
-            }
         }
         // 只忽略 container 底部安全区，让输入栏/统计条贴近屏幕底部；键盘安全区仍由系统正常上推 composer。
         .ignoresSafeArea(.container, edges: .bottom)
         .tint(HMColor.accent)
+        .sheet(isPresented: $showModelPanel) {
+            ModelPanelView(store: store) {
+                showModelPanel = false
+            }
+        }
         .sheet(item: approvalBinding) { approval in
             ApprovalSheet(approval: approval, isBusy: store.isRespondingApproval) { allow in
                 store.respondApproval(allow: allow)
@@ -503,7 +494,6 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
         }
         .sheet(isPresented: $showPermissionPicker, onDismiss: { handlePendingPermissionChoice() }) {
             PermissionPickerSheet(
-                title: "Agent 权限",
                 subtitle: "当前会话的权限，切换后立即生效（当前：\(store.currentPermissionDisplayName)）",
                 options: store.permissionOptions,
                 selectedValue: store.currentPermission,
@@ -601,23 +591,6 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
             }
         }
         .environmentObject(imagePreview)
-    }
-
-    private var floatingPanelBottomPadding: CGFloat {
-        // 根视图忽略 container 底部后，模型浮层与 composer/统计条一起下移。
-        // 相对新底边保持原上部净空：统计条显示时原154 + 新增8pt底部留白 = 162；
-        // 无统计条隐藏键盘时原138 + composer底部6→12的差值 = 144；键盘可见时 composer仍为6，基准保持138。
-        var padding: CGFloat
-        if showsSessionStatsBar {
-            padding = 162
-        } else if isKeyboardVisible {
-            padding = 138
-        } else {
-            padding = 144
-        }
-        if store.goal != nil { padding += 52 }
-        if !store.todos.isEmpty { padding += 50 }
-        return padding
     }
 
     /// 当前显示模式下确实有可展示的统计组（避免简洁模式只有总 token 时出现空白条；键盘隐藏时才参与底部布局）。

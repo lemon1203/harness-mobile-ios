@@ -87,81 +87,65 @@ func hmPermissionHint(value: String, fallback: String?) -> String {
     }
 }
 
-/// 权限选择底部 sheet：输入栏当前会话权限与设置里的新会话默认权限共用同一套样式。
+/// 权限选择原生底部 sheet：与 `HMSessionInfoSheet` 共用原生 sheet 表面、宽度/内边距、自适应 detent
+/// 与行胶囊规格（无标题栏 / X / 第二层玻璃背景）。
 /// 只负责展示与回调选择；实际的 RPC、危险权限二次确认仍由调用方处理（语义不变）。
 struct PermissionPickerSheet: View {
-    let title: String
     let subtitle: String
     let options: [PermissionOption]
     let selectedValue: String
     let footerNote: String
     let onChoose: (PermissionOption) -> Void
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @State private var contentHeight: CGFloat = 320
 
     var body: some View {
-        ZStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    HStack(spacing: 10) {
-                        HMPermissionGlyph(value: selectedValue, size: 34)
-                        Text(subtitle)
-                            .font(.system(size: 12, weight: .regular))
-                            .foregroundStyle(HMColor.textSecondary)
-                            .lineSpacing(2)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                if !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.footnote)
+                        .foregroundStyle(HMColor.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
 
-                    if options.isEmpty {
-                        HMStateCard(
-                            icon: "checkmark.shield",
-                            title: "暂未获取到权限选项",
-                            message: "请确认引擎已就绪后重试；当前不会修改任何权限设置。",
-                            tint: HMColor.textSecondary
-                        )
-                    } else {
-                        VStack(spacing: 0) {
-                            ForEach(options.indices, id: \.self) { index in
-                                let option = options[index]
-                                optionRow(option)
-                                if index < options.count - 1 { HMDivider(leadingInset: 48) }
-                            }
+                if options.isEmpty {
+                    Text("暂未获取到权限选项，请确认引擎已就绪后重试；当前不会修改任何权限设置。")
+                        .font(.callout)
+                        .foregroundStyle(HMColor.textSecondary)
+                        .frame(maxWidth: .infinity, minHeight: HMSheetMetrics.rowMinHeight, alignment: .leading)
+                        .padding(.horizontal, HMSheetMetrics.rowHorizontalPadding)
+                        .padding(.vertical, dynamicTypeSize.isAccessibilitySize ? 10 : 0)
+                        .background(HMSheetRowFill(), in: RoundedRectangle(cornerRadius: HMSheetMetrics.rowCornerRadius, style: .continuous))
+                } else {
+                    VStack(spacing: 8) {
+                        ForEach(options) { option in
+                            optionRow(option)
                         }
                     }
+                }
 
+                if !footerNote.isEmpty {
                     Text(footerNote)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(HMColor.textTertiary)
-                        .lineSpacing(2)
-                        .padding(.horizontal, 4)
-                        .padding(.bottom, 8)
+                        .font(.footnote)
+                        .foregroundStyle(HMColor.textSecondary)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, HMSheetMetrics.rowHorizontalPadding)
                 }
-                .padding(.horizontal, HMMetrics.pagePadding)
-                .padding(.top, 10)
-                .padding(.bottom, 20)
-                .frame(maxWidth: 640)
-                .frame(maxWidth: .infinity)
             }
-            .safeAreaInset(edge: .top) {
-                ZStack {
-                    Text(title)
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(HMColor.textPrimary)
-                    HStack {
-                        Spacer(minLength: 8)
-                        HMGlassChromeButton(systemName: "xmark", label: "关闭权限选择") {
-                            HMHaptics.tap()
-                            dismiss()
-                        }
-                    }
-                }
-                .padding(.horizontal, HMMetrics.pagePadding)
-                .padding(.vertical, 8)
-            }
+            .padding(.horizontal, HMSheetMetrics.horizontalPadding)
+            .padding(.top, HMSheetMetrics.topPadding)
+            .padding(.bottom, HMSheetMetrics.bottomPadding)
+            .frame(maxWidth: HMSheetMetrics.maxWidth)
+            .frame(maxWidth: .infinity)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height.rounded() } action: { contentHeight = $0 }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .modifier(HMGlassContainerModifier(cornerRadius: 32))
-        .presentationBackground(.clear)
-        .presentationDetents([.medium, .large])
+        .scrollBounceBehavior(.basedOnSize)
+        .scrollIndicators(.hidden)
+        .scrollContentBackground(.hidden)
+        .presentationDetents([.height(contentHeight), .large])
         .presentationDragIndicator(.visible)
     }
 
@@ -169,48 +153,54 @@ struct PermissionPickerSheet: View {
     private func optionRow(_ option: PermissionOption) -> some View {
         let isSelected = option.value == selectedValue
         let hint = hmPermissionHint(value: option.value, fallback: option.description)
+        let style = HMPermissionStyle(value: option.value)
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+            : AnyLayout(HStackLayout(spacing: 10))
         Button {
             HMHaptics.select()
             if !isSelected { onChoose(option) }
             dismiss()
         } label: {
-            HStack(alignment: .top, spacing: 11) {
-                // 固定宽度图标列：文字起点不随选中状态/勾选图标变化。
-                HMPermissionGlyph(value: option.value, size: 34)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(option.name)
-                        .font(.system(size: 14.5, weight: .semibold))
-                        .foregroundStyle(HMColor.textPrimary)
-                        .lineLimit(1)
-                    if !hint.isEmpty {
-                        Text(hint)
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(HMColor.textSecondary)
-                            .lineSpacing(2)
-                            .multilineTextAlignment(.leading)
-                            .fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 3) {
+                layout {
+                    HStack(spacing: 10) {
+                        Image(systemName: style.badgeSymbol)
+                            .font(.system(size: 22, weight: .semibold))
+                            .foregroundStyle(style.tint)
+                            .frame(width: 22, height: 22)
+                            .accessibilityHidden(true)
+                        Text(option.name)
+                            .foregroundStyle(HMColor.textPrimary)
+                            .layoutPriority(1)
                     }
-                }
-                Spacer(minLength: 6)
-                // 右侧只为当前项显示勾；未选中项保留同宽占位，保证行高/对齐稳定。
-                Group {
+                    if !dynamicTypeSize.isAccessibilitySize {
+                        Spacer(minLength: 8)
+                    }
                     if isSelected {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.system(size: 18, weight: .semibold))
+                        Image(systemName: "checkmark")
+                            .font(.footnote.weight(.semibold))
                             .foregroundStyle(HMColor.accent)
-                    } else {
-                        Color.clear
+                            .accessibilityHidden(true)
                     }
                 }
-                .frame(width: 22, height: 22)
-                .padding(.top, 5)
+                if !hint.isEmpty {
+                    Text(hint)
+                        .font(.footnote)
+                        .foregroundStyle(HMColor.textSecondary)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.leading, dynamicTypeSize.isAccessibilitySize ? 0 : 32)
+                }
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 10)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .font(.callout)
+            .frame(maxWidth: .infinity, minHeight: HMSheetMetrics.rowMinHeight, alignment: .leading)
+            .padding(.horizontal, HMSheetMetrics.rowHorizontalPadding)
+            .padding(.vertical, dynamicTypeSize.isAccessibilitySize ? 10 : 0)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .background(HMSheetRowFill(), in: RoundedRectangle(cornerRadius: HMSheetMetrics.rowCornerRadius, style: .continuous))
         .accessibilityLabel("\(option.name)\(isSelected ? "，当前已选" : "")")
         .accessibilityHint(hint.isEmpty ? "" : hint)
     }

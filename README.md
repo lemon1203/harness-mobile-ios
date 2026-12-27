@@ -6,17 +6,17 @@
 
 ## 当前状态（2026-12-28 凌晨）
 
-- **最新版本：build 85（本次提交；CI #85 / 真机待验收）**。build 84 已推送、**CI #84 编译通过**，用户真机反馈 7 项，build 85 逐项修复：
-  - **键盘（搜索/输入栏）**：回退 build 84 引入的 `HMDrawerHost`；根容器改为柔性 `Color.clear` 撑满 + 单个 `.ignoresSafeArea(.all, edges: .all)`（固定高度 ZStack 上 ignoresSafeArea 不生效），并在 `WindowGroup` 的 `ContentView()` 最外层再加 `.ignoresSafeArea(.keyboard, edges: .bottom)`；抽屉/卡片层不再各自 ignoresSafeArea，卡片层手动 keyboard overlap 保持。
-  - **会话信息卡片改原生 sheet 表面**：去掉 `HMGlassContainerModifier(32)` 与 `.presentationBackground(.clear)`，同 `ComposerAttachmentSheet` 纯原生 sheet（保留自适应 detent、拖拽指示、滚动与上一轮排版/图标/字号）。
-  - **Agent 权限 / 默认权限回补**：卡片任务提醒之后、移入回收站之前新增两行（callout/radius 20/48pt）：`Agent 权限`（当前会话，`chat.permissionOptions` / `currentPermission`）与 `默认权限`（新会话，`defaultPermissionOptions` / `defaultPermission`）；点击弹出现有玻璃 `PermissionPickerSheet`，危险值 `danger-full-access`/`auto` 二次确认；`HMSessionInfoModel`/`HMSessionInfoActions` 增字段与 `setPermission`/`setDefaultPermission` 回调，ContentView 本机填真实值；远端隐藏。
-  - **远程延迟着色**：根页在线延迟 `.semibold` + ≤80ms 绿 `HMColor.success`、80–200ms 橙 `HMColor.warning`、>200ms 红 `HMColor.danger`（仅根页行）。
-  - **本机状态**：本机行尾部 `运行中`（绿，`isReady`）/`启动中`（tertiary）/`异常`（红，有 `chat.errorText`），保留「重试」与无障碍真实错误。
-  - **底部 + 按钮**：`配对电脑` 图标 `plus` → 原生 PC 图标 `desktopcomputer`。
-  - **验证**：`check.py` PASS（92 Swift）、两套 replay ALL PASS、`git diff --check` 0；Windows 无 swiftc，未本地编译；CI #85/真机待验收。
+- **最新版本：build 86（本地修改，待推送；CI #86 / 真机待验收）**。build 85 已推送（`15d5c7f`）、**CI #85 编译通过**；用户真机反馈 4 项，build 86 逐项修复：
+  - **键盘（根页搜索/灵动岛 + 输入栏间距）**：`HMHalfDrawerContainer` 将抽屉与聊天内容分别交给独立 `UIHostingController` 托管，`safeAreaRegions = []` 固定窗口 bounds；显式注入 `AppSettings`/`TaskNotificationPreferences`/`TaskNotificationCoordinator` 与 `scenePhase`；窗口安全区单点施加，聊天只保留一层手动 `keyboardOverlap`，消除 SwiftUI 自动键盘避让与手动 padding 双算。目标：搜索栏/标题/列表/底部胶囊不被顶起、输入栏贴键盘上沿约 6pt。
+  - **会话信息卡**：Agent 权限行移到模型行上方；移除卡片内「默认权限」（只在设置→默认权限保留）；权限 Picker 去掉「Agent 权限」标题/右上 X/自绘玻璃叠层，改原生 sheet 表面 + 自适应 detent；统一宽度（18/28/24、maxWidth 640）、行胶囊（callout/radius 20/minHeight 48/h16）与 22pt 图标规格。
+  - **模型切换卡**：`ModelPanelView` 去掉固定 340 宽与自绘玻璃，所有入口（本机/远程会话信息卡、输入栏模型 pill、header 菜单）统一底部原生 `.sheet`，移除标题胶囊下方浮层；与胶囊卡/权限卡同宽、自适应高度、同字号图标与行胶囊；保留模型列表、推理滑条、团队开关与真实错误。
+  - **远程 Agent 权限**：新增 `RemotePermissionSupport.swift`，通过 `/session/send` 的官方 `/permission` 命令桥接 + `/session/messages` 短轮询解析当前档位/可用档位；`RemoteConversationStore` 接入权限状态、SSE `permission/preset` 同步、input/在线/非归档/非发送门控与真实错误；权限桥接命令行从聊天时间线过滤，首次加载/打开信息卡按需触发。
+  - **轮次导航编号**：展示轮号改为完整大纲排序后的 1-based 序号（不再用 `wire turn + 1`），首卡固定“第 1 轮”，与“共 N 轮”一致；纯数字搜索按显示轮号匹配，筛选不重编号；wire turn/seq 跳转载荷不变。
+  - **验证**：`check.py` PASS（93 Swift）、两套 replay ALL PASS、`git diff --check` 0；Windows 无 swiftc，未本地编译；**未提交/未推送**，CI #86/真机待验收。
+- build 85（历史，`15d5c7f`）：build 84 真机 7 项整改——根 ZStack 柔性 `Color.clear` + `.ignoresSafeArea(.all)`、App 根 keyboard ignore；会话信息 Sheet 改原生 sheet 表面；回补 Agent 权限/默认权限两行 + 玻璃 PermissionPicker（危险值二次确认）；根页延迟 ≤80 绿/80–200 橙/>200 红；本机行 运行中/启动中/异常；底部 `plus`→`desktopcomputer`；**CI #85 编译通过**，真机反馈 4 项由 build 86 修。
 - build 84（历史，`08c8759`）：build 83 真机 4 项 + 会话卡片对齐 OpenCode —— `HMDrawerHost` 键盘隔离（已被 85 回退）、标题 `layoutPriority(1)` + 折叠态玻璃容器 `fixedSize` 不截断、会话信息 Sheet 原生 `HMGlassContainerModifier` 玻璃卡片 + 内容实测高度自适应 detent + 字号/图标/行胶囊按 OpenCode 对齐、底部五键 44→48pt/图标 20→22pt/占位 60→64；**CI #84 编译通过**，真机反馈 7 项由 build 85 修。
 - build 83（历史，`403133e`）：修 build 82 CI 唯一编译错（`RemoteConversationStore.swift:4128` `history` 不在作用域）：`RemoteConversationStore` 新增 internal 只读 `remoteMediaSnapshot`（内部仍为 `SessionMediaSnapshot(remoteHistoryItems: history.items)`），`RemoteChatView.remoteSessionInfoModel` 改用 `store.remoteMediaSnapshot`；已推送，**CI #83 编译通过**。
-- **build 82/83 功能基线（build 85 保持）**：build 82 完成 build 81 真机反馈整批整改：
+- **build 82/83 功能基线（build 86 保持）**：build 82 完成 build 81 真机反馈整批整改：
   - **扩展/设置全屏页左缘右滑返回**：新增 `hmInteractiveDismissOnSwipe()`（`InteractivePopGesture.swift`）；在所属 `UINavigationController.view` 安装 `UIScreenEdgePanGestureRecognizer(.left)`，仅 `viewControllers.count == 1` 的全屏根页启用，跟手平移整页，过阈值/快速右滑动画滑出后调用 SwiftUI `dismiss()` 关闭 fullScreenCover；未过阈值/取消弹簧回弹；push 子页后自动禁用、让系统原生 interactive pop 先回设置/扩展根页，回根页后重新启用。接入 `ExtensionsView`、`SettingsView`、`RootProvidersPage`（模型与供应商直达）；保留顶部返回按钮与其他 pushed 页行为。
   - **根页搜索键盘隔离 + 聊天输入键盘恢复**：`HMHalfDrawerContainer` 根容器始终忽略键盘安全区并移除固定全屏 frame/clipped；抽屉层固定窗口 `safeArea.top`/全屏并始终忽略键盘（搜索栏/标题/列表/底部胶囊不被键盘顶起）；聊天卡片关闭时自己监听键盘 frame，把 `max(0, 停靠键盘重叠高度 - window safeArea.bottom)` 作为额外底部 padding 只加给聊天内容，抽屉打开/拖动/搜索时不施加、也不记录抽屉自己的搜索键盘（关闭抽屉时聊天栏不会先跳一下）。本机/远程聊天输入栏、发送栏、pending 控件随键盘上浮；拖抽屉一半取消仍保留聊天键盘避让。
   - **会话信息 Sheet 改固定紧凑半屏真玻璃**：默认 detent 约屏高 54%（上拉 `.large`），内容超长在卡片内滚动；`.presentationBackground(.clear)` + `HMSheetGlassBackground`（`.ultraThinMaterial` + 低 alpha tint）和低 alpha 半透明卡片底，透出底层聊天。只保留头部状态点 + 23pt 粗体标题（最多 3 行）+ 一行工作区/真实路径、六个固定图标位（置顶 / 未读占位 / 静音 / 压缩占位 / 分叉 / 分享占位，占位点击 2 秒轻提示并 VoiceOver 播报）、模型行、媒体行、任务提醒 Toggle + 极短单行说明（总开关关闭时也有明确提示）、仅本机的红色「移入回收站」（远程隐藏）；无顶部标题/X/Context/成本/统计/轮次导航。成功提示约 4 秒自动消失，错误保留。
@@ -81,7 +81,8 @@
 
 | build | 提交 | 内容 | 状态 |
 |---|---|---|---|
-| 85 | 本次提交 | build 84 真机 7 项：回退 `HMDrawerHost`，根 ZStack 柔性 `Color.clear` + `.ignoresSafeArea(.all, edges:.all)`、App 根再加 keyboard ignore；会话信息 Sheet 改原生 sheet 表面；回补 Agent 权限/默认权限两行 + 玻璃 PermissionPicker（危险值二次确认，真实 setPermission/setDefaultPermission）；根页延迟 ≤80 绿 / 80–200 橙 / >200 红；本机行 运行中/启动中/异常；底部 `plus`→`desktopcomputer` | 随本次提交推送；CI #85/真机待验收 |
+| 86 | 本地待推送 | build 85 真机 4 项：抽屉/聊天独立 UIHostingController（safeAreaRegions=[] + 环境注入）修键盘顶页与输入栏间距；会话信息卡 Agent 权限移到模型上方、移除默认权限；权限/模型卡统一原生底部 sheet、自适应高度、同宽同行胶囊同字号图标；远程 Agent 权限命令桥接 + SSE/门控/时间线过滤 | 未提交/未推送；check.py（93 Swift）/两套 replay/diff check 通过；Windows 未编译；CI #86/真机待验收 |
+| 85 | `15d5c7f` | build 84 真机 7 项：回退 `HMDrawerHost`，根 ZStack 柔性 `Color.clear` + `.ignoresSafeArea(.all, edges:.all)`、App 根再加 keyboard ignore；会话信息 Sheet 改原生 sheet 表面；回补 Agent 权限/默认权限两行 + 玻璃 PermissionPicker（危险值二次确认，真实 setPermission/setDefaultPermission）；根页延迟 ≤80 绿 / 80–200 橙 / >200 红；本机行 运行中/启动中/异常；底部 `plus`→`desktopcomputer` | 已推送；CI #85 编译通过；真机反馈 4 项由 86 修 |
 | 84 | `08c8759` | build 83 真机 4 项 + 会话卡片对齐 OpenCode：`HMDrawerHost` 键盘隔离（85 回退）；标题 `layoutPriority(1)`+`fixedSize`；会话信息 Sheet 原生玻璃卡 + 自适应 detent + 排版对齐；底部五键 48pt/22pt | 已推送；CI #84 编译通过；真机反馈 7 项由 85 修 |
 | 83 | `403133e` | 修 build 82 CI 唯一编译错：`RemoteConversationStore` 新增 internal 只读 `remoteMediaSnapshot`（`SessionMediaSnapshot(remoteHistoryItems: history.items)`），`RemoteChatView.remoteSessionInfoModel` 改用 `store.remoteMediaSnapshot`；行为不变 | 已推送；CI #83 编译通过；真机反馈 4 项由 84 修 |
 | 82 | `cb2d2f6` | 扩展/设置全屏页左缘右滑交互返回；根页搜索键盘隔离+聊天输入键盘恢复；会话信息固定紧凑半屏真玻璃；媒体 Sheet 按 OpenCode 重做（布局切换/三 Tab/真实图片·文件·链接/尾注）；切换会话先挂载后关抽屉；菜单去 `…`、远程新建会话无残留绿条、成功提示 4s 自动消失；本机工作区菜单补齐（真实 rename/delete + 添加目录能力说明）；远程新建工作区专用流程 + 空远程工作区显示 | 已推送；CI #82 编译失败（`history` 不在作用域），由 83 修 |
@@ -127,7 +128,7 @@
 
 ```
 ├── project.yml                              XcodeGen 工程（iOS 26.0，SWIFT_VERSION 5.0，CURRENT_PROJECT_VERSION 以它为准）
-├── HarnessMobile/                           SwiftUI 前端（92 个 Swift 文件；build 67 新增 SessionDrawer，build 78 新增本地元数据/标签/任务通知/会话信息，build 79 新增媒体/本机连接诊断，build 82 新增 RemoteAddWorkspaceSheet）
+├── HarnessMobile/                           SwiftUI 前端（93 个 Swift 文件；build 67 新增 SessionDrawer，build 78 新增本地元数据/标签/任务通知/会话信息，build 79 新增媒体/本机连接诊断，build 82 新增 RemoteAddWorkspaceSheet，build 86 新增 RemotePermissionSupport）
 │   ├── SessionDrawer/                       安静会话行/动作模型/缓存/overlay 组件；本机根页复用其行与动作，overlay 保留但当前不挂载
 │   ├── ContentView.swift                    四 Tab 真实根页：本机工作区/会话列表、远程档案管理、扩展、设置；本机工作区入口与动作完整保留
 │   ├── ChatView.swift                       统一泛型 ChatView<Store: ConversationStoreProtocol>（本机与远程共用）+ ActivityBlock 等
@@ -204,7 +205,7 @@ Remove-Item "$repo\tools\dev_checks\__pycache__" -Recurse -Force -ErrorAction Si
 | Target / Scheme | HarnessMobile |
 | Bundle ID | com.lemon1203.harnessmobile |
 | URL Scheme | harnessmobile |
-| 版本 | MARKETING_VERSION `1.0.0`；CURRENT_PROJECT_VERSION 以 `project.yml` 为准（当前 build 85：build 84 真机 7 项整改，待推送后 CI/真机验收） |
+| 版本 | MARKETING_VERSION `1.0.0`；CURRENT_PROJECT_VERSION 以 `project.yml` 为准（当前 build 86：build 85 真机 4 项整改，待推送后 CI/真机验收） |
 
 ## 产品定位与固定分工（长期约束）
 

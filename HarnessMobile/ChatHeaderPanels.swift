@@ -4,7 +4,6 @@ import SwiftUI
 enum HMChatHeaderPanel: Equatable {
     case menu
     case mode
-    case model
     case permission
 }
 

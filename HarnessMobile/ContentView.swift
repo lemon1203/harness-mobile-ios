@@ -685,6 +685,7 @@ struct ChatDetailView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var activeSheet: ChatDetailSheet?
     @State private var headerPanel: HMChatHeaderPanel?
+    @State private var showModelSheet = false
     @State private var pendingPermissionChoice: PermissionOption?
     @State private var permissionActionToken = 0
     @State private var pendingPermission: PermissionOption?
@@ -779,6 +780,7 @@ struct ChatDetailView: View {
         .toolbar(.hidden, for: .navigationBar)
         .onDisappear {
             headerPanel = nil
+            showModelSheet = false
             pendingInfoFollowUp = nil
             infoFollowUpToken &+= 1
             activeSheet = nil
@@ -790,6 +792,11 @@ struct ChatDetailView: View {
         }
         .sheet(item: $activeSheet, onDismiss: { handleSheetDismiss() }) { sheet in
             chatDetailSheetContent(sheet)
+        }
+        .sheet(isPresented: $showModelSheet) {
+            ModelPanelView(store: chat) {
+                showModelSheet = false
+            }
         }
         .alert("无法跳转到该轮", isPresented: Binding(get: { turnJumpError != nil }, set: { if !$0 { turnJumpError = nil } })) {
             Button("好", role: .cancel) { turnJumpError = nil }
@@ -819,10 +826,6 @@ struct ChatDetailView: View {
             headerMenuCard
         case .mode:
             HMChatModePanel(store: chat) {
-                closeHeaderPanel()
-            }
-        case .model:
-            ModelPanelView(store: chat) {
                 closeHeaderPanel()
             }
         case .permission:
@@ -948,7 +951,7 @@ struct ChatDetailView: View {
     private var headerMenuCard: some View {
         HMChatMenuCard {
             HMChatMenuRow(icon: "cpu", title: "选择模型", value: chat.selectedModel?.name ?? "选择模型") {
-                openHeaderPanel(.model)
+                showModelSheet = true
             }
             if chat.selectedPreset != "chat" {
                 HMDivider(leadingInset: 14)
@@ -997,10 +1000,10 @@ struct ChatDetailView: View {
         let token = infoFollowUpToken
         switch followUp {
         case .model:
-            // 等会话信息 Sheet 完全收起后再打开模型面板，避免 presenting-while-dismissing。
+            // 等会话信息 Sheet 完全收起后再打开模型 sheet，避免 presenting-while-dismissing。
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
                 guard token == infoFollowUpToken else { return }
-                openHeaderPanel(.model)
+                showModelSheet = true
             }
         }
     }
@@ -1108,25 +1111,8 @@ struct ChatDetailView: View {
             media: SessionMediaSnapshot(messages: chat.messages, isRemote: false),
             permissionValue: chat.currentPermission,
             permissionName: chat.currentPermissionDisplayName,
-            permissionOptions: chat.permissionOptions,
-            defaultPermissionValue: chat.defaultPermission,
-            defaultPermissionName: localDefaultPermissionName,
-            defaultPermissionOptions: localDefaultPermissionOptions
+            permissionOptions: chat.permissionOptions
         )
-    }
-
-    /// 新会话默认权限选项：官方 permission 设置优先，缺失时回退到会话权限目录（与设置→默认权限一致；都空则卡片隐藏该行）。
-    private var localDefaultPermissionOptions: [PermissionOption] {
-        if !chat.defaultPermissionOptions.isEmpty { return chat.defaultPermissionOptions }
-        if !chat.permissionOptions.isEmpty { return chat.permissionOptions }
-        return []
-    }
-
-    private var localDefaultPermissionName: String {
-        let value = chat.defaultPermission
-        if let hit = chat.defaultPermissionOptions.first(where: { $0.value == value }) { return hit.name }
-        if let hit = chat.permissionOptions.first(where: { $0.value == value }) { return hit.name }
-        return ConversationStore.permissionDisplayName(value: value, fallback: value)
     }
 
     private var localSessionInfoActions: HMSessionInfoActions {
@@ -1194,17 +1180,6 @@ struct ChatDetailView: View {
             }
             let message = chat.errorText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             return .failure(message.isEmpty ? "切换权限失败，请重试" : message)
-        }
-        actions.setDefaultPermission = { value in
-            do {
-                try await chat.setDefaultPermission(value)
-                let name = chat.defaultPermissionOptions.first(where: { $0.value == value })?.name
-                    ?? chat.permissionOptions.first(where: { $0.value == value })?.name
-                    ?? ConversationStore.permissionDisplayName(value: value, fallback: value)
-                return .success(notice: "已保存：新会话默认使用「\(name)」（当前会话的权限不变）", dismiss: false)
-            } catch {
-                return .failure("保存默认权限失败：\(error.localizedDescription)")
-            }
         }
         return actions
     }

@@ -4,7 +4,8 @@ import SwiftUI
 
 // MARK: - 轮次大纲（本机投影 / 远程只读接口共用）
 
-/// 一轮对话的轻量索引：`turn` 是 wire 轮号（通常从 0 开始），展示统一用 `turn + 1`。
+/// 一轮对话的轻量索引：`turn`/`seq` 是 wire 值，不假定从 0 开始或有连续缺口；
+/// 用户侧“第 N 轮”按完整大纲排序后的 1-based 序号计算，与 `turn + 1` 无关。
 struct TurnOutlineEntry: Identifiable, Equatable, Hashable {
     let turn: Int
     let seq: Int
@@ -12,8 +13,6 @@ struct TurnOutlineEntry: Identifiable, Equatable, Hashable {
     let response: String
 
     var id: Int { turn }
-    /// 用户侧显示的“第 N 轮”；协议 wire 为 turn，display = turn + 1。
-    var displayNumber: Int { turn + 1 }
 
     init(turn: Int, seq: Int, prompt: String = "", response: String = "") {
         self.turn = turn
@@ -100,24 +99,37 @@ struct TurnOutlinePage: Equatable {
     }
 }
 
-/// 搜索口径：空→全部；纯数字→匹配显示轮号（第 1 轮 = wire 0；输入 0 也兼容 wire 0）；其余→提问/回答不区分大小写子串。
+/// 搜索口径：空→全部；纯数字→按完整大纲中的显示轮号精确匹配（第 1 张卡 = 第 1 轮）；
+/// 其余→提问/回答不区分大小写子串。显示轮号由完整大纲排序后的 1-based 序号决定，与 wire turn 起点无关。
 enum TurnOutlineQuery {
-    static func matches(_ entry: TurnOutlineEntry, query raw: String) -> Bool {
+    static func matches(_ entry: TurnOutlineEntry, displayNumber: Int, query raw: String) -> Bool {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return true }
         if trimmed.allSatisfy({ $0.isASCII && $0.isNumber }), let number = Int(trimmed) {
-            if number == 0 { return entry.turn == 0 }
-            return entry.displayNumber == number
+            return displayNumber == number
         }
         let lowered = trimmed.lowercased()
         return entry.prompt.lowercased().contains(lowered)
             || entry.response.lowercased().contains(lowered)
     }
 
-    static func filter(_ entries: [TurnOutlineEntry], query: String) -> [TurnOutlineEntry] {
+    /// 按完整大纲 `allEntries`（已按 wire turn/seq 升序）计算显示轮号；
+    /// 筛选只产生子集，卡片保留其在完整大纲中的显示轮号，不按筛选结果重新编号。
+    static func filter(_ entries: [TurnOutlineEntry],
+                       in allEntries: [TurnOutlineEntry],
+                       query: String) -> [TurnOutlineEntry] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return entries }
-        return entries.filter { matches($0, query: trimmed) }
+        let displayNumbers = Self.displayNumbers(in: allEntries)
+        return entries.filter { matches($0,
+                                        displayNumber: displayNumbers[$0.turn] ?? 0,
+                                        query: trimmed) }
+    }
+
+    /// wire turn → 完整大纲中的 1-based 显示轮号。
+    static func displayNumbers(in allEntries: [TurnOutlineEntry]) -> [Int: Int] {
+        Dictionary(allEntries.enumerated().map { ($0.element.turn, $0.offset + 1) },
+                   uniquingKeysWith: { first, _ in first })
     }
 
     static func previewText(_ raw: String) -> String {
@@ -507,7 +519,7 @@ private struct TurnNavigationResults: View {
     }
 
     private var filtered: [TurnOutlineEntry] {
-        TurnOutlineQuery.filter(allEntries, query: appliedQuery)
+        TurnOutlineQuery.filter(allEntries, in: allEntries, query: appliedQuery)
     }
 
     private var displayCount: Int {
@@ -515,6 +527,10 @@ private struct TurnNavigationResults: View {
             return isRemote ? max(total, allEntries.count) : allEntries.count
         }
         return filtered.count
+    }
+
+    private var displayNumbers: [Int: Int] {
+        TurnOutlineQuery.displayNumbers(in: allEntries)
     }
 
     var body: some View {
@@ -554,7 +570,8 @@ private struct TurnNavigationResults: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 8) {
                         ForEach(filtered) { entry in
-                            TurnNavigationRow(entry: entry) {
+                            TurnNavigationRow(entry: entry,
+                                              displayNumber: displayNumbers[entry.turn] ?? 0) {
                                 onPick(entry)
                             }
                         }
@@ -572,6 +589,7 @@ private struct TurnNavigationResults: View {
 
 private struct TurnNavigationRow: View {
     let entry: TurnOutlineEntry
+    let displayNumber: Int
     let onTap: () -> Void
 
     private var promptText: String {
@@ -590,7 +608,7 @@ private struct TurnNavigationRow: View {
         } label: {
             VStack(alignment: .leading, spacing: 7) {
                 HStack(spacing: 6) {
-                    Text("第 \(entry.displayNumber) 轮")
+                    Text("第 \(displayNumber) 轮")
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(HMColor.accent)
                     Spacer(minLength: 4)
@@ -613,7 +631,7 @@ private struct TurnNavigationRow: View {
         }
         .buttonStyle(HMScaleButtonStyle())
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("第 \(entry.displayNumber) 轮。提问：\(promptText)。回答：\(responseText)")
+        .accessibilityLabel("第 \(displayNumber) 轮。提问：\(promptText)。回答：\(responseText)")
         .accessibilityHint("收起轮次导航并跳转到这一轮")
         .accessibilityAddTraits(.isButton)
     }

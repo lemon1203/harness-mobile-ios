@@ -61,13 +61,26 @@ private enum HMDrawerScreenRadii {
 
 /// 卡片变暗遮罩：浅色黑 0.32、深色白 0.24 α0.6，Increase Contrast 时加深。
 private enum HMDrawerScrim {
-    static let color = Color(uiColor: UIColor { traits in
+    static let uiColor = UIColor { traits in
         let highContrast = traits.accessibilityContrast == .high
         if traits.userInterfaceStyle == .dark {
             return UIColor(white: 0.24, alpha: highContrast ? 0.7 : 0.6)
         }
         return UIColor(white: 0, alpha: highContrast ? 0.45 : 0.32)
-    })
+    }
+    static let color = Color(uiColor: uiColor)
+}
+
+/// 与 `HMColor.canvas` 完全一致的 UIKit 动态色，供 UIHostingController 背景使用。
+private enum HMDrawerColor {
+    static let uiCanvas = UIColor { traits in
+        let hex: UInt32 = traits.userInterfaceStyle == .dark ? 0x0C0C0D : 0xFFFFFF
+        return UIColor(red: CGFloat((hex >> 16) & 0xFF) / 255.0,
+                       green: CGFloat((hex >> 8) & 0xFF) / 255.0,
+                       blue: CGFloat(hex & 0xFF) / 255.0,
+                       alpha: 1)
+    }
+    static let canvas = Color(uiColor: uiCanvas)
 }
 
 private enum HMDrawerKeyboard {
@@ -173,25 +186,31 @@ final class HMDrawerMotionModel: ObservableObject {
 }
 
 /// OpenCode 式抽屉：抽屉根页在下层（0.96→1 缩放），会话卡片在上层右移 0...drawerWidth。
-/// 结构隔离：
-/// - 根容器不再随 isPresented 切换 keyboard 忽略集合；
-/// - 根 ZStack 用柔性 `Color.clear` 撑满 + 单个 `.ignoresSafeArea(.all, edges: .all)`：根高度随容器伸缩时
-///   键盘安全区才会真正被忽略（固定高度视图上的 ignoresSafeArea 不生效，build 82 根 ZStack 两子层都是固定高度）；
-///   键盘弹出/关闭不改变根原点与尺寸，搜索/输入/取消期间列表只被键盘覆盖，顶部、底部胶囊不动；
-/// - 卡片层关闭时由本层监听键盘 frame 手动底部避让（抽屉存在时不施加），聊天输入栏保持原行为；
-/// - 拖动帧只由 `HMDrawerMotionModel` 驱动两个小型图层观察者，不重算根 body / 抽屉与聊天页。
+/// 键盘隔离（参考 `_ref/opencode-mobile/ios/OpenCode/Drawer/SessionDrawerContainer.swift` 与 `HomeView.swift:218-224`）：
+/// - 抽屉与聊天内容分别由独立 `UIHostingController` 托管，view 固定在窗口 bounds，`safeAreaRegions = []`：
+///   宿主 SwiftUI 根既不吃系统键盘安全区，也不吃容器安全区；安全区由 `HMDrawerSafeAreaProvider` 的窗口
+///   `safeAreaInsets` 单点施加，避免「SwiftUI 自动键盘避让 + 手动 keyboardOverlap」双算。
+/// - 根 ZStack 柔性 `Color.clear` + 单个 `.ignoresSafeArea(.all, edges: .all)` + App 根 `.ignoresSafeArea(.keyboard)`：
+///   键盘弹出/关闭不改变根原点与尺寸，搜索栏/标题/列表/底部胶囊不被顶起或遮挡；
+/// - 卡片层关闭时只监听键盘 frame 施加一层手动 keyboardOverlap（抽屉存在/拖动时不施加），输入栏贴键盘上沿留 6pt；
+/// - 拖动帧只由 `HMDrawerMotionModel` 驱动两个轻量图层观察者，不重算根 body / 抽屉与聊天页。
 struct HMHalfDrawerContainer<Content: View, Drawer: View>: View {
     @Binding var isPresented: Bool
     let reducedMotion: Bool
     @ViewBuilder let content: Content
     @ViewBuilder let drawer: Drawer
 
+    /// 独立 UIHostingController 不继承外层 SwiftUI EnvironmentObject / scenePhase，必须逐项显式注入。
+    @EnvironmentObject private var settings: AppSettings
+    @EnvironmentObject private var taskNotificationPreferences: TaskNotificationPreferences
+    @EnvironmentObject private var taskNotifications: TaskNotificationCoordinator
+    @Environment(\.scenePhase) private var scenePhase
+
     /// 用 @State 持有引用（而不是 @StateObject）：根视图不订阅 motion，拖动帧不会让根 body 重算。
     /// 只有两个图层观察者通过 @ObservedObject 响应 progress/activeDrag。
     @State private var motion = HMDrawerMotionModel()
     @GestureState private var dragActive = false
     @StateObject private var safeArea = HMDrawerSafeAreaProvider()
-    @Environment(\.scenePhase) private var scenePhase
 
     private var releaseAnimation: Animation? {
         reducedMotion ? nil : .spring(response: 0.28, dampingFraction: 1.0, blendDuration: 0)
@@ -209,6 +228,34 @@ struct HMHalfDrawerContainer<Content: View, Drawer: View>: View {
 
     var body: some View {
         let width = drawerWidth
+        let insets = EdgeInsets(top: safeArea.top,
+                                leading: safeArea.leading,
+                                bottom: safeArea.bottom,
+                                trailing: safeArea.trailing)
+        // 宿主视图在根节点构造并作为 AnyView 传入轻量变换层：拖动帧只改 transform/opacity，
+        // 不重建 drawer/content，也不在逐帧 body 中重设 UIHostingController.rootView。
+        let drawerHosted = AnyView(
+            HMDrawerHostingView(
+                root: drawer
+                    .padding(insets)
+                    .environmentObject(settings)
+                    .environmentObject(taskNotificationPreferences)
+                    .environmentObject(taskNotifications)
+                    .environment(\.scenePhase, scenePhase),
+                backgroundColor: .clear
+            )
+        )
+        let contentHosted = AnyView(
+            HMDrawerHostingView(
+                root: content
+                    .padding(insets)
+                    .environmentObject(settings)
+                    .environmentObject(taskNotificationPreferences)
+                    .environmentObject(taskNotifications)
+                    .environment(\.scenePhase, scenePhase),
+                backgroundColor: HMDrawerColor.uiCanvas
+            )
+        )
         return ZStack(alignment: .topLeading) {
             // 柔性撑满：Color.clear 让根 ZStack 高度随容器伸缩，单个 ignoresSafeArea(.all) 才会把根固定在物理窗口；
             // 根固定后两个固定尺寸图层（抽屉/卡片）原点恒为窗口左上角，键盘只盖住抽屉列表。
@@ -218,14 +265,14 @@ struct HMHalfDrawerContainer<Content: View, Drawer: View>: View {
                           width: width,
                           isPresented: isPresented,
                           reducedMotion: reducedMotion,
-                          drawer: drawer)
+                          hosted: drawerHosted)
             HMDrawerCardLayer(motion: motion,
                               safeArea: safeArea,
                               width: width,
                               corner: screenCorner,
                               isPresented: isPresented,
                               onScrimTap: closeFromScrim,
-                              content: content)
+                              hosted: contentHosted)
         }
         // 容器 + 键盘安全区一次性忽略（SafeAreaRegions.all 含 container 与 keyboard）。
         // 聊天卡片的键盘避让由卡片层自己监听键盘 frame 计算并只施加给卡片内容。
@@ -299,25 +346,41 @@ struct HMHalfDrawerContainer<Content: View, Drawer: View>: View {
     }
 }
 
-/// 固定全屏抽屉图层：只订阅 progress/activeDrag 做轻量缩放。键盘安全区由根容器统一忽略，图层本身不再各自忽略键盘
-/// （固定尺寸视图上的 ignoresSafeArea 对齐行为不可靠）。
-private struct HMDrawerLayer<Drawer: View>: View {
+/// 独立 UIHostingController 宿主：固定窗口 bounds，safeAreaRegions=[] 彻底关闭系统键盘/容器安全区自动避让；
+/// 内容安全区交由外层 HMDrawerLayer/HMDrawerCardLayer 按窗口 safeAreaInsets 显式施加。
+private struct HMDrawerHostingView<Root: View>: UIViewControllerRepresentable {
+    let root: Root
+    let backgroundColor: UIColor
+
+    func makeUIViewController(context: Context) -> UIHostingController<Root> {
+        let host = UIHostingController(rootView: root)
+        host.safeAreaRegions = []
+        host.view.backgroundColor = backgroundColor
+        host.view.insetsLayoutMarginsFromSafeArea = false
+        return host
+    }
+
+    func updateUIViewController(_ host: UIHostingController<Root>, context: Context) {
+        host.rootView = root
+        host.safeAreaRegions = []
+        host.view.backgroundColor = backgroundColor
+    }
+}
+
+/// 固定全屏抽屉图层：只订阅 progress/activeDrag 做轻量缩放，内容由独立 UIHostingController 托管。
+private struct HMDrawerLayer: View {
     @ObservedObject var motion: HMDrawerMotionModel
     @ObservedObject var safeArea: HMDrawerSafeAreaProvider
     let width: CGFloat
     let isPresented: Bool
     let reducedMotion: Bool
-    let drawer: Drawer
+    let hosted: AnyView
 
     var body: some View {
         let p = motion.progress
         return ZStack(alignment: .topLeading) {
-            HMColor.canvas
-            drawer
-                .padding(EdgeInsets(top: safeArea.top,
-                                    leading: safeArea.leading,
-                                    bottom: safeArea.bottom,
-                                    trailing: safeArea.trailing))
+            HMDrawerColor.canvas
+            hosted
                 .frame(width: width, height: safeArea.screenSize.height, alignment: .topLeading)
         }
         .frame(width: safeArea.screenSize.width, height: safeArea.screenSize.height, alignment: .topLeading)
@@ -328,16 +391,17 @@ private struct HMDrawerLayer<Drawer: View>: View {
 }
 
 /// 聊天卡片图层：只订阅 progress/activeDrag 做平移 + 遮罩透明度。
-/// 根容器始终忽略键盘；抽屉打开/拖动时卡片保持固定，关闭时由本层监听键盘 frame，
+/// 聊天内容由独立 UIHostingController 托管（safeAreaRegions=[]，无自动键盘避让）；
+/// 抽屉打开/拖动时卡片保持固定，关闭时由本层监听键盘 frame，
 /// 把键盘与屏幕底部的重叠高度（扣除已垫的 window safeArea.bottom，避免双算）只加给卡片内容。
-private struct HMDrawerCardLayer<Content: View>: View {
+private struct HMDrawerCardLayer: View {
     @ObservedObject var motion: HMDrawerMotionModel
     @ObservedObject var safeArea: HMDrawerSafeAreaProvider
     let width: CGFloat
     let corner: CGFloat
     let isPresented: Bool
     let onScrimTap: () -> Void
-    let content: Content
+    let hosted: AnyView
 
     @State private var keyboardOverlap: CGFloat = 0
 
@@ -349,12 +413,8 @@ private struct HMDrawerCardLayer<Content: View>: View {
         let p = motion.progress
         let extraKeyboardBottom = drawerOwnsKeyboard ? 0 : max(0, keyboardOverlap - safeArea.bottom)
         return ZStack(alignment: .topLeading) {
-            HMColor.canvas
-            content
-                .padding(EdgeInsets(top: safeArea.top,
-                                    leading: safeArea.leading,
-                                    bottom: safeArea.bottom,
-                                    trailing: safeArea.trailing))
+            HMDrawerColor.canvas
+            hosted
                 .padding(.bottom, extraKeyboardBottom)
                 .allowsHitTesting(!isPresented && !motion.activeDrag)
                 .accessibilityHidden(isPresented)

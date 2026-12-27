@@ -80,6 +80,16 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     @Published private(set) var selectedEffort: String?
     @Published private(set) var modelCatalogState: RemoteModelCatalogState = .idle
     @Published private(set) var modelErrorText: String?
+    /// 远程 Agent 权限（`/permission` 命令桥接；异步加载不阻塞 isReady，仅真实数据非空才显示）。
+    @Published private(set) var remotePermissionValue: String = ""
+    @Published private(set) var remotePermissionOptions: [PermissionOption] = []
+    @Published private(set) var remotePermissionErrorText: String?
+    /// 被动异步读取失败：只记诊断不长期挂卡片，避免与用户主动切换的真实错误混淆。
+    @Published private(set) var remotePermissionLoadErrorText: String?
+    @Published private(set) var remotePermissionBusy = false
+
+    /// 由 RemoteChatView 注入的 input/在线/归档门控；nil 表示不额外限制（兼容独立使用 store）。
+    var remotePermissionGate: (() -> String?)?
 
     // MARK: 内部状态
 
@@ -130,6 +140,7 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     private var statsGeneration = UUID()
     private var statsSessionID: String?
     private var modelCatalogTask: Task<Void, Never>?
+    private var permissionTask: Task<Void, Never>?
 
     // 仅内存诊断环：只记事件类型/序号/turn/状态机字段，绝不记录正文、附件、路径、URL、凭据或 APIKey。
     private let diagnosticStartedAt = Date()
@@ -203,6 +214,92 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     }
 
     // MARK: - 远程模型目录 / 切换（仅会话级，不修改电脑默认）
+
+    /// 轻量显式触发：仅在门控允许时发一次裸 `/permission`，不随每次 refresh 重复发送命令。
+    func startRemotePermissionLoad() {
+        let sid = sessionID
+        guard !sid.isEmpty else { return }
+        permissionTask?.cancel()
+        permissionTask = Task { @MainActor [weak self] in
+            await self?.loadRemotePermission(sessionID: sid)
+        }
+    }
+
+    /// 主动读取当前会话权限（使用 makeClient() 调用 RemotePermissionSupport.load）；门控不满足时直接返回。
+    func loadRemotePermission() async {
+        await loadRemotePermission(sessionID: sessionID)
+    }
+
+    private func loadRemotePermission(sessionID sid: String) async {
+        if let blocked = remotePermissionGate?() {
+            remotePermissionLoadErrorText = blocked
+            return
+        }
+        do {
+            let client = try makeClient()
+            let snapshot = try await RemotePermissionSupport.load(client: client, sessionId: sid)
+            try Task.checkCancellation()
+            guard sessionID == sid else { return }
+            remotePermissionValue = snapshot.value
+            remotePermissionOptions = snapshot.options
+            remotePermissionErrorText = nil
+            remotePermissionLoadErrorText = nil
+            appendDiagnostic("permission loaded options=\(snapshot.options.count)")
+        } catch is CancellationError {
+            return
+        } catch {
+            guard sessionID == sid else { return }
+            remotePermissionLoadErrorText = errorMessage(of: error)
+            appendDiagnostic("permission load failed \(diagnosticErrorSummary(error))")
+        }
+    }
+
+    /// 切换当前会话权限（使用 makeClient() 调用 RemotePermissionSupport.set）；成功用返回值更新真实状态。
+    func setRemotePermission(_ value: String) async {
+        guard !remotePermissionBusy else { return }
+        if let blocked = remotePermissionGate?() {
+            remotePermissionErrorText = blocked
+            return
+        }
+        let sid = sessionID
+        guard !sid.isEmpty else {
+            remotePermissionErrorText = "远程会话尚未就绪，无法切换权限。"
+            return
+        }
+        guard !isSending else {
+            remotePermissionErrorText = "正在生成，停止后可切换权限。"
+            return
+        }
+        remotePermissionBusy = true
+        remotePermissionErrorText = nil
+        remotePermissionLoadErrorText = nil
+        defer { remotePermissionBusy = false }
+        do {
+            let client = try makeClient()
+            let snapshot = try await RemotePermissionSupport.set(client: client, sessionId: sid, value: value)
+            try Task.checkCancellation()
+            guard sessionID == sid else { return }
+            remotePermissionValue = snapshot.value
+            remotePermissionOptions = snapshot.options
+            remotePermissionErrorText = nil
+            remotePermissionLoadErrorText = nil
+            appendDiagnostic("permission set ok options=\(snapshot.options.count)")
+        } catch is CancellationError {
+            return
+        } catch {
+            guard sessionID == sid else { return }
+            remotePermissionErrorText = errorMessage(of: error)
+            appendDiagnostic("permission set failed \(diagnosticErrorSummary(error))")
+        }
+    }
+
+    var remotePermissionName: String {
+        guard !remotePermissionValue.isEmpty else { return "" }
+        if let hit = remotePermissionOptions.first(where: { $0.value == remotePermissionValue }) {
+            return hit.name
+        }
+        return ConversationStore.permissionDisplayName(value: remotePermissionValue, fallback: remotePermissionValue)
+    }
 
     /// 异步读取 session/models；不阻塞 load()/isReady，失败保留当前显示并记录真实错误。
     func startModelCatalogLoad(fresh: Bool = false) {
@@ -595,6 +692,8 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         postTurnRefreshTask = nil
         modelCatalogTask?.cancel()
         modelCatalogTask = nil
+        permissionTask?.cancel()
+        permissionTask = nil
         pendingAuthoritativeRefreshAfterOlderLoad = false
         officialLiveTimeline = nil
         officialLivePendingStartIndex = nil
@@ -678,8 +777,12 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         var baselineSeqs = Set<Int>()
         var baselineClientIDs = Set<String>()
         var itemIndex: [UUID: RemoteHistoryItem] = [:]
+        var visibleHistoryItems: [RemoteHistoryItem] = []
         itemIndex.reserveCapacity(history.items.count)
         for item in history.items {
+            // /permission 与 /permission <value> 是权限桥接的内部命令，不进聊天时间线；
+            // 其他 command/compaction 行与媒体快照不受影响。
+            if Self.isInternalPermissionCommand(item) { continue }
             if item.role == "user", let cid = normalizedClientMessageID(item.clientMessageId) {
                 baselineClientIDs.insert(cid)
             }
@@ -689,10 +792,11 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
             itemIndex[mapped.id] = item
             result.append(mapped)
             baselineSeqs.insert(item.seq)
+            visibleHistoryItems.append(item)
         }
         // 每次重建基线时整体替换（同时清掉已不存在/旧代次的条目）；live/乐观/流式草稿不在索引中，仍走 MessageBubble。
         historyItemByMessageID = itemIndex
-        metadataRowIDsCache = RemoteHistoryPresentation.metadataRowIDs(in: history.items)
+        metadataRowIDsCache = RemoteHistoryPresentation.metadataRowIDs(in: visibleHistoryItems)
         let orderedLive = liveMessages.sorted { lhs, rhs in
             switch (lhs.sourceSeq, rhs.sourceSeq) {
             case let (left?, right?): return left < right
@@ -725,6 +829,15 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
                                       turn: streamingDraftTurn ?? rawLiveActivityGroup?.turn))
         }
         return result
+    }
+
+    /// 插件 `/permission` 桥接产生的命令行：name 为 permission，或 done 行无 name 但文本是已知输出形状。
+    private static func isInternalPermissionCommand(_ item: RemoteHistoryItem) -> Bool {
+        guard item.kind == "command", item.role == nil else { return false }
+        let name = item.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if name == "permission" { return true }
+        let text = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.hasPrefix("current preset ") || text.hasPrefix("preset ") || text.hasPrefix("unknown preset")
     }
 
     /// 远程会话信息/媒体 Sheet：只来自真实已加载历史项，不伪造图片像素。
@@ -3006,6 +3119,13 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         case "tool/result":
             applyLiveToolResult(data)
 
+        case "permission/preset":
+            if let value = RemotePermissionSupport.permissionValue(from: event) {
+                remotePermissionValue = value
+                remotePermissionErrorText = nil
+                diagnosticFlag("permissionPreset")
+            }
+
         default:
             // heartbeat / 工具调用/结果 / 审批/提问/投影/队列/工作流/未知事件：M2a 安全忽略。
             break
@@ -3520,7 +3640,7 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     }
 
     func setPermission(_ value: String) async {
-        // 只读能力默认：不改远程权限。
+        await setRemotePermission(value)
     }
 
     func refreshAgentPresets() async {
@@ -3632,6 +3752,7 @@ struct RemoteChatView: View {
     @State private var turnJumpError: String?
     @State private var showModelPanel = false
     @State private var remoteStateRevision = 0
+    @State private var didAttemptInitialPermissionLoad = false
 
     private enum RemoteHeaderMenu: Equatable {
         case more
@@ -3662,7 +3783,25 @@ struct RemoteChatView: View {
          workspaceLocationProvider: (() -> HMSessionInfoLocation?)? = nil,
          modelInputAllowedProvider: (() -> Bool)? = nil,
          onOpenRemoteSession: ((RemoteSessionRow) -> Void)? = nil) {
-        _store = StateObject(wrappedValue: RemoteConversationStore(profile: profile, session: session, drafts: drafts))
+        let createdStore = RemoteConversationStore(profile: profile, session: session, drafts: drafts)
+        // 与 store 共享 input/在线/归档门控，避免 setPermission 协议入口绕过 RemoteChatView 动作检查。
+        createdStore.remotePermissionGate = {
+            if let state = remoteStateProvider?(),
+               state.archivedSessions.contains(where: { $0.id == session.id }) {
+                return "已归档会话需先取消归档后再切换权限。"
+            }
+            if (modelInputAllowedProvider?() ?? true) == false {
+                return "当前设备凭据缺少 input 权限，无法切换远程会话权限。"
+            }
+            guard let state = remoteStateProvider?() else {
+                return "远程连接状态不可用，无法切换远程会话权限。"
+            }
+            if state.isLoading || state.status != .online || state.needsRepair {
+                return "远程电脑当前离线或需重新配对，无法切换远程会话权限。"
+            }
+            return nil
+        }
+        _store = StateObject(wrappedValue: createdStore)
         _turnLoader = StateObject(wrappedValue: RemoteTurnOutlineLoader(profile: profile, sessionID: session.id))
         self.session = session
         self.profile = profile
@@ -3709,24 +3848,6 @@ struct RemoteChatView: View {
                 .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
                 .zIndex(11)
             }
-            if showModelPanel {
-                Color.black.opacity(0.10)
-                    .ignoresSafeArea()
-                    .contentShape(Rectangle())
-                    .onTapGesture { closeRemoteModelPanel() }
-                    .transition(.opacity)
-                    .zIndex(12)
-                VStack(spacing: 0) {
-                    ModelPanelView(store: store) {
-                        closeRemoteModelPanel()
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .center)
-                .padding(.horizontal, 14)
-                .padding(.top, 58)
-                .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
-                .zIndex(13)
-            }
         }
         .navigationTitle(store.currentTitle)
         .navigationBarTitleDisplayMode(.inline)
@@ -3745,6 +3866,11 @@ struct RemoteChatView: View {
         .sheet(item: $activeSheet, onDismiss: { handleRemoteSheetDismiss() }) { sheet in
             remoteSheetContent(sheet)
         }
+        .sheet(isPresented: $showModelPanel) {
+            ModelPanelView(store: store) {
+                showModelPanel = false
+            }
+        }
         .alert("无法跳转到该轮", isPresented: Binding(get: { turnJumpError != nil }, set: { if !$0 { turnJumpError = nil } })) {
             Button("好", role: .cancel) { turnJumpError = nil }
         } message: {
@@ -3760,6 +3886,11 @@ struct RemoteChatView: View {
             }
             guard !Task.isCancelled else { return }
             store.startStreaming()
+            // 仅首次会话 load 后自动尝试一次；失败后不随状态层变化重发，等用户打开信息卡再按需重试。
+            if !didAttemptInitialPermissionLoad {
+                didAttemptInitialPermissionLoad = true
+                loadRemotePermissionIfNeeded()
+            }
         }
         .onChange(of: store.isSending) { oldValue, newValue in
             handleRemoteSendingChange(from: oldValue, to: newValue)
@@ -3936,6 +4067,8 @@ struct RemoteChatView: View {
         infoFollowUpToken &+= 1
         pendingInfoFollowUp = nil
         activeSheet = sheet
+        // 用户打开会话信息卡时按需重试一次（options 已加载则不再发命令）。
+        if case .sessionInfo = sheet { loadRemotePermissionIfNeeded() }
     }
 
     private func handleRemoteSheetDismiss() {
@@ -3947,17 +4080,13 @@ struct RemoteChatView: View {
             guard token == infoFollowUpToken else { return }
             switch followUp {
             case .model:
-                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
-                    showModelPanel = true
-                }
+                showModelPanel = true
             }
         }
     }
 
     private func closeRemoteModelPanel() {
-        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
-            showModelPanel = false
-        }
+        showModelPanel = false
     }
 
     private var liveRemoteState: RemoteConnectionState? {
@@ -3980,6 +4109,19 @@ struct RemoteChatView: View {
     private var remoteSessionInfoActions: HMSessionInfoActions {
         var actions = HMSessionInfoActions()
         actions.openModel = { pendingInfoFollowUp = .model }
+        actions.setPermission = { value in
+            if let reason = remotePermissionBlockedReason() {
+                return .failure(reason)
+            }
+            await store.setRemotePermission(value)
+            if let error = store.remotePermissionErrorText, !error.isEmpty {
+                return .failure(error)
+            }
+            guard store.remotePermissionValue == value else {
+                return .failure("远程权限未切换到「\(value)」，请重试。")
+            }
+            return .success(notice: "已切换到「\(store.remotePermissionName)」", dismiss: false)
+        }
         actions.togglePin = { await toggleRemotePin() }
         actions.fork = { await forkRemoteSession() }
         let sid = store.sessionID
@@ -3999,6 +4141,25 @@ struct RemoteChatView: View {
             try await store.downloadRemoteArtifact(path: path)
         }
         return actions
+    }
+
+    /// 远程权限切换门控：仅 input 权限、在线、非归档、非发送中可切换，失败给出真实中文原因。
+    private func remotePermissionBlockedReason() -> String? {
+        if let blocked = store.remotePermissionGate?() { return blocked }
+        if store.isSending { return "正在生成，停止后可切换权限。" }
+        if store.remotePermissionBusy { return "正在切换远程权限，请稍候。" }
+        return nil
+    }
+
+    /// 仅 options 为空且门控满足时异步发一次 `/permission`；已加载后不重复发命令，
+    /// 后续由 SSE `permission/preset` 更新当前值；失败后只在用户打开信息卡时显式重试。
+    private func loadRemotePermissionIfNeeded() {
+        guard store.remotePermissionOptions.isEmpty else { return }
+        guard store.remotePermissionGate?() == nil else { return }
+        guard !store.isSending, !store.remotePermissionBusy else { return }
+        Task { @MainActor in
+            await store.loadRemotePermission()
+        }
     }
 
     /// 远程工作区 title/path 优先；没有真实工作区归属时回退会话真实 cwd + 末级目录名，不猜。
@@ -4130,7 +4291,11 @@ struct RemoteChatView: View {
             notificationMasterEnabled: taskNotificationPreferences.masterEnabled,
             canTrash: false,
             trashBlockedReason: nil,
-            media: store.remoteMediaSnapshot
+            media: store.remoteMediaSnapshot,
+            permissionValue: store.remotePermissionValue,
+            permissionName: store.remotePermissionName,
+            permissionOptions: store.remotePermissionOptions,
+            permissionError: store.remotePermissionErrorText
         )
     }
 
