@@ -4,6 +4,7 @@ import SwiftUI
 struct SettingsView: View {
     @ObservedObject var chat: ConversationStore
     @EnvironmentObject private var settings: AppSettings
+    @Environment(\.dismiss) private var dismiss
     @State private var teaRoomEnabled = UserDefaults.standard.bool(forKey: "harness-mobile.tea-room.enabled.v1")
 
     private var versionText: String {
@@ -135,6 +136,12 @@ struct SettingsView: View {
             .background(HMColor.canvas.ignoresSafeArea())
             .navigationTitle("设置")
             .navigationBarTitleDisplayMode(.large)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("返回", systemImage: "chevron.backward") { dismiss() }
+                        .accessibilityLabel("返回")
+                }
+            }
             .hmEnableInteractivePop()
         }
         .onAppear {

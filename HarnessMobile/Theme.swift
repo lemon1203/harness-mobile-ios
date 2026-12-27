@@ -113,6 +113,7 @@ enum HMHaptics {
     /// 每次新建后立刻触发会让 Taptic Engine 来不及就绪，iOS 27 上常被直接丢弃（滑块拖动、
     /// `HMSegmentedPicker` 选择等表现为无震动）。`UIFeedbackGenerator` 自动遵循系统“触感”开关；
     /// Reduce Motion 只减弱界面动效、不抑制触感，这里强制主线程触发。
+    private static let softImpact = UIImpactFeedbackGenerator(style: .soft)
     private static let lightImpact = UIImpactFeedbackGenerator(style: .light)
     private static let mediumImpact = UIImpactFeedbackGenerator(style: .medium)
     private static let selection = UISelectionFeedbackGenerator()
@@ -129,10 +130,19 @@ enum HMHaptics {
     /// 在按下/拖动开始前预热：不产生震动，只让随后的首个 `select()`/`tap()` 不丢。
     static func prepare() {
         perform {
+            softImpact.prepare()
             lightImpact.prepare()
             mediumImpact.prepare()
             selection.prepare()
             notification.prepare()
+        }
+    }
+
+    /// 手势提交抽屉开/合的轻触感（对齐 OpenCode `.snap`）。
+    static func snap() {
+        perform {
+            softImpact.prepare()
+            softImpact.impactOccurred(intensity: 0.7)
         }
     }
 
@@ -299,14 +309,16 @@ struct HMGlassChromeButton: View {
     let systemName: String
     let label: String
     var isEnabled: Bool = true
+    var size: CGFloat = 44
     var action: () -> Void
 
-    /// 图标固定 20pt 方格 + 12pt 内边距 = 稳定 44pt 圆形点击区，不随 SF Symbol 固有宽度抖动。
+    /// 图标固定 20pt 方格 + `(size-20)/2` 内边距 = 稳定圆形点击区（默认 44pt），
+    /// 不随 SF Symbol 固有宽度抖动。
     private var icon: some View {
         Image(systemName: systemName)
             .font(.system(size: 20, weight: .medium))
             .frame(width: 20, height: 20)
-            .padding(12)
+            .padding((size - 20) / 2)
             .contentShape(Circle())
     }
 

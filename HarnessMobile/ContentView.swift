@@ -82,27 +82,26 @@ struct ContentView: View {
     var body: some View {
         Group {
             if engineReady {
-                ZStack(alignment: .leading) {
+                HMHalfDrawerContainer(isPresented: $drawerPresented, reducedMotion: reduceMotion) {
                     baseSessionPage
-                    HMHalfDrawerContainer(isPresented: $drawerPresented, reducedMotion: reduceMotion) {
-                        VStack(spacing: 0) {
-                            HMRootHeaderView(chat: chat,
-                                             registry: registry,
-                                             selectedSource: $selectedSource,
-                                             onOpenAddWorkspace: { showAddWorkspace = true },
-                                             onOpenPairing: { showPairing = true },
-                                             onOpenLines: { linesProfileID = $0 })
-                            Divider().background(HMColor.hairline)
-                            HMRootContentView(chat: chat,
-                                              registry: registry,
-                                              source: selectedSource,
-                                              onSelectLocalSession: { selectLocalSession($0) },
-                                              onOpenExtensions: { utilitySheet = .extensions },
-                                              onOpenSettings: { utilitySheet = .settings },
-                                              onOpenRowRemote: { profile, row in selectRemoteSession(profile: profile, row: row) },
-                                              onOpenRepair: { repairProfileID = $0 },
-                                              onRetryRemote: { retrySelectedRemote() })
-                        }
+                } drawer: {
+                    VStack(spacing: 0) {
+                        HMRootHeaderView(chat: chat,
+                                         registry: registry,
+                                         selectedSource: $selectedSource,
+                                         onOpenAddWorkspace: { showAddWorkspace = true },
+                                         onOpenPairing: { showPairing = true },
+                                         onOpenLines: { linesProfileID = $0 })
+                        Divider().background(HMColor.hairline)
+                        HMRootContentView(chat: chat,
+                                          registry: registry,
+                                          source: selectedSource,
+                                          onSelectLocalSession: { selectLocalSession($0) },
+                                          onOpenExtensions: { utilitySheet = .extensions },
+                                          onOpenSettings: { utilitySheet = .settings },
+                                          onOpenRowRemote: { profile, row in selectRemoteSession(profile: profile, row: row) },
+                                          onOpenRepair: { repairProfileID = $0 },
+                                          onRetryRemote: { retrySelectedRemote() })
                     }
                 }
             } else {
@@ -154,23 +153,7 @@ struct ContentView: View {
             }
         }
         .fullScreenCover(item: $utilitySheet) { item in
-            ZStack(alignment: .topTrailing) {
-                item.page(chat: chat)
-                Button {
-                    utilitySheet = nil
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(HMColor.textPrimary)
-                        .frame(width: 44, height: 44)
-                        .contentShape(Circle())
-                }
-                .modifier(HMGlassCapsuleModifier())
-                .buttonStyle(.plain)
-                .padding(.trailing, 12)
-                .padding(.top, 8)
-                .accessibilityLabel("关闭")
-            }
+            item.page(chat: chat)
         }
     }
 
@@ -203,7 +186,7 @@ struct ContentView: View {
         ZStack(alignment: .topLeading) {
             HMBackdrop()
             Button {
-                HMHaptics.tap()
+                HMHaptics.snap()
                 drawerPresented = true
             } label: {
                 Image(systemName: "line.3.horizontal")
@@ -548,7 +531,6 @@ struct ChatDetailView: View {
                 HMHaptics.tap()
                 if let onOpenDrawer { onOpenDrawer() } else { dismiss() }
             }
-            .frame(width: 48)
 
             Button {
                 HMHaptics.tap()
@@ -586,12 +568,13 @@ struct ChatDetailView: View {
                 }
             } else {
                 Color.clear
-                    .frame(width: 48, height: 48)
+                    .frame(width: 44, height: 44)
                     .accessibilityHidden(true)
             }
         }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 4)
+        .padding(.horizontal, 12)
+        .padding(.top, 8)
+        .padding(.bottom, 4)
         .frame(maxWidth: 900)
         .frame(maxWidth: .infinity)
     }
@@ -647,10 +630,11 @@ struct LocalSidebarPage: View {
     let onOpenChat: (String) -> Void
     @Binding var query: String
     @Binding var searchIDs: Set<String>?
+    let archivedFilter: HMRootArchivedFilter
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var renameTarget: SessionRow?
     @State private var renameText = ""
-    @State private var selectedWorkspaceFilter: String?
+    @State private var archiveConfirmTarget: SessionRow?
     @State private var deletePrompt: SidebarDeletePrompt?
     @State private var deleteNotice: SidebarNotice?
     @State private var deleteInProgressID: String?
@@ -679,7 +663,15 @@ struct LocalSidebarPage: View {
 
     private var visibleSessions: [SessionRow] {
         chat.sessions.filter { row in
-            if chat.archivedSessionIDs.contains(row.id) { return false }
+            let archived = chat.archivedSessionIDs.contains(row.id)
+            switch archivedFilter {
+            case .hidden:
+                if archived { return false }
+            case .showAll:
+                break
+            case .onlyArchived:
+                if !archived { return false }
+            }
             if let searchIDs { return searchIDs.contains(row.id) }
             let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
             return q.isEmpty || row.title.localizedCaseInsensitiveContains(q)
@@ -700,33 +692,15 @@ struct LocalSidebarPage: View {
             .sorted { $0.updatedAt > $1.updatedAt }
     }
 
-    /// 全局「已置顶」：沿用 chat.pinnedSessionIDs 顺序；工作区组不再重复显示这些行。
+    /// 全局「已置顶」：沿用 chat.pinnedSessionIDs 顺序；归档行不参与置顶，工作区组不重复。
     private var pinnedRows: [SessionRow] {
-        let allowedIDs: Set<String>?
-        if let filter = selectedWorkspaceFilter {
-            allowedIDs = Set(chat.workspaces.first(where: { $0.id == filter })?.sessionIds ?? [])
-        } else {
-            allowedIDs = nil
-        }
-        let candidates = visibleSessions.filter { row in
-            guard let allowedIDs else { return true }
-            return allowedIDs.contains(row.id)
-        }
-        let byID = Dictionary(candidates.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let byID = Dictionary(visibleSessions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var seen = Set<String>()
         return chat.pinnedSessionIDs.compactMap { id in
-            guard seen.insert(id).inserted else { return nil }
+            guard seen.insert(id).inserted,
+                  !chat.archivedSessionIDs.contains(id) else { return nil }
             return byID[id]
         }
-    }
-
-    private var enginePillTint: Color {
-        chat.isReady ? HMColor.success : HMColor.warning
-    }
-
-    private var filteredWorkspaces: [WorkspaceRow] {
-        guard let filter = selectedWorkspaceFilter else { return chat.workspaces }
-        return chat.workspaces.filter { $0.id == filter }
     }
 
     var body: some View {
@@ -737,18 +711,16 @@ struct LocalSidebarPage: View {
                     if let deleteNotice {
                         deleteNoticeBanner(deleteNotice)
                     }
-                    engineStatusRow
-                    workspaceFilterChips
 
                     if !pinnedRows.isEmpty {
                         pinnedSection
                     }
 
-                    ForEach(filteredWorkspaces) { workspace in
+                    ForEach(chat.workspaces) { workspace in
                         workspaceSection(workspace)
                     }
 
-                    if selectedWorkspaceFilter == nil, !orphanSessions.isEmpty || chat.workspaces.isEmpty {
+                    if !orphanSessions.isEmpty || chat.workspaces.isEmpty {
                         orphanSection
                     }
                 }
@@ -761,11 +733,6 @@ struct LocalSidebarPage: View {
             .scrollDismissesKeyboard(.interactively)
         }
         .onAppear { Task { await chat.loadSessions() } }
-        .onChange(of: chat.workspaces) { _ in
-            if let filter = selectedWorkspaceFilter, !chat.workspaces.contains(where: { $0.id == filter }) {
-                selectedWorkspaceFilter = nil
-            }
-        }
         .sheet(item: $deletePrompt) { prompt in
             SessionDeleteConfirmSheet(title: prompt.session.title,
                                       isCurrent: prompt.session.id == chat.currentSessionID,
@@ -782,43 +749,16 @@ struct LocalSidebarPage: View {
                 renameTarget = nil
             }
         }
-    }
-
-    // MARK: 顶部
-
-    /// Fish 式极简状态行：仅状态点 + 文字，不抢眼。
-    private var engineStatusRow: some View {
-        HStack(spacing: 6) {
-            Circle()
-                .fill(enginePillTint)
-                .frame(width: 6, height: 6)
-            Text(chat.isReady ? "本机引擎已就绪" : "正在连接本机引擎")
-                .font(.system(size: 13, weight: .regular))
-                .foregroundStyle(HMColor.textSecondary)
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 4)
-        .accessibilityElement(children: .combine)
-    }
-
-    private var workspaceFilterChips: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                HMSidebarFilterChip(title: "全部", count: visibleSessions.count, selected: selectedWorkspaceFilter == nil) {
-                    HMHaptics.select()
-                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) { selectedWorkspaceFilter = nil }
-                }
-                ForEach(chat.workspaces) { workspace in
-                    let ids = Set(workspace.sessionIds)
-                    let count = visibleSessions.filter { ids.contains($0.id) }.count
-                    HMSidebarFilterChip(title: workspace.title, count: count, selected: selectedWorkspaceFilter == workspace.id) {
-                        HMHaptics.select()
-                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) { selectedWorkspaceFilter = workspace.id }
-                    }
-                }
+        .alert("停止并归档此会话？",
+               isPresented: Binding(get: { archiveConfirmTarget != nil }, set: { if !$0 { archiveConfirmTarget = nil } }),
+               presenting: archiveConfirmTarget) { row in
+            Button("取消", role: .cancel) { archiveConfirmTarget = nil }
+            Button("停止并归档", role: .destructive) {
+                archiveConfirmTarget = nil
+                archiveSession(row, stopActivity: true)
             }
-            .padding(.horizontal, 2)
-            .padding(.vertical, 2)
+        } message: { row in
+            Text("「\(row.title)」仍有正在进行的工作。归档会先停止这些工作；之后可在「全部对话（显示已归档）」或「仅显示已归档」中取消归档，被停止的工作不会自动继续。")
         }
     }
 
@@ -844,7 +784,7 @@ struct LocalSidebarPage: View {
                     }
                 } label: {
                     Image(systemName: "plus")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(HMColor.accent)
                         .frame(width: 30, height: 30)
                         .background(HMColor.accentSoft, in: Circle())
@@ -872,7 +812,7 @@ struct LocalSidebarPage: View {
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(HMColor.textSecondary)
                 Text(chat.workspaces.isEmpty ? "默认工作区" : "其他会话")
-                    .font(.system(size: 12.5, weight: .semibold))
+                    .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(HMColor.textSecondary)
                 Spacer(minLength: 0)
             }
@@ -887,7 +827,7 @@ struct LocalSidebarPage: View {
         }
     }
 
-    /// Fish 抽屉式轻列表：行独立 44pt，无外框/无图标块，当前行浅灰底，运行中绿点/等待橙点。
+    /// 安静轻列表：行独立 44pt，无外框/无图标块，当前行浅灰底，运行中 18pt 开口环/等待橙点。
     private func sessionGroup(_ rows: [SessionRow]) -> some View {
         return VStack(spacing: 2) {
             ForEach(rows) { row in sessionRow(row) }
@@ -901,10 +841,10 @@ struct LocalSidebarPage: View {
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(HMColor.textSecondary)
                 Text("已置顶")
-                    .font(.system(size: 12.5, weight: .semibold))
+                    .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(HMColor.textSecondary)
                 Text("\(pinnedRows.count)")
-                    .font(.system(size: 11.5, weight: .regular))
+                    .font(.system(size: 12, weight: .regular))
                     .foregroundStyle(HMColor.textTertiary)
                 Spacer(minLength: 0)
             }
@@ -920,10 +860,11 @@ struct LocalSidebarPage: View {
 
     @ViewBuilder
     private func sessionRow(_ row: SessionRow) -> some View {
-        let pinned = chat.pinnedSessionIDs.contains(row.id)
+        let archived = chat.archivedSessionIDs.contains(row.id)
+        let pinned = !archived && chat.pinnedSessionIDs.contains(row.id)
         let deleteBlocked = deleteInProgressID != nil || row.running
             || (row.id == chat.currentSessionID && chat.isSending)
-        let status = HMDrawerStatus.resolved(
+        let status: HMDrawerStatus = archived ? .none : HMDrawerStatus.resolved(
             row.id == chat.currentSessionID && chat.pendingApproval != nil ? .attention : .none,
             row.running ? .running : .none
         )
@@ -932,20 +873,26 @@ struct LocalSidebarPage: View {
                                     status: status,
                                     updatedAt: row.updatedAt,
                                     pinned: pinned,
-                                    isCurrent: row.id == chat.currentSessionID,
+                                    isCurrent: !archived && row.id == chat.currentSessionID,
                                     hasContextMenu: true,
-                                    canPin: true,
-                                    canRename: true,
-                                    canFork: true,
-                                    canArchive: true,
-                                    canTrash: true,
-                                    canPermanentDelete: true,
-                                    deleteDisabled: deleteBlocked)
+                                    canPin: !archived,
+                                    canRename: !archived,
+                                    canFork: !archived,
+                                    canArchive: !archived,
+                                    canTrash: !archived,
+                                    canPermanentDelete: !archived,
+                                    deleteDisabled: deleteBlocked || archived,
+                                    isArchived: archived,
+                                    canUnarchive: archived)
         return ZStack(alignment: .trailing) {
             HMDrawerRowView(row: drawerRow,
                             onSelect: {
                                 guard deleteInProgressID == nil else { return }
                                 HMHaptics.select()
+                                if archived {
+                                    showDeleteNotice("已归档，取消归档后可查看", isError: true)
+                                    return
+                                }
                                 Task {
                                     await chat.switchSession(row.id)
                                     onOpenChat(row.id)
@@ -962,6 +909,18 @@ struct LocalSidebarPage: View {
         }
     }
 
+    private func archiveSession(_ row: SessionRow, stopActivity: Bool) {
+        HMHaptics.tap()
+        Task {
+            await chat.archiveSession(id: row.id, stopActivity: stopActivity)
+            if chat.archivedSessionIDs.contains(row.id) {
+                showDeleteNotice("已归档「\(row.title)」，可在筛选菜单中查看并取消归档。", isError: false)
+            } else if let message = chat.errorText, !message.isEmpty {
+                showDeleteNotice("归档失败：\(message)", isError: true)
+            }
+        }
+    }
+
     private func queueDrawerAction(_ action: HMDrawerAction, row: SessionRow) {
         let key: String
         switch action {
@@ -971,6 +930,7 @@ struct LocalSidebarPage: View {
         case .copyID: key = "copyID"
         case .exportLog: key = "exportLog"
         case .archive: key = "archive"
+        case .unarchive: key = "unarchive"
         case .trash: key = "trash"
         case .permanentDelete: key = "permanent"
         }
@@ -1018,8 +978,24 @@ struct LocalSidebarPage: View {
             Diagnostics.copyToPasteboard()
             HMHaptics.success()
         case "archive":
+            if row.running || (row.id == chat.currentSessionID && chat.isSending) {
+                HMHaptics.tap()
+                archiveConfirmTarget = row
+            } else {
+                archiveSession(row, stopActivity: false)
+            }
+        case "unarchive":
             HMHaptics.tap()
-            Task { await chat.archiveSession(id: row.id) }
+            Task {
+                do {
+                    _ = try await chat.unarchiveSession(sessionId: row.id)
+                    HMHaptics.success()
+                    showDeleteNotice("已取消归档「\(row.title)」。", isError: false)
+                } catch {
+                    HMHaptics.error()
+                    showDeleteNotice("取消归档失败：\(error.localizedDescription)", isError: true)
+                }
+            }
         case "trash":
             requestTrash(row)
         case "permanent":
@@ -1105,7 +1081,7 @@ struct LocalSidebarPage: View {
                 .foregroundStyle(tint)
                 .padding(.top, 1)
             Text(notice.text)
-                .font(.system(size: 12.5, weight: .medium))
+                .font(.system(size: 13, weight: .regular))
                 .foregroundStyle(HMColor.textPrimary)
                 .lineSpacing(2)
                 .fixedSize(horizontal: false, vertical: true)

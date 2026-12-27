@@ -3,6 +3,7 @@ import SwiftUI
 /// 第 4 个底部 Tab：手机本机 Agent 的扩展入口（搜索/连接器/技能）。
 struct ExtensionsView: View {
     @ObservedObject var chat: ConversationStore
+    @Environment(\.dismiss) private var dismiss
     @State private var summary = ConversationStore.WebSearchSettings()
     @State private var summaryLoaded = false
 
@@ -60,6 +61,12 @@ struct ExtensionsView: View {
             }
             .navigationTitle("扩展")
             .navigationBarTitleDisplayMode(.large)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("返回", systemImage: "chevron.backward") { dismiss() }
+                        .accessibilityLabel("返回")
+                }
+            }
             .hmEnableInteractivePop()
             .task { await refreshSummary() }
             .onAppear { Task { await refreshSummary() } }

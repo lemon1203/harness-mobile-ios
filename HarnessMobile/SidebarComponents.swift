@@ -14,10 +14,10 @@ struct HMSidebarSearchField: View {
     var body: some View {
         return HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
-                .font(.system(size: 14, weight: .regular))
+                .font(.system(size: 17, weight: .regular))
                 .foregroundStyle(HMColor.textTertiary)
             TextField(placeholder, text: $text)
-                .font(.system(size: 15.5))
+                .font(.system(size: 17, weight: .regular))
                 .foregroundStyle(HMColor.textPrimary)
                 .tint(HMColor.accent)
                 .textInputAutocapitalization(.never)
@@ -37,7 +37,7 @@ struct HMSidebarSearchField: View {
                     onClear?()
                 } label: {
                     Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 15))
+                        .font(.system(size: 16))
                         .foregroundStyle(HMColor.textTertiary)
                         .frame(width: 36, height: 44)
                         .contentShape(Rectangle())
@@ -47,7 +47,7 @@ struct HMSidebarSearchField: View {
             }
         }
         .padding(.horizontal, 12)
-        .frame(height: 42)
+        .frame(height: 44)
         .background(HMColor.surfaceMuted, in: Capsule())
     }
 }
@@ -118,14 +118,14 @@ struct HMSidebarWorkspaceHeader<Trailing: View>: View {
                         .rotationEffect(.degrees(collapsed ? -90 : 0))
                         .frame(width: 14)
                     Image(systemName: iconName)
-                        .font(.system(size: 12, weight: .regular))
+                        .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(HMColor.textSecondary)
                     Text(title)
-                        .font(.system(size: 13, weight: .medium))
+                        .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(HMColor.textSecondary)
                         .lineLimit(1)
                     Text("\(count)")
-                        .font(.system(size: 11.5, weight: .regular))
+                        .font(.system(size: 12, weight: .regular))
                         .foregroundStyle(HMColor.textTertiary)
                     Spacer(minLength: 4)
                 }

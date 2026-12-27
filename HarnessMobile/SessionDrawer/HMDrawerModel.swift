@@ -83,6 +83,9 @@ struct HMDrawerRow: Equatable, Identifiable {
     let deleteDisabled: Bool
     /// 缓存首帧的旧行：未与权威列表对账前不可打开，也不可执行写动作。
     var isCachedOnly: Bool = false
+    /// 归档行：灰显、无状态指示、不可打开，长按仅可取消归档。
+    var isArchived: Bool = false
+    var canUnarchive: Bool = false
 
     var snapshotEntry: HMDrawerSnapshotEntry {
         HMDrawerSnapshotEntry(id: id, title: title, updatedAt: updatedAt, status: status, pinned: pinned, capturedAt: Date())
@@ -90,6 +93,7 @@ struct HMDrawerRow: Equatable, Identifiable {
 
     var accessibilityValue: String {
         var parts: [String] = []
+        if isArchived { parts.append("已归档") }
         if pinned { parts.append("已置顶") }
         let status = status.accessibilityValue
         if !status.isEmpty { parts.append(status) }

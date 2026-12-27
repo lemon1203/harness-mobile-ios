@@ -6,10 +6,33 @@ enum HMRootSource: Equatable {
     case remote(profileID: UUID)
 }
 
-/// 根页内容模式：工作区 / 已归档（本机已归档复用回收站与归档完整能力）。
-enum HMRootMode: Equatable {
-    case workspaces
-    case archived
+/// 归档筛选偏好：对齐桌面 ViewOptionsMenu 三态，纯本机显示偏好，不写服务器。
+enum HMRootArchivedFilter: String, CaseIterable, Identifiable {
+    case hidden
+    case showAll
+    case onlyArchived
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .hidden: return "隐藏已归档"
+        case .showAll: return "全部对话（显示已归档）"
+        case .onlyArchived: return "仅显示已归档"
+        }
+    }
+
+    private static let key = "harness-" + "mobile.root.archived-filter.v1"
+
+    static func load() -> HMRootArchivedFilter {
+        guard let raw = UserDefaults.standard.string(forKey: key),
+              let filter = HMRootArchivedFilter(rawValue: raw) else { return .hidden }
+        return filter
+    }
+
+    static func save(_ filter: HMRootArchivedFilter) {
+        UserDefaults.standard.set(filter.rawValue, forKey: key)
+    }
 }
 
 /// 根 NavigationStack 的聊天路由。

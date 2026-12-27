@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 统一根顶部：标题 + 多语义「+」菜单 + 本机/已配对电脑数据源行。
+/// 统一根顶部：标题 + 一枚原生融合胶囊（新建工作区 / 配对电脑）+ 本机/已配对电脑数据源行。
 struct HMRootHeaderView: View {
     @ObservedObject var chat: ConversationStore
     @ObservedObject var registry: ConnectionRegistry
@@ -10,11 +10,18 @@ struct HMRootHeaderView: View {
     let onOpenPairing: () -> Void
     let onOpenLines: (UUID) -> Void
 
+    @Namespace private var topActionsGlass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var contrast
     @State private var renameTarget: ConnectionProfile?
     @State private var renameText = ""
     @State private var deleteTarget: ConnectionProfile?
     @State private var repairProfileID: UUID?
+
+    /// 未选中数据源行：86% primary（Increase Contrast 时 100%）。
+    private var quietPrimaryOpacity: Double {
+        contrast == .increased ? 1 : 0.86
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -23,41 +30,43 @@ struct HMRootHeaderView: View {
                     .font(.title2.weight(.semibold))
                     .foregroundStyle(HMColor.textPrimary)
                 Spacer(minLength: 8)
-                HStack(spacing: 0) {
-                    Button {
-                        HMHaptics.tap()
-                        onOpenAddWorkspace()
-                    } label: {
-                        Image(systemName: "folder.badge.plus")
-                            .font(.system(size: 16, weight: .medium))
-                            .foregroundStyle(HMColor.textPrimary)
-                            .frame(width: 44, height: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("新建工作区")
+                GlassEffectContainer(spacing: 0) {
+                    HStack(spacing: 0) {
+                        Button {
+                            HMHaptics.tap()
+                            onOpenAddWorkspace()
+                        } label: {
+                            Image(systemName: "folder.badge.plus")
+                                .font(.system(size: 20, weight: .medium))
+                                .foregroundStyle(HMColor.textPrimary)
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .glassEffect(.regular.interactive(), in: .capsule)
+                        .glassEffectUnion(id: "rootTopActions", namespace: topActionsGlass)
+                        .accessibilityLabel("新建工作区")
 
-                    Rectangle()
-                        .fill(HMColor.hairline)
-                        .frame(width: 1, height: 22)
-
-                    Button {
-                        HMHaptics.tap()
-                        onOpenPairing()
-                    } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 17, weight: .semibold))
-                            .foregroundStyle(HMColor.textPrimary)
-                            .frame(width: 44, height: 44)
-                            .contentShape(Rectangle())
+                        Button {
+                            HMHaptics.tap()
+                            onOpenPairing()
+                        } label: {
+                            Image(systemName: "plus")
+                                .font(.system(size: 20, weight: .medium))
+                                .foregroundStyle(HMColor.textPrimary)
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .glassEffect(.regular.interactive(), in: .capsule)
+                        .glassEffectUnion(id: "rootTopActions", namespace: topActionsGlass)
+                        .accessibilityLabel("配对电脑")
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("配对电脑")
                 }
-                .modifier(HMGlassCapsuleModifier())
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 6)
+            .padding(.leading, 16)
+            .padding(.trailing, 10)
+            .padding(.top, 8)
             .padding(.bottom, 8)
 
             localSourceRow
@@ -108,13 +117,9 @@ struct HMRootHeaderView: View {
             selectedSource = .local
         } label: {
             HStack(spacing: 10) {
-                Circle()
-                    .fill(chat.isReady ? HMColor.success : HMColor.warning)
-                    .frame(width: 8, height: 8)
-                    .accessibilityHidden(true)
                 Text("本机")
                     .font(.body.weight(selected ? .semibold : .regular))
-                    .foregroundStyle(selected ? HMColor.textPrimary : HMColor.textSecondary)
+                    .foregroundStyle(HMColor.textPrimary.opacity(selected ? 1 : quietPrimaryOpacity))
                 Spacer(minLength: 6)
                 if !chat.isReady {
                     Text("连接中")
@@ -130,6 +135,7 @@ struct HMRootHeaderView: View {
         }
         .buttonStyle(.plain)
         .padding(.horizontal, 10)
+        .accessibilityLabel(chat.isReady ? "本机" : "本机，连接中")
         .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
     }
 
@@ -145,7 +151,7 @@ struct HMRootHeaderView: View {
                 HStack(spacing: 8) {
                     Text(profile.name)
                         .font(.body.weight(selected ? .semibold : .regular))
-                        .foregroundStyle(selected ? HMColor.textPrimary : HMColor.textSecondary)
+                        .foregroundStyle(HMColor.textPrimary.opacity(selected ? 1 : quietPrimaryOpacity))
                         .lineLimit(1)
                     Spacer(minLength: 6)
                     remoteTrailing(state)

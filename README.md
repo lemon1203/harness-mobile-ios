@@ -4,9 +4,16 @@
 
 > 唯一详细交接文档是工作区根目录本地 `HANDOFF.md`（gitignored，不提交）：包含当前构建/提交/CI 状态、固定团队与协作铁律、环境命令（推送 443 wrapper、CI annotations 查询）、完整架构、远程协议事实、已知限制、下一步路线和常见坑。新会话先读它。
 
-## 当前状态（2026-12-27 中午）
+## 当前状态（2026-12-27 下午）
 
-- **最新版本：build 74（修 build 73 CI 的 `activeChat` 关联值解包错误；本地修复候选，待推送/CI/真机）**。**build 70 起为 OpenCode 式半页抽屉 + 启动恢复上次会话**：根 = 真实会话页（本机 `ChatDetailView` / 远程 `RemoteChatView`），左侧半页抽屉覆盖其上（右侧留会话卡片边，公开手势 + Reduce Motion，关闭态无残片）；取消底部四 TabView。启动按非敏感记录恢复上次查看的本机或远程会话（本机真正 `switchSession`；远程单 owner 等待加载、只恢复 active 会话）；无记录/失效/归档/离线/401 时默认展开抽屉并显示真实状态。抽屉顶部 `Harness Mobile` + 同一枚玻璃胶囊两个 44pt 按钮：`folder.badge.plus` 新建工作区（`AddWorkspaceView`）、`+` 配对电脑（`AIHubPairingSheet`）；本机状态行；已配对电脑行（友好名、真实延迟/状态、独立箭头进线路页、长按重命名/重新配对/删除）。分隔线下「工作区/已归档」+ 44pt 搜索；本机完整工作区/折叠/计数/全局已置顶/每工作区 `+` 新建会话/全部真实动作/回收站与归档；远程只读工作区与归档恢复；底部仅 `[扩展] [设置]`（无通用新建会话、无配对按钮）。聊天胶囊彻底移除本机/远程设备切换，只留标题+状态与会话级动作。延迟采用真实 `/health` 探测最近 3 次应答滚动平均，只在 `status == .online` 显示；需重新配对/离线/连接中/未连接分开显示，不把 health 成功当业务在线，不在根页自动选线或后台轮询。未读/已读本批未接（本机 `sessionStatus/follow+mark` 与远程 `/session/read` 需 INPUT/full，只读/approve 会 403），不画假蓝点；远程 `/session/search` 未接，仅本地过滤；持久化转录磁盘缓存首帧留后续。Windows 无本地 Swift 编译，`check.py`（82 Swift）/两套回放/`git diff --check`/敏感扫描通过，待 CI/真机验收。
+- **最新版本：build 75（已推送；CI #75 / 真机待验收）**。本轮按 OpenCode Mobile 与 DSH 桌面客户端源码重做抽屉根页与会话头部：
+  - **抽屉全屏 + 层级/跟手动画**：抽屉根页铺满物理全屏，固定在下层并随进度 0.96→1 缩放；会话卡片在上层，打开时右移一个抽屉宽度（0...`drawerWidth`，露出右侧 25% 会话卡片，带屏幕圆角与 `DrawerScrim` 变暗）；拖动 1:1 跟手、过半或朝目标轻扫提交、临界阻尼释放弹簧；提交时播 `.snap`（soft impact 0.7）；顶部按钮/scrim/选会话等路径统一弹簧动画；Reduce Motion 不滑动但保留触感；关闭静止卡片圆角归 0、盖满全屏。全屏容器 `.ignoresSafeArea(.container)` 保留键盘安全区，四边安全区只给内容层恢复一次。
+  - **根页字号/比例（用户确认）**：`Harness Mobile` 22 semibold；数据源行 17（选中 semibold primary，未选 86% primary，Increase Contrast 100%）；「工作区」17 semibold secondary；文件夹分组/图标 14 semibold secondary + 计数 12 tertiary；会话行 17（空闲 86% primary regular、运行/等待 medium primary、选中 semibold primary、归档 tertiary）；搜索字段 17、高 44；搜索/滑杆/顶部胶囊/底部操作统一 20pt 图标、44/50pt 热区；底部 `[扩展]` 17 semibold 胶囊 + 设置 50pt 圆。
+  - **顶部与会话页对齐**：根页右上原生融合胶囊 88×44（`folder.badge.plus` 新建工作区 / `+` 配对电脑，`GlassEffectContainer` + `glassEffectUnion`，无手绘分割线/自绘胶囊）；本机与远程会话页返回根页按钮均为 44×44 原生玻璃圆，中心 `safeTop+30`，左缘 `W+12`，与抽屉胶囊（右缘 `W-10`）同水平线、打开态间隙 22pt 不遮挡（远程根路径改自定义 header，旧调用保留原生 toolbar）。
+  - **三态归档筛选（跟 DSH 桌面源码）**：去掉常驻「工作区/已归档」胶囊；「工作区」行 + 纯图标搜索/滑杆，滑杆原生 Menu：「隐藏已归档（默认）/ 全部对话（显示已归档）/ 仅显示已归档」，本地持久化偏好；搜索仅作用于当前筛选范围。本机活跃行保留原 8 项长按动作，归档/取消归档只在原生长按菜单；运行中归档先弹「停止并归档此会话？」并以 `stopActivity: true` 执行；归档行灰显、不可打开、无状态指示，只给取消归档 + 复制 ID。远程活跃行只读；归档行在筛选下展示真实「恢复」按钮，`showAll` 底部独立「已归档」组。运行中显示 18pt 旋转开口环（Reduce Motion 静态环）、等待审批/提问保留橙点；未读蓝点仍未接真实数据，不造假。
+  - **其他**：扩展/设置全屏页改自身导航栈左侧系统「返回」；搜索展开为整行搜索框 + 独立取消，不再挤压换行；本地重复引擎状态行与工作区筛选 chips 已移除；回收站仍只走设置→存储与会话；远程写动作/搜索、真实未读/已读、转录磁盘缓存均未接。
+  - Windows 本地无 Swift 编译；`check.py`/两套规则回放/`git diff --check`/staged 敏感扫描通过；CI #75 与真机验收待结果（重点：抽屉层级/动画/触感、安全区与键盘、搜索/筛选、长按归档与取消归档、远程恢复、字号观感、性能）。
+- build 74（历史）：修 build 73 CI 的 `activeChat` 关联值解包错误；CI #74 成功并装机，用户真机反馈抽屉未铺满全屏等，由 build 75 重做。
 - build 74 = 修 build 73 CI 编译错（annotations：`ContentView.swift:74:52: type '(profileID: UUID, sessionID: String)' cannot conform to 'Collection'`）：`handleProfileIDsChange` 中 `if case .remote(let id) = activeChat` 只绑定一个名字，实际得到的是双关联值元组；改为 `if case .remote(let profileID, _) = activeChat, !ids.contains(profileID)`。仅 `ContentView.swift` + `project.yml` + 本 README 变化。
 - build 73 = 修 build 72 CI 类型检查超时（annotations：`ContentView.swift:97:20 the compiler is unable to type-check this expression in reasonable time`）：`onChange(scenePhase)`、`onChange(selectedSource)`、`onChange(registry.profiles.map(\.id))` 三个闭包从 `body` 提取为 `handleScenePhaseChange` / `handleSelectedSourceChange` / `handleProfileIDsChange` 及 `refreshSelectedRemoteAfterForeground` 辅助方法，行为不变；仅 `ContentView.swift` + `project.yml` + 本 README 变化。
 - build 72 = 修 build 71 CI 两处编译错（annotations）：`ContentView.swift:996` 分叉会话后仍调用旧无参 `onOpenChat()` → 改为 `onOpenChat(child)`；`ContentView.swift:70` `onRetryRemote` 内联闭包类型检查超时 → 提取 `retrySelectedRemote()` 方法并传入 `{ retrySelectedRemote() }`，行为不变；仅 `ContentView.swift` + `project.yml` + 本 README 变化。
@@ -35,7 +42,8 @@
 
 | build | 提交 | 内容 | 状态 |
 |---|---|---|---|
-| 74 | 本地修复候选 | 修 build 73 CI：`handleProfileIDsChange` 正确解包 `activeChat` 的双关联值 `(profileID, sessionID)`，修复元组传给 `Set.contains` 的编译错；行为不变 | 待推送/CI/真机 |
+| 75 | 本次提交 | 抽屉全屏/层级倒置（会话卡片上层右移+圆角变暗、根页下层缩放）、1:1 跟手+`.snap` 触感+统一弹簧动画、三态归档筛选、长按归档/取消归档、18pt 运行环、根页字号比例与头部对齐（本机/远程返回 44pt 圆）、扩展/设置左侧返回、搜索不换行 | 已推送；CI #75/真机待验收 |
+| 74 | `abf26aa` | 修 build 73 CI：`handleProfileIDsChange` 正确解包 `activeChat` 双关联值 `(profileID, sessionID)`；行为不变 | 已推送，CI #74 成功并装机；真机反馈由 75 修 |
 | 73 | `583b7e2` | 修 build 72 CI：`scenePhase`/`selectedSource`/`profiles` 的 onChange 闭包提取为辅助方法，解除 `ContentView.swift:97` 类型检查超时；行为不变 | 已推送，CI #73 编译失败（`activeChat` 解包错误），由 74 修 |
 | 72 | `e0ae501` | 修 build 71 CI：`onOpenChat(child)` 参数补齐；`onRetryRemote` 闭包提取为 `retrySelectedRemote()`；行为不变 | 已推送，CI #72 类型检查超时（ContentView.swift:97），由 73 修 |
 | 71 | `89c9624` | 修 build 70 CI 编译错：恢复 `ContentView.swift` 顶部被误删的 `SidebarDeletePrompt`/`SidebarNotice`/`PendingSessionMenuAction` 三个 private 辅助类型，行为不变 | 已推送，CI #71 编译失败（`onOpenChat()` 缺参、内联闭包超时），由 72 修 |

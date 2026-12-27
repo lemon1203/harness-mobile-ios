@@ -3433,7 +3433,15 @@ struct RemoteChatView: View {
 
     var body: some View {
         ZStack(alignment: .top) {
-            ChatView(store: store, jumpMessageID: $pendingJumpMessageID)
+            if onOpenDrawer != nil {
+                VStack(spacing: 0) {
+                    remoteRootHeader
+                    ChatView(store: store, jumpMessageID: $pendingJumpMessageID)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            } else {
+                ChatView(store: store, jumpMessageID: $pendingJumpMessageID)
+            }
             if let activeHeaderMenu {
                 Color.black.opacity(0.07)
                     .contentShape(Rectangle())
@@ -3446,7 +3454,7 @@ struct RemoteChatView: View {
                 .frame(maxWidth: .infinity,
                        alignment: .trailing)
                 .padding(.horizontal, 10)
-                .padding(.top, 6)
+                .padding(.top, onOpenDrawer != nil ? 62 : 6)
                 .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
                 .zIndex(11)
             }
@@ -3455,28 +3463,16 @@ struct RemoteChatView: View {
         .navigationBarTitleDisplayMode(.inline)
         .navigationBarBackButtonHidden(onOpenDrawer != nil)
         .toolbar {
-            if let onOpenDrawer {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button {
-                        HMHaptics.tap()
-                        onOpenDrawer()
-                    } label: {
-                        Image(systemName: "line.3.horizontal")
-                            .font(.system(size: 16, weight: .medium))
-                            .frame(width: 44, height: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("打开会话抽屉")
+            if onOpenDrawer == nil {
+                ToolbarItem(placement: .principal) {
+                    sessionCapsule
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    moreActionsButton
                 }
             }
-            ToolbarItem(placement: .principal) {
-                sessionCapsule
-            }
-            ToolbarItem(placement: .topBarTrailing) {
-                moreActionsButton
-            }
         }
+        .toolbar(onOpenDrawer != nil ? .hidden : .visible, for: .navigationBar)
         .sheet(isPresented: $showTurnNavigation) {
             TurnNavigationSheet(source: .remote(turnLoader)) { entry, nextSeq in
                 beginRemoteTurnJump(entry, nextSeq: nextSeq)
@@ -3508,6 +3504,27 @@ struct RemoteChatView: View {
             store.stopStreaming()
             store.cancel()
         }
+    }
+
+    /// 根壳自定义 header：与本机 ChatDetailView.chatHeader / 抽屉胶囊同一水平线（safeTop+30）。
+    private var remoteRootHeader: some View {
+        HStack(alignment: .center, spacing: 8) {
+            HMGlassChromeButton(systemName: "line.3.horizontal", label: "打开会话抽屉") {
+                HMHaptics.tap()
+                onOpenDrawer?()
+            }
+            sessionCapsule
+                .frame(maxWidth: 300)
+                .frame(maxWidth: .infinity, alignment: .center)
+            HMGlassChromeButton(systemName: "ellipsis", label: "更多远程操作") {
+                HMHaptics.tap()
+                toggleRemoteMenu(.more)
+            }
+            .accessibilityHint("轻点打开刷新等远程会话操作")
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 8)
+        .padding(.bottom, 4)
     }
 
     /// 会话胶囊：只显示标题与状态，不再承担设备切换入口。

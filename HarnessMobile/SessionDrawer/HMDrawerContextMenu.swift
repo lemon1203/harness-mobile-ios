@@ -10,6 +10,7 @@ enum HMDrawerAction: String, Equatable {
     case copyID
     case exportLog
     case archive
+    case unarchive
     case trash
     case permanentDelete
 
@@ -21,6 +22,7 @@ enum HMDrawerAction: String, Equatable {
         case .copyID: return "复制会话 ID"
         case .exportLog: return "导出运行日志"
         case .archive: return "归档会话"
+        case .unarchive: return "取消归档"
         case .trash: return "移入回收站"
         case .permanentDelete: return "彻底删除…"
         }
@@ -34,6 +36,7 @@ enum HMDrawerAction: String, Equatable {
         case .copyID: return "doc.on.doc"
         case .exportLog: return "square.and.arrow.up"
         case .archive: return "archivebox"
+        case .unarchive: return "arrow.up.bin"
         case .trash: return "trash"
         case .permanentDelete: return "trash.fill"
         }
@@ -45,36 +48,44 @@ enum HMDrawerAction: String, Equatable {
 @ViewBuilder
 func hmDrawerMenuItems(for row: HMDrawerRow,
                        perform: @escaping (HMDrawerAction, HMDrawerRow) -> Void) -> some View {
-    if row.canPin {
-        Button {
-            perform(.pin, row)
-        } label: {
-            Label(row.pinned ? "取消置顶" : "置顶会话",
-                  systemImage: row.pinned ? "pin.fill" : "pin")
+    if row.isArchived {
+        if row.canUnarchive {
+            Button { perform(.unarchive, row) } label: { Label("取消归档", systemImage: "arrow.up.bin") }
+            Divider()
         }
-    }
-    if row.canRename {
-        Button { perform(.rename, row) } label: { Label("重命名", systemImage: "square.and.pencil") }
-    }
-    if row.canFork {
-        Button { perform(.fork, row) } label: { Label("分叉会话", systemImage: "arrow.triangle.branch") }
-    }
-    if row.hasContextMenu {
-        Divider()
         Button { perform(.copyID, row) } label: { Label("复制会话 ID", systemImage: "doc.on.doc") }
-        Button { perform(.exportLog, row) } label: { Label("导出运行日志", systemImage: "square.and.arrow.up") }
-        Divider()
-        Button { perform(.archive, row) } label: { Label("归档会话", systemImage: "archivebox") }
-        Divider()
-        Group {
-            Button { perform(.trash, row) } label: {
-                Label("移入回收站", systemImage: "trash")
+    } else {
+        if row.canPin {
+            Button {
+                perform(.pin, row)
+            } label: {
+                Label(row.pinned ? "取消置顶" : "置顶会话",
+                      systemImage: row.pinned ? "pin.fill" : "pin")
             }
-            .disabled(row.deleteDisabled)
-            Button(role: .destructive) { perform(.permanentDelete, row) } label: {
-                Label("彻底删除…", systemImage: "trash.fill")
+        }
+        if row.canRename {
+            Button { perform(.rename, row) } label: { Label("重命名", systemImage: "square.and.pencil") }
+        }
+        if row.canFork {
+            Button { perform(.fork, row) } label: { Label("分叉会话", systemImage: "arrow.triangle.branch") }
+        }
+        if row.hasContextMenu {
+            Divider()
+            Button { perform(.copyID, row) } label: { Label("复制会话 ID", systemImage: "doc.on.doc") }
+            Button { perform(.exportLog, row) } label: { Label("导出运行日志", systemImage: "square.and.arrow.up") }
+            Divider()
+            Button { perform(.archive, row) } label: { Label("归档会话", systemImage: "archivebox") }
+            Divider()
+            Group {
+                Button { perform(.trash, row) } label: {
+                    Label("移入回收站", systemImage: "trash")
+                }
+                .disabled(row.deleteDisabled)
+                Button(role: .destructive) { perform(.permanentDelete, row) } label: {
+                    Label("彻底删除…", systemImage: "trash.fill")
+                }
+                .disabled(row.deleteDisabled)
             }
-            .disabled(row.deleteDisabled)
         }
     }
 }
@@ -148,6 +159,18 @@ final class HMDrawerLocalActionCoordinator: ObservableObject {
         case .archive:
             HMHaptics.tap()
             Task { await chat.archiveSession(id: row.id) }
+        case .unarchive:
+            HMHaptics.tap()
+            Task {
+                do {
+                    _ = try await chat.unarchiveSession(sessionId: row.id)
+                    HMHaptics.success()
+                    showNotice("已取消归档「\(row.title)」。", isError: false)
+                } catch {
+                    HMHaptics.error()
+                    showNotice("取消归档失败：\(error.localizedDescription)", isError: true)
+                }
+            }
         case .trash:
             requestDelete(row, permanent: false)
         case .permanentDelete:
