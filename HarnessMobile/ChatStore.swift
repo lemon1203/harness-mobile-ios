@@ -790,15 +790,17 @@ final class ConversationStore: ObservableObject {
             try await openEvents(mux)
             try await openWorkspaceFollow(mux)
 
-            let catalog = try await client.call("models/catalog") as? JSONObject ?? [:]
+            // 模型目录缺失/无 Key 只代表暂未配置模型，不是引擎未就绪：目录读取失败也不能阻断启动。
+            var catalog: JSONObject = [:]
+            do {
+                catalog = try await client.call("models/catalog") as? JSONObject ?? [:]
+            } catch {
+                catalog = [:]
+            }
             parseCatalog(catalog)
             await loadPermissionCatalog(client)
             await refreshBusyEnterSetting()
             await refreshAgentPresets()
-            guard let choice = selectedModel else {
-                errorText = nil
-                return
-            }
 
             // Local WebEngineClient supplies the exact App sandbox path (unchanged);
             // remote transports with nil skip local default workspace creation.
@@ -811,9 +813,10 @@ final class ConversationStore: ObservableObject {
             }
             defaultWorkspaceId = workspace?.id
             // 冷启动只准备默认工作区并加载已有会话列表；不自动创建/复用空白会话，也不占用 follow 通道。
-            // 只有用户点「新会话」或打开某条会话时才建立/恢复 sessionId 与模型绑定。
-            _ = choice
+            // 无论 models / selectedModel 是否为空，握手、事件通道与工作区就绪后引擎即就绪；
+            // 无模型时仅不调用模型绑定/发送，会话列表、抽屉、设置、扩展仍可使用。
             isReady = true
+            errorText = nil
             await loadSessions()
         } catch {
             errorText = error.localizedDescription
@@ -824,11 +827,15 @@ final class ConversationStore: ObservableObject {
     private func parseCatalog(_ catalog: JSONObject) {
         var choices: [ModelChoice] = []
         for group in catalog["groups"] as? [JSONObject] ?? [] {
-            let provider = group["id"] as? String ?? ""
-            let providerName = group["name"] as? String ?? provider
+            let provider = (group["id"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !provider.isEmpty else { continue }
+            let rawProviderName = (group["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let providerName = rawProviderName.isEmpty ? provider : rawProviderName
             for model in group["models"] as? [JSONObject] ?? [] {
-                let id = model["id"] as? String ?? ""
-                let name = model["name"] as? String ?? id
+                let id = (model["id"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !id.isEmpty else { continue }
+                let rawName = (model["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let name = rawName.isEmpty ? id : rawName
                 let reasoning = model["reasoning"] as? JSONObject
                 let efforts = (reasoning?["efforts"] as? [JSONObject] ?? []).compactMap { $0["id"] as? String }
                 let def = reasoning?["defaultEffort"] as? String
@@ -843,9 +850,22 @@ final class ConversationStore: ObservableObject {
         if let match = choices.first(where: { $0.provider == provider && $0.model == model }) {
             selectedModel = match
             selectedEffort = wantedEffort ?? match.defaultEffort
+        } else if let current = selectedModel,
+                  let kept = choices.first(where: { $0.id == current.id }) {
+            // 默认模型不匹配但原选择仍在目录中：保留原选择（旧推理档位仍有效则沿用，否则回退默认）。
+            selectedModel = kept
+            if let effort = selectedEffort, kept.efforts.contains(effort) {
+                selectedEffort = effort
+            } else {
+                selectedEffort = kept.defaultEffort
+            }
         } else if let first = choices.first {
             selectedModel = first
             selectedEffort = first.defaultEffort
+        } else {
+            // 目录为空（无官方 Key / 供应商全删）：清掉陈旧选择，避免残留已删除的模型。
+            selectedModel = nil
+            selectedEffort = nil
         }
     }
 
@@ -3384,7 +3404,8 @@ final class ConversationStore: ObservableObject {
     /// 空闲发送：发送后先清空草稿并保留快照（失败恢复）。生成中走 sendWhileBusy。
     func send(_ rawText: String, images: [Data] = [], busyMode: BusyEnterMode? = nil) {
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard (!text.isEmpty || !images.isEmpty), isReady, let client, let sid = sessionId else { return }
+        // 无模型时不发送、不写入假用户消息（UI 发送按钮也会 disabled；这里再做数据层保护）。
+        guard (!text.isEmpty || !images.isEmpty), isReady, selectedModel != nil, let client, let sid = sessionId else { return }
         if isSending {
             sendWhileBusy(text: text, images: images, mode: busyMode ?? busyEnterMode, client: client, sid: sid)
             return
@@ -4205,27 +4226,32 @@ final class ConversationStore: ObservableObject {
     }
 
     func refreshAfterProviderChange() async {
-        guard let client, let mux else { return }
+        guard let client, mux != nil else { return }
         errorText = nil
         do {
             let catalog = try await client.call("models/catalog") as? JSONObject ?? [:]
             parseCatalog(catalog)
-            guard let choice = selectedModel else { isReady = false; return }
-            if let sid = sessionId {
-                try await applyModel(choice, effort: selectedEffort)
-                _ = sid
-            } else {
-                // 无会话时仅刷新模型目录与默认工作区，不自动创建/复用空白会话或打开 follow。
-                if defaultWorkspaceId == nil {
+            // 引擎连接仍然有效：无模型/无 Key 的配置变化不是连接失败，不得把 isReady 关掉。
+            isReady = true
+            if let choice = selectedModel {
+                if sessionId != nil {
+                    // 新配置出现模型且当前有会话：沿用原逻辑应用模型；绑定失败保留真实错误，但不影响引擎就绪态。
+                    do {
+                        try await applyModel(choice, effort: selectedEffort)
+                    } catch {
+                        errorText = error.localizedDescription
+                    }
+                } else if defaultWorkspaceId == nil {
+                    // 无会话时仅刷新模型目录与默认工作区，不自动创建/复用空白会话或打开 follow。
                     let workdir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
                         .appendingPathComponent("harness-mobile/workspace", isDirectory: true).path
                     let workspace = await ensureDefaultWorkspace(client, path: workdir)
                     defaultWorkspaceId = workspace?.id
                 }
-                _ = choice
+            } else {
+                // 仍无可用模型：保持已连接就绪并清空错误；不调用 applyModel、不伪造模型。
+                errorText = nil
             }
-            isReady = true
-            errorText = nil
         } catch {
             errorText = error.localizedDescription
         }

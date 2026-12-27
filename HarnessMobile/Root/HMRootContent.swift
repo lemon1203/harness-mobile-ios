@@ -13,6 +13,7 @@ struct HMRootContentView: View {
     let onSelectLocalSession: (String) -> Void
 
     let onOpenAddWorkspace: () -> Void
+    let onOpenProviders: () -> Void
     let onOpenPairing: () -> Void
     let onOpenExtensions: () -> Void
     let onOpenSettings: () -> Void
@@ -57,6 +58,11 @@ struct HMRootContentView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, HMMetrics.pagePadding)
                     .padding(.vertical, 6)
+                if showsModelSetupCard {
+                    modelSetupCard
+                        .padding(.horizontal, HMMetrics.pagePadding)
+                        .padding(.bottom, 8)
+                }
                 contentBody
             }
             // 固定预留高度：搜索聚焦/取消只淡出胶囊，不让出/顶动列表或底部栏。
@@ -143,6 +149,56 @@ struct HMRootContentView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+    }
+
+    // MARK: - 无模型配置引导（引擎已启动；本机/任意来源顶部可见）
+
+    private var showsModelSetupCard: Bool {
+        chat.isReady && (chat.models.isEmpty || chat.selectedModel == nil)
+    }
+
+    private var modelSetupCard: some View {
+        HStack(alignment: .top, spacing: 10) {
+            HMIconTile(systemName: "sparkles", tint: HMColor.accent, size: 30, iconSize: 12)
+            VStack(alignment: .leading, spacing: 5) {
+                Text("还没有可用模型")
+                    .font(.system(size: 14.5, weight: .semibold))
+                    .foregroundStyle(HMColor.textPrimary)
+                Text("引擎已启动；请添加 DeepSeek 官方 API Key 或自定义模型供应商后开始发送消息。")
+                    .font(.system(size: 12.5, weight: .regular))
+                    .foregroundStyle(HMColor.textSecondary)
+                    .lineSpacing(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button {
+                    HMHaptics.tap()
+                    onOpenProviders()
+                } label: {
+                    HStack(spacing: 4) {
+                        Text("去配置模型")
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .bold))
+                    }
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(HMColor.accent)
+                    .padding(.horizontal, 12)
+                    .frame(height: 34)
+                    .background(HMColor.accentSoft, in: Capsule())
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("去配置模型")
+                .accessibilityHint("打开模型与供应商，添加 DeepSeek 官方 API Key 或自定义模型供应商")
+                .padding(.top, 1)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(HMColor.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(HMColor.hairline, lineWidth: 0.8)
+        )
     }
 
     // MARK: - 底部：两枚原生融合玻璃胶囊（左 88×44：新建工作区+筛选；右 132×44：连接+扩展+设置）

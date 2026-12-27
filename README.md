@@ -6,7 +6,15 @@
 
 ## 当前状态（2026-12-27 下午）
 
-- **最新版本：build 79（本次提交；CI #79 / 真机待验收）**。build 78 真机反馈修复 + 会话信息卡片重做 + 远程新建/模型切换：
+- **最新版本：build 80（本次提交；CI #80 / 真机待验收）**。修复 SideStore 原生新装后无官方 Key/无模型时被误判“未就绪”而卡在「正在连接引擎/本机连接中」：
+  - `ChatStore.setUp` 不再因 `selectedModel == nil` 提前返回；`models/catalog` 读取改为 best-effort；握手/事件通道/工作区 follow 就绪后，无论模型目录/官方 Key 是否存在都落默认工作区、置 `isReady = true`、清空 `errorText` 并 `loadSessions()`；无模型时仅不绑定模型/不发送，抽屉、会话列表、设置、扩展正常可用。
+  - `parseCatalog` 过滤空 provider/model，目录为空时清空陈旧 `selectedModel/selectedEffort`；默认不匹配但原选择仍在目录中时保留（effort 仍有效才沿用）。
+  - `refreshAfterProviderChange` 在无模型/删供应商后不再把 `isReady` 置回 false；无模型清空 error 且不调用 `applyModel`，新配置出现模型后再按真实逻辑应用并显示错误。
+  - `send` 数据层增加 `selectedModel != nil` 保护（无模型不发送、不写假消息）；ChatView 发送按钮保持禁用。
+  - 根内容顶部新增「还没有可用模型」提示卡（`chat.isReady && models.isEmpty/selectedModel nil`，任意来源可见）：说明引擎已启动，请添加 DeepSeek 官方 API Key 或自定义供应商；按钮「去配置模型」直达 `RootProvidersPage`（复用 `SettingsModelProvidersPage`，带左侧返回关闭）。配置官方 Key/自定义供应商保存后自动刷新目录，提示卡消失、模型与发送恢复，无需重启。
+  - 设置引擎卡在本机就绪后显示「引擎运行中」；只有真正握手失败才走 build 79 的错误显示/重试/诊断；Keychain 不做跨容器读取或绕过。
+  - `check.py` PASS（91 Swift + JS/JSON/YAML）、两套规则回放 PASS、`git diff --check`/敏感扫描通过；Windows 无 swiftc，**未编译/未真机**。CI #80/真机待验收。
+- build 79（历史，`04e5d3c`）：键盘不顶抽屉、左下真融合胶囊、冷启动首滑轻量化；远程去可见 `…` 回归长按 + 工作区 `+` 真实新建会话；会话信息改紧凑半高玻璃卡（占位/双端模型切换/媒体/任务提醒/本机删除）；SideStore 本机连接错误显示/重试/诊断：
   - **键盘不再顶起抽屉**：抽屉层改为固定全屏 `HMDrawerLayer` 始终忽略键盘；聊天卡片层仅在抽屉打开/拖动时忽略键盘，关闭后恢复聊天输入栏键盘避让。根页底部两枚胶囊改为固定占位高度（60pt）overlay，搜索聚焦时只淡出/禁命中，不增删布局高度；顶部搜索圆/胶囊、取消、列表和底部栏在键盘弹出时保持不动。
   - **左下真融合胶囊**：移除左侧 `Menu`，改为两个普通 `footerButton` 同处 `GlassEffectContainer(spacing:0)` + 同一 `glassEffectUnion`，真正形成 88×44 胶囊；调节弹原生 `.confirmationDialog` 三态筛选（当前项带勾），文案/持久化不变。
   - **冷启动首滑轻量化**：拖动 `progress/activeDrag/起点/预测` 移入 `HMDrawerMotionModel`，只有 `HMDrawerLayer`/`HMDrawerCardLayer` 两个轻量观察层逐帧更新，根 body/列表/聊天页不参与；首滑路径移除 `HMHaptics.prepare()`，改容器出现后延迟 450ms 预热；保留 1:1 跟手、release 弹簧、单次 `.snap`、取消回位、灰闪修复。
@@ -50,7 +58,8 @@
 
 | build | 提交 | 内容 | 状态 |
 |---|---|---|---|
-| 79 | 本次提交 | 键盘不顶抽屉、左下真融合胶囊、冷启动首滑轻量化；远程去可见 `…` 回归长按 + 工作区 `+` 真实新建会话；会话信息改紧凑半高玻璃卡（占位/模型切换/媒体/任务提醒/本机删除）；SideStore 本机连接错误显示/重试/诊断 | 已推送；CI #79/真机待验收 |
+| 80 | 本次提交 | 无官方 Key/无模型不再阻塞启动：isReady 照常就绪、清空陈旧模型、根页配置引导直达模型与供应商、配置后自动恢复；保留真实握手失败诊断/重试 | 已推送；CI #80/真机待验收 |
+| 79 | `04e5d3c` | 键盘不顶抽屉、左下真融合胶囊、冷启动首滑轻量化；远程去可见 `…` 回归长按 + 工作区 `+` 真实新建会话；会话信息改紧凑半高玻璃卡（占位/模型切换/媒体/任务提醒/本机删除）；SideStore 本机连接错误显示/重试/诊断 | 已推送并编译通过；真机反馈无 Key 卡启动由 80 修 |
 | 78 | `21b5757` | 根页方案 1 布局与 16pt 外轨、右滑常驻遮罩修复灰闪、本地标签与置顶工作区、远程真实写动作与权限错误/`fresh=1` 刷新、会话信息 Sheet、本地任务通知与设置 | 已推送并编译通过；真机反馈由 79 修 |
 | 77 | `75de658` | build 76 真机反馈修复：滑动持久 progress/回落弹簧/单次 snap、键盘不顶页面、玻璃搜索 morph+无 placeholder+玻璃滑杆、底部两枚 50pt 图标圆、归档回原工作区+远端按 workspaces 分组、长按归档/取消归档与远程只读菜单、文件夹折叠箭头 | 已推送；CI #77/真机待验收 |
 | 76 | `bcd9fb1` | 修 build 75 CI：`HMRootContent.swift` 文件级 `remoteArchivedNotices` 补 `@MainActor`（访问 main-actor 隔离的 archived 提示/错误/成功属性）；行为不变 | 已推送；CI #76 成功并装机，真机反馈由 77 修 |

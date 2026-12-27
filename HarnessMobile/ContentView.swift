@@ -253,6 +253,7 @@ struct ContentView: View {
                                           metadata: metadata,
                                           onSelectLocalSession: { selectLocalSession($0) },
                                           onOpenAddWorkspace: { showAddWorkspace = true },
+                                          onOpenProviders: { utilitySheet = .providers },
                                           onOpenPairing: { showPairing = true },
                                           onOpenExtensions: { utilitySheet = .extensions },
                                           onOpenSettings: { utilitySheet = .settings },
@@ -545,11 +546,13 @@ struct ContentView: View {
 enum HMRootUtilitySheet: Identifiable {
     case extensions
     case settings
+    case providers
 
     var id: Int {
         switch self {
         case .extensions: return 1
         case .settings: return 2
+        case .providers: return 3
         }
     }
 
@@ -558,7 +561,31 @@ enum HMRootUtilitySheet: Identifiable {
         switch self {
         case .extensions: ExtensionsView(chat: chat)
         case .settings: SettingsView(chat: chat)
+        case .providers: RootProvidersPage(chat: chat)
         }
+    }
+}
+
+/// 从无模型提示卡直达「模型与供应商」：复用设置详情页内容，带左侧返回按钮，不需要先进入设置中心。
+struct RootProvidersPage: View {
+    @ObservedObject var chat: ConversationStore
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            SettingsModelProvidersPage(chat: chat)
+                .toolbar {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button("返回", systemImage: "chevron.backward") {
+                            HMHaptics.tap()
+                            dismiss()
+                        }
+                        .accessibilityLabel("关闭模型与供应商")
+                    }
+                }
+                .hmEnableInteractivePop()
+        }
+        .tint(HMColor.accent)
     }
 }
 struct ChatDetailView: View {
