@@ -6,7 +6,7 @@
 
 ## 当前状态（2026-12-27 下午）
 
-- **最新版本：build 75（已推送；CI #75 / 真机待验收）**。本轮按 OpenCode Mobile 与 DSH 桌面客户端源码重做抽屉根页与会话头部：
+- **最新版本：build 76（已推送；CI #76 / 真机待验收）**。修 build 75 CI 唯一编译错：`HMRootContent.swift:409/414/419` 文件级 `remoteArchivedNotices` 访问 `@MainActor` 的 `RemoteConnectionState` 属性，补 `@MainActor`；行为不变。本轮按 OpenCode Mobile 与 DSH 桌面客户端源码重做抽屉根页与会话头部：
   - **抽屉全屏 + 层级/跟手动画**：抽屉根页铺满物理全屏，固定在下层并随进度 0.96→1 缩放；会话卡片在上层，打开时右移一个抽屉宽度（0...`drawerWidth`，露出右侧 25% 会话卡片，带屏幕圆角与 `DrawerScrim` 变暗）；拖动 1:1 跟手、过半或朝目标轻扫提交、临界阻尼释放弹簧；提交时播 `.snap`（soft impact 0.7）；顶部按钮/scrim/选会话等路径统一弹簧动画；Reduce Motion 不滑动但保留触感；关闭静止卡片圆角归 0、盖满全屏。全屏容器 `.ignoresSafeArea(.container)` 保留键盘安全区，四边安全区只给内容层恢复一次。
   - **根页字号/比例（用户确认）**：`Harness Mobile` 22 semibold；数据源行 17（选中 semibold primary，未选 86% primary，Increase Contrast 100%）；「工作区」17 semibold secondary；文件夹分组/图标 14 semibold secondary + 计数 12 tertiary；会话行 17（空闲 86% primary regular、运行/等待 medium primary、选中 semibold primary、归档 tertiary）；搜索字段 17、高 44；搜索/滑杆/顶部胶囊/底部操作统一 20pt 图标、44/50pt 热区；底部 `[扩展]` 17 semibold 胶囊 + 设置 50pt 圆。
   - **顶部与会话页对齐**：根页右上原生融合胶囊 88×44（`folder.badge.plus` 新建工作区 / `+` 配对电脑，`GlassEffectContainer` + `glassEffectUnion`，无手绘分割线/自绘胶囊）；本机与远程会话页返回根页按钮均为 44×44 原生玻璃圆，中心 `safeTop+30`，左缘 `W+12`，与抽屉胶囊（右缘 `W-10`）同水平线、打开态间隙 22pt 不遮挡（远程根路径改自定义 header，旧调用保留原生 toolbar）。
@@ -42,7 +42,8 @@
 
 | build | 提交 | 内容 | 状态 |
 |---|---|---|---|
-| 75 | 本次提交 | 抽屉全屏/层级倒置（会话卡片上层右移+圆角变暗、根页下层缩放）、1:1 跟手+`.snap` 触感+统一弹簧动画、三态归档筛选、长按归档/取消归档、18pt 运行环、根页字号比例与头部对齐（本机/远程返回 44pt 圆）、扩展/设置左侧返回、搜索不换行 | 已推送；CI #75/真机待验收 |
+| 76 | 本次提交 | 修 build 75 CI：`HMRootContent.swift` 文件级 `remoteArchivedNotices` 补 `@MainActor`（访问 main-actor 隔离的 archived 提示/错误/成功属性）；行为不变 | 已推送；CI #76/真机待验收 |
+| 75 | `9e1b2f9` | 抽屉全屏/层级倒置（会话卡片上层右移+圆角变暗、根页下层缩放）、1:1 跟手+`.snap` 触感+统一弹簧动画、三态归档筛选、长按归档/取消归档、18pt 运行环、根页字号比例与头部对齐（本机/远程返回 44pt 圆）、扩展/设置左侧返回、搜索不换行 | 已推送；CI #75 编译失败（`remoteArchivedNotices` 非 main actor），由 76 修 |
 | 74 | `abf26aa` | 修 build 73 CI：`handleProfileIDsChange` 正确解包 `activeChat` 双关联值 `(profileID, sessionID)`；行为不变 | 已推送，CI #74 成功并装机；真机反馈由 75 修 |
 | 73 | `583b7e2` | 修 build 72 CI：`scenePhase`/`selectedSource`/`profiles` 的 onChange 闭包提取为辅助方法，解除 `ContentView.swift:97` 类型检查超时；行为不变 | 已推送，CI #73 编译失败（`activeChat` 解包错误），由 74 修 |
 | 72 | `e0ae501` | 修 build 71 CI：`onOpenChat(child)` 参数补齐；`onRetryRemote` 闭包提取为 `retrySelectedRemote()`；行为不变 | 已推送，CI #72 类型检查超时（ContentView.swift:97），由 73 修 |

@@ -404,6 +404,7 @@ private struct HMRootRemoteWorkspaceList: View {
 
 // MARK: - 远程已归档（只读 + 真实恢复）
 
+@MainActor
 @ViewBuilder
 private func remoteArchivedNotices(_ state: RemoteConnectionState) -> some View {
     if let notice = state.archivedGroupingNotice {
