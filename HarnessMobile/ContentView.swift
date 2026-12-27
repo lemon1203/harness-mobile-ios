@@ -71,7 +71,7 @@ struct ContentView: View {
         if case .remote(let id) = selectedSource, !ids.contains(id) {
             selectedSource = .local
         }
-        if case .remote(let id) = activeChat, !ids.contains(id) {
+        if case .remote(let profileID, _) = activeChat, !ids.contains(profileID) {
             activeChat = nil
             activeRemoteRow = nil
             HMRootLastChatStore.save(nil)
