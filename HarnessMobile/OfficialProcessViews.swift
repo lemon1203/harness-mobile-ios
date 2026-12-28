@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import UIKit
 
 /// 官方图标以安装包 dsh-client-ui-primitives artwork.ts 的 ICON_ARTWORK 矢量 SVG 提取为模板资产。
 struct OfficialIcon: View {
@@ -19,27 +20,106 @@ struct OfficialIcon: View {
     }
 }
 
+/// 官方 design-platform.css 的 deep-diving 蓝色（亮/暗两套）：
+/// 亮色 base = deepseek-500 70% + blue-950 30%，shimmer = deepseek-500 30% + blue-950 70%；
+/// 暗色 base = deepseek-450 55% + neutral-bluish-400 45%，shimmer = blue-300 65% + deepseek-400 35%。
+private enum OfficialRunningPalette {
+    static let baseUIColor = UIColor { traits in
+        if traits.userInterfaceStyle == .dark {
+            return UIColor(red: 125.0 / 255.0, green: 154.0 / 255.0, blue: 223.0 / 255.0, alpha: 1)
+        }
+        return UIColor(red: 52.0 / 255.0, green: 94.0 / 255.0, blue: 186.0 / 255.0, alpha: 1)
+    }
+
+    static let shimmerUIColor = UIColor { traits in
+        if traits.userInterfaceStyle == .dark {
+            return UIColor(red: 138.0 / 255.0, green: 188.0 / 255.0, blue: 254.0 / 255.0, alpha: 1)
+        }
+        return UIColor(red: 36.0 / 255.0, green: 61.0 / 255.0, blue: 128.0 / 255.0, alpha: 1)
+    }
+
+    static let base = Color(uiColor: baseUIColor)
+    static let shimmer = Color(uiColor: shimmerUIColor)
+}
+
+/// 官方 TextShimmer：文字本体保持不动，一条 15° 斜向的半透明高光从左到右扫过；
+/// 周期 1.5s（首轮延迟 0.3s、扫过 1s、停 0.5s），Reduce Motion 时只显示静态底色。
 struct OfficialShimmerText: View {
     let text: String
     var running: Bool
     var font: Font
     var color: Color = HMColor.textSecondary
+    var highlight: Color? = nil
+    var monospacedDigits: Bool = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var startDate = Date()
+
+    private var sweepColor: Color {
+        if let highlight { return highlight }
+        return colorScheme == .dark ? Color.white.opacity(0.45) : Color.black.opacity(0.30)
+    }
+
+    private func styledText(_ color: Color) -> Text {
+        var result = Text(text)
+            .font(font)
+            .foregroundColor(color)
+        if monospacedDigits {
+            result = result.monospacedDigit()
+        }
+        return result
+    }
 
     var body: some View {
-        if running && !reduceMotion {
-            TimelineView(.periodic(from: .now, by: 0.35)) { context in
-                let phase = context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.4) / 1.4
-                Text(text)
-                    .font(font)
-                    .foregroundStyle(color)
-                    .opacity(0.62 + 0.28 * abs(sin(phase * .pi)))
+        Group {
+            if running && !reduceMotion {
+                TimelineView(.animation(minimumInterval: 1.0 / 48.0, paused: false)) { context in
+                    let shifted = context.date.timeIntervalSince(startDate) - 0.3
+                    let cycle = shifted >= 0 ? shifted.truncatingRemainder(dividingBy: 1.5) : 0
+                    let active = shifted >= 0 && cycle < 1.0
+                    let progress = active ? min(1.0, max(0.0, cycle / 1.0)) : 1.0
+                    shimmerBody(progress: progress, active: active)
+                }
+            } else {
+                styledText(color)
             }
-        } else {
-            Text(text)
-                .font(font)
-                .foregroundStyle(color)
         }
+        .onChange(of: running) { _, isRunning in
+            if isRunning { startDate = Date() }
+        }
+    }
+
+    private func shimmerBody(progress: Double, active: Bool) -> some View {
+        return styledText(color)
+            .overlay {
+                GeometryReader { proxy in
+                    styledText(sweepColor)
+                        .frame(width: proxy.size.width,
+                               height: proxy.size.height,
+                               alignment: .leading)
+                        .mask {
+                            let width = max(proxy.size.width, 1)
+                            let height = max(proxy.size.height, 1)
+                            let bandHeight = height * 1.6
+                            let offset = active
+                                ? (-width + 2 * width * CGFloat(progress))
+                                : width
+                            LinearGradient(
+                                stops: [
+                                    .init(color: .clear, location: 0.0),
+                                    .init(color: .black, location: 0.4),
+                                    .init(color: .black, location: 0.6),
+                                    .init(color: .clear, location: 1.0)
+                                ],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                            .frame(width: width, height: bandHeight)
+                            .rotationEffect(.degrees(15))
+                            .offset(x: offset, y: -(bandHeight - height) / 2)
+                        }
+                }
+            }
     }
 }
 
@@ -109,23 +189,78 @@ struct OfficialRunningStatusView: View {
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
             HStack(spacing: 6) {
-                Image("OfficialRunningWhale")
-                    .renderingMode(.template)
-                    .resizable()
-                    .scaledToFit()
+                OfficialRunningWhaleView(reduceMotion: reduceMotion,
+                                         tint: OfficialRunningPalette.baseUIColor)
                     .frame(width: 16 * settings.chatFontScale, height: 16 * settings.chatFontScale)
-                    .foregroundStyle(HMColor.textSecondary)
-                    .opacity(reduceMotion ? 1 : 0.86)
                     .accessibilityHidden(true)
-                Text(OfficialTurnDisplay.runningIndicator(startedAt: startedAt, now: context.date))
-                    .font(.system(size: 13 * settings.chatFontScale))
-                    .foregroundStyle(HMColor.textSecondary)
-                    .monospacedDigit()
+                OfficialShimmerText(text: OfficialTurnDisplay.runningIndicator(startedAt: startedAt, now: context.date),
+                                    running: true,
+                                    font: .system(size: 13 * settings.chatFontScale),
+                                    color: OfficialRunningPalette.base,
+                                    highlight: OfficialRunningPalette.shimmer,
+                                    monospacedDigits: true)
                     .lineLimit(1)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .frame(minHeight: 32)
             .accessibilityElement(children: .combine)
+        }
+    }
+}
+
+/// 官方 60 帧鱼尾精灵图（10×6，每格 28×28px @2x，3.0s 一轮）；资产缺失时回退静态 OfficialRunningWhale。
+private enum OfficialRunningWhaleFrames {
+    static let frames: [UIImage] = {
+        guard let sheet = UIImage(named: "OfficialRunningWhaleFrames")?.cgImage else { return [] }
+        let columns = 10
+        let rows = 6
+        let side = 28
+        guard sheet.width >= columns * side, sheet.height >= rows * side else { return [] }
+        var result: [UIImage] = []
+        result.reserveCapacity(columns * rows)
+        for row in 0..<rows {
+            for column in 0..<columns {
+                let rect = CGRect(x: column * side, y: row * side, width: side, height: side)
+                guard let cropped = sheet.cropping(to: rect) else { continue }
+                result.append(UIImage(cgImage: cropped, scale: 2, orientation: .up)
+                    .withRenderingMode(.alwaysTemplate))
+            }
+        }
+        return result
+    }()
+}
+
+/// 用 UIImageView 自身帧动画播放官方鱼尾，不引入定时器/DisplayLink；Reduce Motion 静止显示首帧。
+private struct OfficialRunningWhaleView: UIViewRepresentable {
+    let reduceMotion: Bool
+    let tint: UIColor
+
+    func makeUIView(context: Context) -> UIImageView {
+        let view = UIImageView()
+        view.contentMode = .scaleAspectFit
+        view.backgroundColor = .clear
+        view.isAccessibilityElement = false
+        return view
+    }
+
+    func updateUIView(_ view: UIImageView, context: Context) {
+        view.tintColor = tint
+        let frames = OfficialRunningWhaleFrames.frames
+        if !reduceMotion && !frames.isEmpty {
+            if view.animationImages == nil || !view.isAnimating {
+                view.animationImages = frames
+                view.animationDuration = 3.0
+                view.animationRepeatCount = 0
+                view.image = nil
+                view.startAnimating()
+            }
+        } else {
+            if view.isAnimating { view.stopAnimating() }
+            view.animationImages = nil
+            if view.image == nil {
+                view.image = frames.first
+                    ?? UIImage(named: "OfficialRunningWhale")?.withRenderingMode(.alwaysTemplate)
+            }
         }
     }
 }
@@ -222,12 +357,8 @@ struct OfficialProcessGroupView: View {
         return summary.running ?? .thinking
     }
     private var headerTitle: String {
-        let title = group.closed ? OfficialProcessText.completedTitle(summary)
+        return group.closed ? OfficialProcessText.completedTitle(summary)
             : OfficialProcessText.runningTitle(summary)
-        if !group.closed, mode == .standard, let detail = summary.runningDetail, !detail.isEmpty {
-            return "\(title) · \(detail)"
-        }
-        return title
     }
 
     var body: some View {
@@ -264,6 +395,16 @@ struct OfficialProcessGroupView: View {
                 OfficialGroupBody(members: group.members, timeline: timeline,
                                   backend: backend, onLoadDetail: onLoadDetail,
                                   limitedHeight: showsHeader && !bodyIsFlat)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(HMColor.surface,
+                                in: RoundedRectangle(cornerRadius: HMChatMetrics.cardCornerRadius,
+                                                     style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: HMChatMetrics.cardCornerRadius, style: .continuous)
+                            .strokeBorder(HMColor.hairline.opacity(0.7), lineWidth: 0.6)
+                    )
             }
         }
     }
@@ -323,7 +464,6 @@ struct OfficialReasoningRowView: View {
     @State private var expanded = false
     @State private var requestedDetail = false
 
-    private var mode: OfficialWorkStepsMode { settings.workStepsMode(for: backend) }
     private var running: Bool {
         step.live || OfficialToolPresentation.phase(step.state) == .running
     }
@@ -332,13 +472,6 @@ struct OfficialReasoningRowView: View {
             return text
         }
         return nil
-    }
-    private var preview: String {
-        let source = bodyText ?? step.summary ?? ""
-        let line = bodyText != nil
-            ? OfficialReasoningPreview.make(text: source, live: running && turnOpen)
-            : source.replacingOccurrences(of: "**", with: "").split(separator: "\n").first.map(String.init) ?? ""
-        return line.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     var body: some View {
@@ -354,12 +487,6 @@ struct OfficialReasoningRowView: View {
                                  tint: HMColor.textSecondary)
                     OfficialShimmerText(text: OfficialCopy.think, running: running,
                                         font: .system(size: 14 * settings.chatFontScale, weight: .medium))
-                    if !expanded, mode.showsSettledReasoningPreview, !preview.isEmpty {
-                        Text(preview)
-                            .font(.system(size: 13.5 * settings.chatFontScale))
-                            .foregroundStyle(HMColor.textSecondary)
-                            .lineLimit(1)
-                    }
                     Spacer(minLength: 0)
                     if running {
                         ProgressView().controlSize(.mini).tint(HMColor.textSecondary)
@@ -374,7 +501,7 @@ struct OfficialReasoningRowView: View {
             }
             .buttonStyle(.plain)
             .accessibilityElement(children: .combine)
-            .accessibilityLabel(preview.isEmpty ? OfficialCopy.think : "\(OfficialCopy.think)，\(preview)")
+            .accessibilityLabel(OfficialCopy.think)
             .accessibilityValue(expanded ? "已展开" : "已折叠")
             .accessibilityHint(expanded ? "收起思考内容" : "展开思考内容")
             .accessibilityAddTraits(.isButton)
@@ -446,15 +573,6 @@ struct OfficialToolRowView: View {
         OfficialProcessCategory.forToolName(step.name ?? "")
     }
     private var title: String { OfficialToolPresentation.title(toolName: step.name) }
-    private var summaryText: String {
-        switch phase {
-        case .error:
-            return (step.errorText ?? step.output ?? step.summary ?? "")
-                .split(separator: "\n").first.map(String.init) ?? ""
-        default:
-            return step.summary ?? OfficialToolDetail.summary(toolName: step.name, rawArgs: step.argsRaw) ?? ""
-        }
-    }
     private var hasDetail: Bool {
         step.argsRaw != nil || step.output != nil || step.errorText != nil || !step.diffs.isEmpty
     }
@@ -462,11 +580,6 @@ struct OfficialToolRowView: View {
         phase != .preparing && (hasDetail || step.canLoadDetail)
     }
     private var busy: Bool { phase == .preparing || phase == .running }
-    private var summaryColor: Color {
-        if phase == .error { return HMColor.danger }
-        if phase == .stopped { return HMColor.warning }
-        return HMColor.textSecondary
-    }
     private var inlineOutput: String? {
         guard let output = step.output, !output.isEmpty else { return nil }
         if output.count <= 1800 { return output }
@@ -491,13 +604,6 @@ struct OfficialToolRowView: View {
                                     : (phase == .stopped ? HMColor.warning : HMColor.textSecondary))
                     OfficialShimmerText(text: title, running: busy,
                                         font: .system(size: 14 * settings.chatFontScale, weight: .medium))
-                    if !summaryText.isEmpty {
-                        Text(summaryText)
-                            .font(.system(size: 13.5 * settings.chatFontScale))
-                            .foregroundStyle(summaryColor)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
                     Spacer(minLength: 0)
                     if busy { ProgressView().controlSize(.mini).tint(HMColor.textSecondary) }
                     if canExpand {
@@ -548,7 +654,6 @@ struct OfficialToolRowView: View {
 
     private var accessibilityLabel: String {
         var parts = [title]
-        if !summaryText.isEmpty { parts.append(summaryText) }
         if let status = OfficialToolPresentation.statusLabel(phase) { parts.append(status) }
         return parts.joined(separator: "，")
     }

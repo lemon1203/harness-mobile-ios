@@ -108,6 +108,14 @@ struct AIHubSessionAttachment: Equatable {
     let data: Data
 }
 
+/// 上传到电脑端本会话收件箱的文件（非图片附件）：路径由宿主落盘返回，供消息正文写成 @提及。
+struct AIHubUploadedFile: Equatable {
+    let uploadId: String
+    let path: String
+    let name: String
+    let bytes: Int
+}
+
 enum AIHubDirectError: Error, LocalizedError, Equatable {
     case invalidBaseURL
     case invalidTicket
@@ -1116,11 +1124,38 @@ final class AIHubDirectClient {
         guard !trimmedSessionId.isEmpty else { throw AIHubDirectError.invalidRequest("缺少 sessionId。") }
         guard !data.isEmpty else { throw AIHubDirectError.invalidRequest("图片数据不能为空。") }
         let safeName = Self.safeUploadName(name)
+        let result = try await performUpload(sessionId: trimmedSessionId, data: data, name: safeName)
+        return result.uploadId
+    }
 
+    /// 上传任意文件到电脑端本会话收件箱（v2 JSON 分片，不传 caps/destPath）；finish 返回宿主绝对路径，
+    /// 调用方按插件约定在消息正文中写成 `@路径`（含空格用 `@"路径"`）供宿主解析。
+    /// 失败/取消同样尽力 abort，不记录文件字节或内容。
+    func uploadInboxFile(sessionId: String, data: Data, name: String) async throws -> AIHubUploadedFile {
+        let trimmedSessionId = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedSessionId.isEmpty else { throw AIHubDirectError.invalidRequest("缺少 sessionId。") }
+        guard !data.isEmpty else { throw AIHubDirectError.invalidRequest("附件数据不能为空。") }
+        let safeName = Self.safeUploadName(name, fallback: "file")
+        let result = try await performUpload(sessionId: trimmedSessionId, data: data, name: safeName)
+        guard let rawPath = result.finish["path"] as? String else {
+            throw AIHubDirectError.invalidResponse
+        }
+        let path = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !path.isEmpty else { throw AIHubDirectError.invalidResponse }
+        let rawName = (result.finish["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let bytes = (result.finish["bytes"] as? NSNumber)?.intValue ?? data.count
+        return AIHubUploadedFile(uploadId: result.uploadId,
+                                 path: path,
+                                 name: rawName.isEmpty ? safeName : rawName,
+                                 bytes: bytes)
+    }
+
+    /// 共享 v2 JSON 分片上传：begin → chunk → finish；失败/取消尽力 abort。
+    private func performUpload(sessionId: String, data: Data, name: String) async throws -> (uploadId: String, finish: JSONObject) {
         try Task.checkCancellation()
         let beginReply = try await send(method: "POST",
                                         path: "upload/begin",
-                                        jsonBody: ["name": safeName, "sessionId": trimmedSessionId])
+                                        jsonBody: ["name": name, "sessionId": sessionId])
         guard (beginReply["ok"] as? Bool) == true,
               let rawUploadID = beginReply["uploadId"] as? String else {
             throw AIHubDirectError.invalidResponse
@@ -1155,7 +1190,7 @@ final class AIHubDirectClient {
                                              path: "upload/finish",
                                              jsonBody: ["uploadId": uploadId])
             guard (finishReply["ok"] as? Bool) == true else { throw AIHubDirectError.invalidResponse }
-            return uploadId
+            return (uploadId, finishReply)
         } catch {
             await abortUpload(uploadId: uploadId)
             if error is CancellationError || Task.isCancelled { throw CancellationError() }
@@ -1176,8 +1211,8 @@ final class AIHubDirectClient {
     }
 
     /// 上传文件名清洗（与插件 sanitizeName 同口径）：只取最后一段、替换文件系统保留/控制字符、压缩空白、
-    /// 去前导点、限长 120 字符并尽量保留扩展名；清洗后为空则保底 "image.jpg"。
-    private static func safeUploadName(_ raw: String) -> String {
+    /// 去前导点、限长 120 字符并尽量保留扩展名；清洗后为空则用 fallback。
+    private static func safeUploadName(_ raw: String, fallback: String = "image.jpg") -> String {
         let slashed = raw.replacingOccurrences(of: "\\", with: "/")
         let base = slashed.split(separator: "/", omittingEmptySubsequences: false).last.map { String($0) } ?? ""
         var replaced = ""
@@ -1195,7 +1230,7 @@ final class AIHubDirectClient {
             .joined(separator: " ")
         while cleaned.hasPrefix(".") { cleaned.removeFirst() }
         cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty else { return "image.jpg" }
+        guard !cleaned.isEmpty else { return fallback }
         guard cleaned.count > 120 else { return cleaned }
 
         var ext = ""

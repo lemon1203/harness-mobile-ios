@@ -375,6 +375,8 @@ struct RemoteHistoryItem: Identifiable, Equatable {
     let delayMs: Double?
     let shadowedItemCount: Int?
     let shadowedTokenCount: Int?
+    let compactionTitle: String?
+    let compactionFallbackSummary: String?
     let turnLifecycleState: String?
     let turnLifecycleStartedAt: Double?
     let turnLifecycleEndedAt: Double?
@@ -497,6 +499,8 @@ struct RemoteHistoryItem: Identifiable, Equatable {
             delayMs: RemoteHistoryJSON.double(raw["delayMs"]),
             shadowedItemCount: RemoteHistoryJSON.int(raw["shadowedItemCount"]),
             shadowedTokenCount: RemoteHistoryJSON.int(raw["shadowedTokenCount"]),
+            compactionTitle: RemoteHistoryJSON.string(raw["compactionTitle"]),
+            compactionFallbackSummary: RemoteHistoryJSON.string(raw["compactionFallbackSummary"]),
             turnLifecycleState: RemoteHistoryJSON.string(lifecycle?["state"]),
             turnLifecycleStartedAt: RemoteHistoryJSON.double(lifecycle?["startedAt"]),
             turnLifecycleEndedAt: RemoteHistoryJSON.double(lifecycle?["endedAt"]),
@@ -616,33 +620,60 @@ enum RemoteHistoryMerge {
         }
     }
 
-    static func applyToolPatches(_ patches: [RemoteToolResultPatch], to items: inout [RemoteHistoryItem]) {
-        guard !patches.isEmpty else { return }
+    /// 应用 toolResults 补丁并返回内容真正变化的 item id（供上层只重映射受影响行，避免全量重算）。
+    @discardableResult
+    static func applyToolPatches(_ patches: [RemoteToolResultPatch], to items: inout [RemoteHistoryItem]) -> [String] {
+        guard !patches.isEmpty else { return [] }
         var byCallId: [String: RemoteToolResultPatch] = [:]
         for patch in patches {
             byCallId[patch.callId] = patch
         }
+        var changedIDs: [String] = []
+        var changedSet: Set<String> = []
         for index in items.indices {
+            var itemChanged = false
             for blockIndex in items[index].blocks.indices {
                 guard case .toolCall(var call) = items[index].blocks[blockIndex],
                       let patch = byCallId[call.callId] else { continue }
-                if let state = patch.state { call.state = state }
-                if let output = patch.output { call.output = output }
-                if !patch.images.isEmpty { call.images = patch.images }
-                items[index].blocks[blockIndex] = .toolCall(call)
+                var callChanged = false
+                if let state = patch.state, call.state != state {
+                    call.state = state
+                    callChanged = true
+                }
+                if let output = patch.output, call.output != output {
+                    call.output = output
+                    callChanged = true
+                }
+                if !patch.images.isEmpty, call.images != patch.images {
+                    call.images = patch.images
+                    callChanged = true
+                }
+                if callChanged {
+                    items[index].blocks[blockIndex] = .toolCall(call)
+                    itemChanged = true
+                }
             }
             if var process = items[index].turnProcess {
-                var changed = false
+                var processChanged = false
                 for stepIndex in process.steps.indices {
                     guard let callId = process.steps[stepIndex].callId,
                           let patch = byCallId[callId],
                           let state = patch.state else { continue }
-                    process.steps[stepIndex].state = state
-                    changed = true
+                    if process.steps[stepIndex].state != state {
+                        process.steps[stepIndex].state = state
+                        processChanged = true
+                    }
                 }
-                if changed { items[index].turnProcess = process }
+                if processChanged {
+                    items[index].turnProcess = process
+                    itemChanged = true
+                }
+            }
+            if itemChanged, changedSet.insert(items[index].id).inserted {
+                changedIDs.append(items[index].id)
             }
         }
+        return changedIDs
     }
 }
 

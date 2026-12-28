@@ -571,8 +571,116 @@ private struct ConversationMetadataFooterView: View {
 
 struct ConversationSystemRowView: View {
     let row: ConversationSystemRow
+    @State private var showingSummary = false
+    @EnvironmentObject private var settings: AppSettings
 
     var body: some View {
+        Group {
+            if row.kind == "compaction" {
+                compactionRow
+            } else {
+                systemCard
+            }
+        }
+    }
+
+    /// 压缩行：官方 CompactionItem 的单行标记（标题 · 条数/用量），完整摘要点按后在 sheet 查看。
+    private var compactionRow: some View {
+        let title = row.title
+        let summaryLine = (row.summaryLine ?? row.detail ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let preview = row.previewText?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tint = tintColor(row.tint)
+        let hasPreview = !(preview?.isEmpty ?? true)
+        let label = [title, summaryLine].filter { !$0.isEmpty }.joined(separator: "，")
+        return Group {
+            if hasPreview, let preview {
+                Button {
+                    HMHaptics.tap()
+                    showingSummary = true
+                } label: {
+                    compactionLabel(title: title, summaryLine: summaryLine, tint: tint, showsChevron: true)
+                }
+                .buttonStyle(.plain)
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel(label)
+                .accessibilityHint("查看完整压缩摘要")
+                .sheet(isPresented: $showingSummary) {
+                    compactionSummarySheet(text: preview)
+                }
+            } else {
+                compactionLabel(title: title, summaryLine: summaryLine, tint: tint, showsChevron: false)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel(label)
+            }
+        }
+    }
+
+    private var normalizedState: String? { row.state?.lowercased() }
+    private var compactionIsError: Bool { normalizedState == "failed" || normalizedState == "error" }
+    private var compactionIsRunning: Bool { normalizedState == "running" }
+
+    @ViewBuilder
+    private func compactionLabel(title: String, summaryLine: String, tint: Color, showsChevron: Bool) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: row.iconName)
+                .font(.system(size: 13 * settings.chatFontScale, weight: .semibold))
+                .foregroundStyle(compactionIsRunning ? tint : HMColor.textSecondary)
+                .frame(width: 18, height: 18)
+            Text(title)
+                .font(.system(size: 13 * settings.chatFontScale, weight: .medium))
+                .foregroundStyle(compactionIsError ? HMColor.danger : HMColor.textSecondary)
+                .lineLimit(1)
+            if !summaryLine.isEmpty {
+                Circle()
+                    .fill(HMColor.textTertiary)
+                    .frame(width: 2, height: 2)
+                Text(summaryLine)
+                    .font(.system(size: 13 * settings.chatFontScale))
+                    .foregroundStyle(compactionIsError ? HMColor.danger : HMColor.textTertiary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            Spacer(minLength: 0)
+            if compactionIsRunning {
+                ProgressView().controlSize(.mini)
+            }
+            if showsChevron {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11 * settings.chatFontScale, weight: .semibold))
+                    .foregroundStyle(HMColor.textTertiary)
+            }
+        }
+        .frame(minHeight: showsChevron ? 44 : 32)
+        .contentShape(Rectangle())
+    }
+
+    private func compactionSummarySheet(text: String) -> some View {
+        return NavigationStack {
+            ScrollView {
+                HMMarkdownText(text: text, isStreaming: false)
+                    .frame(maxWidth: 760, alignment: .leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 18)
+                    .padding(.top, 12)
+                    .padding(.bottom, 24)
+            }
+            .navigationTitle("上下文压缩")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        HMHaptics.tap()
+                        showingSummary = false
+                    } label: { Image(systemName: "xmark") }
+                    .accessibilityLabel("关闭压缩摘要")
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+    }
+
+    private var systemCard: some View {
         let tint = tintColor(row.tint)
         return HStack(alignment: .top, spacing: HMChatMetrics.clustered) {
             Image(systemName: row.iconName)

@@ -187,7 +187,7 @@ private struct ChatTimelineFollow: View {
     }
 }
 
-/// 离顶部约两屏时，等布局稳定再确认 near，然后按段或按页补更早历史。
+/// 距顶部约 `lead` 屏时，等布局稳定再确认 near，然后按段或按页补更早历史。
 private struct ChatLoadOlderTrigger: View {
     let timelineTop: CGFloat
     let settled: Bool
@@ -196,6 +196,8 @@ private struct ChatLoadOlderTrigger: View {
     let errorMessage: String?
     let hiddenCount: Int
     let load: () async -> Void
+    /// 触发距离（屏数）：本机默认两屏；远程窗口只按一段（16 行）展开，收得更紧，避免展开时下沿还在视口里。
+    var lead: CGFloat = 2
 
     @State private var near = false
 
@@ -212,7 +214,7 @@ private struct ChatLoadOlderTrigger: View {
             }
         }
         .onGeometryChange(for: Bool.self) { proxy in
-            proxy.frame(in: .global).maxY > timelineTop - 2 * (proxy.bounds(of: .scrollView)?.height ?? 0)
+            proxy.frame(in: .global).maxY > timelineTop - lead * (proxy.bounds(of: .scrollView)?.height ?? 0)
         } action: { near = $0 }
         .task(id: near ? taskKey : nil) {
             guard near, errorMessage == nil else { return }
@@ -240,7 +242,7 @@ private struct ChatLoadOlderTrigger: View {
             Image(systemName: "chevron.up")
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(HMColor.textTertiary)
-            Text("还有 \(hiddenCount) 条更早消息，继续上滑自动加载")
+            Text("还有 \(hiddenCount) 条更早消息，继续上滑展开")
                 .font(.system(size: 11.5, weight: .medium))
                 .foregroundStyle(HMColor.textTertiary)
         }
@@ -285,64 +287,169 @@ private struct ChatLoadOlderTrigger: View {
     }
 }
 
-/// 会话页顶部渐变模糊带（参考 OpenCode `SessionHeaderBackdrop` / `SessionHeaderStyle`）：
-/// 从屏幕最顶端（含状态栏/灵动岛安全区）覆盖到胶囊下沿（safeTop + 64，最后 14pt 渐隐），
-/// 常规模式用 `.ultraThinMaterial` + canvas wash，Reduce Transparency 降级为不透明 wash，
-/// Increase Contrast 提高 wash 不透明度；不拦截滚动与点击。
+/// 远程非尾部窗口：滚动到已画行下沿附近时，把已加载的更新消息再展开一段（不发起网络请求）。
+/// 目标行只在上沿（跳转/首屏），下沿越近越自动铺开，直到贴到已加载尾部（followsTail 恢复）。
+private struct ChatWindowMoreTrigger: View {
+    let timelineTop: CGFloat
+    let taskKey: [String?]?
+    let load: () async -> Void
+
+    @State private var near = false
+
+    var body: some View {
+        return Color.clear
+            .frame(height: 1)
+            .onGeometryChange(for: Bool.self) { proxy in
+                let height = proxy.bounds(of: .scrollView)?.height ?? 0
+                guard height > 0 else { return false }
+                return proxy.frame(in: .global).minY < timelineTop + 2 * height
+            } action: { near = $0 }
+            .task(id: near ? taskKey : nil) {
+                guard near else { return }
+                try? await Task.sleep(for: .milliseconds(60))
+                guard !Task.isCancelled, near else { return }
+                await load()
+            }
+            .accessibilityHidden(true)
+    }
+}
+
+/// 一次视图求值内的时间线轻量快照：只读一次 `store.messages`，随后用预计算的行/轮次索引驱动渲染，
+/// 避免每个可见行都再 `store.messages.filter` 全量扫描（O(n²)）。快照每次 store 发布都会重建，
+/// 因此不存在跨轮次失效；同一次求值内再按 turn 缓存官方过程 flow。
+@MainActor
+private final class ChatTimelineRenderSnapshot<Store: ConversationStoreProtocol> {
+    let messages: [ChatMessage]
+    let ids: [String]
+    let indexByID: [UUID: Int]
+    let assistantIDsByTurn: [Int: [String]]
+    let lastUserIDByTurn: [Int: UUID]
+    let untypedLastUserID: UUID?
+    let lastMessageID: UUID?
+    let lastAssistantID: UUID?
+    private var flowCache: [Int: OfficialTurnFlow?] = [:]
+    private var liveFlowLoaded = false
+    private var liveFlowValue: OfficialTurnFlow?
+
+    init(store: Store) {
+        let all = store.messages
+        messages = all
+        ids = all.map(\.id.uuidString)
+        var idIndex: [UUID: Int] = [:]
+        for (index, message) in all.enumerated() {
+            idIndex[message.id] = index
+        }
+        indexByID = idIndex
+
+        var assistants: [Int: [String]] = [:]
+        for message in all where message.role == .assistant, let turn = message.turn, !message.text.isEmpty {
+            assistants[turn, default: []].append(message.id.uuidString)
+        }
+        assistantIDsByTurn = assistants
+
+        // 与原 `store.messages.last { $0.role == .user && ($0.turn == turn || $0.turn == nil) }` 等价：
+        // 反向扫描，先遇到（数组更靠后）的无轮次 user 覆盖此前尚未定位的轮次。
+        var users: [Int: UUID] = [:]
+        var untyped: UUID?
+        for message in all.reversed() where message.role == .user {
+            if untyped != nil { continue }
+            if let turn = message.turn {
+                if users[turn] == nil { users[turn] = message.id }
+            } else if untyped == nil {
+                untyped = message.id
+            }
+        }
+        lastUserIDByTurn = users
+        untypedLastUserID = untyped
+
+        lastMessageID = all.last?.id
+        lastAssistantID = all.last(where: { $0.role == .assistant })?.id
+    }
+
+    func index(of id: UUID) -> Int? { indexByID[id] }
+
+    func lastUserID(forTurn turn: Int) -> UUID? { lastUserIDByTurn[turn] ?? untypedLastUserID }
+
+    /// 按 turn 取官方过程 flow：同一 turn 在本次求值内只请求一次 store。
+    func flow(forTurn turn: Int, store: Store) -> OfficialTurnFlow? {
+        if let cached = flowCache[turn] { return cached }
+        let value = store.officialTurnFlow(forTurn: turn)
+        flowCache[turn] = value
+        return value
+    }
+
+    /// 实时轮 flow 只读一次（生成中每个可见行都用到）。
+    func liveFlow(store: Store) -> OfficialTurnFlow? {
+        if !liveFlowLoaded {
+            liveFlowValue = store.officialLiveTurnFlow
+            liveFlowLoaded = true
+        }
+        return liveFlowValue
+    }
+}
+
+/// 会话页顶部遮罩（参考 OpenCode `SessionHeaderBackdrop` / `SessionHeaderStyle.Appearance`）：
+/// 顶部（含状态栏/灵动岛）到胶囊下沿保持 `HMColor.canvas` 纯色，从胶囊下方开始用 smoothstep
+/// 多段平滑渐隐到透明，与 `HMBackdrop()` 无缝融合。不使用 material——暗色下 material 会把
+/// 黑色 canvas 抬成灰带；纯色 wash 亮/暗/Reduce Transparency/Increase Contrast 都不会变灰。
+/// 不拦截滚动与点击。
 struct HMChatHeaderBackdrop: View {
     @Environment(\.hmDrawerSafeTop) private var safeTop
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
-    /// 胶囊位于 safeTop + 8、高 44 → 下沿 safeTop + 52；模糊带延到 safeTop + 64，最后 14pt 渐隐到 0。
-    private var bandHeight: CGFloat { max(64, safeTop + 64) }
-    private var fadeStart: CGFloat { bandHeight - 14 }
-    private var washOpacity: Double {
-        if reduceTransparency { return 1 }
-        return colorSchemeContrast == .increased ? 0.9 : 0.18
+    /// 胶囊位于 safeTop + 8、高 44 → 下沿 safeTop + 52；渐隐从胶囊下方（+52）开始。
+    static let capsuleBottom: CGFloat = 52
+    static let fadeEnd: CGFloat = 92
+    static let increasedContrastFadeEnd: CGFloat = 104
+    static let reducedTransparencyFadeEnd: CGFloat = 84
+
+    private var bandHeight: CGFloat { max(safeTop + resolvedFadeEnd, 1) }
+    private var resolvedFadeEnd: CGFloat {
+        if reduceTransparency { return Self.reducedTransparencyFadeEnd }
+        if colorSchemeContrast == .increased { return Self.increasedContrastFadeEnd }
+        return Self.fadeEnd
     }
 
+    /// 1 到 fadeStart，smoothstep 到 fadeEnd（与 OpenCode `Appearance.strength` 一致）。
+    private func strength(at y: CGFloat) -> Double {
+        let fadeStart = Self.capsuleBottom
+        let fadeEnd = resolvedFadeEnd
+        guard y > fadeStart else { return 1 }
+        guard fadeEnd > fadeStart, y < fadeEnd else { return 0 }
+        let t = Double((y - fadeStart) / (fadeEnd - fadeStart))
+        return 1 - t * t * (3 - 2 * t)
+    }
+
+    /// 与 OpenCode `Appearance.stops` 相同的采样方式：顶部到 fadeEnd 之间取 9 段（含起点）。
     private var gradientStops: [Gradient.Stop] {
-        [
-            .init(color: .black.opacity(1), location: 0),
-            .init(color: .black.opacity(1), location: fadeStart / bandHeight),
-            .init(color: .black.opacity(0), location: 1),
-        ]
-    }
-
-    private var maskGradient: LinearGradient {
-        LinearGradient(stops: gradientStops, startPoint: .top, endPoint: .bottom)
+        let fadeEnd = resolvedFadeEnd
+        let height = max(safeTop + fadeEnd, 1)
+        let solidEnd = safeTop + min(max(Self.capsuleBottom, -safeTop), fadeEnd)
+        var stops: [Gradient.Stop] = [.init(color: HMColor.canvas, location: 0)]
+        for index in 0...8 {
+            let y = solidEnd + (height - solidEnd) * CGFloat(index) / 8
+            stops.append(.init(
+                color: HMColor.canvas.opacity(strength(at: y - safeTop)),
+                location: min(max(y / height, 0), 1)
+            ))
+        }
+        return stops
     }
 
     private var washGradient: LinearGradient {
-        LinearGradient(
-            stops: [
-                .init(color: HMColor.canvas.opacity(washOpacity), location: 0),
-                .init(color: HMColor.canvas.opacity(washOpacity), location: fadeStart / bandHeight),
-                .init(color: HMColor.canvas.opacity(0), location: 1),
-            ],
-            startPoint: .top,
-            endPoint: .bottom
-        )
+        LinearGradient(stops: gradientStops, startPoint: .top, endPoint: .bottom)
     }
 
     var body: some View {
-        let material = Material.ultraThinMaterial
-        ZStack {
-            if !reduceTransparency {
-                Rectangle()
-                    .fill(material)
-                    .mask(maskGradient)
-            }
-            Rectangle()
-                .fill(washGradient)
-        }
-        .frame(height: bandHeight)
+        Rectangle()
+            .fill(washGradient)
+            .frame(height: bandHeight)
         // 宿主 safeAreaRegions = .container：内容原点在安全区下方，向上偏移 safeTop 覆盖状态栏。
         // 不能再叠加 .edgesIgnoringSafeArea(.top)，否则原点/覆盖区间会错位。
-        .offset(y: -safeTop)
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
+            .offset(y: -safeTop)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
     }
 }
 
@@ -375,10 +482,8 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
     @State private var busyModeOverride: BusyEnterMode?
     /// 是否位于底部并跟随最新输出；由 ChatBottomFollow 的 25pt 距底阈值驱动，不再依赖手势探测。
     @State private var followBottom = true
-    /// 远程显式翻页：下拉越过阈值、等待松手的状态；以及加载后要锚回的原首条消息。
+    /// 远程显式翻页：下拉越过阈值、等待松手的状态。
     @State private var remoteOlderPullArmed = false
-    @State private var pendingRemoteOlderAnchorID: UUID?
-    @State private var remoteOlderAnchorRestoreToken = 0
     /// ScrollView 顶部在全局坐标中的位置，供顶部加载触发器判断距离。
     @State private var timelineTop: CGFloat = 0
     /// 发送/回到底部时请求一次直接贴底（不依赖多次延迟补滚）。
@@ -414,19 +519,6 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
     private var chatBottomAnchorID: String { "hm-chat-bottom-anchor" }
 
     private var sessionKey: String { store.currentSessionID ?? "" }
-    private var messageIDs: [String] { store.messages.map(\.id.uuidString) }
-    private var timelineStart: Int {
-        // 远程走显式单页翻页：始终完整展示已加载历史，不启用本机 16 行窗口/自动预取。
-        guard !store.usesExplicitOlderHistoryLoading else { return 0 }
-        return timeline.window.start(in: messageIDs, session: sessionKey)
-    }
-    private var visibleMessages: [ChatMessage] {
-        let all = store.messages
-        let start = timelineStart
-        guard start < all.count else { return [] }
-        return Array(all[start...])
-    }
-    private var hiddenEarlierCount: Int { timelineStart }
 
     // 草稿提升到 ConversationStore（按会话 id 隔离；视图销毁/切 Tab/切侧栏后仍保留）。
     private var draftKey: String { store.currentDraftKey }
@@ -464,10 +556,6 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
     private var pendingForCurrentSession: [PendingBusySend] {
         let sid = store.currentSessionID
         return store.pendingBusySends.filter { $0.sessionID == sid }
-    }
-
-    private var lastAssistantID: UUID? {
-        store.messages.last(where: { $0.role == .assistant })?.id
     }
 
     private var approvalBinding: Binding<ApprovalInfo?> {
@@ -693,28 +781,36 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
 
     private var messagesArea: some View {
         GeometryReader { viewport in
+            // 一次视图求值只取一次消息快照并预计算行/轮次索引；后续行渲染全部基于快照，
+            // 不再每行回读 store.messages 做全量扫描。
+            let snapshot = ChatTimelineRenderSnapshot(store: store)
             ScrollViewReader { proxy in
-                timelineScrollSurface(viewport: viewport, proxy: proxy)
+                timelineScrollSurface(viewport: viewport, proxy: proxy, snapshot: snapshot)
             }
         }
     }
 
     /// 按 Fish Pocket 的 TimelineAnchor / BottomFollow / LoadOlderTrigger 组合滚动与历史窗口。
-    private func timelineScrollSurface(viewport: GeometryProxy, proxy: ScrollViewProxy) -> some View {
+    private func timelineScrollSurface(viewport: GeometryProxy,
+                                       proxy: ScrollViewProxy,
+                                       snapshot: ChatTimelineRenderSnapshot<Store>) -> some View {
         return timelineJumpEvents(
             timelineLateEvents(
-                timelineEarlyEvents(timelineScroll(viewport: viewport, proxy: proxy), proxy: proxy),
-                proxy: proxy),
-            proxy: proxy)
+                timelineEarlyEvents(timelineScroll(viewport: viewport, proxy: proxy, snapshot: snapshot),
+                                    proxy: proxy, snapshot: snapshot),
+                proxy: proxy, snapshot: snapshot),
+            proxy: proxy, snapshot: snapshot)
     }
 
-    private func timelineScroll(viewport: GeometryProxy, proxy: ScrollViewProxy) -> some View {
+    private func timelineScroll(viewport: GeometryProxy,
+                                proxy: ScrollViewProxy,
+                                snapshot: ChatTimelineRenderSnapshot<Store>) -> some View {
         return timelineRemoteOlderEvents(
             ScrollView {
-                timelineRows(viewport: viewport)
+                timelineRows(viewport: viewport, snapshot: snapshot)
             }
             .id(sessionKey)
-            .modifier(ChatTimelineAnchor(isEmpty: store.messages.isEmpty && !store.isSending))
+            .modifier(ChatTimelineAnchor(isEmpty: snapshot.messages.isEmpty && !store.isSending))
             .modifier(ChatBottomFollow(atBottom: $followBottom) { animated in
                 guard !isJumpScrolling else { return }
                 scrollToBottom(proxy, animated: animated)
@@ -722,38 +818,56 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
             .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { timelineTop = $0 }
             .scrollDismissesKeyboard(.interactively)
             .overlay(alignment: .bottomTrailing) {
-                if !followBottom && (!store.messages.isEmpty || store.isSending || store.turnStartedAt != nil) {
+                if !followBottom && (!snapshot.messages.isEmpty || store.isSending || store.turnStartedAt != nil) {
                     backToBottomButton(proxy)
                         .padding(.trailing, 14)
                         .padding(.bottom, 10)
                         .transition(.opacity.combined(with: .scale(scale: 0.9, anchor: .bottomTrailing)))
                 }
             },
-            proxy: proxy)
+            proxy: proxy, snapshot: snapshot)
     }
 
-    private func timelineRows(viewport: GeometryProxy) -> some View {
-        return timelineRowsContent(viewport: viewport,
-                                   ids: messageIDs,
-                                   start: timelineStart,
-                                   rows: visibleMessages)
+    @ViewBuilder
+    private func timelineRows(viewport: GeometryProxy, snapshot: ChatTimelineRenderSnapshot<Store>) -> some View {
+        let range = timeline.window.range(in: snapshot.ids, session: sessionKey)
+        let rows = range.isEmpty ? [] : Array(snapshot.messages[range])
+        return timelineRowsContent(viewport: viewport, snapshot: snapshot, range: range, rows: rows)
     }
 
     @ViewBuilder
     private func timelineRowsContent(viewport: GeometryProxy,
-                                     ids: [String],
-                                     start: Int,
+                                     snapshot: ChatTimelineRenderSnapshot<Store>,
+                                     range: Range<Int>,
                                      rows: [ChatMessage]) -> some View {
+        let start = range.lowerBound
+        let end = range.upperBound
+        let ids = snapshot.ids
         let firstDrawnID: String? = ids.indices.contains(start) ? ids[start] : nil
-        let drawnKey: [String]? = rows.isEmpty ? nil : [sessionKey, firstDrawnID ?? ""]
+        let lastDrawnID: String? = ids.indices.contains(end - 1) ? ids[end - 1] : nil
+        let drawnKey: [String]? = rows.isEmpty ? nil : [sessionKey, firstDrawnID ?? "", lastDrawnID ?? ""]
+        let reachTail = end >= ids.count
         return VStack(alignment: .leading, spacing: HMChatMetrics.flowGap) {
             if rows.isEmpty && !store.isSending {
                 emptyState
             }
             if store.usesExplicitOlderHistoryLoading {
-                ChatRemoteOlderHistoryBar(store: store,
-                                          pullArmed: remoteOlderPullArmed,
-                                          onLoad: { beginRemoteOlderLoad() })
+                if start == 0 {
+                    ChatRemoteOlderHistoryBar(store: store,
+                                              pullArmed: remoteOlderPullArmed,
+                                              onLoad: { beginRemoteOlderLoad() })
+                } else {
+                    ChatLoadOlderTrigger(
+                        timelineTop: timelineTop,
+                        settled: true,
+                        taskKey: [sessionKey, firstDrawnID, ids.first],
+                        isLoading: false,
+                        errorMessage: nil,
+                        hiddenCount: start,
+                        lead: 1,
+                        load: { await loadOlderPart(start: start, ids: ids) }
+                    )
+                }
             } else if start > 0 {
                 ChatLoadOlderTrigger(
                     timelineTop: timelineTop,
@@ -776,16 +890,24 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
                 )
             }
             ForEach(rows) { message in
-                timelineMessageItem(message)
+                timelineMessageItem(message, snapshot: snapshot)
                     .padding(.top, message.role == .user && rows.first?.id != message.id
                              ? HMChatMetrics.turnGap - HMChatMetrics.flowGap : 0)
                     .padding(.bottom, message.role == .user && message.id != rows.last?.id
                              ? HMChatMetrics.turnGap - HMChatMetrics.flowGap : 0)
             }
-            if store.showsLiveActivityBlock,
+            if !reachTail {
+                ChatWindowMoreTrigger(
+                    timelineTop: timelineTop,
+                    taskKey: [sessionKey, firstDrawnID, lastDrawnID, ids.last],
+                    load: { await loadNewerPart(in: ids) }
+                )
+            }
+            if reachTail,
+               store.showsLiveActivityBlock,
                store.turnStartedAt != nil,
-               store.messages.last?.role != .assistant,
-               store.messages.last.flatMap { store.activityGroup(for: $0) } == nil,
+               snapshot.lastMessageID?.role != .assistant,
+               snapshot.lastMessageID.flatMap { store.activityGroup(for: $0) } == nil,
                store.liveActivityGroup != nil {
                 ActivityBlock(store: store, backend: store.activityDisplayBackend)
                     .id("activity-live")
@@ -807,20 +929,78 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
         } action: { fill in
             timeline.short = fill.room > 0 && fill.height < fill.room
             guard timeline.short, start > 0 else { return }
-            timeline.hold(ChatTimelineWindow.back(from: start), in: ids, session: sessionKey)
+            if store.usesExplicitOlderHistoryLoading {
+                remoteExpandOlder(to: ChatTimelineWindow.back(from: start), in: ids)
+            } else {
+                timeline.hold(ChatTimelineWindow.back(from: start), in: ids, session: sessionKey)
+            }
         }
         .frame(minHeight: max(viewport.size.height, 1), alignment: .top)
         .background(HMChatScrollBoundsBridge())
         .background(ChatScrollViewFinder(viewport: timeline))
         .onChange(of: drawnKey, initial: true) { _, drawn in
             guard drawn != nil else { return }
-            timeline.hold(start, in: ids, session: sessionKey)
+            // 只在初始/切会话（窗口 session 尚未建立）时把已画行记入窗口；
+            // 跳转/展开/裁剪后的窗口由 focus/expand/trim 维护，hold 会把 48 行压回 16 行尾窗且无补偿，不能在这里重复调用。
+            if timeline.window.session != sessionKey {
+                timeline.hold(start, in: ids, session: sessionKey)
+            }
+        }
+    }
+
+    /// 远程非尾部窗口向下展开一段；展开后若上沿超出上限，隔帧再从上方裁剪（避免两端补偿互相抵消）。
+    @MainActor
+    private func loadNewerPart(in ids: [String]) async {
+        guard !Task.isCancelled, !ids.isEmpty else { return }
+        guard timeline.window.session == sessionKey,
+              timeline.window.first == ids[timeline.window.start(in: ids, session: sessionKey)] else { return }
+        timeline.expandDown(in: ids, session: sessionKey)
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(60))
+            guard !Task.isCancelled, timeline.window.session == sessionKey else { return }
+            // 延迟裁剪用最新快照：并发 prepend 时旧 ids 会让 last/tail 写错。
+            let fresh = ChatTimelineRenderSnapshot(store: store)
+            guard !fresh.ids.isEmpty,
+                  let first = timeline.window.first, fresh.ids.contains(first) else { return }
+            timeline.trimHeadIfNeeded(in: fresh.ids, session: sessionKey)
+        }
+    }
+
+    /// 远程向上展开一段（只揭示已加载的更早消息）：先做一次上方增长补偿，隔帧再从下沿裁剪，
+    /// 避免同一次高度变化里混合两端导致补偿偏移。
+    @MainActor
+    private func remoteExpandOlder(to index: Int, in ids: [String]) {
+        guard timeline.window.session == sessionKey else { return }
+        timeline.expandUp(to: index, in: ids, session: sessionKey, force: true)
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(60))
+            guard !Task.isCancelled, timeline.window.session == sessionKey else { return }
+            // 延迟裁剪用最新快照：并发 prepend 时旧 ids 会让 last/tail 写错。
+            let fresh = ChatTimelineRenderSnapshot(store: store)
+            guard !fresh.ids.isEmpty,
+                  let first = timeline.window.first, fresh.ids.contains(first) else { return }
+            timeline.trimTailIfNeeded(in: fresh.ids, session: sessionKey)
+        }
+    }
+
+    /// 向上展开一段（远程：只揭示已加载的更早消息；本机：沿用原尾窗展开）。
+    @MainActor
+    private func loadOlderPart(start: Int, ids: [String]) async {
+        guard !Task.isCancelled, ids.indices.contains(start) else { return }
+        let above = ChatTimelineWindow.back(from: start)
+        guard timeline.window.session == sessionKey,
+              timeline.window.first == ids[start] else { return }
+        if store.usesExplicitOlderHistoryLoading {
+            remoteExpandOlder(to: above, in: ids)
+        } else {
+            timeline.addAbove { timeline.hold(above, in: ids, session: sessionKey) }
         }
     }
 
     @ViewBuilder
-    private func timelineMessageItem(_ message: ChatMessage) -> some View {
-        officialTimelineMessageItem(message)
+    private func timelineMessageItem(_ message: ChatMessage,
+                                     snapshot: ChatTimelineRenderSnapshot<Store>) -> some View {
+        officialTimelineMessageItem(message, snapshot: snapshot)
     }
 
     private struct OfficialMessageContext {
@@ -834,7 +1014,6 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
         let showSuffix: Bool
         let suffixItems: [OfficialFlowItem]
         let showRunningStatus: Bool
-        let showDegradation: Bool
         let showOlderControl: Bool
         let isUserAnchor: Bool
     }
@@ -856,15 +1035,16 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
         )
     }
 
-    private func officialContext(for message: ChatMessage) -> OfficialMessageContext? {
+    private func officialContext(for message: ChatMessage,
+                                snapshot: ChatTimelineRenderSnapshot<Store>) -> OfficialMessageContext? {
         let backend = store.activityDisplayBackend
         var resolvedTurn = message.turn
         var flow: OfficialTurnFlow?
         if let turn = resolvedTurn {
-            flow = store.officialTurnFlow(forTurn: turn)
+            flow = snapshot.flow(forTurn: turn, store: store)
         }
         if flow == nil, message.role == .user, resolvedTurn == nil,
-           store.messages.last?.id == message.id, let live = store.officialLiveTurnFlow {
+           snapshot.lastMessageID == message.id, let live = snapshot.liveFlow(store: store) {
             flow = live
             resolvedTurn = live.timeline.turn
         }
@@ -891,10 +1071,8 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
             return header.defaultOpen
         }()
 
-        let assistantMessages = store.messages.filter {
-            $0.role == .assistant && $0.turn == turn && !$0.text.isEmpty
-        }
-        let assistantIDs = assistantMessages.map { $0.id.uuidString }
+        // 快照按 turn 预计算的助手行 ID（原来每个可见行都 filter 全量消息）。
+        let assistantIDs = snapshot.assistantIDsByTurn[turn] ?? []
         let segments = flow.processSegments(forReplyMessageIDs: assistantIDs)
         let finalReplyID = flow.finalReplyMessageID() ?? assistantIDs.last
         let collapsedCompleted = header != nil && timeline.terminalKind != nil && !processOpen
@@ -911,7 +1089,6 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
                                               showPrefix: false, prefixItems: [],
                                               showSuffix: false, suffixItems: [],
                                               showRunningStatus: false,
-                                              showDegradation: false,
                                               showOlderControl: false,
                                               isUserAnchor: false)
             }
@@ -930,17 +1107,15 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
                 showSuffix: showProcess && !suffix.isEmpty,
                 suffixItems: showProcess ? suffix : [],
                 showRunningStatus: timeline.isOpen && isLastVisible,
-                showDegradation: showProcess && isFirstVisible && header != nil
-                    && !timeline.degradationNotes.isEmpty,
                 showOlderControl: showProcess && isFirstVisible
                     && (flow.olderStepsHasMore || flow.olderStepsLoading || flow.olderStepsError != nil),
                 isUserAnchor: false
             )
         }
 
-        if message.role == .user, assistantMessages.isEmpty {
-            let lastUser = store.messages.last { $0.role == .user && ($0.turn == turn || $0.turn == nil) }
-            guard lastUser?.id == message.id else { return nil }
+        if message.role == .user, assistantIDs.isEmpty {
+            let lastUserID = snapshot.lastUserID(forTurn: turn)
+            guard lastUserID == message.id else { return nil }
             guard header != nil || timeline.isOpen || flow.hasProcessContent else { return nil }
             let items = segments.first ?? []
             let shouldShowProcess = switchOn && processOpen
@@ -952,8 +1127,6 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
                 prefixItems: shouldShowProcess ? items : [],
                 showSuffix: false, suffixItems: [],
                 showRunningStatus: switchOn && timeline.isOpen,
-                showDegradation: shouldShowProcess && header != nil
-                    && !timeline.degradationNotes.isEmpty,
                 showOlderControl: shouldShowProcess
                     && (flow.olderStepsHasMore || flow.olderStepsLoading || flow.olderStepsError != nil),
                 isUserAnchor: true
@@ -963,15 +1136,16 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
     }
 
     @ViewBuilder
-    private func officialTimelineMessageItem(_ message: ChatMessage) -> some View {
-        if let context = officialContext(for: message) {
+    private func officialTimelineMessageItem(_ message: ChatMessage,
+                                             snapshot: ChatTimelineRenderSnapshot<Store>) -> some View {
+        if let context = officialContext(for: message, snapshot: snapshot) {
             if !context.showCore && !context.showHeader && !context.showPrefix
                 && !context.showSuffix && !context.showRunningStatus {
                 EmptyView()
             } else {
             VStack(alignment: .leading, spacing: HMChatMetrics.clustered) {
                 if context.isUserAnchor {
-                    if context.showCore { legacyTimelineMessageItem(message, suppressLegacyActivity: true) }
+                    if context.showCore { legacyTimelineMessageItem(message, suppressLegacyActivity: true, snapshot: snapshot) }
                     if context.showHeader, let header = context.header {
                         OfficialTurnHeaderView(state: header,
                                                choice: officialChoiceBinding(for: context.turn))
@@ -984,7 +1158,7 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
                     }
                     officialFlowSection(context, message: message)
                     if context.showCore {
-                        legacyTimelineMessageItem(message, suppressLegacyActivity: true)
+                        legacyTimelineMessageItem(message, suppressLegacyActivity: true, snapshot: snapshot)
                     }
                     if context.showSuffix {
                         OfficialFlowItemsView(items: context.suffixItems,
@@ -1001,10 +1175,10 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
             }
         } else {
             let officialExists: Bool = {
-                if let turn = message.turn, store.officialTurnFlow(forTurn: turn) != nil { return true }
-                return message.role == .user && store.officialLiveTurnFlow != nil
+                if let turn = message.turn, snapshot.flow(forTurn: turn, store: store) != nil { return true }
+                return message.role == .user && snapshot.liveFlow(store: store) != nil
             }()
-            legacyTimelineMessageItem(message, suppressLegacyActivity: officialExists)
+            legacyTimelineMessageItem(message, suppressLegacyActivity: officialExists, snapshot: snapshot)
         }
     }
 
@@ -1025,13 +1199,6 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
                                   onLoadDetail: { step, turn in
                                       Task { await store.loadActivityStepDetail(step, turn: turn) }
                                   })
-        }
-        if context.showDegradation {
-            Text(context.flow.timeline.degradationNotes.joined(separator: "；"))
-                .font(.system(size: 11.5 * settings.chatFontScale))
-                .foregroundStyle(HMColor.textTertiary)
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityLabel("过程顺序说明：\(context.flow.timeline.degradationNotes.joined(separator: "；"))")
         }
         if context.isUserAnchor && context.showRunningStatus {
             OfficialRunningStatusView(startedAt: context.flow.timeline.startedAt ?? store.turnStartedAt)
@@ -1056,7 +1223,8 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
 
     @ViewBuilder
     private func legacyTimelineMessageItem(_ message: ChatMessage,
-                                           suppressLegacyActivity: Bool = false) -> some View {
+                                           suppressLegacyActivity: Bool = false,
+                                           snapshot: ChatTimelineRenderSnapshot<Store>) -> some View {
         if let rawRichRow = store.conversationRow(for: message) {
             let richRow: ConversationRow = {
                 var resolved = suppressLegacyActivity ? rowWithoutActivity(rawRichRow) : rawRichRow
@@ -1084,7 +1252,7 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
             if !suppressLegacyActivity,
                store.showsLiveActivityBlock,
                store.turnStartedAt != nil,
-               message.id == store.messages.last?.id,
+               message.id == snapshot.lastMessageID,
                message.role == .assistant,
                richActivity == nil,
                store.liveActivityGroup != nil {
@@ -1105,15 +1273,16 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
                                 })
                 .id(message.id)
         } else if message.role != .tool {
-            let isLastAssistant = message.role == .assistant && message.id == lastAssistantID
-            let isStreamingMessage = store.isSending && isLastAssistant && store.messages.last?.id == message.id
-            let showActions = message.role == .assistant && !isStreamingMessage && !message.text.isEmpty
+            let isLastAssistant = message.role == .assistant && message.id == snapshot.lastAssistantID
+            let isStreamingMessage = store.isSending && isLastAssistant && snapshot.lastMessageID == message.id
+            let showActions = message.role == .assistant && !isStreamingMessage
+                && !message.text.isEmpty && message.isTurnTail
             let historyActivity = suppressLegacyActivity ? nil : store.activityGroup(for: message)
             if !suppressLegacyActivity,
                store.showsLiveActivityBlock,
                message.role == .assistant,
-               message.id == lastAssistantID,
-               store.messages.last?.id == message.id,
+               message.id == snapshot.lastAssistantID,
+               snapshot.lastMessageID == message.id,
                store.turnStartedAt != nil,
                historyActivity == nil,
                store.liveActivityGroup != nil {
@@ -1156,8 +1325,10 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
         }
     }
 
-    private func timelineEarlyEvents<Base: View>(_ base: Base, proxy: ScrollViewProxy) -> some View {
-        return timelineSessionEvents(timelineLifecycleEvents(base), proxy: proxy)
+    private func timelineEarlyEvents<Base: View>(_ base: Base,
+                                                  proxy: ScrollViewProxy,
+                                                  snapshot: ChatTimelineRenderSnapshot<Store>) -> some View {
+        return timelineSessionEvents(timelineLifecycleEvents(base), proxy: proxy, snapshot: snapshot)
     }
 
     private func timelineLifecycleEvents<Base: View>(_ base: Base) -> some View {
@@ -1183,7 +1354,9 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
             }
     }
 
-    private func timelineSessionEvents<Base: View>(_ base: Base, proxy: ScrollViewProxy) -> some View {
+    private func timelineSessionEvents<Base: View>(_ base: Base,
+                                                   proxy: ScrollViewProxy,
+                                                   snapshot: ChatTimelineRenderSnapshot<Store>) -> some View {
         return base
             .onChange(of: store.currentSessionID) { _, _ in
                 Task { await store.refreshSlashCommands() }
@@ -1198,7 +1371,7 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
                 }
             }
             .background {
-                ChatTimelineFollow(messages: store.messages, isSending: store.isSending) {
+                ChatTimelineFollow(messages: snapshot.messages, isSending: store.isSending) {
                     guard !isJumpScrolling else { return }
                     followBottom = true
                     scrollToBottom(proxy, animated: false)
@@ -1209,7 +1382,9 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
             }
     }
 
-    private func timelineLateEvents<Base: View>(_ base: Base, proxy: ScrollViewProxy) -> some View {
+    private func timelineLateEvents<Base: View>(_ base: Base,
+                                                 proxy: ScrollViewProxy,
+                                                 snapshot: ChatTimelineRenderSnapshot<Store>) -> some View {
         return timelineStatsAndSceneEvents(
             timelineKeyboardEvents(timelineScrollRequestEvents(base, proxy: proxy)),
             proxy: proxy)
@@ -1264,15 +1439,6 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
     }
 
     @MainActor
-    private func loadOlderPart(start: Int, ids: [String]) async {
-        guard !Task.isCancelled, ids.indices.contains(start) else { return }
-        let above = ChatTimelineWindow.back(from: start)
-        guard timeline.window.session == sessionKey,
-              timeline.window.first == ids[start] else { return }
-        timeline.addAbove { timeline.hold(above, in: ids, session: sessionKey) }
-    }
-
-    @MainActor
     private func loadOlderPage() async {
         guard !Task.isCancelled, !store.isSending, store.pendingBusySends.isEmpty,
               store.hasMoreHistory, !store.isLoadingOlderHistory else { return }
@@ -1281,19 +1447,23 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
 
     // MARK: - 远程显式单页翻更早历史（下拉松手 / 顶部按钮；一次一页）
 
-    private var canExplicitlyLoadOlder: Bool {
+    private func canExplicitlyLoadOlder(in ids: [String]) -> Bool {
         store.usesExplicitOlderHistoryLoading
             && store.isReady
             && store.hasMoreHistory
             && !store.isLoadingOlderHistory
             && (store.olderHistoryError?.isEmpty ?? true)
+            // 只有窗口已经顶到已加载历史头部时才允许显式翻页；否则先让上滑展开已加载的更早消息。
+            && timeline.window.isAtHead(in: ids, session: sessionKey)
     }
 
     @ViewBuilder
-    private func timelineRemoteOlderEvents<Base: View>(_ base: Base, proxy: ScrollViewProxy) -> some View {
+    private func timelineRemoteOlderEvents<Base: View>(_ base: Base,
+                                                       proxy: ScrollViewProxy,
+                                                       snapshot: ChatTimelineRenderSnapshot<Store>) -> some View {
         if store.usesExplicitOlderHistoryLoading {
             base
-                .modifier(ChatRemotePullOlderModifier(enabled: canExplicitlyLoadOlder,
+                .modifier(ChatRemotePullOlderModifier(enabled: canExplicitlyLoadOlder(in: snapshot.ids),
                                                       threshold: 56,
                                                       onArmedChange: { armed in
                                                           if remoteOlderPullArmed != armed {
@@ -1301,76 +1471,30 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
                                                           }
                                                       },
                                                       onTrigger: { beginRemoteOlderLoad() }))
-                .onChange(of: messageIDs.first) { _, newFirst in
-                    handleRemoteFirstMessageChange(newFirst, proxy: proxy)
-                }
                 .onDisappear {
                     if remoteOlderPullArmed { remoteOlderPullArmed = false }
-                    pendingRemoteOlderAnchorID = nil
-                    remoteOlderAnchorRestoreToken &+= 1
                 }
         } else {
             base
         }
     }
 
+    /// 远程显式翻页：一次一页。加载完成前先记录内容高度与锚点，加载完成后用一次性内容增长
+    /// 补偿把阅读位置保持在原锚点，不调用 scrollTo、不反复采样，不与手指/惯性滚动打架。
     private func beginRemoteOlderLoad() {
-        // 失败重试也要能进入这里（所以不要求 olderHistoryError 为空）；在途互斥由 store 保证。
         guard store.usesExplicitOlderHistoryLoading,
               store.isReady,
               store.hasMoreHistory,
-              !store.isLoadingOlderHistory,
-              let anchor = store.messages.first?.id else { return }
-        // 记录触发时的首条消息：新页插入头部并布局稳定后，把阅读位置锚回这条消息（不跳顶）。
-        pendingRemoteOlderAnchorID = anchor
+              !store.isLoadingOlderHistory else { return }
+        let anchorID = store.messages.first?.id
+        let expectedHeight = timeline.scrollView?.contentSize.height ?? 0
         Task { @MainActor in
             let changed = await store.loadOlderHistory()
-            guard !Task.isCancelled else { return }
-            // 若本次调用只是被在途请求挡回（未真正发页），不要清掉真正那次的锚点。
-            if !changed, !store.isLoadingOlderHistory, pendingRemoteOlderAnchorID == anchor {
-                pendingRemoteOlderAnchorID = nil
-            }
+            guard !Task.isCancelled, changed, anchorID != nil else { return }
+            await Task.yield()
+            // 新页插在锚点上方；一次性补偿保持锚点在屏幕上的位置不变。
+            timeline.compensateGrowthFrom(expectedHeight) {}
         }
-    }
-
-    private func handleRemoteFirstMessageChange(_ newFirst: String?, proxy: ScrollViewProxy) {
-        guard store.usesExplicitOlderHistoryLoading else { return }
-        guard let anchor = pendingRemoteOlderAnchorID else { return }
-        guard store.messages.contains(where: { $0.id == anchor }) else {
-            pendingRemoteOlderAnchorID = nil
-            return
-        }
-        guard newFirst != anchor.uuidString else { return }
-        pendingRemoteOlderAnchorID = nil
-        remoteOlderAnchorRestoreToken &+= 1
-        let token = remoteOlderAnchorRestoreToken
-        Task { @MainActor in
-            await restoreRemoteOlderAnchor(anchor, token: token, proxy: proxy)
-        }
-    }
-
-    @MainActor
-    private func restoreRemoteOlderAnchor(_ anchorID: UUID, token: Int, proxy: ScrollViewProxy) async {
-        // 先让 SwiftUI 提交新插入行的首轮布局；随后持续采样底层滚动内容高度，稳定后再锚回原首条消息。
-        await Task.yield()
-        guard !Task.isCancelled, remoteOlderAnchorRestoreToken == token else { return }
-        applyRemoteAnchorScroll(anchorID, proxy: proxy)
-        var lastHeight: CGFloat = -1
-        var stableSamples = 0
-        for _ in 0..<16 {
-            try? await Task.sleep(nanoseconds: 32_000_000)
-            guard !Task.isCancelled, remoteOlderAnchorRestoreToken == token else { return }
-            let height = timeline.scrollView?.contentSize.height ?? -1
-            if height > 0, abs(height - lastHeight) < 0.5 {
-                stableSamples += 1
-                if stableSamples >= 3 { break }
-            } else {
-                stableSamples = 0
-            }
-            lastHeight = height
-        }
-        guard !Task.isCancelled, remoteOlderAnchorRestoreToken == token else { return }
-        applyRemoteAnchorScroll(anchorID, proxy: proxy)
     }
 
     @MainActor
@@ -1400,19 +1524,23 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
         }
     }
 
-    // MARK: - 轮次导航目标滚动（稳定消息 UUID → 本地窗口展开/补页后滚动）
+    // MARK: - 轮次导航目标滚动（稳定消息 UUID → 本地窗口展开/远程窗口聚焦后滚动）
 
-    private func timelineJumpEvents<Base: View>(_ base: Base, proxy: ScrollViewProxy) -> some View {
+    private func timelineJumpEvents<Base: View>(_ base: Base,
+                                                proxy: ScrollViewProxy,
+                                                snapshot: ChatTimelineRenderSnapshot<Store>) -> some View {
         return base.task(id: jumpMessageID?.wrappedValue) {
             guard let target = jumpMessageID?.wrappedValue else { return }
-            await performJumpScroll(to: target, proxy: proxy)
+            await performJumpScroll(to: target, proxy: proxy, snapshot: snapshot)
         }
     }
 
-    /// 只在主线程执行：必要时先让本机分段窗口包含目标行（远程本来就是完整已加载列表），
-    /// 等 SwiftUI 提交行与内容高度稳定后无动画滚到目标；远程补页/本机重建后的稳定 UUID 均复用。
+    /// 只在主线程执行：本机先把窗口展开到目标行；远程直接聚焦到目标附近的有界窗口，
+    /// 不把全部已加载历史铺出来。等 SwiftUI 提交目标窗口后无动画一次性滚到目标。
     @MainActor
-    private func performJumpScroll(to target: UUID, proxy: ScrollViewProxy) async {
+    private func performJumpScroll(to target: UUID,
+                                   proxy: ScrollViewProxy,
+                                   snapshot: ChatTimelineRenderSnapshot<Store>) async {
         jumpScrollToken &+= 1
         let token = jumpScrollToken
         isJumpScrolling = true
@@ -1427,63 +1555,35 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
 
         followBottom = false
         await Task.yield()
-        guard !Task.isCancelled else { return }
-        var foundIndex = store.messages.firstIndex(where: { $0.id == target })
-        if foundIndex == nil {
+        guard !Task.isCancelled, jumpScrollToken == token else { return }
+
+        // 重试循环内每次重新读 store.messages 重建快照：store 批量发布后目标才出现，
+        // 用 task 求值时的旧 snapshot 会找不到目标、focus 用旧 ids，导致跳第一轮失败或锚错。
+        var latest = snapshot
+        var targetIndex = latest.index(of: target)
+        if targetIndex == nil {
             // store 的 @Published 提交与 SwiftUI 体更新可能差一个 runloop，短暂等待稳定 UUID 出现。
             for _ in 0..<6 {
                 do { try await Task.sleep(for: .milliseconds(40)) } catch { return }
-                guard !Task.isCancelled else { return }
-                foundIndex = store.messages.firstIndex(where: { $0.id == target })
-                if foundIndex != nil { break }
+                guard !Task.isCancelled, jumpScrollToken == token else { return }
+                latest = ChatTimelineRenderSnapshot(store: store)
+                targetIndex = latest.index(of: target)
+                if targetIndex != nil { break }
             }
         }
-        guard let targetIndex = foundIndex else { return }
+        guard let targetIndex, latest.ids.indices.contains(targetIndex) else { return }
 
-        if !store.usesExplicitOlderHistoryLoading {
-            let ids = messageIDs
-            if ids.indices.contains(targetIndex) {
-                timeline.hold(targetIndex, in: ids, session: sessionKey)
-            }
+        if store.usesExplicitOlderHistoryLoading {
+            // 远程：聚焦目标附近一段（目标在上沿，后续下滚再逐段展开），而不是铺开全部已加载历史。
+            timeline.focus(on: targetIndex, in: latest.ids, session: sessionKey)
+        } else {
+            timeline.hold(targetIndex, in: latest.ids, session: sessionKey)
         }
 
-        // 让 SwiftUI 提交新的可见窗口/消息行，并等底层内容高度稳定；随后多跑一拍再次锚定。
+        // 等 SwiftUI 提交目标窗口的首轮布局，一次性锚定；不再做多轮高度采样或重复 scrollTo。
         await Task.yield()
         do { try await Task.sleep(for: .milliseconds(32)) } catch { return }
-        guard !Task.isCancelled, jumpScrollToken == token,
-              store.messages.contains(where: { $0.id == target }) else { return }
-        if let scroll = timeline.scrollView {
-            var lastHeight: CGFloat = -1
-            var stableSamples = 0
-            for _ in 0..<18 {
-                guard !Task.isCancelled, jumpScrollToken == token else { return }
-                let height = scroll.contentSize.height
-                if height > 0, abs(height - lastHeight) < 0.5 {
-                    stableSamples += 1
-                    if stableSamples >= 3 { break }
-                } else {
-                    stableSamples = 0
-                }
-                lastHeight = height
-                do { try await Task.sleep(for: .milliseconds(32)) } catch { return }
-            }
-        } else {
-            do { try await Task.sleep(for: .milliseconds(96)) } catch { return }
-        }
-        guard !Task.isCancelled, jumpScrollToken == token,
-              store.messages.contains(where: { $0.id == target }) else { return }
-        applyRemoteAnchorScroll(target, proxy: proxy)
-        do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
-        guard !Task.isCancelled, jumpScrollToken == token,
-              store.messages.contains(where: { $0.id == target }) else { return }
-        applyRemoteAnchorScroll(target, proxy: proxy)
-        do { try await Task.sleep(for: .milliseconds(220)) } catch { return }
-        guard !Task.isCancelled, jumpScrollToken == token,
-              store.messages.contains(where: { $0.id == target }) else { return }
-        applyRemoteAnchorScroll(target, proxy: proxy)
-        do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
-        guard !Task.isCancelled, jumpScrollToken == token,
-              store.messages.contains(where: { $0.id == target }) else { return }
+        guard !Task.isCancelled, jumpScrollToken == token else { return }
         applyRemoteAnchorScroll(target, proxy: proxy)
     }
 
@@ -2122,8 +2222,11 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
 
     /// 展开态输入栏占位按能力区分：本机保持原长文案；仅图片能力提示图片；无附件能力保持诚实占位。
     private var composerPlaceholderText: String {
-        if store.capabilities.supportsFileAttachments {
+        if store.capabilities.supportsFileAttachments && store.capabilities.supportsLocalFileUpload {
             return "发消息或创建任务，/ 调用指令，@ 文件或对话"
+        }
+        if store.capabilities.supportsFileAttachments {
+            return "发消息、添加图片或文件…"
         }
         if store.capabilities.supportsComposerAttachments {
             return "发消息或添加图片…"
@@ -2132,8 +2235,11 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
     }
 
     private var attachButtonAccessibilityLabel: String {
-        if store.capabilities.supportsFileAttachments {
+        if store.capabilities.supportsFileAttachments && store.capabilities.supportsLocalFileUpload {
             return "添加图片、拍照、文件或斜杠命令"
+        }
+        if store.capabilities.supportsFileAttachments {
+            return "添加图片、拍照或文件"
         }
         if store.capabilities.supportsComposerAttachments {
             return "添加图片或拍照"
@@ -2491,6 +2597,10 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
     /// 复制成功才加入草稿，失败在 composer 显示清晰中文原因，不乐观添加；大文件不阻塞主线程。
     private func importFiles(from urls: [URL]) {
         guard !urls.isEmpty else { return }
+        if !store.capabilities.supportsLocalFileUpload {
+            importRemoteFiles(from: urls)
+            return
+        }
         let key = draftKey
         imageError = nil
         let uploadsDir = currentWorkspaceRoot().appendingPathComponent("uploads", isDirectory: true)
@@ -2544,6 +2654,68 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
         }
     }
 
+    /// 远程附件：只把系统选择器给的临时文件复制到 App 自己的暂存目录；发送时再由远程 store
+    /// 分片上传到电脑端本会话收件箱，不在手机上伪造工作区路径。
+    private func importRemoteFiles(from urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        let key = draftKey
+        imageError = nil
+        let fm = FileManager.default
+        guard let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask).first else {
+            imageError = "无法创建附件暂存目录。"
+            return
+        }
+        let outbox = caches.appendingPathComponent("HarnessMobileRemoteOutbox", isDirectory: true)
+        do {
+            try fm.createDirectory(at: outbox, withIntermediateDirectories: true)
+        } catch {
+            imageError = "无法创建附件暂存目录：\(error.localizedDescription)"
+            return
+        }
+        var plan: [(source: URL, dest: URL, originalName: String)] = []
+        var reserved: Set<String> = []
+        for url in urls {
+            let originalName = url.lastPathComponent.isEmpty ? "file" : url.lastPathComponent
+            let dest = hmUniqueFileURL(for: hmSanitizedFileName(originalName), in: outbox, reserved: reserved)
+            reserved.insert(dest.path)
+            plan.append((url, dest, originalName))
+        }
+        let store = self.store
+        DispatchQueue.global(qos: .userInitiated).async {
+            var imported: [PendingFileAttachment] = []
+            var failures: [(name: String, reason: String)] = []
+            for item in plan {
+                let accessed = item.source.startAccessingSecurityScopedResource()
+                defer {
+                    if accessed { item.source.stopAccessingSecurityScopedResource() }
+                }
+                do {
+                    try FileManager.default.copyItem(at: item.source, to: item.dest)
+                    let size = (try? item.dest.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                    let name = item.dest.lastPathComponent
+                    imported.append(PendingFileAttachment(
+                        relativePath: "",
+                        name: name,
+                        byteCount: Int64(size),
+                        localFileURL: item.dest
+                    ))
+                } catch {
+                    failures.append((item.originalName, error.localizedDescription))
+                }
+            }
+            DispatchQueue.main.async {
+                if !imported.isEmpty {
+                    store.appendDraftFiles(imported, for: key)
+                    HMHaptics.select()
+                }
+                if !failures.isEmpty {
+                    let shown = failures.prefix(2).map { "\($0.name)（\($0.reason)）" }.joined(separator: "、")
+                    imageError = "以下文件处理失败：\(shown)\(failures.count > 2 ? "等 \(failures.count) 个" : "")"
+                }
+            }
+        }
+    }
+
     private func hmSanitizedFileName(_ raw: String) -> String {
         var allowed = CharacterSet.alphanumerics
         allowed.insert(charactersIn: "._-")
@@ -2588,7 +2760,9 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
         let files = pendingFiles
         let rawDraft = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         let images = pendingImages.map(\.data)
-        let text = composedPromptText(base: draft, files: files)
+        let text = store.capabilities.supportsLocalFileUpload
+            ? composedPromptText(base: draft, files: files)
+            : draft
         if let command = matchedSlashCommand(in: rawDraft) {
             guard !isRunningCommand else { return }
             if !files.isEmpty {
@@ -2627,7 +2801,9 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
         guard canSendBusy else { return }
         let files = pendingFiles
         let images = pendingImages.map(\.data)
-        let text = composedPromptText(base: draft, files: files)
+        let text = store.capabilities.supportsLocalFileUpload
+            ? composedPromptText(base: draft, files: files)
+            : draft
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty && images.isEmpty && files.isEmpty { return }
         if matchedSlashCommand(in: draft.trimmingCharacters(in: .whitespacesAndNewlines)) != nil {
@@ -2829,9 +3005,21 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
         }
     }
 
+    /// 远程长会话里如果窗口聚焦在历史中段（不贴尾），贴底/跟随最新输出前先切回尾部尾窗，
+    /// 否则底部哨兵只是窗口下沿，滚到的是已画行而不是真正的最新消息。
+    private func ensureTailWindow() {
+        guard store.usesExplicitOlderHistoryLoading else { return }
+        guard timeline.window.session == sessionKey, !timeline.window.followsTail else { return }
+        guard !store.messages.isEmpty else { return }
+        let ids = store.messages.map(\.id.uuidString)
+        timeline.resetTail(in: ids, session: sessionKey)
+    }
+
     /// 下一轮布局后滚到稳定底部哨兵（Fish Pocket 同款）；是否应滚由调用方根据 followBottom 决定。
     private func scrollToBottom(_ proxy: ScrollViewProxy, animated: Bool = true) {
+        ensureTailWindow()
         Task { @MainActor in
+            await Task.yield()
             if animated, !reduceMotion {
                 withAnimation(.easeOut(duration: 0.2)) {
                     proxy.scrollTo(chatBottomAnchorID, anchor: .bottom)
@@ -3264,7 +3452,7 @@ struct MessageBubble: View {
             if !message.text.isEmpty {
                 HMMarkdownText(text: message.text, isStreaming: isStreaming)
             }
-            if let footer = message.footer {
+            if message.isTurnTail, let footer = message.footer {
                 usageFooter(footer)
             }
             if showsCopyAction && !isStreaming {
@@ -3292,7 +3480,7 @@ struct MessageBubble: View {
         .accessibilityElement(children: .combine)
     }
 
-    /// 已完成的助手回复只提供逐条「复制」；分叉是整段会话级操作，统一由侧栏原生 contextMenu 提供。
+    /// 每轮收口后的最终助手回复才提供「复制」；分叉是整段会话级操作，统一由侧栏原生 contextMenu 提供。
     /// 重新生成/点赞点踩暂未接入（官方移动端 overlay 已禁用 feedback 类插件，且无 regenerate RPC），故不放置假按钮。
     private var messageActionsRow: some View {
         HStack(spacing: 8) {

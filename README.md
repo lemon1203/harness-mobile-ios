@@ -6,7 +6,13 @@
 
 ## 当前状态（2026-12-29）
 
-- **最新版本：build 94（远程历史图片加载/缓存/画廊 + OpenCode 查看器，本次提交待推送）**。build 94 内容：
+- **最新版本：build 95（官方过程/运行状态对齐、上下文压缩折叠、远程非图片文件附件、顶部遮罩与长会话性能，本次提交待推送）**。build 95 内容：
+  - **过程与运行状态**：聊天 UI 隐藏历史重建降级说明；过程组展开内容整组收进圆角卡；思考/工具行只留官方标题；鱼尾用官方 60 帧 APNG 精灵图 3.0s 循环；运行态文字/鱼尾改官方亮/暗蓝，过程标题/计时文字改 15° 左→右高光带扫过；复制/用量/时间只在每轮收口后的最终助手回复显示。
+  - **上下文压缩**：远程 compaction 行不再展开完整摘要，改官方式单行 marker（上下文已压缩 · 已压缩 N 条历史记录…），点按后用独立 sheet 查看完整摘要 Markdown；running/failed 有对应状态。
+  - **远程文件附件**：`+` 菜单新增非图片文件附件；文件经 `upload/begin→chunk→finish` 上传到电脑端本会话收件箱，以 `@路径`（含空格 `@"路径"`）随 text 发送；支持纯文件/图文混发，失败/取消恢复文字+图片+文件草稿并保留暂存，成功后清理暂存。
+  - **顶部遮罩/长会话性能**：顶部遮罩改纯 `HMColor.canvas` wash，顶部到胶囊纯色、胶囊下方 smoothstep 渐隐（无灰雾/硬边）；长会话改为有界双向窗口（最多 48 行）逐段渲染，跳第一轮只聚焦目标附近；渲染快照消除每行全量消息扫描；远程 messages 缓存/增量历史/flow 版本缓存/`jumpToTurn` 批量暂存发布；翻页/跳转改单次 contentOffset 增量补偿。
+  - **验证**：`check.py` PASS（95 Swift）、两套 replay、`git diff --check` 0；第一轮独立审查 `workbuddygjb/hy4.1-flash` + 二轮聚焦 `workbuddygjb/kimi-k3.2-flash` 的 P0/P1 全部修复；Windows 无 swiftc，未本地编译；CI/真机待验收。
+- **build 94（`bbe9ea7`，已推送）：远程历史图片加载/缓存/画廊 + OpenCode 查看器。**
   - **远程历史图片**：新增 `AIHubDirectClient.fetchSessionAttachment`（POST `session/attachment {sessionId, attachmentId}`，v2 E2EE JSON）；新增 `RemoteAttachmentCache`（只接受 `sha256:<64位小写hex>`，Caches/`HarnessMobileRemoteAttachments`，后台读写、`.atomic`，**64MB 磁盘上限 + 按修改时间清理旧普通文件**，当前写入文件永不删除）；`RemoteConversationStore` 订阅 `history.$items` + load/refresh/loadOlder 补触发，磁盘优先→网络→写盘，内存 cache/loading/failed/tasks/epoch，取消/失败不串写；历史 user/assistant 图片都填入 `ChatMessage.images`（兼容 `inlineData`），`conversationRow` 注入真实缩略图并在 `ChatView` 接入会话画廊；`SessionMediaSheet` 远程快照收录已加载图片。
   - **画廊/预览对齐 OpenCode 默认查看器**：黑底；画廊初始隐藏 chrome（单图预览初始显示、VoiceOver 强制可见），单击图片/占位切换；左上 50pt 圆形玻璃关闭、顶部居中真实文件名（15pt medium、middle 截断、无 1/N 计数）、右下 48pt 高交互玻璃胶囊内保存→分享各 44×44（17pt medium 白图标，未就绪/保存中禁用 0.35）、顶部反馈；下滑拖拽图片向 0.6 缩小且 chrome 淡出，状态栏只随控件显隐；`ZoomableImageView` 增加 onSingleTap（require doubleTap fail）；画廊解码缓存按 id+字节数+hash+failed，换页 HMHaptics.select，saveToken 防快速切页回调串写。
   - **验证**：`check.py` PASS（95 Swift）、两套 replay ALL PASS、`git diff --check` 0；步骤1/2 独立审查均无 P0/P1，P2 已修复；Windows 无 swiftc，未本地编译；CI/真机待验收。
@@ -94,14 +100,15 @@
 - build 56 = **M2a 远程可对话首版**：统一 `ChatView` 里的远程会话支持发送文本、停止生成、SSE v2 实时流（`/session/stream`）、重连退避、`resync-required` 回退权威快照、乐观消息 + `clientMessageId` 幂等 + `/session/delivery` 不确定结果核对 + 失败恢复草稿 + 403 降级只读。
 - 之前关键节点：build 49 修完 5 条真机 UI/行为反馈（用户确认没问题）；build 52/53 抽取 `ConversationStoreProtocol` 并把 `ChatView` 等泛型化（CI 编译错由 53 修，用户真机确认本机回归正常）；build 54 远程只读接入统一 `ChatView`（`RemoteConversationStore` 只读版，真机可用，但暴露“更早消息加载卡住”）；build 55 修为连续翻页 drain；build 56 重写 `RemoteConversationStore` 加入发送/停止/SSE，并保留 55 的修复；build 57 以独立游标显式单页替代 55 的 drain。
 - **本机回归正常**（build 53 真机确认）。**build 54 真机确认**统一 ChatView 远程只读页可显示、无闪退。
-- **仍缺（后续）**：远程审批/提问交互、远程任意文件附件与语音、远程 Agent 权限/团队切换、目标/待办/统计、队列/插话、远程 `/session/search`、真实未读/已读、Compact/真实会话导出、APNs 后台推送尚未接；远程模型切换（`session/models` + `session/select-model`）和远程新建会话（`session/new`）已在 build 79 接入；媒体列表基于已加载消息中的图片/文件/链接（不额外全量索引服务端；build 94 起远程历史图片会真实加载并缓存，未加载/不可用时诚实占位）；会话信息中未读/压缩/分享只保留占位，本机删除走真实回收站，远程无删除/回收站端点故隐藏；远程写动作（置顶/重命名/分叉/归档/取消归档/工作区重命名/加目录/删除）已在 build 78 按真实插件端点与权限门控接入；斜杠命令只提示不显示输出；旧 `RemoteHistoryView/Store` 暂留回退。
+- **仍缺（后续）**：远程审批/提问交互、语音、远程 Agent 权限/团队切换、目标/待办/统计、队列/插话、远程 `/session/search`、真实未读/已读、Compact/真实会话导出、APNs 后台推送尚未接；远程模型切换（`session/models` + `session/select-model`）和远程新建会话（`session/new`）已在 build 79 接入；远程非图片文件附件已在 build 95 接入；媒体列表基于已加载消息中的图片/文件/链接（不额外全量索引服务端；build 94 起远程历史图片会真实加载并缓存，未加载/不可用时诚实占位）；会话信息中未读/压缩/分享只保留占位，本机删除走真实回收站，远程无删除/回收站端点故隐藏；远程写动作（置顶/重命名/分叉/归档/取消归档/工作区重命名/加目录/删除）已在 build 78 按真实插件端点与权限门控接入；斜杠命令只提示不显示输出；旧 `RemoteHistoryView/Store` 暂留回退。
 - 未提交的 ESM 模拟器 WIP（`nodejs-project/patches/plugins/ios-runtime/{node-cli,node-worker-harness}.mjs`、`nodejs-project/tests/node-esm.test.mjs`）**永久不推**，不要混入任何提交。
 
 ## 最近版本
 
 | build | 提交 | 内容 | 状态 |
 |---|---|---|---|
-| 94 | 本次提交 | 远程历史图片真实加载/磁盘缓存（64MB 上限）/媒体页缩略图；画廊与单图预览按 OpenCode 默认查看器重做（黑底、控件隐藏+单击切换、左上 50pt 关闭、居中真实文件名、右下 48pt 胶囊保存/分享 44×44、下滑缩放淡出、解码缓存/saveToken） | 本次推送；check.py（95 Swift）/两套 replay/diff check 通过；独立审查无 P0/P1；Windows 未编译；CI/真机待验收 |
+| 95 | 本次提交 | 官方过程/运行状态对齐（隐藏降级说明、过程组卡、标题精简、60 帧鱼尾、官方蓝色+扫光）；每轮收口 footer/复制；上下文压缩单行 marker+摘要 sheet；远程非图片文件附件（收件箱上传+`@路径`）；顶部遮罩纯 canvas smoothstep；长会话双向窗口化/渲染快照/单次锚点补偿 + 远程缓存/增量历史/flow 版本/跳转批量暂存 | 本次推送；check.py（95 Swift）/两套 replay/diff check 通过；hy4.1-flash + Kimi 审查 P0/P1 已修；Windows 未编译；CI/真机待验收 |
+| 94 | `bbe9ea7` | 远程历史图片真实加载/磁盘缓存（64MB 上限）/媒体页缩略图；画廊与单图预览按 OpenCode 默认查看器重做（黑底、控件隐藏+单击切换、左上 50pt 关闭、居中真实文件名、右下 48pt 胶囊保存/分享 44×44、下滑缩放淡出、解码缓存/saveToken） | 已推送；CI/真机待验收 |
 | 93 | `ee9427f` | 助手输出无头像全宽、去自建输入占位/光标；聊天流去文件卡片；远程 75ms 合并刷新；实时思考详情叠加/节流刷新/防无限转圈；官方 DSH 文案与状态保留 | 已推送；CI/真机待验收 |
 | 92 | `e739ad4` | 远程图片附件发送：能力位拆图片/文件；`AIHubDirectClient` 增加 v2 分片 upload 与带图 `session/send`（≤1.5MB 内联/大图 uploadId）；远程草稿 text+images、乐观/回声/历史本地像素缓存、上传取消与失败/不确定恢复；远程 `+` 打开图片入口 | 已推送；CI/真机待验收 |
 | 91 | `9276ae9` | 会话主体排版：`HMChatMetrics` 令牌；用户气泡 `HMUserBubbleLayout` 78% 尾对齐/短文本收缩；Markdown 17pt/4.5 行距/标题 22·20·18/代码 15pt 等宽；时间线 16/20 节奏；过程卡外层 14/内层 10 与 4/8/12 间距 | 已推送；CI/真机结果未回传 |
@@ -233,7 +240,7 @@ Remove-Item "$repo\tools\dev_checks\__pycache__" -Recurse -Force -ErrorAction Si
 | Target / Scheme | HarnessMobile |
 | Bundle ID | com.lemon1203.harnessmobile |
 | URL Scheme | harnessmobile |
-| 版本 | MARKETING_VERSION `1.0.0`；CURRENT_PROJECT_VERSION 以 `project.yml` 为准（当前 build 94：远程历史图片加载/缓存 + 画廊/预览重做，推送后 CI/真机验收） |
+| 版本 | MARKETING_VERSION `1.0.0`；CURRENT_PROJECT_VERSION 以 `project.yml` 为准（当前 build 95：官方过程/运行态、压缩折叠、远程文件附件、顶部遮罩与长会话性能，推送后 CI/真机验收） |
 
 ## 产品定位与固定分工（长期约束）
 

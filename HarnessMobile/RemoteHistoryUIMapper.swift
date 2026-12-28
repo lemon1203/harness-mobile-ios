@@ -178,6 +178,9 @@ enum RemoteHistoryUIMapper {
     }
 
     private static func systemRow(for item: RemoteHistoryItem) -> ConversationSystemRow {
+        if item.kind == "compaction" {
+            return compactionRow(for: item)
+        }
         let info = classify(item)
         return ConversationSystemRow(
             id: item.id,
@@ -192,20 +195,63 @@ enum RemoteHistoryUIMapper {
         )
     }
 
+    /// 官方 CompactionItem：时间线只留一行「标题 · 条数/用量」，完整摘要点按后查看。
+    private static func compactionRow(for item: RemoteHistoryItem) -> ConversationSystemRow {
+        let state = item.state?.lowercased()
+        let errorText = item.errorText?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fullSummary = item.summary?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallback = item.compactionFallbackSummary?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let titleOverride = item.compactionTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var title = "上下文已压缩"
+        var summaryLine = "较早的历史已压缩为摘要"
+        var previewText: String? = (fullSummary?.isEmpty == false) ? fullSummary : nil
+        var tint: ConversationTint = conversationTint(item.state)
+
+        if state == "running" {
+            title = "compact"
+            summaryLine = "正在压缩…"
+            previewText = nil
+            tint = .warning
+        } else if state == "failed" || state == "error"
+            || (state != "done" && state != "completed" && errorText?.isEmpty == false) {
+            title = "compact"
+            summaryLine = (errorText?.isEmpty == false) ? errorText! : "压缩失败"
+            var parts: [String] = []
+            if let errorText, !errorText.isEmpty { parts.append(errorText) }
+            if let fullSummary, !fullSummary.isEmpty { parts.append(fullSummary) }
+            previewText = parts.isEmpty ? nil : parts.joined(separator: "\n\n")
+            tint = .danger
+        } else {
+            if let titleOverride, !titleOverride.isEmpty {
+                title = titleOverride
+            }
+            if let count = item.shadowedItemCount, let tokens = item.shadowedTokenCount {
+                summaryLine = "已压缩 \(count) 条历史记录（约 \(tokens) tokens）"
+            } else if let fallback, !fallback.isEmpty {
+                summaryLine = fallback
+            }
+        }
+
+        return ConversationSystemRow(
+            id: item.id,
+            kind: item.kind,
+            title: title,
+            detail: nil,
+            errorText: nil,
+            state: item.state,
+            status: item.status,
+            iconName: "arrow.triangle.2.circlepath",
+            tint: tint,
+            summaryLine: summaryLine,
+            previewText: previewText
+        )
+    }
+
     private static func classify(_ item: RemoteHistoryItem) ->
         (icon: String, title: String, detail: String?, tint: ConversationTint) {
         let detail = structuredDetail(item)
         switch item.kind {
-        case "compaction":
-            var parts: [String] = []
-            if let count = item.shadowedItemCount { parts.append("折叠 \(count) 条事件") }
-            if let tokens = item.shadowedTokenCount { parts.append("\(tokens) tokens") }
-            if !parts.isEmpty {
-                return ("arrow.triangle.2.circlepath", "上下文压缩",
-                        parts.joined(separator: " · ") + (detail.map { "\n\($0)" } ?? ""),
-                        conversationTint(item.state))
-            }
-            return ("arrow.triangle.2.circlepath", "上下文压缩", detail, conversationTint(item.state))
         case "retry":
             let title: String
             if let retry = item.retry, let max = item.maxRetries {

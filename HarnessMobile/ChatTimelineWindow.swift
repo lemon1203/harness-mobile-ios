@@ -3,12 +3,23 @@ import UIKit
 
 /// 按 Fish Pocket 的分段渲染模型管理聊天时间线：记住第一条已画消息的 ID，
 /// 新回复不挤掉已画行，读入更早一页也不会一次把整页铺开。
+///
+/// 远程长会话：本机只按「尾部尾窗 + 自动分段展开」渲染；远程改为**有界双向滑动窗口**
+/// `[first, last]`：首屏/跳转只铺开目标附近一段，上滑逐段展开已加载的更早消息，
+/// 下滑逐段展开已加载的更新消息；窗口超过 `maxRows` 时从离视口远的一端裁剪，
+/// 避免一次把整页/整段已加载历史同时铺出来。`followsTail` 表示窗口下沿贴住已加载尾部。
 struct ChatTimelineWindow: Equatable {
     private(set) var session: String?
     private(set) var first: String?
+    private(set) var last: String?
+    /// 下沿是否贴住已加载消息尾部；为 false 时窗口是历史中段的一段，新消息不会自动进入窗口。
+    private(set) var followsTail = true
     private var index = 0
+    private var tail = 0
 
     static let part = 16
+    /// 远程滑动窗口最多同时铺开的行数（超过后从远端裁剪）；本机尾窗不受影响。
+    static let maxRows = 48
     static let rowSpacing: CGFloat = HMChatMetrics.flowGap
 
     static func back(from end: Int, weight: (Int) -> Int = { _ in 1 }) -> Int {
@@ -21,11 +32,37 @@ struct ChatTimelineWindow: Equatable {
         return start
     }
 
+    /// 当前应绘制的消息下标区间 `[lowerBound, upperBound)`。
+    /// 快照重建或消息 ID 变化时按记忆中的大致位置回退，而不是静默丢掉整段位置。
+    func range(in ids: [String], session: String, weight: (Int) -> Int = { _ in 1 }) -> Range<Int> {
+        guard !ids.isEmpty else { return 0..<0 }
+        let fallback = Self.back(from: ids.count, weight: weight)..<ids.count
+        guard session == self.session, let first else { return fallback }
+        let start = ids.firstIndex(of: first) ?? min(index, fallback.lowerBound)
+        let end: Int
+        if followsTail {
+            end = ids.count
+        } else if let last, let currentLast = ids.lastIndex(of: last) {
+            end = currentLast + 1
+        } else {
+            end = min(ids.count, max(start + 1, tail))
+        }
+        let upper = min(max(end, start + 1), ids.count)
+        return start..<upper
+    }
+
     func start(in ids: [String], session: String, weight: (Int) -> Int = { _ in 1 }) -> Int {
-        guard session == self.session, let first else { return Self.back(from: ids.count, weight: weight) }
-        if let current = ids.firstIndex(of: first) { return current }
-        // 快照重建或消息 ID 变化时按记忆中的大致位置回退，而不是静默丢掉整段位置。
-        return min(index, Self.back(from: ids.count, weight: weight))
+        range(in: ids, session: session, weight: weight).lowerBound
+    }
+
+    func end(in ids: [String], session: String) -> Int {
+        range(in: ids, session: session).upperBound
+    }
+
+    /// 窗口是否已经顶到已加载历史的头部（顶部可显式触发加载更早一页）。
+    func isAtHead(in ids: [String], session: String) -> Bool {
+        guard session == self.session, let first else { return false }
+        return ids.first == first
     }
 
     mutating func hold(_ index: Int, in ids: [String], session: String) {
@@ -33,6 +70,66 @@ struct ChatTimelineWindow: Equatable {
         self.session = session
         first = ids[index]
         self.index = index
+        last = ids[ids.count - 1]
+        tail = ids.count
+        followsTail = true
+    }
+
+    /// 轮次跳转：只铺开目标附近一段（目标在上沿，下面放一段），上下滑动再逐段展开。
+    mutating func focus(on index: Int, in ids: [String], session: String) {
+        guard ids.indices.contains(index) else { return }
+        self.session = session
+        first = ids[index]
+        self.index = index
+        let upper = min(ids.count, index + Self.part)
+        last = ids[upper - 1]
+        tail = upper
+        followsTail = upper >= ids.count
+    }
+
+    /// 向上展开到指定下标（不发起网络请求，只揭示已加载的更早消息）。
+    mutating func expandUp(to index: Int, in ids: [String], session: String) {
+        guard session == self.session, ids.indices.contains(index), index < ids.count else { return }
+        first = ids[index]
+        self.index = index
+    }
+
+    /// 向下展开一段已加载的更新消息；到尾部时恢复 `followsTail`。
+    mutating func expandDown(in ids: [String], session: String) -> Bool {
+        guard session == self.session, !ids.isEmpty else { return false }
+        let current = range(in: ids, session: session)
+        guard current.upperBound < ids.count else {
+            followsTail = true
+            return false
+        }
+        let newEnd = min(ids.count, current.upperBound + Self.part)
+        last = ids[newEnd - 1]
+        tail = newEnd
+        followsTail = newEnd >= ids.count
+        return true
+    }
+
+    /// 展开后下沿超过 `maxRows`：从下方裁剪（上方内容位置不变，不需要补偿）。
+    mutating func trimTail(in ids: [String], session: String) -> Bool {
+        guard session == self.session, !ids.isEmpty else { return false }
+        let current = range(in: ids, session: session)
+        let newEnd = min(ids.count, current.lowerBound + Self.maxRows)
+        guard newEnd < current.upperBound else { return false }
+        last = ids[newEnd - 1]
+        tail = newEnd
+        followsTail = false
+        return true
+    }
+
+    /// 向下展开后上沿超过 `maxRows`：从上方裁剪，保留窗口最后 `maxRows` 行；调用方负责一次 contentOffset 补偿。
+    mutating func trimHead(in ids: [String], session: String) -> Bool {
+        guard session == self.session, !ids.isEmpty else { return false }
+        let current = range(in: ids, session: session)
+        let newStart = max(current.lowerBound, current.upperBound - Self.maxRows)
+        guard newStart > current.lowerBound else { return false }
+        first = ids[newStart]
+        index = newStart
+        return true
     }
 }
 
@@ -67,21 +164,71 @@ final class ChatTimelineViewport: ObservableObject {
         window.hold(index, in: ids, session: session)
     }
 
-    /// 在 rows 上方补一段时，用 UIKit 在内容高度变化的同一次布局里补偿 contentOffset.y，
-    /// 只补一次；不调用 scrollTo，也不打断用户正在进行的惯性滚动。
-    func addAbove(_ change: () -> Void) {
-        guard !short, let scroll = scrollView else {
+    func focus(on index: Int, in ids: [String], session: String) {
+        if window.session != session {
+            endWatch()
+            openedAt = Date().timeIntervalSinceReferenceDate
+        }
+        window.focus(on: index, in: ids, session: session)
+    }
+
+    /// 窗口是否已经顶到已加载历史的头部。
+    func isAtHead(in ids: [String], session: String) -> Bool {
+        window.isAtHead(in: ids, session: session)
+    }
+
+    /// 远程向上展开一段：只在上方加行，沿用一次 contentOffset 补偿，保持阅读位置。
+    /// `force: true` 时即使窗口短于一屏也补偿（远程展开后视觉位置不能跳动）。
+    func expandUp(to index: Int, in ids: [String], session: String, force: Bool = false) {
+        guard window.session == session else { return }
+        addAbove(force: force) { window.expandUp(to: index, in: ids, session: session) }
+    }
+
+    /// 远程向下展开一段已加载的更新消息：只在下方加行，不改 contentOffset。
+    func expandDown(in ids: [String], session: String) {
+        guard window.session == session else { return }
+        window.expandDown(in: ids, session: session)
+    }
+
+    /// 展开后下沿超过上限：从下方裁剪（上方内容位置不变，无需补偿）。
+    func trimTailIfNeeded(in ids: [String], session: String) {
+        guard window.session == session else { return }
+        window.trimTail(in: ids, session: session)
+    }
+
+    /// 向下展开后上沿超过上限：从上方裁剪，并做一次负向补偿保持阅读位置。
+    func trimHeadIfNeeded(in ids: [String], session: String) {
+        guard window.session == session else { return }
+        let current = window.range(in: ids, session: session)
+        guard current.count > ChatTimelineWindow.maxRows else { return }
+        removeAbove { window.trimHead(in: ids, session: session) }
+    }
+
+    /// 回到已加载尾部的尾窗（发送新消息/回到底部时，先从历史中段的窗口切回尾部）。
+    func resetTail(in ids: [String], session: String) {
+        guard !ids.isEmpty else { return }
+        hold(ChatTimelineWindow.back(from: ids.count), in: ids, session: session)
+    }
+
+    /// 有界增长补偿：同一次展开/翻页允许最多 `cap` 次内容增长补偿，覆盖行撑高、图片懒加载
+    /// 后再长高的情形；超过即停止观察，避免退回轮询。只补偿 contentOffset，不调用 scrollTo。
+    private func observeGrowth(from height: CGFloat, cap: Int, _ change: () -> Void) {
+        guard let scroll = scrollView else {
             change()
             return
         }
         endWatch()
-        let height = scroll.contentSize.height
-        let watch = scroll.observe(\.contentSize, options: [.new]) { [weak self] scroll, _ in
+        var remaining = max(cap, 1)
+        var baseline = height
+        let watch = scroll.observe(\.contentSize, options: [.new, .initial]) { [weak self] scroll, _ in
             MainActor.assumeIsolated {
-                let grown = scroll.contentSize.height - height
-                guard grown > 0 else { return }
-                self?.endWatch()
-                scroll.contentOffset.y += grown
+                let current = scroll.contentSize.height
+                let delta = current - baseline
+                baseline = current
+                guard delta > 0, remaining > 0, self != nil else { return }
+                remaining -= 1
+                if remaining == 0 { self?.endWatch() }
+                scroll.contentOffset.y += delta
             }
         }
         sizeWatch = watch
@@ -90,6 +237,51 @@ final class ChatTimelineViewport: ObservableObject {
             try? await Task.sleep(for: .seconds(1))
             if let self, let watch, self.sizeWatch === watch { self.endWatch() }
         }
+    }
+
+    /// 在 rows 上方补一段时，用 UIKit 在内容高度变化的同一次布局里补偿 contentOffset.y，
+    /// 最多补偿两次（覆盖展开后图片懒加载再撑高），不调用 scrollTo，也不打断惯性滚动。
+    func addAbove(force: Bool = false, _ change: () -> Void) {
+        guard force || !short, let scroll = scrollView else {
+            change()
+            return
+        }
+        observeGrowth(from: scroll.contentSize.height, cap: 2, change)
+    }
+
+    /// 在 rows 上方裁剪一段时，用同一次内容高度变化做负向补偿，保持可见行位置不动。
+    func removeAbove(_ change: () -> Void) {
+        guard let scroll = scrollView else {
+            change()
+            return
+        }
+        endWatch()
+        let height = scroll.contentSize.height
+        let watch = scroll.observe(\.contentSize, options: [.new]) { [weak self] scroll, _ in
+            MainActor.assumeIsolated {
+                let grown = scroll.contentSize.height - height
+                guard grown < 0 else { return }
+                self?.endWatch()
+                scroll.contentOffset.y = max(-scroll.adjustedContentInset.top, scroll.contentOffset.y + grown)
+            }
+        }
+        sizeWatch = watch
+        change()
+        Task { @MainActor [weak self, weak watch] in
+            try? await Task.sleep(for: .seconds(1))
+            if let self, let watch, self.sizeWatch === watch { self.endWatch() }
+        }
+    }
+
+    /// 一次性内容增长补偿：观察到的内容高度比 `expectedHeight` 高出多少，就补偿相应高度，
+    /// 保持阅读位置（远程翻页新页插入、跳目标后的轻微变化）。最多补偿两次（覆盖图片懒加载再撑高），
+    /// 不做循环采样、不调用 scrollTo，不与手指/惯性滚动打架。
+    func compensateGrowthFrom(_ expectedHeight: CGFloat, _ change: () -> Void) {
+        guard let scroll = scrollView else {
+            change()
+            return
+        }
+        observeGrowth(from: max(expectedHeight, 0), cap: 2, change)
     }
 
     private func endWatch() {

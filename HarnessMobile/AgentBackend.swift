@@ -25,7 +25,7 @@ struct AgentCapabilities: Equatable {
     var supportsLocalWorkspaceSetup: Bool = false
     /// 输入栏是否提供图片附件（拍照/相册）能力；当前远程与本机均支持图片。
     var supportsComposerAttachments: Bool = false
-    /// 输入栏是否提供任意文件附件能力；仅本机 DSH 上传工作区 uploads/，远程暂不支持。
+    /// 输入栏是否提供任意文件附件能力；本机复制到工作区 uploads/，远程上传到电脑端会话收件箱。
     var supportsFileAttachments: Bool = false
     var supportsBusySend: Bool = false
 
@@ -53,11 +53,12 @@ struct AgentCapabilities: Equatable {
     /// 远程只读历史首版能力：仅读取/分页/手动刷新，所有写入口关闭。
     static let aiHubReadOnly = AgentCapabilities()
 
-    /// AI Hub 直连可写档（build 92）：可发送文本/图片、可停止；不支持任意文件附件与本地专属 UI。
+    /// AI Hub 直连可写档：可发送文本/图片/文件附件、可停止；不支持本地专属 UI 与排队/插话。
     static let aiHubWritable = AgentCapabilities(
         canSend: true,
         canStop: true,
-        supportsComposerAttachments: true
+        supportsComposerAttachments: true,
+        supportsFileAttachments: true
     )
 }
 

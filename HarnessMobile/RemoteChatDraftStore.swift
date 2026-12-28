@@ -53,6 +53,17 @@ final class RemoteChatDraftStore: ObservableObject {
         store(draft, for: key)
     }
 
+    /// 失败恢复时避免与当前新草稿冲突：只补入尚未存在的附件，不改正文与图片。
+    func appendFilesIfMissing(_ files: [PendingFileAttachment], for key: String) {
+        guard !files.isEmpty else { return }
+        var draft = drafts[key] ?? Draft()
+        let existing = Set(draft.files.map(\.id))
+        let additions = files.filter { !existing.contains($0.id) }
+        guard !additions.isEmpty else { return }
+        draft.files.append(contentsOf: additions)
+        store(draft, for: key)
+    }
+
     func removeFile(id: UUID, for key: String) {
         guard var draft = drafts[key] else { return }
         draft.files.removeAll { $0.id == id }
@@ -72,12 +83,16 @@ final class RemoteChatDraftStore: ObservableObject {
         setText(text, for: key)
     }
 
-    /// 发送失败/取消一次性回填文字与图片：仅当当前草稿完全为空时写入，无内容不写。
-    func restoreIfEmpty(text: String, images: [PendingImageAttachment], for key: String) {
-        guard (drafts[key]?.isEmpty ?? true), !text.isEmpty || !images.isEmpty else { return }
+    /// 发送失败/取消一次性回填文字、图片与文件：仅当当前草稿完全为空时写入，无内容不写。
+    func restoreIfEmpty(text: String,
+                        images: [PendingImageAttachment],
+                        files: [PendingFileAttachment] = [],
+                        for key: String) {
+        guard (drafts[key]?.isEmpty ?? true), !text.isEmpty || !images.isEmpty || !files.isEmpty else { return }
         var draft = drafts[key] ?? Draft()
         draft.text = text
         draft.images = images
+        draft.files = files
         store(draft, for: key)
     }
 

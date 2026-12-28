@@ -54,14 +54,14 @@ struct ComposerAttachmentSheet<Store: ConversationStoreProtocol>: View {
         VStack(alignment: .leading, spacing: 10) {
             HMSettingRowHeader(icon: "paperclip",
                                title: "添加附件",
-                               subtitle: store.capabilities.supportsFileAttachments ? "拍照、相册与本地文件" : "拍照与相册图片",
+                               subtitle: fileAttachmentSubtitle,
                                tint: HMColor.accent)
             VStack(spacing: 8) {
                 actionRow(icon: "camera", title: "拍照", subtitle: "按当前图片质量处理后加入草稿", action: onTakePhoto)
                 actionRow(icon: "photo.on.rectangle", title: "从相册选择图片", subtitle: "最多选择 20 张，按下方图片质量预处理", action: onPickPhoto)
                 if store.capabilities.supportsFileAttachments {
                     // 文件选择器由 UIKit 从附件 sheet 之上呈现，关闭后统一收起本 sheet，避免同链 dismiss 竞态。
-                    actionRow(icon: "paperclip", title: "添加文件（附件）", subtitle: "复制到工作区 uploads/，可多选", dismissBeforeAction: false, action: onPickFile)
+                    actionRow(icon: "paperclip", title: "添加文件（附件）", subtitle: fileRowSubtitle, dismissBeforeAction: false, action: onPickFile)
                 }
             }
         }
@@ -71,9 +71,21 @@ struct ComposerAttachmentSheet<Store: ConversationStoreProtocol>: View {
 
     private var footerNote: String {
         if store.capabilities.supportsFileAttachments {
+            if !store.capabilities.supportsLocalFileUpload {
+                return "拍照/相册图片按所选质量压缩后加入草稿，发送到当前远程电脑端会话；文件会先上传到电脑端本会话收件箱，再以 @路径 随消息发送；生成中暂不可添加附件。"
+            }
             return "拍照/相册图片按所选质量压缩后加入草稿；文件会复制到当前工作区 uploads/ 并在发送时附带相对路径；生成中暂不可添加附件。"
         }
         return "拍照/相册图片按所选质量压缩后加入草稿，发送到当前远程电脑端会话；生成中暂不可添加图片。"
+    }
+
+    private var fileAttachmentSubtitle: String {
+        guard store.capabilities.supportsFileAttachments else { return "拍照与相册图片" }
+        return store.capabilities.supportsLocalFileUpload ? "拍照、相册与本地文件" : "拍照、相册与文件（上传到电脑端）"
+    }
+
+    private var fileRowSubtitle: String {
+        store.capabilities.supportsLocalFileUpload ? "复制到工作区 uploads/，可多选" : "上传到电脑端会话收件箱，可多选"
     }
 
     private var qualityCard: some View {

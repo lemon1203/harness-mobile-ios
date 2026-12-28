@@ -243,6 +243,9 @@ struct ConversationSystemRow: Equatable {
     var status: String?
     var iconName: String = "line.3.horizontal"
     var tint: ConversationTint = .secondary
+    /// 压缩行等紧凑系统行的单行摘要；完整摘要放 `previewText`，避免在时间线全文展开。
+    var summaryLine: String? = nil
+    var previewText: String? = nil
 }
 
 /// 无法识别的消息内容块（远端新块类型）：只读兜底展示，不静默丢弃。

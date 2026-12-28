@@ -73,6 +73,8 @@ struct ChatMessage: Identifiable, Equatable {
     var toolCallId: String?
     var images: [ChatImageAttachment]
     var footer: TurnUsageFooter?
+    /// 仅该轮收口后的最终助手回复为 true：复制与用量/耗时只在这一行显示。
+    var isTurnTail: Bool = false
     var changedFiles: [TurnChangedFile]
     var presentedFiles: [TurnPresentedFile] = []
     /// 冻结历史事件对应的稳定来源 seq（本地乐观消息在官方回显后回填），用于重建时复用同一 UUID 锚点。
@@ -313,6 +315,8 @@ struct PendingFileAttachment: Identifiable, Equatable {
     let relativePath: String
     let name: String
     let byteCount: Int64
+    /// 远程附件发送前在手机本地的暂存副本；本机附件为 nil（已直接复制进工作区 uploads/）。
+    var localFileURL: URL? = nil
 }
 
 /// 官方 `ui-conversation.busyEnter` 的两种真实取值，以及 `session/prompt` 的 `mode`。
@@ -2555,7 +2559,14 @@ final class ConversationStore: ObservableObject {
                    let index = messages.firstIndex(where: { $0.id == messageID }) {
                     let total = turnUsage[turn]?.total ?? 0
                     messages[index].footer = TurnUsageFooter(totalTokens: total, time: eventDate(event))
+                    messages[index].isTurnTail = true
                     messages[index].changedFiles = finalizedChangedFiles(for: turn)
+                }
+            } else if let index = messages.lastIndex(where: { $0.role == .assistant && !$0.text.isEmpty }) {
+                // 旧快照缺失 turn 号时仍按 turn/end 收口最后一条助手回复，避免复制/时间入口消失。
+                messages[index].isTurnTail = true
+                if messages[index].footer == nil {
+                    messages[index].footer = TurnUsageFooter(totalTokens: 0, time: eventDate(event))
                 }
             }
             if !fromSnapshot { scheduleStatsRefresh() }

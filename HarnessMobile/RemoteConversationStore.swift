@@ -31,6 +31,7 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         let text: String
         let clientMessageId: String
         var images: [Data] = []
+        var files: [PendingFileAttachment] = []
     }
 
     private struct ActivityStepDetailOverlay {
@@ -63,10 +64,18 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
 
     /// 首屏 load 完成（无论成功或失败）后置 true；用于区分「正在加载」与「已加载但为空/出错」。
     @Published private(set) var isReady = false
-    @Published private(set) var isSending = false
-    @Published private(set) var optimisticSends: [OptimisticSend] = []
-    @Published private(set) var liveMessages: [ChatMessage] = []
-    @Published private(set) var streamingDraftText = ""
+    @Published private(set) var isSending = false {
+        didSet { if oldValue != isSending { rebuildMessagesSnapshot() } }
+    }
+    @Published private(set) var optimisticSends: [OptimisticSend] = [] {
+        didSet { if oldValue != optimisticSends { rebuildMessagesSnapshot() } }
+    }
+    @Published private(set) var liveMessages: [ChatMessage] = [] {
+        didSet { if oldValue != liveMessages { rebuildMessagesSnapshot() } }
+    }
+    @Published private(set) var streamingDraftText = "" {
+        didSet { if oldValue != streamingDraftText { rebuildMessagesSnapshot() } }
+    }
     /// 远程 text-delta 的 75ms 合并缓冲：快输出按批刷新，避免逐 token 触发 @Published 刷屏。
     private var pendingStreamingText = ""
     private var streamingTextFlushTask: Task<Void, Never>?
@@ -104,10 +113,26 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     private var seqMessageIDs: [Int: UUID] = [:]
     /// 记录 `seqMessageIDs[seq]` 归属的历史项 id：同一 seq 出现多条历史行（消息 + 结构化行）时避免 UUID 冲突。
     private var seqMessageIDOwners: [Int: String] = [:]
-    /// `messages` 重建基线时维护的只读索引：UUID → 历史项，以及本帧应显示元数据的行 id。
-    /// 普通 private var，不发布、不触发视图刷新；供 `conversationRow(for:)` O(1) 查找，避免每行 O(N²) 扫描。
+    // MARK: 时间线派生缓存（仅在真实输入变更时重建；getter 只读）
+    /// 可见历史项（已过滤 /permission 等内部命令），与 history.items 同序。
+    private var timelineHistory: [RemoteHistoryItem] = []
+    /// 历史项映射出的消息（含 metadata 行 tail/footer），顺序与 timelineHistory 对齐。
+    private var timelineHistoryMessages: [ChatMessage] = []
+    private var timelineMessageIndexByItemID: [String: Int] = [:]
+    private var timelineMessageIDs: Set<UUID> = []
+    private var timelineBaselineSeqs: Set<Int> = []
+    private var timelineBaselineClientIDs: Set<String> = []
+    private var timelineItemsByAttachmentID: [String: Set<String>] = [:]
+    /// 每个 turn 的 metadata 行 id（最后一条带正文的助手行）与无 turn 助手正文行集合。
+    private var metadataRowIDByTurn: [Int: String] = [:]
+    private var metadataUntaggedTextRowIDs: Set<String> = []
+    /// `messages` 的完整快照：历史基线 + live + 乐观 + 流式草稿；getter 直接返回，不在读取时重建。
+    private var messagesSnapshot: [ChatMessage] = []
+    /// 只读索引：UUID → 历史项，以及本帧应显示元数据的行 id；供 `conversationRow(for:)` O(1) 查找。
     private var historyItemByMessageID: [UUID: RemoteHistoryItem] = [:]
     private var metadataRowIDsCache: Set<String> = []
+    /// 按官方过程 turn key 分桶的历史项（含内部命令），供 buildOfficialRemoteHistoryFlow 增量取用。
+    private var historyItemsByFlowTurn: [Int: [RemoteHistoryItem]] = [:]
     private var dismissedErrorMessage: String?
     private var streamNoticeText: String?
     private var activeSendClientMessageID: String?
@@ -115,21 +140,35 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     private var sendTask: Task<Void, Never>?
     private var didHandOffActiveSend = false
     private var activeRestoreSnapshot: (clientMessageId: String, text: String, images: [PendingImageAttachment])?
+    /// 当前发送附带的远程文件草稿快照；失败/取消恢复时与文字、图片一起回填，成功受理后清理本地暂存副本。
+    private var activeRestoreFiles: [PendingFileAttachment] = []
     private var stopRequestInFlight = false
     /// 远程历史翻页请求在途（同一时间只允许一个历史请求；与 `history.isLoadingOlder` 一起驱动顶部“加载中”）。
     @Published private var olderLoadInFlight = false
+    /// 轮次跳转批量翻页在途：期间暂存分页、抑制逐页发布，结束时合并发布一次。
+    private var jumpBatchActive = false
     /// 过程块详情/补页缓存变更信号（只用于驱动 SwiftUI 重算；数据在下方的私有字典/集合）。
     @Published private(set) var activityRevision = 0
     /// 实时思考正文节流刷新信号（高频 reasoning delta 不直接 bumpActivityRevision，避免清缓存/高频重绘）。
     @Published private(set) var liveReasoningRevision = 0
     private var reasoningDisplayDirty = false
     private var reasoningDisplayFlushTask: Task<Void, Never>?
-    private var rawLiveActivityGroup: ConversationActivityGroup?
+    private var rawLiveActivityGroup: ConversationActivityGroup? {
+        didSet { if oldValue?.turn != rawLiveActivityGroup?.turn { rebuildMessagesSnapshot() } }
+    }
     private var officialLiveTimeline: OfficialTurnTimeline?
     private var officialLivePendingStartIndex: Int?
     private var officialLiveToolArgsByCallID: [String: String] = [:]
     private var officialLiveLastStepNumber: Int?
-    private var officialHistoryFlowCache: [Int: OfficialTurnFlow] = [:]
+    private struct OfficialHistoryFlowCacheEntry {
+        let flow: OfficialTurnFlow?
+        let historyRevision: Int
+        let activityRevision: Int
+        let liveEvidence: Bool
+    }
+    /// 官方过程 flow 缓存：按 turn 记录历史/活动/实时存在版本，只重建失效 turn。
+    private var officialHistoryFlowCache: [Int: OfficialHistoryFlowCacheEntry] = [:]
+    private var turnFlowHistoryRevision: [Int: Int] = [:]
     /// `turn/end` 权威收口过的最大 turn；之后迟到/重放的同 turn live 帧只可补全步骤，不得复活发送态或 running。
     private var lastEndedLiveTurn: Int?
     /// 权威历史/收口事件确认过的终态 turn 集合与终态 kind（completed/aborted/error/max-tokens/interrupted/forked）。
@@ -173,9 +212,15 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     private var streamTask: Task<Void, Never>?
     private var streamTaskToken = UUID()
     private var streamCursor = 0
-    private var streamingDraftMessageID: UUID?
-    private var streamingDraftTurn: Int?
-    private var hasFinalAssistantForCurrentTurn = false
+    private var streamingDraftMessageID: UUID? {
+        didSet { if oldValue != streamingDraftMessageID { rebuildMessagesSnapshot() } }
+    }
+    private var streamingDraftTurn: Int? {
+        didSet { if oldValue != streamingDraftTurn { rebuildMessagesSnapshot() } }
+    }
+    private var hasFinalAssistantForCurrentTurn = false {
+        didSet { if oldValue != hasFinalAssistantForCurrentTurn { rebuildMessagesSnapshot() } }
+    }
 
     /// 当前 store 生命周期内的本地图片缓存：只缓存本次会话发出的图片像素，历史重进/切会话无缓存时仍走占位。
     private var localSentImagesByClientID: [String: [ChatImageAttachment]] = [:]
@@ -192,13 +237,13 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         self.history = history
         history.objectWillChange
             .sink { [weak self] _ in
-                self?.officialHistoryFlowCache.removeAll()
-                self?.objectWillChange.send()
+                guard let self, !self.jumpBatchActive else { return }
+                self.objectWillChange.send()
             }
             .store(in: &cancellables)
         history.$items
             .sink { [weak self] items in
-                self?.startMissingRemoteAttachmentLoads(for: items)
+                self?.historyItemsDidChange(items)
             }
             .store(in: &cancellables)
     }
@@ -211,7 +256,7 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         dismissedErrorMessage = nil
         await history.load()
         guard !Task.isCancelled else { return }
-        if history.errorMessage == nil { remoteAttachmentFailed.removeAll() }
+        if history.errorMessage == nil { clearRemoteAttachmentFailuresAndRemap() }
         startMissingRemoteAttachmentLoads(for: history.items)
         let beforeReconcile = diagnosticSnapshot()
         streamCursor = max(streamCursor, history.lastSeq)
@@ -238,7 +283,7 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         let beforeReconcile = diagnosticSnapshot()
         await history.refresh()
         guard !Task.isCancelled else { return }
-        if history.errorMessage == nil { remoteAttachmentFailed.removeAll() }
+        if history.errorMessage == nil { clearRemoteAttachmentFailuresAndRemap() }
         startMissingRemoteAttachmentLoads(for: history.items)
         streamCursor = max(streamCursor, history.lastSeq)
         reconcileOptimisticWithHistory()
@@ -617,6 +662,7 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         activeSendClientMessageID = nil
         didHandOffActiveSend = false
         activeRestoreSnapshot = nil
+        activeRestoreFiles = []
         sendTask = nil
         if let raw = rawLiveActivityGroup, raw.turn == nil || (raw.turn ?? 0) <= turn {
             if historyTerminalTurns.contains(turn) {
@@ -748,8 +794,12 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
             sendTask = nil
             didHandOffActiveSend = false
             activeRestoreSnapshot = nil
+            cleanupStagedFiles(activeRestoreFiles)
+            activeRestoreFiles = []
+            let hadLocalSentImages = !localSentImagesByClientID.isEmpty || !localSentImagesBySeq.isEmpty
             localSentImagesByClientID.removeAll()
             localSentImagesBySeq.removeAll()
+            if hadLocalSentImages { remapHistoryUserItems(all: true) }
         }
         postTurnRefreshTask?.cancel()
         postTurnRefreshTask = nil
@@ -757,6 +807,11 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         modelCatalogTask = nil
         permissionTask?.cancel()
         permissionTask = nil
+        if jumpBatchActive {
+            history.cancelOlderJumpBatch()
+            jumpBatchActive = false
+            olderLoadInFlight = false
+        }
         pendingAuthoritativeRefreshAfterOlderLoad = false
         officialLiveTimeline = nil
         resetReasoningDisplayRefresh()
@@ -784,7 +839,6 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
 
     private func bumpActivityRevision() {
         activityRevision &+= 1
-        officialHistoryFlowCache.removeAll()
     }
 
     private func invalidateActivityRequests() {
@@ -897,46 +951,316 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         reasoningDisplayDirty = false
     }
 
-    var messages: [ChatMessage] {
-        var result: [ChatMessage] = []
-        var baselineSeqs = Set<Int>()
-        var baselineClientIDs = Set<String>()
-        var itemIndex: [UUID: RemoteHistoryItem] = [:]
-        var visibleHistoryItems: [RemoteHistoryItem] = []
-        itemIndex.reserveCapacity(history.items.count)
-        for item in history.items {
+    /// 纯读快照：历史/实时/乐观/草稿任一输入变化时由对应 didSet 或 history items 增量回调重建，
+    /// 视图 body、messageIDs、conversationRow 等高频读取不再全量映射 history.items，也不在 getter 写缓存。
+    var messages: [ChatMessage] { messagesSnapshot }
+
+    // MARK: - 时间线派生缓存维护（仅在真实输入变更时调用）
+
+    private static func isHistoryImageRole(_ item: RemoteHistoryItem) -> Bool {
+        item.role == "user" || item.role == "assistant"
+    }
+
+    private static func flowTurnKeys(for item: RemoteHistoryItem) -> [Int] {
+        var keys: [Int] = []
+        if let turn = item.turn { keys.append(turn) }
+        if item.id.hasPrefix("turn-"),
+           let turn = Int(item.id.dropFirst("turn-".count)),
+           "turn-\(turn)" == item.id,
+           !keys.contains(turn) {
+            keys.append(turn)
+        }
+        return keys
+    }
+
+    /// 一个 turn 内最后一条带正文的助手行（同 seq 取较小 id，与原 metadataRowIDs 口径一致）。
+    private static func latestAssistantTextRowID(in bucket: [RemoteHistoryItem], turn: Int) -> String? {
+        var best: (id: String, seq: Int)?
+        for item in bucket where item.turn == turn && item.role == "assistant" && !item.text.isEmpty {
+            if let existing = best, existing.seq >= item.seq { continue }
+            best = (item.id, item.seq)
+        }
+        return best?.id
+    }
+
+    private func historyItemsDidChange(_ items: [RemoteHistoryItem]) {
+        let delta = history.lastItemsDelta
+        if delta.isReset {
+            rebuildTimelineFromScratch(items)
+            startMissingRemoteAttachmentLoads(for: items)
+        } else if deltaFlipsTimelineVisibility(delta) {
+            // 既有行因更新而进出时间线（极少见：command 文本形态变化）：回退全量重建保持语义。
+            rebuildTimelineFromScratch(items)
+            startMissingRemoteAttachmentLoads(for: items)
+        } else {
+            applyTimelineDelta(delta)
+            startMissingRemoteAttachmentLoads(for: delta.changedItems)
+        }
+        rebuildMessagesSnapshot()
+    }
+
+    private func deltaFlipsTimelineVisibility(_ delta: RemoteHistoryStore.ItemsDelta) -> Bool {
+        guard !delta.updated.isEmpty else { return false }
+        let insertedIDs = Set(delta.insertedFront.map(\.id)).union(delta.insertedBack.map(\.id))
+        for item in delta.updated where !insertedIDs.contains(item.id) {
+            let visible = !Self.isInternalPermissionCommand(item)
+            let wasVisible = timelineMessageIndexByItemID[item.id] != nil
+            if visible != wasVisible { return true }
+        }
+        return false
+    }
+
+    private func rebuildTimelineFromScratch(_ items: [RemoteHistoryItem]) {
+        historyItemsByFlowTurn.removeAll(keepingCapacity: true)
+        for item in items {
+            for key in Self.flowTurnKeys(for: item) {
+                historyItemsByFlowTurn[key, default: []].append(item)
+            }
+        }
+        officialHistoryFlowCache.removeAll()
+        turnFlowHistoryRevision.removeAll()
+
+        var visible: [RemoteHistoryItem] = []
+        var mappedMessages: [ChatMessage] = []
+        var indexByItemID: [String: Int] = [:]
+        var messageIDs: Set<UUID> = []
+        var itemByMessageID: [UUID: RemoteHistoryItem] = [:]
+        var baselineSeqs: Set<Int> = []
+        var baselineClientIDs: Set<String> = []
+        var attachmentIndex: [String: Set<String>] = [:]
+        var byTurn: [Int: [RemoteHistoryItem]] = [:]
+        for item in items {
             // /permission 与 /permission <value> 是权限桥接的内部命令，不进聊天时间线；
             // 其他 command/compaction 行与媒体快照不受影响。
             if Self.isInternalPermissionCommand(item) { continue }
-            if item.role == "user", let cid = normalizedClientMessageID(item.clientMessageId) {
-                baselineClientIDs.insert(cid)
-            }
+            visible.append(item)
             // 全部历史项（普通正文、工具/思考/图片、结构化系统行、未知项兜底）都进入统一时间线；
             // 渲染时再由 conversationRow(for:) 决定走共享富行还是现有 MessageBubble。
             let mapped = mapTimelineMessage(item)
-            itemIndex[mapped.id] = item
-            result.append(mapped)
+            indexByItemID[item.id] = mappedMessages.count
+            mappedMessages.append(mapped)
+            messageIDs.insert(mapped.id)
+            itemByMessageID[mapped.id] = item
             baselineSeqs.insert(item.seq)
-            visibleHistoryItems.append(item)
+            if item.role == "user", let cid = normalizedClientMessageID(item.clientMessageId) {
+                baselineClientIDs.insert(cid)
+            }
+            if let turn = item.turn { byTurn[turn, default: []].append(item) }
+            if Self.isHistoryImageRole(item) {
+                for image in item.images + item.unavailableImages {
+                    let attachmentID = image.attachmentId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    if !attachmentID.isEmpty {
+                        attachmentIndex[attachmentID, default: []].insert(item.id)
+                    }
+                }
+            }
         }
-        // 每次重建基线时整体替换（同时清掉已不存在/旧代次的条目）；live/乐观/流式草稿不在索引中，仍走 MessageBubble。
-        historyItemByMessageID = itemIndex
-        metadataRowIDsCache = RemoteHistoryPresentation.metadataRowIDs(in: visibleHistoryItems)
-        let orderedLive = liveMessages.sorted { lhs, rhs in
-            switch (lhs.sourceSeq, rhs.sourceSeq) {
-            case let (left?, right?): return left < right
-            case (_?, nil): return true
-            case (nil, _?): return false
-            default: return false
+        var rowByTurn: [Int: String] = [:]
+        for (turn, bucket) in byTurn {
+            if let rowID = Self.latestAssistantTextRowID(in: bucket, turn: turn) {
+                rowByTurn[turn] = rowID
+            }
+        }
+        var untagged: Set<String> = []
+        for item in visible where item.turn == nil && item.role == "assistant" && !item.text.isEmpty {
+            untagged.insert(item.id)
+        }
+        timelineHistory = visible
+        timelineHistoryMessages = mappedMessages
+        timelineMessageIndexByItemID = indexByItemID
+        timelineMessageIDs = messageIDs
+        historyItemByMessageID = itemByMessageID
+        timelineBaselineSeqs = baselineSeqs
+        timelineBaselineClientIDs = baselineClientIDs
+        timelineItemsByAttachmentID = attachmentIndex
+        metadataRowIDByTurn = rowByTurn
+        metadataUntaggedTextRowIDs = untagged
+        metadataRowIDsCache = Set(rowByTurn.values).union(untagged)
+        // 用量/耗时 footer 与复制入口只挂在每轮最终助手正文（metadata 行）上，中间步骤/中间回复不重复挂载。
+        for index in timelineHistoryMessages.indices {
+            guard timelineHistoryMessages[index].role == .assistant,
+                  let item = historyItemByMessageID[timelineHistoryMessages[index].id],
+                  metadataRowIDsCache.contains(item.id) else { continue }
+            timelineHistoryMessages[index].isTurnTail = true
+            if let time = normalizedDate(item.time) {
+                timelineHistoryMessages[index].footer = TurnUsageFooter(totalTokens: totalTokens(item.usage), time: time)
+            }
+        }
+    }
+
+    /// 增量应用：只在新增/更新的历史项上做映射与 metadata 局部重算，不重扫全量历史。
+    private func applyTimelineDelta(_ delta: RemoteHistoryStore.ItemsDelta) {
+        var affectedTurns: Set<Int> = []
+
+        // 1) 官方过程分桶 + 受影响 turn 的 flow 版本
+        if !delta.insertedFront.isEmpty {
+            var byKey: [Int: [RemoteHistoryItem]] = [:]
+            for item in delta.insertedFront {
+                for key in Self.flowTurnKeys(for: item) { byKey[key, default: []].append(item) }
+            }
+            for (key, list) in byKey {
+                historyItemsByFlowTurn[key] = list + (historyItemsByFlowTurn[key] ?? [])
+                affectedTurns.insert(key)
+            }
+        }
+        if !delta.insertedBack.isEmpty {
+            var byKey: [Int: [RemoteHistoryItem]] = [:]
+            for item in delta.insertedBack {
+                for key in Self.flowTurnKeys(for: item) { byKey[key, default: []].append(item) }
+            }
+            for (key, list) in byKey {
+                historyItemsByFlowTurn[key] = (historyItemsByFlowTurn[key] ?? []) + list
+                affectedTurns.insert(key)
+            }
+        }
+        for item in delta.updated {
+            for key in Self.flowTurnKeys(for: item) {
+                var bucket = historyItemsByFlowTurn[key] ?? []
+                if let index = bucket.firstIndex(where: { $0.id == item.id }) {
+                    bucket[index] = item
+                } else {
+                    bucket.append(item)
+                    bucket.sort { $0.seq == $1.seq ? $0.id < $1.id : $0.seq < $1.seq }
+                }
+                historyItemsByFlowTurn[key] = bucket
+                affectedTurns.insert(key)
+            }
+        }
+        // 同 seq 多行（消息/结构化行）时保证桶内按 (seq,id) 全局稳定序，metadata 取行与 flow 顺序一致。
+        for key in affectedTurns {
+            historyItemsByFlowTurn[key]?.sort { $0.seq == $1.seq ? $0.id < $1.id : $0.seq < $1.seq }
+        }
+        for turn in affectedTurns {
+            turnFlowHistoryRevision[turn, default: 0] &+= 1
+        }
+
+        // 2) 可见历史项/消息增量（内部 permission 命令不进入时间线）
+        let frontVisible = delta.insertedFront.filter { !Self.isInternalPermissionCommand($0) }
+        let backVisible = delta.insertedBack.filter { !Self.isInternalPermissionCommand($0) }
+        let updatedVisible = delta.updated.filter { !Self.isInternalPermissionCommand($0) }
+        if !frontVisible.isEmpty {
+            let mapped = frontVisible.map { mapTimelineMessage($0) }
+            let count = mapped.count
+            if !timelineMessageIndexByItemID.isEmpty {
+                for (id, index) in timelineMessageIndexByItemID {
+                    timelineMessageIndexByItemID[id] = index + count
+                }
+            }
+            timelineHistoryMessages.insert(contentsOf: mapped, at: 0)
+            timelineHistory.insert(contentsOf: frontVisible, at: 0)
+            for index in 0..<count {
+                let item = frontVisible[index]
+                let message = mapped[index]
+                timelineMessageIndexByItemID[item.id] = index
+                timelineMessageIDs.insert(message.id)
+                historyItemByMessageID[message.id] = item
+                timelineBaselineSeqs.insert(item.seq)
+                if item.role == "user", let cid = normalizedClientMessageID(item.clientMessageId) {
+                    timelineBaselineClientIDs.insert(cid)
+                }
+            }
+        }
+        if !backVisible.isEmpty {
+            let mapped = backVisible.map { mapTimelineMessage($0) }
+            let start = timelineHistoryMessages.count
+            timelineHistoryMessages.append(contentsOf: mapped)
+            timelineHistory.append(contentsOf: backVisible)
+            for index in 0..<mapped.count {
+                let item = backVisible[index]
+                let message = mapped[index]
+                timelineMessageIndexByItemID[item.id] = start + index
+                timelineMessageIDs.insert(message.id)
+                historyItemByMessageID[message.id] = item
+                timelineBaselineSeqs.insert(item.seq)
+                if item.role == "user", let cid = normalizedClientMessageID(item.clientMessageId) {
+                    timelineBaselineClientIDs.insert(cid)
+                }
+            }
+        }
+        for item in updatedVisible {
+            guard let index = timelineMessageIndexByItemID[item.id],
+                  timelineHistory.indices.contains(index),
+                  timelineHistoryMessages.indices.contains(index) else { continue }
+            timelineHistory[index] = item
+            remapHistoryMessage(itemID: item.id)
+            timelineBaselineSeqs.insert(item.seq)
+            if item.role == "user", let cid = normalizedClientMessageID(item.clientMessageId) {
+                timelineBaselineClientIDs.insert(cid)
+            }
+        }
+        for item in frontVisible + backVisible + updatedVisible where Self.isHistoryImageRole(item) {
+            for image in item.images + item.unavailableImages {
+                let attachmentID = image.attachmentId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if !attachmentID.isEmpty {
+                    timelineItemsByAttachmentID[attachmentID, default: []].insert(item.id)
+                }
+            }
+        }
+
+        // 3) metadata 行：只重算受新项影响的 turn；无 turn 的助手正文行单独维护
+        for turn in affectedTurns {
+            let oldID = metadataRowIDByTurn[turn]
+            let newID = Self.latestAssistantTextRowID(in: historyItemsByFlowTurn[turn] ?? [], turn: turn)
+            if oldID != newID {
+                if let oldID { applyMetadataFlag(itemID: oldID, enabled: false) }
+                if let newID { metadataRowIDByTurn[turn] = newID } else { metadataRowIDByTurn.removeValue(forKey: turn) }
+            }
+            if let newID { applyMetadataFlag(itemID: newID, enabled: true) }
+        }
+        for item in delta.insertedFront + delta.insertedBack + delta.updated where item.turn == nil && item.role == "assistant" {
+            if !item.text.isEmpty && !Self.isInternalPermissionCommand(item) {
+                // 新插入或内容更新的无 turn 助手正文行都需重新挂上 metadata 标记（更新时已重映射为新消息）。
+                metadataUntaggedTextRowIDs.insert(item.id)
+                applyMetadataFlag(itemID: item.id, enabled: true)
+            } else if metadataUntaggedTextRowIDs.remove(item.id) != nil {
+                applyMetadataFlag(itemID: item.id, enabled: false)
+            }
+        }
+        metadataRowIDsCache = Set(metadataRowIDByTurn.values).union(metadataUntaggedTextRowIDs)
+    }
+
+    private func applyMetadataFlag(itemID: String, enabled: Bool) {
+        guard let index = timelineMessageIndexByItemID[itemID],
+              timelineHistory.indices.contains(index),
+              timelineHistoryMessages.indices.contains(index) else { return }
+        if enabled, timelineHistoryMessages[index].role == .assistant {
+            timelineHistoryMessages[index].isTurnTail = true
+            let item = timelineHistory[index]
+            if let time = normalizedDate(item.time) {
+                timelineHistoryMessages[index].footer = TurnUsageFooter(totalTokens: totalTokens(item.usage), time: time)
+            }
+        } else {
+            timelineHistoryMessages[index].isTurnTail = false
+            timelineHistoryMessages[index].footer = nil
+        }
+    }
+
+    /// 组合 history 基线与 live/乐观/流式草稿，写入完整消息快照（只在输入变化时调用）。
+    private func rebuildMessagesSnapshot() {
+        var result = timelineHistoryMessages
+        var seenSeqs = timelineBaselineSeqs
+        var seenIDs = timelineMessageIDs
+        let orderedLive: [ChatMessage]
+        if liveMessages.count <= 1 {
+            orderedLive = liveMessages
+        } else {
+            orderedLive = liveMessages.sorted { lhs, rhs in
+                switch (lhs.sourceSeq, rhs.sourceSeq) {
+                case let (left?, right?): return left < right
+                case (_?, nil): return true
+                case (nil, _?): return false
+                default: return false
+                }
             }
         }
         for live in orderedLive {
-            if let seq = live.sourceSeq, baselineSeqs.contains(seq) { continue }
-            if let seq = live.sourceSeq, result.contains(where: { $0.sourceSeq == seq }) { continue }
-            if result.contains(where: { $0.id == live.id }) { continue }
+            if let seq = live.sourceSeq, seenSeqs.contains(seq) { continue }
+            if seenIDs.contains(live.id) { continue }
             result.append(live)
+            seenIDs.insert(live.id)
+            if let seq = live.sourceSeq { seenSeqs.insert(seq) }
         }
-        for optimistic in optimisticSends where !baselineClientIDs.contains(optimistic.clientMessageId) {
+        for optimistic in optimisticSends where !timelineBaselineClientIDs.contains(optimistic.clientMessageId) {
             result.append(optimistic.message)
         }
         if isSending, !hasFinalAssistantForCurrentTurn,
@@ -945,7 +1269,7 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
             if let existing = streamingDraftMessageID {
                 draftID = existing
             } else {
-                // 不在 getter 里写 @Published 状态（避免视图求值期间触发变更）；用本 store 内稳定回退。
+                // 不在 getter 里写 @Published 状态；用本 store 内稳定回退。
                 draftID = stableMessageID(for: "remote-draft-\(history.sessionID)")
             }
             result.append(ChatMessage(role: .assistant,
@@ -954,7 +1278,64 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
                                       sourceSeq: nil,
                                       turn: streamingDraftTurn ?? rawLiveActivityGroup?.turn))
         }
-        return result
+        messagesSnapshot = result
+    }
+
+    private func remapHistoryMessage(itemID: String) {
+        guard let index = timelineMessageIndexByItemID[itemID],
+              timelineHistory.indices.contains(index),
+              timelineHistoryMessages.indices.contains(index) else { return }
+        let item = timelineHistory[index]
+        let mapped = mapTimelineMessage(item)
+        let old = timelineHistoryMessages[index]
+        timelineHistoryMessages[index] = mapped
+        if old.id != mapped.id {
+            historyItemByMessageID.removeValue(forKey: old.id)
+            timelineMessageIDs.remove(old.id)
+            historyItemByMessageID[mapped.id] = item
+            timelineMessageIDs.insert(mapped.id)
+        } else {
+            historyItemByMessageID[mapped.id] = item
+        }
+    }
+
+    private func remapHistoryItems(withAttachmentID attachmentID: String) {
+        guard let itemIDs = timelineItemsByAttachmentID[attachmentID], !itemIDs.isEmpty else { return }
+        for itemID in itemIDs { remapHistoryMessage(itemID: itemID) }
+        rebuildMessagesSnapshot()
+    }
+
+    /// 清失败标记后只重映射受影响行（下一轮预取再按需重试），替代全量清空后等待整表重算。
+    private func clearRemoteAttachmentFailuresAndRemap() {
+        guard !remoteAttachmentFailed.isEmpty else { return }
+        let failed = remoteAttachmentFailed
+        remoteAttachmentFailed.removeAll()
+        var changed = false
+        for attachmentID in failed {
+            guard let itemIDs = timelineItemsByAttachmentID[attachmentID] else { continue }
+            for itemID in itemIDs {
+                remapHistoryMessage(itemID: itemID)
+                changed = true
+            }
+        }
+        if changed { rebuildMessagesSnapshot() }
+    }
+
+    /// 本地刚发图片/回声更新后，已映射的历史用户行需重映射以注入真实像素。
+    private func remapHistoryUserItems(seq: Int? = nil, clientMessageID: String? = nil, all: Bool = false) {
+        let normCID = normalizedClientMessageID(clientMessageID)
+        var changed = false
+        for index in timelineHistory.indices where timelineHistory[index].role == "user" {
+            let item = timelineHistory[index]
+            if !all {
+                let matchSeq = seq.map { item.seq == $0 } ?? false
+                let matchCID = normCID.map { normalizedClientMessageID(item.clientMessageId) == $0 } ?? false
+                guard matchSeq || matchCID else { continue }
+            }
+            remapHistoryMessage(itemID: item.id)
+            changed = true
+        }
+        if changed { rebuildMessagesSnapshot() }
     }
 
     /// 插件 `/permission` 桥接产生的命令行：name 为 permission，或 done 行无 name 但文本是已知输出形状。
@@ -1030,6 +1411,9 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
             } else {
                 remoteAttachmentFailed.insert(attachmentID)
             }
+        }
+        if !cancelled {
+            remapHistoryItems(withAttachmentID: attachmentID)
         }
         attachmentRevision &+= 1
     }
@@ -1107,7 +1491,7 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         return id
     }
 
-    /// 历史项 → 时间线 ChatMessage：保留稳定 UUID、seq、角色、footer 与真实图片；富行内容由 conversationRow 提供。
+    /// 历史项 → 时间线 ChatMessage：保留稳定 UUID、seq、角色与真实图片；尾标记/footer 在元数据行确定后统一挂载，富行内容由 conversationRow 提供。
     private func mapTimelineMessage(_ item: RemoteHistoryItem) -> ChatMessage {
         let role: ChatMessage.Role
         switch item.role {
@@ -1122,9 +1506,6 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
                                   sourceSeq: item.seq,
                                   turn: item.turn)
         if role == .user || role == .assistant {
-            if let time = normalizedDate(item.time) {
-                message.footer = TurnUsageFooter(totalTokens: totalTokens(item.usage), time: time)
-            }
             if !item.fileChanges.isEmpty {
                 message.changedFiles = item.fileChanges.map { change in
                     TurnChangedFile(path: change.path, added: change.added, removed: change.removed)
@@ -1273,11 +1654,27 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     /// 远程历史：不声称同 assistant/message 内严格原始交织；用 blocks 相对序 + steps.seq/index + 回复分隔，
     /// 同 seq 同时含过程与正文时采用稳定近似并写入 degradationNotes（须插件补 sourceIndex 才能严格）。
     private func buildOfficialRemoteHistoryFlow(turn targetTurn: Int) -> OfficialTurnFlow? {
-        if let cached = officialHistoryFlowCache[targetTurn] { return cached }
-        let targetItems = history.items.filter { item in
-            item.turn == targetTurn || item.id == "turn-\(targetTurn)"
-        }.sorted { $0.seq < $1.seq }
-        guard !targetItems.isEmpty || !officialMessages(forTurn: targetTurn).isEmpty else { return nil }
+        let historyRevision = turnFlowHistoryRevision[targetTurn, default: 0]
+        let draftTurn = streamingDraftTurn ?? rawLiveActivityGroup?.turn
+        let hasDraftForTurn = isSending && !hasFinalAssistantForCurrentTurn
+            && !streamingDraftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && draftTurn == targetTurn
+        let liveEvidence = liveMessages.contains(where: { $0.turn == targetTurn }) || hasDraftForTurn
+        if let cached = officialHistoryFlowCache[targetTurn],
+           cached.historyRevision == historyRevision,
+           cached.activityRevision == activityRevision,
+           cached.liveEvidence == liveEvidence {
+            return cached.flow
+        }
+        // 按 turn 分桶（含 lifecycle "turn-N" 行），顺序为 (seq,id)；不再全量过滤/排序 history.items。
+        let targetItems = historyItemsByFlowTurn[targetTurn] ?? []
+        guard !targetItems.isEmpty || liveEvidence else {
+            officialHistoryFlowCache[targetTurn] = OfficialHistoryFlowCacheEntry(flow: nil,
+                                                                                 historyRevision: historyRevision,
+                                                                                 activityRevision: activityRevision,
+                                                                                 liveEvidence: liveEvidence)
+            return nil
+        }
 
         var timeline = OfficialTurnTimeline(turn: targetTurn, startedAt: nil, endedAt: nil,
                                             terminalKind: nil, isOpen: false, entries: [],
@@ -1563,12 +1960,11 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         flow.olderStepsHasMore = olderStepsHasMoreByTurn[targetTurn] ?? truncated
         flow.olderStepsLoading = olderStepsLoadingTurns.contains(targetTurn)
         flow.olderStepsError = olderStepsErrorsByTurn[targetTurn]
-        officialHistoryFlowCache[targetTurn] = flow
+        officialHistoryFlowCache[targetTurn] = OfficialHistoryFlowCacheEntry(flow: flow,
+                                                                             historyRevision: historyRevision,
+                                                                             activityRevision: activityRevision,
+                                                                             liveEvidence: liveEvidence)
         return flow
-    }
-
-    private func officialMessages(forTurn turn: Int) -> [ChatMessage] {
-        messages.filter { $0.turn == turn }
     }
 
     func officialTurnFlow(forTurn turn: Int) -> OfficialTurnFlow? {
@@ -2132,9 +2528,8 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
               !history.isLoadingOlder,
               !history.isLoading,
               !history.isRefreshing else { return false }
-        let beforeIDs = Set(history.items.map(\.id))
-        let beforeCount = history.items.count
         let beforeFirstID = history.items.first?.id
+        let versionBefore = history.itemsVersion
         olderLoadInFlight = true
         defer {
             olderLoadInFlight = false
@@ -2148,11 +2543,16 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         }
         await history.loadOlder()
         guard !Task.isCancelled else { return false }
-        if history.olderErrorMessage == nil { remoteAttachmentFailed.removeAll() }
-        startMissingRemoteAttachmentLoads(for: history.items)
+        let publishedDelta = history.itemsVersion != versionBefore
+        if publishedDelta {
+            // 只预取本页新增/更新的历史项，不再每页全量扫描 history.items。
+            startMissingRemoteAttachmentLoads(for: history.lastItemsDelta.changedItems)
+        }
+        if history.olderErrorMessage == nil { clearRemoteAttachmentFailuresAndRemap() }
         reconcileRuntimeStateWithAuthoritativeHistory("olderLoad")
-        let addedRows = history.items.count != beforeCount
-            || history.items.contains(where: { !beforeIDs.contains($0.id) })
+        // reset 回退（同 seq 跨页边界）时不能只看增量列表，mergeOlder 只增不减，按有新增行处理。
+        let addedRows = publishedDelta
+            && (history.lastItemsDelta.isReset || history.lastItemsDelta.hasInsertions)
         return addedRows || history.items.first?.id != beforeFirstID
     }
 
@@ -2372,7 +2772,7 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     private func persistedStepIdentity(for step: ConversationActivityStep,
                                        turn: Int?) -> (seq: Int?, resultSeq: Int?) {
         guard let turn else { return (nil, nil) }
-        for item in history.items where item.turn == turn {
+        for item in historyItemsByFlowTurn[turn] ?? [] where item.turn == turn {
             guard let process = item.turnProcess else { continue }
             for raw in process.steps {
                 if step.isThink {
@@ -2492,26 +2892,34 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         return String(chars.prefix(12))
     }
 
-    /// 在本机已加载的远程历史项中定位目标轮（turn == wire 轮号，或 seq 落在该轮事件区间内），返回稳定 ChatMessage UUID。
-    private func remoteMessageID(forTurn entry: TurnOutlineEntry, nextSeq: Int?) -> UUID? {
+    /// 纯定位（不解析 UUID、不写任何缓存）：在已发布/暂存历史中找目标轮的首选可见行。
+    private func remoteHistoryTarget(forTurn entry: TurnOutlineEntry, nextSeq: Int?) -> RemoteHistoryItem? {
         let upper = nextSeq ?? Int.max
-        // 以当前统一时间线（history.items + liveMessages + optimistic）为准，先取一次快照再做稳定 ID 校验。
-        let snapshot = messages
-        let matches = history.items.filter { item in
+        let items = history.jumpVisibleItems
+        let matches = items.filter { item in
             if item.turn == entry.turn { return true }
             return item.seq >= entry.seq && item.seq < upper
         }
-        if !matches.isEmpty {
-            let ordered = matches.sorted { lhs, rhs in
-                lhs.seq == rhs.seq ? lhs.id < rhs.id : lhs.seq < rhs.seq
-            }
-            if let target = ordered.first(where: { $0.role == "user" || $0.role == "assistant" }) ?? ordered.first {
-                let id = baselineMessageID(for: target)
-                if snapshot.contains(where: { $0.id == id }) { return id }
-            }
+        guard !matches.isEmpty else { return nil }
+        let ordered = matches.sorted { lhs, rhs in
+            lhs.seq == rhs.seq ? lhs.id < rhs.id : lhs.seq < rhs.seq
         }
+        guard let target = ordered.first(where: { $0.role == "user" || $0.role == "assistant" }) ?? ordered.first,
+              !Self.isInternalPermissionCommand(target) else { return nil }
+        return target
+    }
 
-        // 新收到/已完成但尚未进入 history.items 的轮次只存在于 liveMessages：从统一 messages 按 turn 字段或 seq 区间定位。
+    /// 读取已映射时间线的稳定 UUID：只查索引，不调用 baselineMessageID，无副作用。
+    private func mappedMessageID(forHistoryItemID itemID: String) -> UUID? {
+        guard let index = timelineMessageIndexByItemID[itemID],
+              timelineHistoryMessages.indices.contains(index) else { return nil }
+        return timelineHistoryMessages[index].id
+    }
+
+    /// live-only / 乐观 / 草稿兜底：从统一 messages 快照按 turn 字段或 seq 区间定位（纯读）。
+    private func remoteLiveMessageID(forTurn entry: TurnOutlineEntry, nextSeq: Int?) -> UUID? {
+        let upper = nextSeq ?? Int.max
+        let snapshot = messages
         let candidates = snapshot.filter { message in
             guard message.role == .user || message.role == .assistant else { return false }
             if let turn = message.turn, turn == entry.turn { return true }
@@ -2531,9 +2939,46 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         return current.contains(where: { $0.id == target.id }) ? target.id : nil
     }
 
+    /// 在本机已加载/暂存的远程历史项中定位目标轮（turn == wire 轮号，或 seq 落在该轮事件区间内），返回稳定 ChatMessage UUID。
+    /// 命中暂存页时先合并发布（映射在 @Published items 的同步回调里完成），再从已映射时间线读 UUID；
+    /// 不在 commit 之前调用 baselineMessageID，避免提前写 seqMessageIDOwners 等缓存。
+    private func remoteMessageID(forTurn entry: TurnOutlineEntry, nextSeq: Int?) -> UUID? {
+        if let target = remoteHistoryTarget(forTurn: entry, nextSeq: nextSeq) {
+            if jumpBatchActive { finishOlderJumpBatch(publish: true) }
+            if let id = mappedMessageID(forHistoryItemID: target.id) { return id }
+        }
+        return remoteLiveMessageID(forTurn: entry, nextSeq: nextSeq)
+    }
+
+    /// 结束跳转批量：publish=true 合并发布暂存页（items/游标/hasMore/错误/anchor 一次写入），false 丢弃。
+    /// 附件增量预取、失败重试与运行态对账在批量结束时只做一次，避免每页全量重算。
+    private func finishOlderJumpBatch(publish: Bool) {
+        guard jumpBatchActive else { return }
+        if publish {
+            let published = history.commitOlderJumpBatch()
+            jumpBatchActive = false
+            if published {
+                startMissingRemoteAttachmentLoads(for: history.lastItemsDelta.changedItems)
+            }
+            if history.olderErrorMessage == nil { clearRemoteAttachmentFailuresAndRemap() }
+            reconcileRuntimeStateWithAuthoritativeHistory("jumpOlderLoad")
+        } else {
+            history.cancelOlderJumpBatch()
+            jumpBatchActive = false
+        }
+        olderLoadInFlight = false
+        if pendingAuthoritativeRefreshAfterOlderLoad {
+            pendingAuthoritativeRefreshAfterOlderLoad = false
+            diagnosticFlag("refreshAfterOlderLoad")
+            Task { @MainActor [weak self] in
+                await self?.refreshRemote()
+            }
+        }
+    }
+
     /// 轮次导航跳转（远程）：不用 beforeSeq=entry.seq+1 拿孤页、不拼窗口、不动 streamCursor；
-    /// 仅按现有单页 loadOlderHistory 连续翻页（每页一个请求）直到目标出现或翻过目标 seq / 无可加载。
-    /// 外部刷新/resync 会改变 `history.authoritativeGeneration`，立即停止并报错；流式生成可与 loadOlder 并存。
+    /// 跨页跳转在 RemoteHistoryStore 暂存多页，结束时一次性发布（items/游标/hasMore/错误），
+    /// 每页消费之间仍检查取消、切会话、authorityGeneration；流式生成可与暂存翻页并存。
     func jumpToTurn(_ entry: TurnOutlineEntry, nextSeq: Int? = nil) async throws -> UUID {
         try Task.checkCancellation()
         let sid = sessionID
@@ -2541,6 +2986,10 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
             throw WebEngineError(message: "远程会话尚未加载完成，请稍后重试。")
         }
         let historyEpoch = history.authoritativeGeneration
+        defer {
+            // 取消/切会话/authority 变化离开时丢弃未发布暂存页，不把旧代次数据写回。
+            if jumpBatchActive { finishOlderJumpBatch(publish: false) }
+        }
         while true {
             try Task.checkCancellation()
             guard sessionID == sid else {
@@ -2549,28 +2998,41 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
             guard history.authoritativeGeneration == historyEpoch else {
                 throw WebEngineError(message: "远程历史已刷新，已取消轮次跳转，请重试。")
             }
-            if let id = remoteMessageID(forTurn: entry, nextSeq: nextSeq) { return id }
+            if let id = remoteMessageID(forTurn: entry, nextSeq: nextSeq) {
+                if jumpBatchActive { finishOlderJumpBatch(publish: true) }
+                return id
+            }
 
-            let items = history.items
+            let items = history.jumpVisibleItems
             if let firstSeq = items.first?.seq, firstSeq <= entry.seq {
+                if jumpBatchActive { finishOlderJumpBatch(publish: true) }
                 throw WebEngineError(message: "该轮没有可定位的消息")
             }
             if let lastSeq = items.last?.seq, entry.seq > lastSeq {
+                if jumpBatchActive { finishOlderJumpBatch(publish: true) }
                 throw WebEngineError(message: "该轮尚无已加载的消息，请先刷新到最新后重试。")
             }
-            guard hasMoreHistory else {
+            guard history.jumpBatchHasMoreValue else {
+                if jumpBatchActive { finishOlderJumpBatch(publish: true) }
                 throw WebEngineError(message: "该轮没有可定位的消息")
             }
-            if olderLoadInFlight || history.isLoadingOlder || history.isLoading || history.isRefreshing {
+            if !jumpBatchActive,
+               olderLoadInFlight || history.isLoadingOlder || history.isLoading || history.isRefreshing {
                 throw WebEngineError(message: "正在加载远程历史，请稍后重试跳转。")
+            }
+            if !jumpBatchActive {
+                history.beginOlderJumpBatch()
+                jumpBatchActive = true
+                olderLoadInFlight = true
+                diagnosticFlag("jumpOlderBatch")
             }
 
             let beforeCount = items.count
             let beforeFirstSeq = items.first?.seq
-            let beforeCursor = history.olderPagingCursor
-            let beforeOldestSeq = history.oldestSeq
-            let beforeHasMore = history.hasMore
-            let loaded = await loadOlderHistory()
+            let beforeCursor = history.jumpBatchOlderPagingCursor
+            let beforeOldestSeq = history.jumpBatchOldestSeqValue
+            let beforeHasMore = history.jumpBatchHasMoreValue
+            let loaded = await history.stageOlderJumpPage()
             try Task.checkCancellation()
             guard sessionID == sid else {
                 throw WebEngineError(message: "会话已切换，已取消轮次跳转。")
@@ -2578,32 +3040,40 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
             guard history.authoritativeGeneration == historyEpoch else {
                 throw WebEngineError(message: "远程历史已刷新，已取消轮次跳转，请重试。")
             }
-            if let id = remoteMessageID(forTurn: entry, nextSeq: nextSeq) { return id }
+            if let id = remoteMessageID(forTurn: entry, nextSeq: nextSeq) {
+                // 历史命中时 remoteMessageID 已内部 commit；仅 live/草稿兜底命中时还需提交暂存页。
+                if jumpBatchActive { finishOlderJumpBatch(publish: true) }
+                return id
+            }
 
-            let afterCount = history.items.count
-            let afterFirstSeq = history.items.first?.seq
-            let afterCursor = history.olderPagingCursor
+            let afterItems = history.jumpVisibleItems
+            let afterCount = afterItems.count
+            let afterFirstSeq = afterItems.first?.seq
+            let afterCursor = history.jumpBatchOlderPagingCursor
             let progressed = afterCount != beforeCount
                 || afterFirstSeq != beforeFirstSeq
                 || afterCursor != beforeCursor
-                || history.oldestSeq != beforeOldestSeq
-                || history.hasMore != beforeHasMore
+                || history.jumpBatchOldestSeqValue != beforeOldestSeq
+                || history.jumpBatchHasMoreValue != beforeHasMore
             if progressed { continue }
             if loaded {
+                finishOlderJumpBatch(publish: true)
                 throw WebEngineError(message: "加载更早的远程历史没有进展，无法定位该轮。")
             }
-            if !progressed {
-                if let error = history.olderErrorMessage, !error.isEmpty {
-                    throw WebEngineError(message: error)
-                }
-                if olderLoadInFlight || history.isLoadingOlder || history.isLoading || history.isRefreshing {
-                    throw WebEngineError(message: "正在加载远程历史，请稍后重试跳转。")
-                }
-                if !hasMoreHistory {
-                    throw WebEngineError(message: "该轮没有可定位的消息")
-                }
-                throw WebEngineError(message: "加载更早的远程历史没有进展，无法定位该轮。")
+            if let error = history.jumpBatchErrorMessage, !error.isEmpty {
+                finishOlderJumpBatch(publish: true)
+                throw WebEngineError(message: error)
             }
+            if !jumpBatchActive,
+               olderLoadInFlight || history.isLoadingOlder || history.isLoading || history.isRefreshing {
+                throw WebEngineError(message: "正在加载远程历史，请稍后重试跳转。")
+            }
+            if !history.jumpBatchHasMoreValue {
+                finishOlderJumpBatch(publish: true)
+                throw WebEngineError(message: "该轮没有可定位的消息")
+            }
+            finishOlderJumpBatch(publish: true)
+            throw WebEngineError(message: "加载更早的远程历史没有进展，无法定位该轮。")
         }
     }
 
@@ -2653,11 +3123,25 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     }
 
     func removeDraftFile(id: UUID, for key: String?) {
+        let resolvedKey = key ?? currentDraftKey
         objectWillChange.send()
-        draftStore.removeFile(id: id, for: key ?? currentDraftKey)
+        let removed = draftStore.files(for: resolvedKey).first { $0.id == id }
+        draftStore.removeFile(id: id, for: resolvedKey)
+        if let url = removed?.localFileURL {
+            try? FileManager.default.removeItem(at: url)
+        }
     }
 
     func clearDraft(for key: String?) {
+        let resolvedKey = key ?? currentDraftKey
+        objectWillChange.send()
+        let files = draftStore.files(for: resolvedKey)
+        draftStore.clear(for: resolvedKey)
+        cleanupStagedFiles(files)
+    }
+
+    /// 发送开始清空草稿时保留已快照的本地暂存副本；上传成功/失败恢复后再决定清理或回填。
+    private func clearDraftKeepingStagedFiles(for key: String?) {
         objectWillChange.send()
         draftStore.clear(for: key ?? currentDraftKey)
     }
@@ -2671,9 +3155,13 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     }
 
     private func restoreDraftIfEmpty(_ text: String, images: [PendingImageAttachment] = []) {
-        guard !text.isEmpty || !images.isEmpty else { return }
+        let files = activeRestoreFiles
+        guard !text.isEmpty || !images.isEmpty || !files.isEmpty else { return }
         objectWillChange.send()
-        draftStore.restoreIfEmpty(text: text, images: images, for: currentDraftKey)
+        draftStore.restoreIfEmpty(text: text, images: images, files: files, for: currentDraftKey)
+        if !files.isEmpty {
+            draftStore.appendFilesIfMissing(files, for: currentDraftKey)
+        }
     }
 
     func dismissError() {
@@ -2732,7 +3220,9 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
             setActionError("当前远程会话暂不支持排队或插话，请等待本轮回复完成。")
             return
         }
-        guard !text.isEmpty || !images.isEmpty else { return }
+        let draftKey = currentDraftKey
+        let draftFileSnapshot = draftStore.files(for: draftKey)
+        guard !text.isEmpty || !images.isEmpty || !draftFileSnapshot.isEmpty else { return }
         guard isReady, currentSessionID != nil else {
             setActionError("远程会话尚未准备好，请稍后再试。")
             return
@@ -2740,19 +3230,21 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         guard !isSending, activeSendClientMessageID == nil else { return }
 
         let clientMessageId: String
-        if let retry = pendingRetry, retry.text == text, retry.images == images {
+        if let retry = pendingRetry,
+           retry.text == text,
+           retry.images == images,
+           retry.files == draftFileSnapshot {
             clientMessageId = retry.clientMessageId
         } else {
             clientMessageId = UUID().uuidString.lowercased()
         }
         pendingRetry = nil
 
-        let draftKey = currentDraftKey
         let draftTextSnapshot = draftStore.text(for: draftKey)
         let draftImageSnapshot = draftStore.images(for: draftKey)
         let hadDraft = !draftTextSnapshot.isEmpty
             || !draftImageSnapshot.isEmpty
-            || !draftStore.files(for: draftKey).isEmpty
+            || !draftFileSnapshot.isEmpty
         let restoreText = draftTextSnapshot.isEmpty ? text : draftTextSnapshot
         let restoreImages = draftImageSnapshot.isEmpty
             ? images.enumerated().map { index, data in
@@ -2761,16 +3253,18 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
                                        name: "photo-\(index + 1).jpg")
             }
             : draftImageSnapshot
-        if hadDraft { clearDraft(for: draftKey) }
+        let restoreFiles = draftFileSnapshot
+        if hadDraft { clearDraftKeepingStagedFiles(for: draftKey) }
 
         let localImages = restoreImages.map {
             ChatImageAttachment.local(data: $0.data, name: $0.name, mediaType: $0.mediaType)
         }
         localSentImagesByClientID[clientMessageId] = localImages
+        remapHistoryUserItems(clientMessageID: clientMessageId)
         let optimistic = OptimisticSend(clientMessageId: clientMessageId,
                                         text: text,
                                          message: ChatMessage(role: .user,
-                                                              text: text,
+                                                              text: optimisticDisplayText(text, files: restoreFiles),
                                                               imageAttachments: localImages,
                                                               id: UUID(),
                                                               sourceSeq: nil),
@@ -2778,11 +3272,13 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         optimisticSends.append(optimistic)
         activeSendClientMessageID = clientMessageId
         activeRestoreSnapshot = (clientMessageId, restoreText, restoreImages)
+        activeRestoreFiles = restoreFiles
         didHandOffActiveSend = false
         sendTask?.cancel()
         sendTask = Task { @MainActor [weak self] in
             await self?.performSend(text: text,
                                     images: images,
+                                    files: restoreFiles,
                                     clientMessageId: clientMessageId,
                                     restoreText: restoreText,
                                     restoreImages: restoreImages)
@@ -2812,6 +3308,7 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
 
     private func performSend(text: String,
                              images: [Data],
+                             files: [PendingFileAttachment],
                              clientMessageId: String,
                              restoreText: String,
                              restoreImages: [PendingImageAttachment]) async {
@@ -2821,26 +3318,34 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
                                                                  client: client,
                                                                  sessionID: sessionID,
                                                                  restoreImages: restoreImages)
+            let uploadedFiles = try await prepareOutboundFiles(files,
+                                                               client: client,
+                                                               sessionID: sessionID)
             guard isPendingSend(clientMessageId) else { return }
-            // 图片已上传完成、即将投递 prompt：此后取消走 stopSession，而不是本地撤回。
+            // 图片/文件已上传完成、即将投递 prompt：此后取消走 stopSession，而不是本地撤回。
             didHandOffActiveSend = true
+            let sendText = composedRemotePromptText(text, files: uploadedFiles)
             let reply = try await client.sendMessage(sessionId: sessionID,
-                                                     text: text,
+                                                     text: sendText,
                                                      mode: nil,
                                                      clientMessageId: clientMessageId,
                                                      images: outboundImages)
-            guard isPendingSend(clientMessageId) else { return }
             if (reply["handledAs"] as? String) == "command" {
+                cleanupStagedFiles(files)
+                activeRestoreFiles = []
                 handleCommandAccepted(clientMessageId: clientMessageId)
                 return
             }
             guard (reply["accepted"] as? Bool) == true else { throw AIHubDirectError.invalidResponse }
+            cleanupStagedFiles(files)
+            activeRestoreFiles = []
+            guard isPendingSend(clientMessageId) else { return }
             // 已受理：保留乐观行/保持 isSending，等待 user/message → assistant/chunk → turn/end。
             transientErrorText = nil
             streamNoticeText = nil
         } catch {
             guard isPendingSend(clientMessageId) else { return }
-            if !didHandOffActiveSend && !images.isEmpty {
+            if !didHandOffActiveSend && (!images.isEmpty || !files.isEmpty) {
                 handleImageUploadFailure(error,
                                          clientMessageId: clientMessageId,
                                          restoreText: restoreText,
@@ -2877,7 +3382,71 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         return result
     }
 
-    /// 上传发生在 prompt 投递之前：不清能力位，恢复文字+图片草稿并报真实中文原因。
+    /// 远程文件附件：读取手机本地暂存副本，逐个上传到电脑端本会话收件箱，失败/取消走 abort。
+    private func prepareOutboundFiles(_ files: [PendingFileAttachment],
+                                      client: AIHubDirectClient,
+                                      sessionID sid: String) async throws -> [AIHubUploadedFile] {
+        guard !files.isEmpty else { return [] }
+        var result: [AIHubUploadedFile] = []
+        result.reserveCapacity(files.count)
+        for file in files {
+            try Task.checkCancellation()
+            guard let url = file.localFileURL else {
+                throw AIHubDirectError.invalidRequest("附件「\(file.name)」的本地副本不存在，请重新选择。")
+            }
+            let data = try await Task.detached(priority: .userInitiated) {
+                try Data(contentsOf: url, options: .mappedIfSafe)
+            }.value
+            try Task.checkCancellation()
+            guard !data.isEmpty else {
+                throw AIHubDirectError.invalidRequest("附件「\(file.name)」为空，无法上传。")
+            }
+            let uploaded = try await client.uploadInboxFile(sessionId: sid, data: data, name: file.name)
+            try Task.checkCancellation()
+            result.append(uploaded)
+        }
+        return result
+    }
+
+    /// 插件约定：收件箱落盘文件的绝对路径写成 `@路径`（含空白时 `@"路径"`）随消息正文发给宿主。
+    private func composedRemotePromptText(_ base: String, files: [AIHubUploadedFile]) -> String {
+        guard !files.isEmpty else { return base }
+        let header = "已上传文件（电脑端收件箱，可用文件工具读取）："
+        let lines = files.map { file -> String in
+            let mention = remoteFileMention(path: file.path)
+            return "- \(mention) （\(file.name)，\(Self.fileSizeText(file.bytes))）"
+        }
+        let note = header + "\n" + lines.joined(separator: "\n")
+        let trimmed = base.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? note : trimmed + "\n\n" + note
+    }
+
+    private func remoteFileMention(path: String) -> String {
+        let needsQuote = path.rangeOfCharacter(from: .whitespacesAndNewlines) != nil
+        return needsQuote ? "@\"\(path)\"" : "@\(path)"
+    }
+
+    private static func fileSizeText(_ bytes: Int) -> String {
+        if bytes < 1024 { return "\(bytes) B" }
+        if bytes < 1024 * 1024 { return String(format: "%.1f KB", Double(bytes) / 1024.0) }
+        return String(format: "%.1f MB", Double(bytes) / (1024.0 * 1024.0))
+    }
+
+    private func optimisticDisplayText(_ text: String, files: [PendingFileAttachment]) -> String {
+        guard !files.isEmpty else { return text }
+        let note = "已附加文件：\n" + files.map { "- \($0.name)" }.joined(separator: "\n")
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? note : trimmed + "\n\n" + note
+    }
+
+    private func cleanupStagedFiles(_ files: [PendingFileAttachment]) {
+        for file in files {
+            guard let url = file.localFileURL else { continue }
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    /// 上传发生在 prompt 投递之前：不清能力位，恢复文字+图片+文件草稿并报真实中文原因。
     private func handleImageUploadFailure(_ error: Error,
                                           clientMessageId: String,
                                           restoreText: String,
@@ -2887,9 +3456,11 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
             if case .http(let status, _, _, _) = hub { return status == 403 }
             return false
         } ?? false
+        let attachmentLabel = activeRestoreFiles.isEmpty ? "图片" : "附件"
+        let retained = activeRestoreFiles.isEmpty ? "文字和图片草稿已保留。" : "文字、图片和文件草稿已保留。"
         let message = isPermission
-            ? "无法发送图片：当前电脑端未授予文件传输（transfer）权限，文字和图片草稿已保留。"
-            : "图片上传失败：\(Self.cleanDetail(errorMessage(of: error)))，草稿已保留。"
+            ? "无法发送\(attachmentLabel)：当前电脑端未授予文件传输（transfer）权限，\(retained)"
+            : "\(attachmentLabel)上传失败：\(Self.cleanDetail(errorMessage(of: error)))，草稿已保留。"
         appendDiagnostic("image upload failed \(diagnosticErrorSummary(error))")
         failPendingSend(clientMessageId: clientMessageId,
                         restoreText: restoreText,
@@ -2910,6 +3481,7 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         if activeSendClientMessageID == clientMessageId { activeSendClientMessageID = nil }
         if pendingRetry?.clientMessageId == clientMessageId { pendingRetry = nil }
         if activeRestoreSnapshot?.clientMessageId == clientMessageId { activeRestoreSnapshot = nil }
+        activeRestoreFiles = []
         if sendTask != nil { sendTask = nil }
         didHandOffActiveSend = false
         isSending = false
@@ -3009,6 +3581,8 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
             guard isPendingSend(clientMessageId) else { return }
             if (reply["delivered"] as? Bool) == true {
                 // 已送达：保留乐观行与 isSending，等待流/快照补齐真实消息与后续回复。
+                cleanupStagedFiles(activeRestoreFiles)
+                activeRestoreFiles = []
                 streamNoticeText = nil
                 if transientErrorText == Self.reconnectNotice { transientErrorText = nil }
                 if streamTask == nil { startStreaming() }
@@ -3085,7 +3659,8 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         if keepRetryID {
             pendingRetry = PendingRetry(text: restoreText.trimmingCharacters(in: .whitespacesAndNewlines),
                                         clientMessageId: clientMessageId,
-                                        images: restoreImages.map(\.data))
+                                        images: restoreImages.map(\.data),
+                                        files: activeRestoreFiles)
         } else if pendingRetry?.clientMessageId == clientMessageId {
             pendingRetry = nil
         }
@@ -3500,7 +4075,10 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
                 let finalText = text.isEmpty ? optimistic.text : text
                 let localImages = localSentImagesByClientID[optimistic.clientMessageId]
                     ?? optimistic.message.images
-                if !localImages.isEmpty, let seq { localSentImagesBySeq[seq] = localImages }
+                if !localImages.isEmpty, let seq {
+                    localSentImagesBySeq[seq] = localImages
+                    remapHistoryUserItems(seq: seq)
+                }
                 let live = ChatMessage(role: .user,
                                        text: finalText,
                                        imageAttachments: localImages,
@@ -3520,7 +4098,10 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
                 } else {
                     localImages = []
                 }
-                if !localImages.isEmpty, let seq { localSentImagesBySeq[seq] = localImages }
+                if !localImages.isEmpty, let seq {
+                    localSentImagesBySeq[seq] = localImages
+                    remapHistoryUserItems(seq: seq)
+                }
                 let live = ChatMessage(role: .user,
                                        text: text,
                                        imageAttachments: localImages,
@@ -3569,6 +4150,7 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
             }
             finishLiveActivityTurn(kind: kind)
             officialLiveClose(turn: endedTurn, kind: kind, reason: reason, at: eventTime)
+            markLiveTurnTail(turn: endedTurn, at: eventTime ?? turnEndedAt ?? Date())
             if rawLiveActivityGroup != nil {
                 // 历史刷新完成时 refreshRemote() 会拉取权威统计，无需再发一次。
                 schedulePostTurnHistoryRefresh()
@@ -4089,6 +4671,19 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
             liveMessages[index] = message
         } else {
             liveMessages.append(message)
+        }
+    }
+
+    /// 远程实时轮：只有 turn/end 收口后的最后一条助手消息是尾行；中间进度回复保持 false。
+    private func markLiveTurnTail(turn: Int?, at time: Date) {
+        let candidates = liveMessages.indices.filter { index in
+            liveMessages[index].role == .assistant
+                && (turn == nil || liveMessages[index].turn == turn)
+        }
+        guard let index = candidates.last else { return }
+        liveMessages[index].isTurnTail = true
+        if liveMessages[index].footer == nil {
+            liveMessages[index].footer = TurnUsageFooter(totalTokens: 0, time: time)
         }
     }
 
