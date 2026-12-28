@@ -80,6 +80,8 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     @Published private(set) var selectedEffort: String?
     @Published private(set) var modelCatalogState: RemoteModelCatalogState = .idle
     @Published private(set) var modelErrorText: String?
+    /// 远程会话智能体团队协作开关（来自 `/session/stats` projections.agentTeam.enabled）。
+    @Published private(set) var teamEnabled = false
     /// 远程 Agent 权限（`/permission` 命令桥接；异步加载不阻塞 isReady，仅真实数据非空才显示）。
     @Published private(set) var remotePermissionValue: String = ""
     @Published private(set) var remotePermissionOptions: [PermissionOption] = []
@@ -429,6 +431,7 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
                       self.statsGeneration == generation,
                       self.statsSessionID == nil || self.statsSessionID == sid else { return }
                 self.sessionStats = ConversationStore.parseSessionStats(projections)
+                self.applyTeamProjection(projections)
                 self.statsSessionID = sid
                 self.reconcileRuntimeStateWithAuthoritativeHistory("stats")
             } catch is CancellationError {
@@ -437,6 +440,19 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
                 // 统计是辅助信息：保留已有值（或空态），不打断聊天、不写错误横幅。
             }
         }
+    }
+
+    /// 仅当 host 在 projections 中返回 `agentTeam` 键时开启 canManageTeam，旧宿主诚实隐藏该行。
+    private func applyTeamProjection(_ projections: JSONObject) {
+        var updated = capabilities
+        if let agentTeam = projections["agentTeam"] as? JSONObject {
+            updated.canManageTeam = true
+            teamEnabled = (agentTeam["enabled"] as? Bool) ?? false
+        } else {
+            updated.canManageTeam = false
+            teamEnabled = false
+        }
+        capabilities = updated
     }
 
     // MARK: - 权威终态跟踪 / 运行态对账 / 末尾诊断环
@@ -705,6 +721,10 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         statsGeneration = UUID()
         statsSessionID = nil
         sessionStats = SessionStatsSummary()
+        teamEnabled = false
+        var resetCaps = capabilities
+        resetCaps.canManageTeam = false
+        capabilities = resetCaps
         stopStreaming()
         history.cancel()
         invalidateActivityRequests()
@@ -2312,7 +2332,6 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     var agentPresetError: String? { nil }
     var selectedPreset: String { "chat" }
     var slashCommands: [SlashCommandOption] { [] }
-    var teamEnabled: Bool { false }
     var sessions: [SessionRow] { [] }
     var workspaces: [WorkspaceRow] { [] }
     var workspaceForNewSession: String? { nil }
@@ -3699,7 +3718,56 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     }
 
     func setTeamEnabled(_ enabled: Bool) async {
-        // 远程不修改团队开关。
+        guard capabilities.canManageTeam else {
+            transientErrorText = "当前电脑端不支持切换智能体团队协作。"
+            return
+        }
+        if let blocked = remotePermissionGate?() {
+            transientErrorText = blocked
+            return
+        }
+        guard !isSending else {
+            transientErrorText = "正在生成，停止后可切换智能体团队协作。"
+            return
+        }
+        let sid = sessionID
+        guard !sid.isEmpty else {
+            transientErrorText = "远程会话尚未就绪，无法切换智能体团队协作。"
+            return
+        }
+        let previous = teamEnabled
+        do {
+            let client = try makeClient()
+            let reply = try await client.setTeamMode(sessionId: sid, enabled: enabled)
+            try Task.checkCancellation()
+            guard sessionID == sid else { return }
+            guard (reply["ok"] as? Bool) != false else { throw AIHubDirectError.invalidResponse }
+            teamEnabled = (reply["enabled"] as? Bool) ?? enabled
+            transientErrorText = nil
+            scheduleStatsRefresh()
+        } catch is CancellationError {
+            return
+        } catch {
+            guard sessionID == sid else { return }
+            teamEnabled = previous
+            transientErrorText = Self.teamModeErrorMessage(error, enabled: enabled)
+            appendDiagnostic("team mode set failed \(diagnosticErrorSummary(error))")
+        }
+    }
+
+    private static func teamModeErrorMessage(_ error: Error, enabled: Bool) -> String {
+        let action = enabled ? "开启" : "关闭"
+        if let hub = error as? AIHubDirectError {
+            switch hub.failureCode {
+            case "host-unavailable":
+                return "电脑端未启用团队协作能力，无法\(action)智能体团队协作。"
+            case "TEAM_LEAD_REQUIRED":
+                return "只有根会话可以\(action)智能体团队协作，子会话无法修改。"
+            default:
+                break
+            }
+        }
+        return "无法\(action)智能体团队协作：\(error.localizedDescription)"
     }
 
     func startNewSession(in workspace: WorkspaceRow?) async {
@@ -3823,14 +3891,13 @@ struct RemoteChatView: View {
         let _ = remoteStateRevision
         let _ = taskNotificationPreferences.masterEnabled
         ZStack(alignment: .top) {
+            ChatView(store: store,
+                     topContentInset: onOpenDrawer != nil ? 56 : 0,
+                     jumpMessageID: $pendingJumpMessageID)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             if onOpenDrawer != nil {
-                VStack(spacing: 0) {
-                    remoteRootHeader
-                    ChatView(store: store, jumpMessageID: $pendingJumpMessageID)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
-            } else {
-                ChatView(store: store, jumpMessageID: $pendingJumpMessageID)
+                HMChatHeaderBackdrop()
+                remoteRootHeader
             }
             if let activeHeaderMenu {
                 Color.black.opacity(0.07)

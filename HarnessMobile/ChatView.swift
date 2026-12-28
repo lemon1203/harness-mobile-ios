@@ -285,11 +285,34 @@ private struct ChatLoadOlderTrigger: View {
     }
 }
 
+/// 聊天页顶部柔和渐变（参考 OpenCode `SessionHeaderBackdrop`）：canvas 在顶部渐变到透明，
+/// 内容滚到叠层 header 后方时仍可读；不新增不透明实心标题条，不拦截滚动/点击。
+struct HMChatHeaderBackdrop: View {
+    var height: CGFloat = 96
+
+    var body: some View {
+        LinearGradient(
+            stops: [
+                .init(color: HMColor.canvas.opacity(1), location: 0),
+                .init(color: HMColor.canvas.opacity(0.92), location: 0.52),
+                .init(color: HMColor.canvas.opacity(0), location: 1),
+            ],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+        .frame(height: height)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
 struct ChatView<Store: ConversationStoreProtocol>: View {
     @ObservedObject var store: Store
     /// 会话页由标题胶囊统一承接模式/权限浮层；为 nil 时（独立使用 ChatView）保留原底部 sheet 回退。
     var onOpenModePanel: (() -> Void)? = nil
     var onOpenPermissionPanel: (() -> Void)? = nil
+    /// 顶部叠层 header 高度（约 56pt）；只加在滚动内容顶部，内容仍可滚到 header 后方，不把 header 放进 ScrollView。
+    var topContentInset: CGFloat = 0
     /// 轮次导航等外部跳转请求：目标消息稳定 UUID；本地窗口/滚动完成后清回 nil。
     var jumpMessageID: Binding<UUID?>? = nil
     @EnvironmentObject private var settings: AppSettings
@@ -712,7 +735,7 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
                 .accessibilityHidden(true)
         }
         .padding(.horizontal, HMMetrics.pagePadding)
-        .padding(.top, 12)
+        .padding(.top, 12 + topContentInset)
         .padding(.bottom, 2)
         .frame(maxWidth: HMMetrics.readableWidth, alignment: .leading)
         .frame(maxWidth: .infinity)
@@ -1266,10 +1289,28 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
 
     @MainActor
     private func applyRemoteAnchorScroll(_ anchorID: UUID, proxy: ScrollViewProxy) {
+        guard topContentInset > 0 else {
+            var transaction = Transaction(animation: nil)
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                proxy.scrollTo(anchorID, anchor: .top)
+            }
+            return
+        }
+        let inset = topContentInset
         var transaction = Transaction(animation: nil)
         transaction.disablesAnimations = true
         withTransaction(transaction) {
             proxy.scrollTo(anchorID, anchor: .top)
+        }
+        // scrollTo(anchor: .top) 会把目标行贴到 ScrollView 顶部（叠层 header 后面）；
+        // 底层 contentOffset 由 SwiftUI 在 transaction 提交阶段写入，因此下一拍再上移 topContentInset，
+        // 让目标行顶部落在 header 下方约 12pt，且每次 scrollTo 只扣减一次，避免累计偏移。
+        let viewport = timeline
+        Task { @MainActor [weak viewport] in
+            guard let scroll = viewport?.scrollView else { return }
+            scroll.contentOffset.y = max(-scroll.adjustedContentInset.top,
+                                         scroll.contentOffset.y - inset)
         }
     }
 
@@ -1351,6 +1392,10 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
               store.messages.contains(where: { $0.id == target }) else { return }
         applyRemoteAnchorScroll(target, proxy: proxy)
         do { try await Task.sleep(for: .milliseconds(220)) } catch { return }
+        guard !Task.isCancelled, jumpScrollToken == token,
+              store.messages.contains(where: { $0.id == target }) else { return }
+        applyRemoteAnchorScroll(target, proxy: proxy)
+        do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
         guard !Task.isCancelled, jumpScrollToken == token,
               store.messages.contains(where: { $0.id == target }) else { return }
         applyRemoteAnchorScroll(target, proxy: proxy)

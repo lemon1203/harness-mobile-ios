@@ -4,6 +4,7 @@ import SwiftUI
 struct ExtensionsView: View {
     @ObservedObject var chat: ConversationStore
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.hmDismissScreenAction) private var dismissScreen
     @State private var summary = ConversationStore.WebSearchSettings()
     @State private var summaryLoaded = false
 
@@ -63,7 +64,7 @@ struct ExtensionsView: View {
             .navigationBarTitleDisplayMode(.large)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("返回", systemImage: "chevron.backward") { dismiss() }
+                    Button("返回", systemImage: "chevron.backward") { closeUtility() }
                         .accessibilityLabel("返回")
                 }
             }
@@ -72,6 +73,11 @@ struct ExtensionsView: View {
             .onAppear { Task { await refreshSummary() } }
         }
         .hmInteractiveDismissOnSwipe()
+    }
+
+    private func closeUtility() {
+        HMHaptics.tap()
+        if let dismissScreen { dismissScreen() } else { dismiss() }
     }
 
     private var summaryText: String {

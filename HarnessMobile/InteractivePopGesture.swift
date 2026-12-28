@@ -19,6 +19,7 @@ extension View {
     /// 只在所属 NavigationStack 处于根页（stack.count == 1）时接管左缘手势，跟手平移整页，
     /// 松手未过阈值/被取消时弹簧回弹；过阈值/快速轻扫时动画滑出并通过 SwiftUI dismiss 关闭。
     /// 根页 push 了子页后自动让位给系统原生 interactivePop，子页右滑先 pop 回根页。
+    /// 若外层提供了 `hmDismissScreenAction`（自管全屏 overlay），则走该自定义退出，避免系统 cover 向下弹回。
     func hmInteractiveDismissOnSwipe() -> some View {
         return HMInteractiveDismissContainer { self }
     }
@@ -30,10 +31,30 @@ private struct HMInteractiveDismissModelKey: EnvironmentKey {
     static let defaultValue: HMInteractiveDismissModel? = nil
 }
 
+private struct HMDismissScreenActionKey: EnvironmentKey {
+    static let defaultValue: (() -> Void)? = nil
+}
+
+private struct HMDismissDisabledKey: EnvironmentKey {
+    static let defaultValue: Bool = false
+}
+
 extension EnvironmentValues {
     var hmInteractiveDismissModel: HMInteractiveDismissModel? {
         get { self[HMInteractiveDismissModelKey.self] }
         set { self[HMInteractiveDismissModelKey.self] = newValue }
+    }
+
+    /// 自管全屏 overlay 的退出动作（向右滑出）；nil 时回退到 SwiftUI `@Environment(\.dismiss)`。
+    var hmDismissScreenAction: (() -> Void)? {
+        get { self[HMDismissScreenActionKey.self] }
+        set { self[HMDismissScreenActionKey.self] = newValue }
+    }
+
+    /// 配对进行中等场景临时禁用左缘右滑退出（不影响内层原生 pop）。
+    var hmDismissDisabled: Bool {
+        get { self[HMDismissDisabledKey.self] }
+        set { self[HMDismissDisabledKey.self] = newValue }
     }
 }
 
@@ -44,6 +65,7 @@ final class HMInteractiveDismissModel: ObservableObject {
 
     private(set) var isDismissing = false
     var reduceMotion = false
+    var dismissDisabled = false
     private var dismissAction: (() -> Void)?
     private var isTracking = false
 
@@ -57,7 +79,7 @@ final class HMInteractiveDismissModel: ObservableObject {
     }
 
     func begin(width: CGFloat) {
-        guard !isDismissing else { return }
+        guard !isDismissing, !dismissDisabled else { return }
         dragWidth = max(width, 1)
         isTracking = true
         progress = 0
@@ -72,7 +94,7 @@ final class HMInteractiveDismissModel: ObservableObject {
     }
 
     func finish(translation: CGFloat, velocity: CGFloat) {
-        guard isTracking, !isDismissing else { return }
+        guard isTracking, !isDismissing, !dismissDisabled else { return }
         isTracking = false
         let width = max(dragWidth, 1)
         let clamped = min(max(translation, 0), width)
@@ -117,6 +139,8 @@ final class HMInteractiveDismissModel: ObservableObject {
 private struct HMInteractiveDismissContainer<Content: View>: View {
     @ViewBuilder let content: Content
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.hmDismissScreenAction) private var dismissScreen
+    @Environment(\.hmDismissDisabled) private var dismissDisabled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var model = HMInteractiveDismissModel()
 
@@ -125,10 +149,14 @@ private struct HMInteractiveDismissContainer<Content: View>: View {
             .environment(\.hmInteractiveDismissModel, model)
             .offset(x: model.offsetX)
             .onAppear {
-                model.configure(dismiss: { dismiss() }, reduceMotion: reduceMotion)
+                model.configure(dismiss: { dismissScreen?() ?? dismiss() }, reduceMotion: reduceMotion)
+                model.dismissDisabled = dismissDisabled
             }
             .onChange(of: reduceMotion) { _, newValue in
                 model.reduceMotion = newValue
+            }
+            .onChange(of: dismissDisabled) { _, newValue in
+                model.dismissDisabled = newValue
             }
     }
 }
@@ -180,7 +208,7 @@ final class HMInteractiveDismissGestureHandler: NSObject, UIGestureRecognizerDel
             return
         }
         let isRoot = navigation.viewControllers.count == 1
-        gesture?.isEnabled = isRoot && !model.isDismissing
+        gesture?.isEnabled = isRoot && !model.isDismissing && !model.dismissDisabled
     }
 
     @objc private func handleEdgePan(_ recognizer: UIScreenEdgePanGestureRecognizer) {
@@ -210,6 +238,7 @@ final class HMInteractiveDismissGestureHandler: NSObject, UIGestureRecognizerDel
         guard !navigation.isBeingPresented, !navigation.isBeingDismissed else { return false }
         guard navigation.view.window != nil, navigation.presentedViewController == nil else { return false }
         guard !model.isDismissing else { return false }
+        guard !model.dismissDisabled else { return false }
         let translation = pan.translation(in: navigation.view)
         if translation != .zero, abs(translation.y) > abs(translation.x) { return false }
         let velocity = pan.velocity(in: navigation.view)

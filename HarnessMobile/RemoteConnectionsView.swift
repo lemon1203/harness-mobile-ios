@@ -2044,6 +2044,7 @@ struct AIHubPairingSheet: View {
     @ObservedObject var registry: ConnectionRegistry
     var repairProfileID: UUID? = nil
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.hmDismissScreenAction) private var dismissScreen
 
     @State private var inviteText = ""
     @State private var invite: AIHubPairingInvite?
@@ -2080,26 +2081,33 @@ struct AIHubPairingSheet: View {
             .navigationTitle("配对远程电脑")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button {
-                        HMHaptics.tap()
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("返回", systemImage: "chevron.backward") {
                         pairingTask?.cancel()
-                        dismiss()
-                    } label: {
-                        Image(systemName: "xmark")
+                        closeUtility()
                     }
-                    .accessibilityLabel("取消配对")
+                    .accessibilityLabel("返回")
+                    .disabled(isPairing)
                 }
             }
         }
         .tint(HMColor.accent)
         .interactiveDismissDisabled(isPairing)
+        .hmInteractiveDismissOnSwipe()
+        // 必须包裹 hmInteractiveDismissOnSwipe，配对中禁用根页左缘右滑退出。
+        .environment(\.hmDismissDisabled, isPairing)
         .onDisappear { pairingTask?.cancel() }
         .fullScreenCover(isPresented: $showScanner) {
             AIHubQRScannerScreen { code in
                 handleScanned(code)
             }
         }
+    }
+
+    /// 自管右侧整页 overlay 下走向右滑出；非 overlay（如 repair  sheet）回退 dismiss。
+    private func closeUtility() {
+        HMHaptics.tap()
+        if let dismissScreen { dismissScreen() } else { dismiss() }
     }
 
     private func sectionHeader(_ title: String) -> some View {
@@ -2409,7 +2417,7 @@ struct AIHubPairingSheet: View {
                 self.invite = nil
                 selectedCandidateID = nil
                 inviteText = ""
-                dismiss()
+                closeUtility()
             } catch let error as AIHubDirectError {
                 guard !Task.isCancelled else { return }
                 HMHaptics.error()

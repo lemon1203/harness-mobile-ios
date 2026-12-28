@@ -228,31 +228,29 @@ struct HMHalfDrawerContainer<Content: View, Drawer: View>: View {
 
     var body: some View {
         let width = drawerWidth
-        let insets = EdgeInsets(top: safeArea.top,
-                                leading: safeArea.leading,
-                                bottom: safeArea.bottom,
-                                trailing: safeArea.trailing)
         // 宿主视图在根节点构造并作为 AnyView 传入轻量变换层：拖动帧只改 transform/opacity，
         // 不重建 drawer/content，也不在逐帧 body 中重设 UIHostingController.rootView。
+        // 宿主 safeAreaRegions = .container：只排除 keyboard，容器安全区由 UIKit 原生提供；
+        // 不再手动 padding(insets)，避免与 ChatView 的 .ignoresSafeArea(.container, .bottom) 双算抬高统计条。
         let drawerHosted = AnyView(
             HMDrawerHostingView(
                 root: drawer
-                    .padding(insets)
                     .environmentObject(settings)
                     .environmentObject(taskNotificationPreferences)
                     .environmentObject(taskNotifications)
-                    .environment(\.scenePhase, scenePhase),
+                    .environment(\.scenePhase, scenePhase)
+                    .ignoresSafeArea(.keyboard),
                 backgroundColor: .clear
             )
         )
         let contentHosted = AnyView(
             HMDrawerHostingView(
                 root: content
-                    .padding(insets)
                     .environmentObject(settings)
                     .environmentObject(taskNotificationPreferences)
                     .environmentObject(taskNotifications)
-                    .environment(\.scenePhase, scenePhase),
+                    .environment(\.scenePhase, scenePhase)
+                    .ignoresSafeArea(.keyboard),
                 backgroundColor: HMDrawerColor.uiCanvas
             )
         )
@@ -346,15 +344,16 @@ struct HMHalfDrawerContainer<Content: View, Drawer: View>: View {
     }
 }
 
-/// 独立 UIHostingController 宿主：固定窗口 bounds，safeAreaRegions=[] 彻底关闭系统键盘/容器安全区自动避让；
-/// 内容安全区交由外层 HMDrawerLayer/HMDrawerCardLayer 按窗口 safeAreaInsets 显式施加。
+/// 独立 UIHostingController 宿主：固定窗口 bounds，safeAreaRegions=.container 只排除键盘安全区、
+/// 保留容器安全区（对齐 OpenCode contentHost 口径），sizingOptions=[] 禁止自动尺寸/安全区伸缩。
 private struct HMDrawerHostingView<Root: View>: UIViewControllerRepresentable {
     let root: Root
     let backgroundColor: UIColor
 
     func makeUIViewController(context: Context) -> UIHostingController<Root> {
         let host = UIHostingController(rootView: root)
-        host.safeAreaRegions = []
+        host.safeAreaRegions = .container
+        host.sizingOptions = []
         host.view.backgroundColor = backgroundColor
         host.view.insetsLayoutMarginsFromSafeArea = false
         return host
@@ -362,7 +361,8 @@ private struct HMDrawerHostingView<Root: View>: UIViewControllerRepresentable {
 
     func updateUIViewController(_ host: UIHostingController<Root>, context: Context) {
         host.rootView = root
-        host.safeAreaRegions = []
+        host.safeAreaRegions = .container
+        host.sizingOptions = []
         host.view.backgroundColor = backgroundColor
     }
 }
@@ -391,9 +391,10 @@ private struct HMDrawerLayer: View {
 }
 
 /// 聊天卡片图层：只订阅 progress/activeDrag 做平移 + 遮罩透明度。
-/// 聊天内容由独立 UIHostingController 托管（safeAreaRegions=[]，无自动键盘避让）；
+/// 聊天内容由独立 UIHostingController 托管（safeAreaRegions=.container，无自动键盘避让）；
 /// 抽屉打开/拖动时卡片保持固定，关闭时由本层监听键盘 frame，
-/// 把键盘与屏幕底部的重叠高度（扣除已垫的 window safeArea.bottom，避免双算）只加给卡片内容。
+/// 把键盘与屏幕底部的重叠高度作为唯一一层底部 inset 加给卡片内容；
+/// 内容自身不再垫 safeArea.bottom，ChatView 的 .ignoresSafeArea(.container, .bottom) 生效，统计条贴底。
 private struct HMDrawerCardLayer: View {
     @ObservedObject var motion: HMDrawerMotionModel
     @ObservedObject var safeArea: HMDrawerSafeAreaProvider
@@ -411,7 +412,7 @@ private struct HMDrawerCardLayer: View {
 
     var body: some View {
         let p = motion.progress
-        let extraKeyboardBottom = drawerOwnsKeyboard ? 0 : max(0, keyboardOverlap - safeArea.bottom)
+        let extraKeyboardBottom = drawerOwnsKeyboard ? 0 : max(0, keyboardOverlap)
         return ZStack(alignment: .topLeading) {
             HMDrawerColor.canvas
             hosted

@@ -7,6 +7,7 @@ struct SettingsView: View {
     @EnvironmentObject private var taskNotificationPreferences: TaskNotificationPreferences
     @EnvironmentObject private var taskNotifications: TaskNotificationCoordinator
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.hmDismissScreenAction) private var dismissScreen
     @State private var teaRoomEnabled = UserDefaults.standard.bool(forKey: "harness-mobile.tea-room.enabled.v1")
 
     private var notificationSummary: String {
@@ -185,7 +186,7 @@ struct SettingsView: View {
             .navigationBarTitleDisplayMode(.large)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("返回", systemImage: "chevron.backward") { dismiss() }
+                    Button("返回", systemImage: "chevron.backward") { closeUtility() }
                         .accessibilityLabel("返回")
                 }
             }
@@ -197,6 +198,11 @@ struct SettingsView: View {
             Task { @MainActor in await taskNotifications.refreshPermission() }
             teaRoomEnabled = UserDefaults.standard.bool(forKey: "harness-mobile.tea-room.enabled.v1")
         }
+    }
+
+    private func closeUtility() {
+        HMHaptics.tap()
+        if let dismissScreen { dismissScreen() } else { dismiss() }
     }
 
     private func hubLink<Destination: View>(title: String,

@@ -6,13 +6,19 @@
 
 ## 当前状态（2026-12-28 凌晨）
 
-- **最新版本：build 87（CI 编译修复，本地待推送；CI #87 / 真机待验收）**。build 86 已推送（`2670c96`）但 **CI #86 编译失败**：`HMSheetRowFill` 是 `View` 却被 `.background(_:in:)` 当作 `ShapeStyle`；build 87 将其改为 `ShapeStyle` 并升版，其余功能不变。build 86 包含 build 85 真机反馈 4 项 + 轮次导航编号修复：
+- **最新版本：build 88（本地修改，待推送；真机反馈修复）**。build 87 已推送（`8b8f92f`）修复 build 86 CI 的 `HMSheetRowFill: ShapeStyle` 编译错；用户真机反馈键盘仍顶页、输入栏/键盘与统计条位置、权限图标对齐、远程缺团队协作行，build 88 逐项修复：
+  - **键盘/安全区根因**：`HarnessMobileApp` 的窗口探针通过协议擦除锁定 WindowGroup 根 `UIHostingController.safeAreaRegions = .container`（排除 keyboard、保留 container），抽屉/聊天内容宿主同样 `.container` + `sizingOptions = []`，移除手动安全区 padding 双算；`HMDrawerCardLayer` 只保留一层完整 `keyboardOverlap`。目标：键盘不再整页顶起，搜索栏不进灵动岛，输入栏贴键盘，统计条恢复 build 85 的贴底位置。
+  - **权限图标对齐**：`PermissionPickerSheet` 恢复统一 22×22 `HMPermissionGlyph` 固定 leading 列，标题/图标垂直居中，说明与标题同 x，选中勾在右侧不挤文字。
+  - **远程智能体团队协作**：`AIHubDirectClient.setTeamMode` 接 `POST /session/team-mode`；`RemoteConversationStore` 从 `/session/stats` projections `agentTeam.enabled` 读取、按 `agentTeam` 键显示能力，切换走真实接口并映射 `host-unavailable`/`TEAM_LEAD_REQUIRED` 真中文错误。
+  - **聊天页单页头部**：本机 `ChatDetailView` 与远程 `RemoteChatView`（抽屉模式）去掉 `VStack { header; ChatView }`，ChatView 铺满整页，返回/胶囊/更多按钮以叠层放在同一页顶部；`ChatView` 增 `topContentInset`（56pt）+ 顶部柔和渐变 `HMChatHeaderBackdrop`，消息滚动可进入头部后方；轮次导航/远程翻页锚点自动下移避开头部。
+  - **扩展/设置/添加远程电脑整页一致**：移除 utility `.fullScreenCover`；扩展、设置、供应商、添加远程电脑（配对）/修复配对统一根层自管全屏右侧推入 overlay（`HMRootUtilityOverlay`），右滑/返回统一向右退出，配对中禁止返回/右滑；配对页从底部 `.sheet` 改为同款独立整页。
+  - **验证**：`check.py` PASS（93 Swift）、两套 replay ALL PASS、`git diff --check` 0；Windows 无 swiftc，未本地编译；build 88 未提交/未推送。
   - **键盘（根页搜索/灵动岛 + 输入栏间距）**：`HMHalfDrawerContainer` 将抽屉与聊天内容分别交给独立 `UIHostingController` 托管，`safeAreaRegions = []` 固定窗口 bounds；显式注入 `AppSettings`/`TaskNotificationPreferences`/`TaskNotificationCoordinator` 与 `scenePhase`；窗口安全区单点施加，聊天只保留一层手动 `keyboardOverlap`，消除 SwiftUI 自动键盘避让与手动 padding 双算。目标：搜索栏/标题/列表/底部胶囊不被顶起、输入栏贴键盘上沿约 6pt。
   - **会话信息卡**：Agent 权限行移到模型行上方；移除卡片内「默认权限」（只在设置→默认权限保留）；权限 Picker 去掉「Agent 权限」标题/右上 X/自绘玻璃叠层，改原生 sheet 表面 + 自适应 detent；统一宽度（18/28/24、maxWidth 640）、行胶囊（callout/radius 20/minHeight 48/h16）与 22pt 图标规格。
   - **模型切换卡**：`ModelPanelView` 去掉固定 340 宽与自绘玻璃，所有入口（本机/远程会话信息卡、输入栏模型 pill、header 菜单）统一底部原生 `.sheet`，移除标题胶囊下方浮层；与胶囊卡/权限卡同宽、自适应高度、同字号图标与行胶囊；保留模型列表、推理滑条、团队开关与真实错误。
   - **远程 Agent 权限**：新增 `RemotePermissionSupport.swift`，通过 `/session/send` 的官方 `/permission` 命令桥接 + `/session/messages` 短轮询解析当前档位/可用档位；`RemoteConversationStore` 接入权限状态、SSE `permission/preset` 同步、input/在线/非归档/非发送门控与真实错误；权限桥接命令行从聊天时间线过滤，首次加载/打开信息卡按需触发。
   - **轮次导航编号**：展示轮号改为完整大纲排序后的 1-based 序号（不再用 `wire turn + 1`），首卡固定“第 1 轮”，与“共 N 轮”一致；纯数字搜索按显示轮号匹配，筛选不重编号；wire turn/seq 跳转载荷不变。
-  - **验证**：`check.py` PASS（93 Swift）、两套 replay ALL PASS、`git diff --check` 0；Windows 无 swiftc，未本地编译；build 86 CI #86 编译失败（见上），build 87 修复后待推送/CI/真机。
+  - **验证**：`check.py` PASS（93 Swift）、两套 replay ALL PASS、`git diff --check` 0；Windows 无 swiftc，未本地编译；build 86 CI #86 编译失败由 build 87 修；build 87 真机反馈由 build 88 修。
 - build 85（历史，`15d5c7f`）：build 84 真机 7 项整改——根 ZStack 柔性 `Color.clear` + `.ignoresSafeArea(.all)`、App 根 keyboard ignore；会话信息 Sheet 改原生 sheet 表面；回补 Agent 权限/默认权限两行 + 玻璃 PermissionPicker（危险值二次确认）；根页延迟 ≤80 绿/80–200 橙/>200 红；本机行 运行中/启动中/异常；底部 `plus`→`desktopcomputer`；**CI #85 编译通过**，真机反馈 4 项由 build 86 修。
 - build 84（历史，`08c8759`）：build 83 真机 4 项 + 会话卡片对齐 OpenCode —— `HMDrawerHost` 键盘隔离（已被 85 回退）、标题 `layoutPriority(1)` + 折叠态玻璃容器 `fixedSize` 不截断、会话信息 Sheet 原生 `HMGlassContainerModifier` 玻璃卡片 + 内容实测高度自适应 detent + 字号/图标/行胶囊按 OpenCode 对齐、底部五键 44→48pt/图标 20→22pt/占位 60→64；**CI #84 编译通过**，真机反馈 7 项由 build 85 修。
 - build 83（历史，`403133e`）：修 build 82 CI 唯一编译错（`RemoteConversationStore.swift:4128` `history` 不在作用域）：`RemoteConversationStore` 新增 internal 只读 `remoteMediaSnapshot`（内部仍为 `SessionMediaSnapshot(remoteHistoryItems: history.items)`），`RemoteChatView.remoteSessionInfoModel` 改用 `store.remoteMediaSnapshot`；已推送，**CI #83 编译通过**。
@@ -81,7 +87,8 @@
 
 | build | 提交 | 内容 | 状态 |
 |---|---|---|---|
-| 87 | 本地待推送 | 修 build 86 CI 唯一编译错：`HMSheetRowFill` 改为 `ShapeStyle`（`resolve(in:)` 动态浅/深色与高对比度），可直接用于 `.background(_:in:)`；功能不变，build 号 87 | 未提交/未推送；check.py/replay/diff check 通过；Windows 未编译；CI #87/真机待验收 |
+| 88 | 本地待推送 | 真机反馈：根 hosting controller `safeAreaRegions=.container` 排除键盘避让 + 抽屉/内容宿主 `.container`/`sizingOptions=[]`、移除双算 padding、统计条恢复贴底；权限 Picker 统一 22×22 图标盒/固定列；远程模型卡接入 `agentTeam.enabled` + `session/team-mode` 真实团队开关；本机/远程聊天页 header 叠层合并为同一页（topContentInset 56 + 顶部渐变）；扩展/设置/添加远程电脑统一右侧推入整页、右滑向右退出 | 未提交/未推送；check.py/replay/diff check 通过；Windows 未编译；CI #88/真机待验收 |
+| 87 | `8b8f92f` | 修 build 86 CI 唯一编译错：`HMSheetRowFill` 改为 `ShapeStyle`（`resolve(in:)` 动态浅/深色与高对比度），可直接用于 `.background(_:in:)`；功能不变，build 号 87 | 已推送；真机反馈由 build 88 修 |
 | 86 | `2670c96` | build 85 真机 4 项 + 轮次导航编号：抽屉/聊天独立 UIHostingController（safeAreaRegions=[] + 环境注入）修键盘顶页与输入栏间距；会话信息卡 Agent 权限移到模型上方、移除默认权限；权限/模型卡统一原生底部 sheet、自适应高度、同宽同行胶囊同字号图标；远程 Agent 权限命令桥接 + SSE/门控/时间线过滤；轮次导航按完整大纲 1-based 显示轮号 | 已推送；**CI #86 编译失败**（`HMSheetRowFill` 需 conform `ShapeStyle`），由 build 87 修 |
 | 85 | `15d5c7f` | build 84 真机 7 项：回退 `HMDrawerHost`，根 ZStack 柔性 `Color.clear` + `.ignoresSafeArea(.all, edges:.all)`、App 根再加 keyboard ignore；会话信息 Sheet 改原生 sheet 表面；回补 Agent 权限/默认权限两行 + 玻璃 PermissionPicker（危险值二次确认，真实 setPermission/setDefaultPermission）；根页延迟 ≤80 绿 / 80–200 橙 / >200 红；本机行 运行中/启动中/异常；底部 `plus`→`desktopcomputer` | 已推送；CI #85 编译通过；真机反馈 4 项由 86 修 |
 | 84 | `08c8759` | build 83 真机 4 项 + 会话卡片对齐 OpenCode：`HMDrawerHost` 键盘隔离（85 回退）；标题 `layoutPriority(1)`+`fixedSize`；会话信息 Sheet 原生玻璃卡 + 自适应 detent + 排版对齐；底部五键 48pt/22pt | 已推送；CI #84 编译通过；真机反馈 7 项由 85 修 |
@@ -206,7 +213,7 @@ Remove-Item "$repo\tools\dev_checks\__pycache__" -Recurse -Force -ErrorAction Si
 | Target / Scheme | HarnessMobile |
 | Bundle ID | com.lemon1203.harnessmobile |
 | URL Scheme | harnessmobile |
-| 版本 | MARKETING_VERSION `1.0.0`；CURRENT_PROJECT_VERSION 以 `project.yml` 为准（当前 build 87：修 build 86 CI 编译错，待推送后 CI/真机验收） |
+| 版本 | MARKETING_VERSION `1.0.0`；CURRENT_PROJECT_VERSION 以 `project.yml` 为准（当前 build 88：键盘/安全区、权限对齐、远程团队协作修复，待推送后 CI/真机验收） |
 
 ## 产品定位与固定分工（长期约束）
 

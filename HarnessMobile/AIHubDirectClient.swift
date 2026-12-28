@@ -710,7 +710,8 @@ final class AIHubDirectClient {
                               query: Self.queryString([("sessionId", trimmed)]))
     }
 
-    /// GET `/api/mobile/v1/session/stats`：只读会话统计投影（sessionStats / tokenUsage / contextPressure / contextBreakdown）。
+    /// GET `/api/mobile/v1/session/stats`：只读会话统计投影（sessionStats / tokenUsage / contextPressure / contextBreakdown / agentTeam）。
+    /// `projections.agentTeam.enabled` 是当前会话「智能体团队协作」开关值（读走投影，写走 `setTeamMode`）。
     /// 响应 `{ok:true, projections:{...}}`，仅返回 projections；失败抛错，由调用方保留旧值/空态。
     func sessionStats(sessionId: String) async throws -> JSONObject {
         let trimmed = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -807,6 +808,17 @@ final class AIHubDirectClient {
         return try await send(method: "POST",
                               path: "session/select-model",
                               jsonBody: body)
+    }
+
+    /// POST `/api/mobile/v1/session/team-mode`（input）`{sessionId,enabled}`：写当前会话「智能体团队协作」开关。
+    /// 成功响应 `{ok:true,enabled,...}`；只有根会话能改（子会话 400 `TEAM_LEAD_REQUIRED`），
+    /// 宿主未装团队插件时 400 `host-unavailable`。错误沿用现有 AIHubDirectError 映射；无幂等头。
+    func setTeamMode(sessionId: String, enabled: Bool) async throws -> JSONObject {
+        let trimmedSessionID = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedSessionID.isEmpty else { throw AIHubDirectError.invalidRequest("缺少 sessionId。") }
+        return try await send(method: "POST",
+                              path: "session/team-mode",
+                              jsonBody: ["sessionId": trimmedSessionID, "enabled": enabled])
     }
 
     /// POST `/api/mobile/v1/workspace/pin-session`（files.write）`{sessionId}`；响应含完整 `pinnedSessionIds`。

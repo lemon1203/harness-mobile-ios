@@ -153,30 +153,22 @@ struct PermissionPickerSheet: View {
     private func optionRow(_ option: PermissionOption) -> some View {
         let isSelected = option.value == selectedValue
         let hint = hmPermissionHint(value: option.value, fallback: option.description)
-        let style = HMPermissionStyle(value: option.value)
-        let layout = dynamicTypeSize.isAccessibilitySize
-            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
-            : AnyLayout(HStackLayout(spacing: 10))
         Button {
             HMHaptics.select()
             if !isSelected { onChoose(option) }
             dismiss()
         } label: {
             VStack(alignment: .leading, spacing: 3) {
-                layout {
-                    HStack(spacing: 10) {
-                        Image(systemName: style.badgeSymbol)
-                            .font(.system(size: 22, weight: .semibold))
-                            .foregroundStyle(style.tint)
-                            .frame(width: 22, height: 22)
-                            .accessibilityHidden(true)
-                        Text(option.name)
-                            .foregroundStyle(HMColor.textPrimary)
-                            .layoutPriority(1)
-                    }
-                    if !dynamicTypeSize.isAccessibilitySize {
-                        Spacer(minLength: 8)
-                    }
+                // 统一 22×22 图标盒 + 固定 leading 列：所有选项的图标、标题、说明对齐同一 x，图标与标题垂直居中。
+                HStack(alignment: .center, spacing: 10) {
+                    HMPermissionGlyph(value: option.value, size: 22)
+                        .frame(width: 22, height: 22)
+                    Text(option.name)
+                        .font(.callout)
+                        .foregroundStyle(HMColor.textPrimary)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+                        .layoutPriority(1)
+                    Spacer(minLength: 8)
                     if isSelected {
                         Image(systemName: "checkmark")
                             .font(.footnote.weight(.semibold))
@@ -190,10 +182,9 @@ struct PermissionPickerSheet: View {
                         .foregroundStyle(HMColor.textSecondary)
                         .multilineTextAlignment(.leading)
                         .fixedSize(horizontal: false, vertical: true)
-                        .padding(.leading, dynamicTypeSize.isAccessibilitySize ? 0 : 32)
+                        .padding(.leading, 32)
                 }
             }
-            .font(.callout)
             .frame(maxWidth: .infinity, minHeight: HMSheetMetrics.rowMinHeight, alignment: .leading)
             .padding(.horizontal, HMSheetMetrics.rowHorizontalPadding)
             .padding(.vertical, dynamicTypeSize.isAccessibilitySize ? 10 : 0)
