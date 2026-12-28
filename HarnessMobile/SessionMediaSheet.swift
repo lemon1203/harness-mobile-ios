@@ -38,7 +38,7 @@ struct SessionMediaSnapshot: Equatable {
     let images: [SessionMediaImage]
     let files: [SessionMediaFile]
     let links: [SessionMediaLink]
-    /// 远程历史里只有图片附件元数据、尚未加载到真实像素数据的数量（只用于空态说明，不伪造缩略图）。
+    /// 远程历史里尚未加载到真实像素或不可用的图片数量（只用于空态说明，不伪造缩略图）。
     let remoteUnavailableImageCount: Int
 
     static let empty = SessionMediaSnapshot(isRemote: false, files: [], links: [])
@@ -115,13 +115,15 @@ struct SessionMediaSnapshot: Equatable {
                   remoteUnavailableImageCount: remoteUnavailableImageCount)
     }
 
-    /// 远程历史：文件/链接来自真实已加载 RemoteHistoryItem；图片只统计元数据数量，
-    /// 手机端当前没有已加载的远程图片像素数据，因此 images 保持为空，绝不拿文件缩略图或假图冒充。
-    init(remoteHistoryItems items: [RemoteHistoryItem]) {
+    /// 远程历史：文件/链接来自真实已加载 RemoteHistoryItem；图片优先取已加载的真实字节/内联 data，
+    /// 未加载的只计入 remoteUnavailableImageCount（空态说明），绝不拿文件缩略图或假图冒充。
+    init(remoteHistoryItems items: [RemoteHistoryItem], attachmentData: [String: Data] = [:]) {
         var files: [SessionMediaFile] = []
         var seenPaths = Set<String>()
         var links: [SessionMediaLink] = []
         var seenLinks = Set<String>()
+        var images: [SessionMediaImage] = []
+        var seenImageIDs = Set<String>()
         var unavailableImages = 0
 
         for item in items {
@@ -146,12 +148,40 @@ struct SessionMediaSnapshot: Equatable {
             for link in Self.links(in: item.text) where seenLinks.insert(link.urlString).inserted {
                 links.append(link)
             }
-            unavailableImages += item.images.count + item.unavailableImages.count + item.blockImages.count
+        }
+        for item in items.reversed() {
+            let roleLabel: String
+            switch item.role {
+            case "user": roleLabel = "你"
+            case "assistant": roleLabel = "助手"
+            default: roleLabel = "工具"
+            }
+            let descriptors = item.images + item.unavailableImages
+            for (index, image) in descriptors.enumerated().reversed() {
+                guard !image.unavailable else {
+                    unavailableImages += 1
+                    continue
+                }
+                let attachmentID = image.attachmentId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let suffix = attachmentID.isEmpty ? "inline" : attachmentID
+                let id = "\(item.id)-img-\(index)-\(suffix)"
+                let data = (!attachmentID.isEmpty ? attachmentData[attachmentID] : nil) ?? image.inlineData
+                guard let data, !data.isEmpty, seenImageIDs.insert(id).inserted else {
+                    unavailableImages += 1
+                    continue
+                }
+                let rawType = image.mediaType?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                images.append(SessionMediaImage(id: id,
+                                                data: data,
+                                                name: image.name,
+                                                mediaType: rawType.isEmpty ? "image/jpeg" : rawType,
+                                                roleLabel: roleLabel))
+            }
         }
         self.init(isRemote: true,
                   files: files,
                   links: links,
-                  images: [],
+                  images: images,
                   remoteUnavailableImageCount: unavailableImages)
     }
 
@@ -523,7 +553,7 @@ struct SessionMediaSheet: View {
             emptyCard(title: "暂无已加载媒体",
                       symbol: "photo.on.rectangle",
                       detail: media.isRemote && media.remoteUnavailableImageCount > 0
-                        ? "该远程会话有 \(media.remoteUnavailableImageCount) 个图片，但手机端尚未加载到图片内容；这里只显示当前已加载的消息。"
+                        ? "该远程会话还有 \(media.remoteUnavailableImageCount) 个图片尚未加载或不可用；这里只显示当前已加载的真实图片。"
                         : "当前已加载消息中还没有可显示的图片。")
                 .padding(16)
         }

@@ -48,6 +48,7 @@ struct ZoomableImageView: UIViewRepresentable {
     var onDismiss: (() -> Void)? = nil
     var onDragProgress: ((CGFloat) -> Void)? = nil
     var onPageDelta: ((Int) -> Void)? = nil
+    var onSingleTap: (() -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
         Coordinator()
@@ -83,6 +84,12 @@ struct ZoomableImageView: UIViewRepresentable {
         doubleTap.delegate = context.coordinator
         scroll.addGestureRecognizer(doubleTap)
 
+        let singleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleSingleTap))
+        singleTap.numberOfTapsRequired = 1
+        singleTap.delegate = context.coordinator
+        singleTap.require(toFail: doubleTap)
+        scroll.addGestureRecognizer(singleTap)
+
         let pan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePan(_:)))
         pan.delegate = context.coordinator
         imageView.addGestureRecognizer(pan)
@@ -100,6 +107,7 @@ struct ZoomableImageView: UIViewRepresentable {
         context.coordinator.onDismiss = onDismiss
         context.coordinator.onDragProgress = onDragProgress
         context.coordinator.onPageDelta = onPageDelta
+        context.coordinator.onSingleTap = onSingleTap
         if scroll.bounds.width > 0, scroll.bounds.height > 0, !context.coordinator.didInitialLayout {
             context.coordinator.resetLayout(size: scroll.bounds.size, in: scroll)
         }
@@ -112,6 +120,7 @@ struct ZoomableImageView: UIViewRepresentable {
         var onDismiss: (() -> Void)?
         var onDragProgress: ((CGFloat) -> Void)?
         var onPageDelta: ((Int) -> Void)?
+        var onSingleTap: (() -> Void)?
         private var lastSize: CGSize = .zero
         var didInitialLayout: Bool { lastSize != .zero }
 
@@ -172,9 +181,14 @@ struct ZoomableImageView: UIViewRepresentable {
             scrollView.zoom(to: rect, animated: true)
         }
 
+        @objc func handleSingleTap() {
+            onSingleTap?()
+        }
+
         // 只在 1x 且向下滑动时接管；放大后交给 UIScrollView 原生拖动查看图片细节。
         // 画廊模式（onPageDelta != nil）下 1x 的横向滑动也由本手势接管翻页。
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            if gestureRecognizer is UITapGestureRecognizer { return true }
             guard let pan = gestureRecognizer as? UIPanGestureRecognizer,
                   let scrollView, scrollView.zoomScale <= 1.01 else { return false }
             let velocity = pan.velocity(in: scrollView)
@@ -199,8 +213,10 @@ struct ZoomableImageView: UIViewRepresentable {
                     onDragProgress?(0)
                 } else {
                     let dy = max(0, translation.y)
-                    imageView.transform = CGAffineTransform(translationX: 0, y: dy)
-                    onDragProgress?(min(1, dy / 160))
+                    let progress = min(1, dy / 160)
+                    let scale = max(0.6, 1 - progress * 0.4)
+                    imageView.transform = CGAffineTransform(translationX: 0, y: dy).scaledBy(x: scale, y: scale)
+                    onDragProgress?(progress)
                 }
             case .ended, .cancelled:
                 let translation = gesture.translation(in: scrollView)
@@ -247,16 +263,154 @@ final class ZoomingScrollView: UIScrollView {
     }
 }
 
-/// 整屏图片预览：跟随当前主题铺满全屏，图片按整屏可用区域 aspect-fit 完整显示（不裁上下），
-/// 支持捏合/双击缩放、1x 时下滑关闭；操作按钮在右上角（关闭/分享/保存，主题化实底胶囊，热区≥44pt）。
+/// OpenCode 默认全屏查看器 chrome：左上 50pt 圆形玻璃关闭、顶部居中真实文件名、
+/// 右下 48pt 高玻璃胶囊（保存 → 分享两个 44×44 图标位）与顶部反馈横幅。
+/// 隐藏时不挂载 chrome（VoiceOver 强制可见）；下滑拖拽时淡出并禁用交互。
+private struct ImageViewerChrome: ViewModifier {
+    let visible: Bool
+    let dragProgress: CGFloat
+    let title: String?
+    let canAct: Bool
+    let isSaving: Bool
+    let feedback: String?
+    let feedbackIsError: Bool
+    let onClose: () -> Void
+    let onSave: () -> Void
+    let onShare: () -> Void
+
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var showsChrome: Bool { (visible || voiceOver) && dragProgress <= 0.001 }
+
+    func body(content: Content) -> some View {
+        return content
+            .overlay {
+                if showsChrome {
+                    chromeOverlay
+                        .transition(.opacity)
+                }
+            }
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: showsChrome)
+            .statusBar(hidden: !(visible || voiceOver))
+    }
+
+    private var chromeOverlay: some View {
+        VStack(spacing: 0) {
+            ZStack(alignment: .top) {
+                HStack {
+                    HMGlassChromeButton(systemName: "xmark", label: "关闭", size: 50) {
+                        HMHaptics.tap()
+                        onClose()
+                    }
+                    .padding(.leading, 16)
+                    Spacer(minLength: 0)
+                }
+                if let title, !title.isEmpty {
+                    Text(title)
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .padding(.horizontal, 76)
+                        .allowsHitTesting(false)
+                }
+            }
+            .padding(.top, 8)
+
+            if let feedback {
+                feedbackBanner(feedback)
+                    .padding(.top, 8)
+                    .padding(.horizontal, 24)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+            Spacer(minLength: 0)
+            actionCapsule
+                .padding(.trailing, 16)
+                .padding(.bottom, 16)
+        }
+    }
+
+    private var actionCapsule: some View {
+        return HStack(spacing: 4) {
+            Button {
+                onSave()
+            } label: {
+                Image(systemName: isSaving ? "ellipsis" : "square.and.arrow.down")
+                    .font(.system(size: 17, weight: .medium))
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!canAct || isSaving)
+            .opacity((!canAct || isSaving) ? 0.35 : 1)
+            .accessibilityLabel("保存到相册")
+
+            Button {
+                onShare()
+            } label: {
+                Image(systemName: "square.and.arrow.up")
+                    .font(.system(size: 17, weight: .medium))
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!canAct)
+            .opacity(canAct ? 1 : 0.35)
+            .accessibilityLabel("分享")
+        }
+        .foregroundStyle(.white)
+        .padding(.horizontal, 6)
+        .frame(height: 48)
+        .modifier(ImageViewerGlassCapsule())
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("图片操作")
+    }
+
+    private func feedbackBanner(_ text: String) -> some View {
+        return Text(text)
+            .font(.system(size: 12.5, weight: .medium))
+            .foregroundStyle(.white)
+            .multilineTextAlignment(.center)
+            .lineSpacing(2)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .background((feedbackIsError ? HMColor.danger : HMColor.success).opacity(0.32), in: Capsule())
+            .overlay(Capsule().strokeBorder(.white.opacity(0.18), lineWidth: 0.8))
+    }
+}
+
+private struct ImageViewerGlassCapsule: ViewModifier {
+    func body(content: Content) -> some View {
+        return Group {
+            if #available(iOS 26.0, *) {
+                content.glassEffect(.regular.interactive(), in: Capsule())
+            } else {
+                content.background(.ultraThinMaterial, in: Capsule())
+            }
+        }
+    }
+}
+
+private func viewerDisplayName(_ raw: String?) -> String? {
+    guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
+    return trimmed
+}
+
+/// 整屏图片预览：黑底全屏，图片按整屏可用区域 aspect-fit 完整显示（不裁上下），
+/// 支持捏合/双击缩放、单击切换 chrome、1x 时下滑关闭；chrome 采用 OpenCode 默认全屏查看器布局。
 /// 不修改草稿；关闭仅退出预览。保存使用 PHPhotoLibrary add-only 权限，拒绝或错误都有中文提示。
 struct ChatImagePreviewView: View {
     let item: ChatImagePreviewItem
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var image: UIImage?
     @State private var isSaving = false
     @State private var showShare = false
     @State private var dragProgress: CGFloat = 0
+    @State private var controlsVisible = true
     @State private var feedback: String?
     @State private var feedbackIsError = false
     @State private var feedbackToken = 0
@@ -268,40 +422,43 @@ struct ChatImagePreviewView: View {
 
     var body: some View {
         ZStack {
-            HMColor.canvas.ignoresSafeArea()
-            Color.black.opacity(dragProgress * 0.16).ignoresSafeArea()
-                .allowsHitTesting(false)
+            Color.black.ignoresSafeArea()
             if let image {
                 ZoomableImageView(
                     image: image,
                     onDismiss: { dismiss() },
-                    onDragProgress: { dragProgress = $0 }
+                    onDragProgress: { dragProgress = $0 },
+                    onSingleTap: toggleControls
                 )
                     .ignoresSafeArea()
             } else {
                 VStack(spacing: 10) {
                     Image(systemName: "photo.badge.exclamationmark")
                         .font(.system(size: 30, weight: .semibold))
-                        .foregroundStyle(HMColor.textSecondary)
+                        .foregroundStyle(.white.opacity(0.7))
                     Text("图片无法解码")
                         .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(HMColor.textSecondary)
+                        .foregroundStyle(.white.opacity(0.8))
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .onTapGesture { toggleControls() }
             }
-
-            VStack(alignment: .trailing, spacing: 0) {
-                if let feedback {
-                    feedbackBanner(feedback)
-                        .padding(.top, 6)
-                        .transition(.opacity.combined(with: .move(edge: .top)))
-                }
-                actionBar
-                    .padding(.top, 8)
-                    .padding(.trailing, 12)
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 12)
         }
+        .modifier(ImageViewerChrome(
+            visible: controlsVisible,
+            dragProgress: dragProgress,
+            title: viewerDisplayName(item.name),
+            canAct: image != nil,
+            isSaving: isSaving,
+            feedback: feedback,
+            feedbackIsError: feedbackIsError,
+            onClose: { dismiss() },
+            onSave: saveToPhotos,
+            onShare: shareImage
+        ))
+        .environment(\.colorScheme, .dark)
+        .preferredColorScheme(.dark)
         .sheet(isPresented: $showShare) {
             if let image {
                 ImageShareSheet(image: image)
@@ -310,43 +467,10 @@ struct ChatImagePreviewView: View {
         }
     }
 
-    private var actionBar: some View {
-        return HStack(spacing: 4) {
-            previewActionButton(title: "关闭", icon: "xmark", busy: false) {
-                HMHaptics.tap()
-                dismiss()
-            }
-            previewActionButton(title: "分享", icon: "square.and.arrow.up", busy: false) {
-                shareImage()
-            }
-            previewActionButton(title: "保存", icon: "square.and.arrow.down", busy: isSaving) {
-                saveToPhotos()
-            }
+    private func toggleControls() {
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
+            controlsVisible.toggle()
         }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("图片操作")
-    }
-
-    private func previewActionButton(title: String, icon: String, busy: Bool, action: @escaping () -> Void) -> some View {
-        return HMGlassChromeButton(systemName: busy ? "ellipsis" : icon, label: title, isEnabled: !busy, action: action)
-    }
-
-    private func feedbackBanner(_ text: String) -> some View {
-        return Text(text)
-            .font(.system(size: 12.5, weight: .medium))
-            .foregroundStyle(HMColor.textPrimary)
-            .multilineTextAlignment(.center)
-            .lineSpacing(2)
-            .fixedSize(horizontal: false, vertical: true)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .background(feedbackIsError
-                        ? HMColor.danger.opacity(0.14)
-                        : HMColor.success.opacity(0.14),
-                        in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(feedbackIsError ? HMColor.danger.opacity(0.35) : HMColor.success.opacity(0.35), lineWidth: 0.8))
-            .shadow(color: HMColor.shadow, radius: 8, x: 0, y: 3)
     }
 
     private func shareImage() {
@@ -418,7 +542,7 @@ struct ChatImagePreviewView: View {
     }
 }
 
-// MARK: - 会话级图片画廊（左右翻页 + 1x 下滑关闭 + 底部页码 + 右上角操作）
+// MARK: - 会话级图片画廊（左右翻页 + 1x 下滑关闭 + OpenCode 默认全屏 chrome）
 
 /// 按 `store.messages` 时间顺序与消息内图片顺序覆盖当前会话全部已发送/历史图片；
 /// 历史图片仍在加载或失败时显示占位页（ConversationStore 会自动回填 data / failed），不错位不崩。
@@ -429,11 +553,14 @@ struct ChatImageGalleryView<Store: ConversationStoreProtocol>: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var currentIndex: Int
     @State private var dragProgress: CGFloat = 0
+    @State private var controlsVisible = false
+    @State private var decodedImage: UIImage?
     @State private var isSaving = false
     @State private var showShare = false
     @State private var feedback: String?
     @State private var feedbackIsError = false
     @State private var feedbackToken = 0
+    @State private var saveToken = 0
 
     init(store: Store, initialIndex: Int) {
         self._store = ObservedObject(wrappedValue: store)
@@ -450,19 +577,17 @@ struct ChatImageGalleryView<Store: ConversationStoreProtocol>: View {
         return allImages[currentIndex]
     }
 
-    private var currentUIImage: UIImage? {
-        guard let data = currentAttachment?.data else { return nil }
-        return UIImage(data: data)
+    /// 只在附件身份/字节数/失败态变化时解码一次，避免拖动翻页每帧重复解码。
+    private var imageDecodeKey: String {
+        guard let attachment = currentAttachment else { return "none" }
+        return "\(attachment.id)|\(attachment.data?.count ?? 0)|\(attachment.data?.hashValue ?? 0)|\(attachment.failed)"
     }
 
     var body: some View {
         ZStack {
-            HMColor.canvas.ignoresSafeArea()
-            Color.black.opacity(dragProgress * 0.16).ignoresSafeArea()
-                .allowsHitTesting(false)
-
+            Color.black.ignoresSafeArea()
             if let attachment = currentAttachment {
-                if let uiImage = currentUIImage {
+                if let uiImage = decodedImage {
                     ZoomableImageView(
                         image: uiImage,
                         onDismiss: { dismiss() },
@@ -470,60 +595,60 @@ struct ChatImageGalleryView<Store: ConversationStoreProtocol>: View {
                         onPageDelta: { delta in
                             let next = currentIndex + delta
                             guard next >= 0, next < allImages.count else { return }
+                            HMHaptics.select()
                             withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
                                 currentIndex = next
                             }
-                        }
+                        },
+                        onSingleTap: toggleControls
                     )
                     // 每张图独立视图身份：换页自动重置缩放/拖动状态，不残留上一页的放大或位移。
                     .id(attachment.id)
                     .ignoresSafeArea()
                 } else {
                     placeholder(for: attachment)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .contentShape(Rectangle())
+                        .onTapGesture { toggleControls() }
                 }
             }
-
-            VStack(alignment: .trailing, spacing: 0) {
-                if let feedback {
-                    feedbackBanner(feedback)
-                        .padding(.top, 6)
-                        .transition(.opacity.combined(with: .move(edge: .top)))
-                }
-                actionBar
-                    .padding(.top, 8)
-                    .padding(.trailing, 12)
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 12)
-
-            if !allImages.isEmpty {
-                Text("\(currentIndex + 1) / \(allImages.count)")
-                    .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(HMColor.textPrimary)
-                    .padding(.horizontal, 12)
-                    .frame(height: 30)
-                    .background(HMColor.surface.opacity(0.92), in: Capsule())
-                    .overlay(Capsule().strokeBorder(HMColor.hairline, lineWidth: 0.8))
-                    .shadow(color: HMColor.shadow, radius: 8, x: 0, y: 3)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                    .padding(.bottom, 18)
-                    .allowsHitTesting(false)
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel("第 \(currentIndex + 1) 张，共 \(allImages.count) 张")
-            }
+        }
+        .modifier(ImageViewerChrome(
+            visible: controlsVisible,
+            dragProgress: dragProgress,
+            title: viewerDisplayName(currentAttachment?.name),
+            canAct: decodedImage != nil,
+            isSaving: isSaving,
+            feedback: feedback,
+            feedbackIsError: feedbackIsError,
+            onClose: { dismiss() },
+            onSave: saveToPhotos,
+            onShare: shareImage
+        ))
+        .environment(\.colorScheme, .dark)
+        .preferredColorScheme(.dark)
+        .onChange(of: imageDecodeKey, initial: true) { _, _ in
+            decodedImage = currentAttachment?.data.flatMap { UIImage(data: $0) }
         }
         .onChange(of: currentIndex) { _, _ in
             // 换页时清除上一页的保存中/反馈状态，避免提示串页。
             isSaving = false
+            saveToken &+= 1
             feedback = nil
             feedbackToken &+= 1
             dragProgress = 0
         }
         .sheet(isPresented: $showShare) {
-            if let uiImage = currentUIImage {
+            if let uiImage = decodedImage {
                 ImageShareSheet(image: uiImage)
                     .ignoresSafeArea()
             }
+        }
+    }
+
+    private func toggleControls() {
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
+            controlsVisible.toggle()
         }
     }
 
@@ -533,55 +658,24 @@ struct ChatImageGalleryView<Store: ConversationStoreProtocol>: View {
             if attachment.failed {
                 Image(systemName: "photo.badge.exclamationmark")
                     .font(.system(size: 30, weight: .semibold))
-                    .foregroundStyle(HMColor.textSecondary)
+                    .foregroundStyle(.white.opacity(0.7))
                 Text("图片暂不可用")
                     .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(HMColor.textSecondary)
+                    .foregroundStyle(.white.opacity(0.8))
             } else {
                 ProgressView()
                     .controlSize(.large)
-                    .tint(HMColor.accent)
+                    .tint(.white)
                 Text("图片加载中…")
                     .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(HMColor.textSecondary)
+                    .foregroundStyle(.white.opacity(0.8))
             }
         }
     }
 
-    private var actionBar: some View {
-        return HStack(spacing: 4) {
-            HMGlassChromeButton(systemName: "xmark", label: "关闭", action: {
-                HMHaptics.tap()
-                dismiss()
-            })
-            HMGlassChromeButton(systemName: "square.and.arrow.up", label: "分享", action: shareImage)
-            HMGlassChromeButton(systemName: isSaving ? "ellipsis" : "square.and.arrow.down", label: "保存", isEnabled: !isSaving, action: saveToPhotos)
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("图片操作")
-    }
-
-    private func feedbackBanner(_ text: String) -> some View {
-        return Text(text)
-            .font(.system(size: 12.5, weight: .medium))
-            .foregroundStyle(HMColor.textPrimary)
-            .multilineTextAlignment(.center)
-            .lineSpacing(2)
-            .fixedSize(horizontal: false, vertical: true)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .background(feedbackIsError
-                        ? HMColor.danger.opacity(0.14)
-                        : HMColor.success.opacity(0.14),
-                        in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(feedbackIsError ? HMColor.danger.opacity(0.35) : HMColor.success.opacity(0.35), lineWidth: 0.8))
-            .shadow(color: HMColor.shadow, radius: 8, x: 0, y: 3)
-    }
-
     private func shareImage() {
         HMHaptics.tap()
-        guard currentUIImage != nil else {
+        guard decodedImage != nil else {
             showFeedback("图片尚未加载或无法解码，无法分享。", error: true)
             return
         }
@@ -591,7 +685,7 @@ struct ChatImageGalleryView<Store: ConversationStoreProtocol>: View {
     private func saveToPhotos() {
         guard !isSaving else { return }
         HMHaptics.tap()
-        guard let uiImage = currentUIImage else {
+        guard let uiImage = decodedImage else {
             showFeedback("图片尚未加载或无法解码，无法保存。", error: true)
             return
         }
@@ -601,18 +695,19 @@ struct ChatImageGalleryView<Store: ConversationStoreProtocol>: View {
             showFeedback("未配置相册写入说明（NSPhotoLibraryAddUsageDescription），无法保存到相册。请更新工程配置后重试。", error: true)
             return
         }
-        let savingIndex = currentIndex
+        saveToken &+= 1
+        let token = saveToken
         isSaving = true
         PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
             DispatchQueue.main.async {
-                guard self.currentIndex == savingIndex else { return }
+                guard self.saveToken == token else { return }
                 switch status {
                 case .authorized, .limited:
                     PHPhotoLibrary.shared().performChanges({
                         PHAssetChangeRequest.creationRequestForAsset(from: uiImage)
                     }) { success, error in
                         DispatchQueue.main.async {
-                            guard self.currentIndex == savingIndex else { return }
+                            guard self.saveToken == token else { return }
                             isSaving = false
                             if success {
                                 HMHaptics.success()

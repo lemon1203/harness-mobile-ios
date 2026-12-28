@@ -1058,7 +1058,18 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
     private func legacyTimelineMessageItem(_ message: ChatMessage,
                                            suppressLegacyActivity: Bool = false) -> some View {
         if let rawRichRow = store.conversationRow(for: message) {
-            let richRow = suppressLegacyActivity ? rowWithoutActivity(rawRichRow) : rawRichRow
+            let richRow: ConversationRow = {
+                var resolved = suppressLegacyActivity ? rowWithoutActivity(rawRichRow) : rawRichRow
+                if case .message(var richMessage) = resolved {
+                    richMessage.onOpenImage = { image in
+                        if let attachment = message.images.first(where: { $0.id == image.id }) {
+                            openSessionImage(attachment)
+                        }
+                    }
+                    resolved = .message(richMessage)
+                }
+                return resolved
+            }()
             // 远程富行（工具/思考活动、只读图片、元数据、结构化系统/未知占位）统一复用共享行组件；
             // 按稳定消息 id 保持每行 activityChoice，AppSettings 决定显示与默认折叠。
             let richActivity = richRow.messageActivity

@@ -141,6 +141,13 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     private var stepDetailCache: [String: ActivityStepDetailOverlay] = [:]
     private var stepDetailLoadingKeys: Set<String> = []
     private var stepDetailErrors: [String: String] = [:]
+    /// 远程历史图片真实字节与加载状态（只驱动 SwiftUI 重算，不记录图片字节日志）。
+    @Published private(set) var attachmentRevision = 0
+    private var remoteAttachmentCache: [String: Data] = [:]
+    private var remoteAttachmentLoading: Set<String> = []
+    private var remoteAttachmentFailed: Set<String> = []
+    private var remoteAttachmentTasks: [String: Task<Void, Never>] = [:]
+    private var attachmentRequestEpoch = UUID()
     private var olderStepsByTurn: [Int: [ConversationActivityStep]] = [:]
     private var olderStepsHasMoreByTurn: [Int: Bool] = [:]
     private var olderStepsTotalCountByTurn: [Int: Int] = [:]
@@ -189,6 +196,11 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
                 self?.objectWillChange.send()
             }
             .store(in: &cancellables)
+        history.$items
+            .sink { [weak self] items in
+                self?.startMissingRemoteAttachmentLoads(for: items)
+            }
+            .store(in: &cancellables)
     }
 
     var sessionID: String { history.sessionID }
@@ -199,6 +211,8 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         dismissedErrorMessage = nil
         await history.load()
         guard !Task.isCancelled else { return }
+        if history.errorMessage == nil { remoteAttachmentFailed.removeAll() }
+        startMissingRemoteAttachmentLoads(for: history.items)
         let beforeReconcile = diagnosticSnapshot()
         streamCursor = max(streamCursor, history.lastSeq)
         reconcileOptimisticWithHistory()
@@ -224,6 +238,8 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         let beforeReconcile = diagnosticSnapshot()
         await history.refresh()
         guard !Task.isCancelled else { return }
+        if history.errorMessage == nil { remoteAttachmentFailed.removeAll() }
+        startMissingRemoteAttachmentLoads(for: history.items)
         streamCursor = max(streamCursor, history.lastSeq)
         reconcileOptimisticWithHistory()
         reconcileRuntimeStateWithAuthoritativeHistory("refreshRemote")
@@ -744,6 +760,10 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         pendingAuthoritativeRefreshAfterOlderLoad = false
         officialLiveTimeline = nil
         resetReasoningDisplayRefresh()
+        for task in remoteAttachmentTasks.values { task.cancel() }
+        remoteAttachmentTasks.removeAll()
+        remoteAttachmentLoading.removeAll()
+        attachmentRequestEpoch = UUID()
         officialLivePendingStartIndex = nil
         officialLiveToolArgsByCallID.removeAll()
         officialLiveLastStepNumber = nil
@@ -946,9 +966,105 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         return text.hasPrefix("current preset ") || text.hasPrefix("preset ") || text.hasPrefix("unknown preset")
     }
 
-    /// 远程会话信息/媒体 Sheet：只来自真实已加载历史项，不伪造图片像素。
+    /// 远程会话信息/媒体 Sheet：来自真实已加载历史项与已取回的图片字节。
     var remoteMediaSnapshot: SessionMediaSnapshot {
-        SessionMediaSnapshot(remoteHistoryItems: history.items)
+        SessionMediaSnapshot(remoteHistoryItems: history.items, attachmentData: remoteAttachmentCache)
+    }
+
+    // MARK: - 远程历史图片真实加载（磁盘缓存优先，失败/取消可恢复）
+
+    private func startMissingRemoteAttachmentLoads(for items: [RemoteHistoryItem]) {
+        for item in items {
+            for image in item.images + item.unavailableImages {
+                guard !image.unavailable else { continue }
+                let attachmentID = image.attachmentId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                guard !attachmentID.isEmpty,
+                      remoteAttachmentCache[attachmentID] == nil,
+                      !remoteAttachmentLoading.contains(attachmentID),
+                      !remoteAttachmentFailed.contains(attachmentID) else { continue }
+                remoteAttachmentLoading.insert(attachmentID)
+                let sid = sessionID
+                let epoch = attachmentRequestEpoch
+                let task = Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    do {
+                        if let cached = await RemoteAttachmentCache.load(attachmentID) {
+                            self.finishRemoteAttachmentLoad(attachmentID, sid: sid, epoch: epoch,
+                                                            data: cached, cancelled: Task.isCancelled)
+                            return
+                        }
+                        let client = try makeClient()
+                        let fetched = try await client.fetchSessionAttachment(sessionId: sid,
+                                                                              attachmentId: attachmentID)
+                        if !Task.isCancelled {
+                            await RemoteAttachmentCache.store(fetched.data, for: attachmentID)
+                        }
+                        self.finishRemoteAttachmentLoad(attachmentID, sid: sid, epoch: epoch,
+                                                        data: fetched.data, cancelled: Task.isCancelled)
+                    } catch is CancellationError {
+                        self.finishRemoteAttachmentLoad(attachmentID, sid: sid, epoch: epoch,
+                                                        data: nil, cancelled: Task.isCancelled)
+                    } catch {
+                        self.finishRemoteAttachmentLoad(attachmentID, sid: sid, epoch: epoch,
+                                                        data: nil, cancelled: Task.isCancelled)
+                    }
+                }
+                remoteAttachmentTasks[attachmentID] = task
+            }
+        }
+    }
+
+    private func finishRemoteAttachmentLoad(_ attachmentID: String,
+                                            sid: String,
+                                            epoch: UUID,
+                                            data: Data?,
+                                            cancelled: Bool) {
+        guard sessionID == sid, attachmentRequestEpoch == epoch,
+              remoteAttachmentTasks[attachmentID] != nil else { return }
+        remoteAttachmentTasks.removeValue(forKey: attachmentID)
+        remoteAttachmentLoading.remove(attachmentID)
+        if !cancelled {
+            if let data, !data.isEmpty {
+                remoteAttachmentCache[attachmentID] = data
+                remoteAttachmentFailed.remove(attachmentID)
+            } else {
+                remoteAttachmentFailed.insert(attachmentID)
+            }
+        }
+        attachmentRevision &+= 1
+    }
+
+    /// 历史图片 → ChatImageAttachment：已加载真实像素/加载中/失败三态，user 与 assistant 均适用。
+    private func historyImages(for item: RemoteHistoryItem) -> [ChatImageAttachment] {
+        let descriptors = item.images + item.unavailableImages
+        return descriptors.enumerated().map { index, image in
+            let attachmentID = image.attachmentId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let imageType = (image.mediaType ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let mediaType = imageType.isEmpty ? "image/jpeg" : imageType
+            if !attachmentID.isEmpty {
+                let failed = image.unavailable || remoteAttachmentFailed.contains(attachmentID)
+                return ChatImageAttachment(id: "\(item.id)-img-\(index)-\(attachmentID)",
+                                           attachmentId: attachmentID,
+                                           mediaType: mediaType,
+                                           name: image.name,
+                                           width: image.width,
+                                           height: image.height,
+                                           bytes: image.bytes,
+                                           data: failed ? nil : remoteAttachmentCache[attachmentID],
+                                           failed: failed)
+            }
+            let hasInline = !(image.inlineData?.isEmpty ?? true)
+            let failed = image.unavailable || !hasInline
+            return ChatImageAttachment(id: "\(item.id)-img-\(index)-inline",
+                                       attachmentId: nil,
+                                       mediaType: mediaType,
+                                       name: image.name,
+                                       width: image.width,
+                                       height: image.height,
+                                       bytes: image.bytes,
+                                       data: failed ? nil : image.inlineData,
+                                       failed: failed)
+        }
     }
 
     // MARK: - 远程历史基线映射（保留 task-22 口径）
@@ -991,7 +1107,7 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         return id
     }
 
-    /// 历史项 → 时间线占位 ChatMessage：保留稳定 UUID、seq、角色与纯正文 footer；富行内容由 conversationRow 提供。
+    /// 历史项 → 时间线 ChatMessage：保留稳定 UUID、seq、角色、footer 与真实图片；富行内容由 conversationRow 提供。
     private func mapTimelineMessage(_ item: RemoteHistoryItem) -> ChatMessage {
         let role: ChatMessage.Role
         switch item.role {
@@ -1020,11 +1136,16 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
                 }
             }
         }
-        if role == .user,
-           let localImages = localSentImagesForUserItem(item),
-           !localImages.isEmpty {
-            message.images = localImages
-            localSentImagesBySeq[item.seq] = localImages
+        if role == .user || role == .assistant {
+            if role == .user,
+               let localImages = localSentImagesForUserItem(item),
+               !localImages.isEmpty {
+                message.images = localImages
+                localSentImagesBySeq[item.seq] = localImages
+            } else {
+                let images = historyImages(for: item)
+                if !images.isEmpty { message.images = images }
+            }
         }
         return message
     }
@@ -1049,6 +1170,9 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         let showMetadata = metadataRowIDsCache.contains(item.id)
         var row = RemoteHistoryUIMapper.row(for: item, showMetadata: showMetadata)
         if case .message(var messageRow) = row {
+            if !message.images.isEmpty {
+                messageRow.images = LocalChatUIMapper.conversationImages(from: message.images)
+            }
             if let activity = messageRow.activity {
                 let turn = item.turn ?? activity.turn
                 if let liveTurn = rawLiveActivityGroup?.turn, let turn, turn == liveTurn {
@@ -1057,8 +1181,8 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
                 } else {
                     messageRow.activity = decoratedActivityGroup(activity, fallbackTurn: item.turn)
                 }
-                row = .message(messageRow)
             }
+            row = .message(messageRow)
         }
         switch row {
         case .system:
@@ -2024,6 +2148,8 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         }
         await history.loadOlder()
         guard !Task.isCancelled else { return false }
+        if history.olderErrorMessage == nil { remoteAttachmentFailed.removeAll() }
+        startMissingRemoteAttachmentLoads(for: history.items)
         reconcileRuntimeStateWithAuthoritativeHistory("olderLoad")
         let addedRows = history.items.count != beforeCount
             || history.items.contains(where: { !beforeIDs.contains($0.id) })

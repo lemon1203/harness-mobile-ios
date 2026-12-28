@@ -90,6 +90,7 @@ struct RemoteHistoryImage: Equatable {
     let mediaIds: [String]
     let attachmentId: String?
     let hasInlineData: Bool
+    let inlineData: Data?
     let unavailable: Bool
 
     static func parse(_ raw: JSONObject, unavailable: Bool = false) -> RemoteHistoryImage {
@@ -101,6 +102,10 @@ struct RemoteHistoryImage: Equatable {
         } else {
             hasInlineData = inlineData != nil && !(inlineData is NSNull)
         }
+        let encoded = inlineData as? String ?? ""
+        let parsedInlineData = encoded.isEmpty
+            ? nil
+            : Data(base64Encoded: encoded, options: [.ignoreUnknownCharacters])
         return RemoteHistoryImage(
             mediaType: RemoteHistoryJSON.string(raw["mediaType"]),
             name: RemoteHistoryJSON.string(raw["name"]),
@@ -110,6 +115,7 @@ struct RemoteHistoryImage: Equatable {
             mediaIds: mediaIds,
             attachmentId: RemoteHistoryJSON.string(raw["attachmentId"]),
             hasInlineData: hasInlineData,
+            inlineData: parsedInlineData,
             unavailable: unavailable
         )
     }

@@ -1,7 +1,7 @@
 import Foundation
 import SwiftUI
 
-/// 统一聊天行展示组件：本机 MessageBubble 与远程只读历史共用同一套视觉与折叠规则。
+/// 统一聊天行展示组件：本机 MessageBubble 与远程历史共用同一套视觉与折叠规则。
 /// 样式严格遵循本机 ChatView.swift：无助手头像的全宽正文列 + HMMarkdownText；
 /// 活动展开策略由 AppSettings 统一控制。
 
@@ -375,11 +375,7 @@ private struct ConversationMessageRowView: View {
                     HMMarkdownText(text: message.text, isStreaming: message.isStreaming)
                 }
                 if message.showsAssistantImages, !message.images.isEmpty {
-                    VStack(alignment: .leading, spacing: HMChatMetrics.compact) {
-                        ForEach(message.images.indices, id: \.self) { imageIndex in
-                            ConversationImagePlaceholderView(image: message.images[imageIndex])
-                        }
-                    }
+                    assistantImagesView
                 }
                 if !message.unsupportedBlocks.isEmpty {
                     ConversationUnsupportedBlocksView(blocks: message.unsupportedBlocks)
@@ -400,6 +396,73 @@ private struct ConversationMessageRowView: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    @ViewBuilder
+    private var assistantImagesView: some View {
+        let images = message.images
+        if images.count == 1 {
+            singleAssistantImageCell(images[0])
+        } else {
+            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())],
+                      spacing: HMChatMetrics.compact) {
+                ForEach(images.indices, id: \.self) { index in
+                    assistantImageCell(images[index], size: 80)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    @ViewBuilder
+    private func singleAssistantImageCell(_ image: ConversationImage) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        if let uiImage = image.uiImage {
+            Button {
+                HMHaptics.tap()
+                message.onOpenImage?(image)
+            } label: {
+                Image(uiImage: uiImage)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: 240, maxHeight: 320)
+                    .clipShape(shape)
+                    .overlay(shape.strokeBorder(HMColor.hairline, lineWidth: 0.8))
+                    .contentShape(shape)
+            }
+            .buttonStyle(HMScaleButtonStyle())
+            .accessibilityLabel("查看图片")
+        } else if image.localLoading || image.unavailable {
+            localImagePlaceholder(size: 176, failed: image.unavailable, single: true)
+        } else {
+            ConversationImagePlaceholderView(image: image)
+        }
+    }
+
+    @ViewBuilder
+    private func assistantImageCell(_ image: ConversationImage, size: CGFloat) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        if let uiImage = image.uiImage {
+            Button {
+                HMHaptics.tap()
+                message.onOpenImage?(image)
+            } label: {
+                Image(uiImage: uiImage)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: size, height: size)
+                    .clipShape(shape)
+                    .overlay(shape.strokeBorder(HMColor.hairline, lineWidth: 0.8))
+                    .contentShape(shape)
+            }
+            .buttonStyle(HMScaleButtonStyle())
+            .accessibilityLabel("查看图片")
+        } else if image.localLoading || image.unavailable {
+            localImagePlaceholder(size: size, failed: image.unavailable, single: false)
+        } else {
+            ConversationImagePlaceholderView(image: image)
+                .frame(width: size, height: size)
         }
     }
 }
@@ -435,7 +498,7 @@ struct ConversationUnsupportedBlocksView: View {
     }
 }
 
-/// 只读图片/附件占位：本机已有 uiImage 时显示真实缩略图，远程仅显示可读占位，不访问未约定端点。
+/// 图片/附件占位：已有 uiImage 时显示真实缩略图；未加载或不可用则显示真实状态说明。
 struct ConversationImagePlaceholderView: View {
     let image: ConversationImage
 
@@ -450,8 +513,8 @@ struct ConversationImagePlaceholderView: View {
                     .foregroundStyle(HMColor.textSecondary)
                     .lineLimit(1)
                 Text(image.placeholderText ?? (image.unavailable
-                                              ? "图片不可用（电脑端未保留附件）"
-                                              : "远程图片附件 · 只读历史暂不展示内容"))
+                                              ? "图片不可用"
+                                              : (image.localLoading ? "图片加载中…" : "图片暂不可用")))
                     .font(.system(size: 11))
                     .foregroundStyle(HMColor.textTertiary)
             }
@@ -469,7 +532,8 @@ struct ConversationImagePlaceholderView: View {
                     in: RoundedRectangle(cornerRadius: HMChatMetrics.controlCornerRadius,
                                          style: .continuous))
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(image.unavailable ? "图片不可用" : "远程图片附件，只读历史不展示内容")
+        .accessibilityLabel(image.unavailable ? "历史图片暂不可用"
+                            : (image.localLoading ? "历史图片加载中" : "图片暂不可用"))
     }
 
     private static func byteText(_ bytes: Int) -> String {

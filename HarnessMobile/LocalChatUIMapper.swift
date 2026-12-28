@@ -5,13 +5,9 @@ import SwiftUI
 /// 只做字段映射，不触碰 ConversationStore 的 DSH RPC 与状态逻辑；渲染统一交给 `ConversationRowView`。
 
 enum LocalChatUIMapper {
-    static func messageRow(_ message: ChatMessage,
-                           isStreaming: Bool,
-                           showsCopyAction: Bool,
-                           copied: Bool,
-                           onCopy: (() -> Void)?,
-                           onOpenImage: ((ChatImageAttachment) -> Void)?) -> ConversationMessageRow {
-        let images = message.images.map { attachment in
+    /// 统一把真实 ChatImageAttachment 映射为共享行图片：本机与远程已加载像素都带 uiImage。
+    static func conversationImages(from attachments: [ChatImageAttachment]) -> [ConversationImage] {
+        attachments.map { attachment in
             ConversationImage(id: attachment.id,
                               name: attachment.name,
                               mediaType: attachment.mediaType,
@@ -20,8 +16,18 @@ enum LocalChatUIMapper {
                               bytes: attachment.bytes,
                               uiImage: attachment.data.flatMap { HMAttachmentThumbnail.image(for: $0, maxPixelSize: 640) },
                               unavailable: attachment.failed,
+                              placeholderText: attachment.failed ? "图片不可用" : (attachment.isLoading ? "图片加载中…" : nil),
                               localLoading: attachment.isLoading)
         }
+    }
+
+    static func messageRow(_ message: ChatMessage,
+                           isStreaming: Bool,
+                           showsCopyAction: Bool,
+                           copied: Bool,
+                           onCopy: (() -> Void)?,
+                           onOpenImage: ((ChatImageAttachment) -> Void)?) -> ConversationMessageRow {
+        let images = conversationImages(from: message.images)
         let activity: ConversationActivityGroup? = if message.role == .tool {
             toolMessageActivity(message)
         } else {

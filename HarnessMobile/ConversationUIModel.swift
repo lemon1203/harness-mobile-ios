@@ -10,7 +10,7 @@ enum ConversationRole: Equatable {
     case assistant
 }
 
-/// 统一图片/附件占位。本机可带 `uiImage`，远程统一显示只读占位（绝不访问未约定端点）。
+/// 统一聊天图片：本机与远程已加载真实像素时都带 `uiImage`，未加载/不可用时走占位与状态标记。
 struct ConversationImage: Identifiable, Equatable {
     let id: String
     var name: String?
@@ -21,7 +21,7 @@ struct ConversationImage: Identifiable, Equatable {
     var uiImage: UIImage?
     var unavailable: Bool = false
     var placeholderText: String? = nil
-    /// 本机图片尚未读到 data 或读取失败，需展示本机专用加载/不可用占位；远程只读占位不使用此标记。
+    /// 图片尚未读到 data 或读取失败时标记加载/不可用占位；本机与远程共用。
     var localLoading: Bool = false
 }
 

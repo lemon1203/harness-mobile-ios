@@ -101,6 +101,13 @@ struct AIHubOutboundImage: Equatable {
     let source: Source
 }
 
+/// 插件 `POST /api/mobile/v1/session/attachment` 返回的真实历史图片字节。
+struct AIHubSessionAttachment: Equatable {
+    let mediaType: String
+    let name: String?
+    let data: Data
+}
+
 enum AIHubDirectError: Error, LocalizedError, Equatable {
     case invalidBaseURL
     case invalidTicket
@@ -1071,6 +1078,29 @@ final class AIHubDirectClient {
             if let resultSeq { pairs.append(("resultSeq", String(resultSeq))) }
         }
         return try await send(method: "GET", path: "session/step", query: Self.queryString(pairs))
+    }
+
+    /// POST `/api/mobile/v1/session/attachment`：按 attachmentId 读取远程历史图片真实字节（v2 E2EE JSON）。
+    /// 只传 sessionId + attachmentId；不记录/打印图片字节或 base64。
+    func fetchSessionAttachment(sessionId: String, attachmentId: String) async throws -> AIHubSessionAttachment {
+        let sid = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !sid.isEmpty else { throw AIHubDirectError.invalidRequest("缺少 sessionId。") }
+        let aid = attachmentId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !aid.isEmpty else { throw AIHubDirectError.invalidRequest("缺少 attachmentId。") }
+        let reply = try await send(method: "POST",
+                                   path: "session/attachment",
+                                   jsonBody: ["sessionId": sid, "attachmentId": aid])
+        guard (reply["ok"] as? Bool) != false,
+              let encoded = reply["data"] as? String,
+              let data = Data(base64Encoded: encoded, options: [.ignoreUnknownCharacters]),
+              !data.isEmpty else {
+            throw AIHubDirectError.invalidResponse
+        }
+        let rawType = (reply["mediaType"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return AIHubSessionAttachment(mediaType: rawType.isEmpty ? "image/jpeg" : rawType,
+                                      name: reply["name"] as? String,
+                                      data: data)
     }
 
     // MARK: - M2a 写入（发送/停止需要 input 权限；仅完整配对档具备，readonly/approve 会得到 403）
