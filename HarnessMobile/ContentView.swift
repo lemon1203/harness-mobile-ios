@@ -818,9 +818,9 @@ struct ChatDetailView: View {
             HMBackdrop()
             ChatView(
                 store: chat,
-                topContentInset: 56,
                 onOpenModePanel: { openHeaderPanel(.mode) },
                 onOpenPermissionPanel: { openHeaderPanel(.permission) },
+                topContentInset: 56,
                 jumpMessageID: $pendingJumpMessageID
             )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
