@@ -239,7 +239,9 @@ struct ModelPanelView<Store: ConversationStoreProtocol>: View {
                     Text("还没有可用模型")
                         .font(.callout.weight(.semibold))
                         .foregroundStyle(HMColor.textPrimary)
-                    Text("请到「设置 → 模型」添加供应商并获取模型。")
+                    Text(store.capabilities.canSelectModel
+                         ? "请到「设置 → 模型」添加供应商并获取模型。"
+                         : "电脑端当前未返回可用模型，请确认电脑端模型配置后重试。")
                         .font(.footnote)
                         .foregroundStyle(HMColor.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)

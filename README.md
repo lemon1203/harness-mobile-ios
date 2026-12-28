@@ -4,9 +4,16 @@
 
 > 唯一详细交接文档是工作区根目录本地 `HANDOFF.md`（gitignored，不提交）：包含当前构建/提交/CI 状态、固定团队与协作铁律、环境命令（推送 443 wrapper、CI annotations 查询）、完整架构、远程协议事实、已知限制、下一步路线和常见坑。新会话先读它。
 
-## 当前状态（2026-12-28 凌晨）
+## 当前状态（2026-12-28）
 
-- **最新版本：build 89（CI 编译修复，本地待推送）**。build 88 已推送（`dd9bab6`）修复真机反馈但 **CI #88 编译失败**：`ContentView.swift:822` 把 `ChatView` 的 `topContentInset` 参数写在 `onOpenModePanel` 之前，而 `ChatView` 声明顺序要求 `onOpenModePanel`/`onOpenPermissionPanel` 在前。build 89 仅调整调用参数顺序并升版，其余功能不变。build 88 修复内容：
+- **最新版本：build 90（会话交互与配对修复，本次提交待推送）**。build 90 修复：
+  - **配对页右滑返回**：`AIHubPairingSheet` 的 Form 补 `.hmEnableInteractivePop()`，根页配对页右滑/返回按钮共用向右退出，配对中仍禁右滑。
+  - **键盘弹起/收回过渡**：移除卡片层 SwiftUI `keyboardOverlap` padding 与逐帧 hosting root 重设，改标准 `HMDrawerHostController` containment + `HMDrawerKeyboardContainer` 的 UIKit 单层 frame 动画；`HMKeyboardAnimation` 共享真实 duration/curve 同步统计条与输入栏；只跟踪聊天输入框的键盘，抽屉接管/打开时收键盘并归零。
+  - **顶部模糊**：`HMChatHeaderBackdrop` 改 `.ultraThinMaterial` + canvas wash，从屏幕最顶端覆盖到 `safeTop + 64`（胶囊下沿 `safeTop + 52`），末端渐隐；Reduce Transparency / Increase Contrast 保留降级。
+  - **输入栏对齐 OpenCode**：`HMComposerMorphLayout` 未点击/空草稿为 44pt 单排，聚焦/有草稿/附件/模型 sheet 时展开两排（12pt + 8pt 间距 + 44pt 控件行）；发送/停止/`+`/mic 图标尺寸与 34pt 圆对齐，只保留单层玻璃；展开态模型 chip 点击打开 `ModelPanelView`；远程 `+` 与全端语音为诚实占位提示；保留只读栏、忙碌发送、停止与草稿隔离。
+  - **验证**：`check.py` PASS（93 Swift）、两套 replay ALL PASS、`git diff --check` 0；独立审查 P0/P1 清零；Windows 无 swiftc，未本地编译；CI/真机待验收。
+- build 89（`e6489d6`，已推送）：修 build 88 CI 参数顺序编译错（`onOpenModePanel`/`onOpenPermissionPanel` → `topContentInset` → `jumpMessageID`），功能不变；CI/真机结果未回传。
+- build 88（`dd9bab6`，已推送）历史修复内容：
   - **键盘/安全区根因**：`HarnessMobileApp` 的窗口探针通过协议擦除锁定 WindowGroup 根 `UIHostingController.safeAreaRegions = .container`（排除 keyboard、保留 container），抽屉/聊天内容宿主同样 `.container` + `sizingOptions = []`，移除手动安全区 padding 双算；`HMDrawerCardLayer` 只保留一层完整 `keyboardOverlap`。目标：键盘不再整页顶起，搜索栏不进灵动岛，输入栏贴键盘，统计条恢复 build 85 的贴底位置。
   - **权限图标对齐**：`PermissionPickerSheet` 恢复统一 22×22 `HMPermissionGlyph` 固定 leading 列，标题/图标垂直居中，说明与标题同 x，选中勾在右侧不挤文字。
   - **远程智能体团队协作**：`AIHubDirectClient.setTeamMode` 接 `POST /session/team-mode`；`RemoteConversationStore` 从 `/session/stats` projections `agentTeam.enabled` 读取、按 `agentTeam` 键显示能力，切换走真实接口并映射 `host-unavailable`/`TEAM_LEAD_REQUIRED` 真中文错误。
@@ -87,7 +94,8 @@
 
 | build | 提交 | 内容 | 状态 |
 |---|---|---|---|
-| 89 | 本地待推送 | 修 build 88 CI 编译错：`ChatView` 调用参数顺序改回 `onOpenModePanel`/`onOpenPermissionPanel` → `topContentInset` → `jumpMessageID`；功能不变，build 号 89 | 未提交/未推送；check.py/replay/diff check 通过；Windows 未编译；CI #89/真机待验收 |
+| 90 | 本次提交 | 配对页右滑补手势桥接；键盘改标准 UIKit 容器单层 frame 动画 + 共享曲线同步统计条；顶部 `.ultraThinMaterial`+wash 覆盖状态栏到胶囊（safeTop+64）；输入栏 OpenCode 式单排↔两排 morph、模型 chip、远程 +/语音诚实占位、单层玻璃与图标尺寸对齐 | 本次推送；check.py/replay/diff check 通过；Windows 未编译；CI/真机待验收 |
+| 89 | `e6489d6` | 修 build 88 CI 编译错：`ChatView` 调用参数顺序改回 `onOpenModePanel`/`onOpenPermissionPanel` → `topContentInset` → `jumpMessageID`；功能不变，build 号 89 | 已推送；CI/真机结果未回传 |
 | 88 | `dd9bab6` | 真机反馈：根 hosting controller `safeAreaRegions=.container` 排除键盘避让 + 抽屉/内容宿主 `.container`/`sizingOptions=[]`、移除双算 padding、统计条恢复贴底；权限 Picker 统一 22×22 图标盒/固定列；远程模型卡接入 `agentTeam.enabled` + `session/team-mode` 真实团队开关；本机/远程聊天页 header 叠层合并为同一页（topContentInset 56 + 顶部渐变）；扩展/设置/添加远程电脑统一右侧推入整页、右滑向右退出 | 已推送；**CI #88 编译失败**（`ChatView` 参数顺序错误），由 build 89 修 |
 | 87 | `8b8f92f` | 修 build 86 CI 唯一编译错：`HMSheetRowFill` 改为 `ShapeStyle`（`resolve(in:)` 动态浅/深色与高对比度），可直接用于 `.background(_:in:)`；功能不变，build 号 87 | 已推送；真机反馈由 build 88 修 |
 | 86 | `2670c96` | build 85 真机 4 项 + 轮次导航编号：抽屉/聊天独立 UIHostingController（safeAreaRegions=[] + 环境注入）修键盘顶页与输入栏间距；会话信息卡 Agent 权限移到模型上方、移除默认权限；权限/模型卡统一原生底部 sheet、自适应高度、同宽同行胶囊同字号图标；远程 Agent 权限命令桥接 + SSE/门控/时间线过滤；轮次导航按完整大纲 1-based 显示轮号 | 已推送；**CI #86 编译失败**（`HMSheetRowFill` 需 conform `ShapeStyle`），由 build 87 修 |
@@ -214,7 +222,7 @@ Remove-Item "$repo\tools\dev_checks\__pycache__" -Recurse -Force -ErrorAction Si
 | Target / Scheme | HarnessMobile |
 | Bundle ID | com.lemon1203.harnessmobile |
 | URL Scheme | harnessmobile |
-| 版本 | MARKETING_VERSION `1.0.0`；CURRENT_PROJECT_VERSION 以 `project.yml` 为准（当前 build 89：修 build 88 CI 参数顺序编译错，待推送后 CI/真机验收） |
+| 版本 | MARKETING_VERSION `1.0.0`；CURRENT_PROJECT_VERSION 以 `project.yml` 为准（当前 build 90：会话交互与配对修复，推送后 CI/真机验收） |
 
 ## 产品定位与固定分工（长期约束）
 

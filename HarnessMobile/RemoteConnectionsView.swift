@@ -2078,6 +2078,7 @@ struct AIHubPairingSheet: View {
                 }
             }
             .hmFormBackground()
+            .hmEnableInteractivePop()
             .navigationTitle("配对远程电脑")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

@@ -44,6 +44,62 @@ final class HMDrawerSafeAreaProvider: ObservableObject {
     }
 }
 
+/// 从当前前台 key window 读取的真实安全区上沿；无注入时安全降级为 0。
+private struct HMDrawerSafeTopKey: EnvironmentKey {
+    static let defaultValue: CGFloat = 0
+}
+
+extension EnvironmentValues {
+    var hmDrawerSafeTop: CGFloat {
+        get { self[HMDrawerSafeTopKey.self] }
+        set { self[HMDrawerSafeTopKey.self] = newValue }
+    }
+}
+
+/// 键盘通知动画参数统一入口：UIKit 容器与 SwiftUI 会话页共用同一时长与曲线，
+/// 避免 UIView 与 SwiftUI 动画曲线不一致导致统计条/输入栏弹跳；raw 7/未知统一为 easeInOut。
+enum HMKeyboardAnimation {
+    static let defaultDuration: TimeInterval = 0.25
+
+    static func duration(from note: Notification?) -> TimeInterval {
+        guard let userInfo = note?.userInfo,
+              let raw = (userInfo[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double)
+                  ?? (userInfo[UIResponder.keyboardAnimationDurationUserInfoKey] as? NSNumber)?.doubleValue
+        else { return defaultDuration }
+        return max(0, raw)
+    }
+
+    static func curve(from note: Notification?) -> UIView.AnimationCurve {
+        guard let userInfo = note?.userInfo,
+              let raw = (userInfo[UIResponder.keyboardAnimationCurveUserInfoKey] as? Int)
+                  ?? (userInfo[UIResponder.keyboardAnimationCurveUserInfoKey] as? NSNumber)?.intValue,
+              let curve = UIView.AnimationCurve(rawValue: raw)
+        else { return .easeInOut }
+        return curve
+    }
+
+    static func curveOption(from note: Notification?) -> UIView.AnimationOptions {
+        switch curve(from: note) {
+        case .easeIn: return .curveEaseIn
+        case .easeOut: return .curveEaseOut
+        case .linear: return .curveLinear
+        case .easeInOut: return .curveEaseInOut
+        @unknown default: return .curveEaseInOut
+        }
+    }
+
+    static func animation(from note: Notification?) -> Animation {
+        let duration = duration(from: note)
+        switch curve(from: note) {
+        case .easeIn: return .easeIn(duration: duration)
+        case .easeOut: return .easeOut(duration: duration)
+        case .linear: return .linear(duration: duration)
+        case .easeInOut: return .easeInOut(duration: duration)
+        @unknown default: return .easeInOut(duration: duration)
+        }
+    }
+}
+
 /// 无公开 API 可读取屏幕圆角；按参考 OpenCode Mobile `DrawerCorner`（MIT）的屏尺寸表映射。
 private enum HMDrawerScreenRadii {
     static func radius(screen: CGSize, hasHomeIndicator: Bool) -> CGFloat {
@@ -174,7 +230,7 @@ final class HMDrawerMotionModel: ObservableObject {
                                    animation: Animation?,
                                    setPresented: @escaping (Bool) -> Void) {
         skipPresentationSync = true
-        if !open && isPresented { HMDrawerKeyboard.dismiss() }
+        if open || isPresented { HMDrawerKeyboard.dismiss() }
         withAnimation(animation) {
             progress = open ? 1 : 0
             setPresented(open)
@@ -250,10 +306,14 @@ struct HMHalfDrawerContainer<Content: View, Drawer: View>: View {
                     .environmentObject(taskNotificationPreferences)
                     .environmentObject(taskNotifications)
                     .environment(\.scenePhase, scenePhase)
+                    .environment(\.hmDrawerSafeTop, safeArea.top)
                     .ignoresSafeArea(.keyboard),
-                backgroundColor: HMDrawerColor.uiCanvas
-            )
-        )
+                 backgroundColor: HMDrawerColor.uiCanvas,
+                 tracksContentKeyboard: true,
+                 drawerOwnsKeyboard: { isPresented || motion.activeDrag || motion.progress > 0.001 },
+                 reducedMotion: reducedMotion
+             )
+         )
         return ZStack(alignment: .topLeading) {
             // 柔性撑满：Color.clear 让根 ZStack 高度随容器伸缩，单个 ignoresSafeArea(.all) 才会把根固定在物理窗口；
             // 根固定后两个固定尺寸图层（抽屉/卡片）原点恒为窗口左上角，键盘只盖住抽屉列表。
@@ -344,26 +404,288 @@ struct HMHalfDrawerContainer<Content: View, Drawer: View>: View {
     }
 }
 
-/// 独立 UIHostingController 宿主：固定窗口 bounds，safeAreaRegions=.container 只排除键盘安全区、
-/// 保留容器安全区（对齐 OpenCode contentHost 口径），sizingOptions=[] 禁止自动尺寸/安全区伸缩。
-private struct HMDrawerHostingView<Root: View>: UIViewControllerRepresentable {
-    let root: Root
-    let backgroundColor: UIColor
+/// 内容卡片的键盘避让容器：子 UIHostingController 包在原生 UIView 里，
+/// 键盘通知在 UIKit 层直接改子宿主 frame（UIView.animate 或交互式逐帧），
+/// 不重设 SwiftUI hosting root；根 SwiftUI 树不订阅逐帧键盘位置。
+private final class HMDrawerKeyboardContainer: UIView {
+    private var hosting: UIView
+    private var drawerOwnsKeyboard: () -> Bool
+    private var reducedMotion: Bool
+    private var observers: [NSObjectProtocol] = []
+    private var overlap: CGFloat = 0
+    private var isTracking = false
+    private var animationGeneration = 0
 
-    func makeUIViewController(context: Context) -> UIHostingController<Root> {
+    init(hosting: UIView,
+         drawerOwnsKeyboard: @escaping () -> Bool,
+         reducedMotion: Bool) {
+        self.hosting = hosting
+        self.drawerOwnsKeyboard = drawerOwnsKeyboard
+        self.reducedMotion = reducedMotion || UIAccessibility.isReduceMotionEnabled
+        super.init(frame: .zero)
+        backgroundColor = .clear
+        addSubview(hosting)
+        let center = NotificationCenter.default
+        for name in [
+            UIResponder.keyboardWillChangeFrameNotification,
+            UIResponder.keyboardWillShowNotification,
+            UIResponder.keyboardDidChangeFrameNotification,
+        ] {
+            observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                MainActor.assumeIsolated {
+                    self?.handleKeyboardFrame(HMDrawerKeyboardContainer.dockedKeyboardOverlap(from: note), note: note)
+                }
+            })
+        }
+        for name in [UIResponder.keyboardWillHideNotification, UIResponder.keyboardDidHideNotification] {
+            observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                MainActor.assumeIsolated { self?.handleKeyboardHide(note: note) }
+            })
+        }
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    deinit { invalidateObservers() }
+
+    func invalidate() {
+        invalidateObservers()
+        drawerOwnsKeyboard = { false }
+    }
+
+    private func invalidateObservers() {
+        observers.forEach { NotificationCenter.default.removeObserver($0) }
+        observers.removeAll()
+    }
+
+    func update(drawerOwnsKeyboard: (() -> Bool)?, reducedMotion: Bool) {
+        self.drawerOwnsKeyboard = drawerOwnsKeyboard ?? { false }
+        self.reducedMotion = reducedMotion || UIAccessibility.isReduceMotionEnabled
+        syncDrawerState()
+    }
+
+    /// 当前可用高度：优先 bounds.height；未布局为 0 时兜底 window.bounds.height。
+    private var baseHeight: CGFloat {
+        let height = bounds.height
+        return height > 0 ? height : (HMDrawerSafeAreaProvider.keyWindow?.bounds.height ?? 0)
+    }
+
+    private var prefersReducedMotion: Bool {
+        reducedMotion || UIAccessibility.isReduceMotionEnabled
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        hosting.frame = CGRect(x: 0, y: 0, width: bounds.width, height: max(0, baseHeight - overlap))
+    }
+
+    /// 抽屉接管/同步时无条件落位到 full（无动画、不受 guard 限制）。
+    func syncDrawerState() {
+        guard drawerOwnsKeyboard() else { return }
+        resetOverlap()
+    }
+
+    private func resetOverlap() {
+        animationGeneration &+= 1
+        overlap = 0
+        isTracking = false
+        layoutHostImmediately()
+    }
+
+    private func layoutHost() {
+        hosting.frame = CGRect(x: 0, y: 0, width: bounds.width, height: max(0, baseHeight - overlap))
+        setNeedsLayout()
+    }
+
+    private func layoutHostImmediately() {
+        layoutHost()
+        layoutIfNeeded()
+    }
+
+    private func handleKeyboardFrame(_ next: CGFloat, note: Notification) {
+        if drawerOwnsKeyboard() {
+            if isTracking || overlap > 0.5 { resetOverlap() }
+            return
+        }
+        if next <= 0.5 {
+            handleKeyboardHide(note: note)
+            return
+        }
+        if !isTracking {
+            // 只跟踪属于内容宿主的键盘：抽屉搜索的第一响应者不在 host.view 内，绝不缩小卡片。
+            guard Self.firstResponderIsInside(hosting) else { return }
+            isTracking = true
+        }
+        applyOverlap(next, note: note)
+    }
+
+    private func handleKeyboardHide(note: Notification) {
+        guard isTracking || overlap > 0.5 else { return }
+        let duration = HMKeyboardAnimation.duration(from: note)
+        guard !prefersReducedMotion, duration > 0 else {
+            resetOverlap()
+            return
+        }
+        animateOverlap(0, duration: duration, note: note)
+    }
+
+    private func applyOverlap(_ next: CGFloat, note: Notification) {
+        let clamped = max(0, min(next, max(0, baseHeight - 44)))
+        guard abs(clamped - overlap) > 0.5 else { return }
+        let duration = HMKeyboardAnimation.duration(from: note)
+        // duration <= 0（交互式下滑/立即收起）直接按目标 frame 落位，不进入动画块卡住。
+        guard !prefersReducedMotion, duration > 0 else {
+            animationGeneration &+= 1
+            overlap = clamped
+            layoutHostImmediately()
+            return
+        }
+        animateOverlap(clamped, duration: duration, note: note)
+    }
+
+    private func animateOverlap(_ target: CGFloat, duration: TimeInterval, note: Notification) {
+        animationGeneration &+= 1
+        let generation = animationGeneration
+        overlap = target
+        if target <= 0.5 { isTracking = false }
+        let options: UIView.AnimationOptions = [.beginFromCurrentState,
+                                                HMKeyboardAnimation.curveOption(from: note)]
+        UIView.animate(withDuration: duration, delay: 0, options: options, animations: { [weak self] in
+            guard let self else { return }
+            self.hosting.frame = CGRect(x: 0, y: 0,
+                                        width: self.bounds.width,
+                                        height: max(0, self.baseHeight - self.overlap))
+        }, completion: { [weak self] _ in
+            // 只处理最新一次布局意图，避免快速 show→hide→show 时旧 completion 造成中途中跳。
+            guard let self, self.animationGeneration == generation else { return }
+            self.layoutHost()
+        })
+    }
+
+    /// 用公开 API 判定第一响应者是否位于内容宿主内，不依赖私有 UIResponder.current。
+    private static func firstResponderIsInside(_ view: UIView) -> Bool {
+        guard view.window != nil else { return false }
+        func hasFirstResponder(_ candidate: UIView) -> Bool {
+            if candidate.isFirstResponder { return true }
+            for subview in candidate.subviews where hasFirstResponder(subview) { return true }
+            return false
+        }
+        return hasFirstResponder(view)
+    }
+
+    /// 键盘与屏幕底部重叠高度：仅贴住底边的停靠键盘生效；浮动/外接/收起键盘返回 0。
+    private static func dockedKeyboardOverlap(from note: Notification) -> CGFloat {
+        guard let rawFrame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect,
+              let window = HMDrawerSafeAreaProvider.keyWindow else { return 0 }
+        let frame = window.convert(rawFrame, from: nil)
+        let screenHeight = window.bounds.height
+        guard screenHeight > 1 else { return 0 }
+        guard frame.maxY >= screenHeight - 1, frame.minY < screenHeight - 1 else { return 0 }
+        let overlap = screenHeight - frame.minY
+        // 外接键盘的快捷栏/极小浮动条不视为软件键盘，overlap 归零。
+        return overlap > 120 ? min(overlap, screenHeight) : 0
+    }
+}
+
+/// 标准 containment 容器：controller.view 内可选嵌入键盘避让 UIView，
+/// 再通过 addChild/didMove 托管 UIHostingController，不做跨 superview 的异步 reparenting。
+private final class HMDrawerHostController<Root: View>: UIViewController {
+    let host: UIHostingController<Root>
+    private(set) var keyboardContainer: HMDrawerKeyboardContainer?
+    private var backgroundColor: UIColor
+
+    init(root: Root,
+         backgroundColor: UIColor,
+         tracksContentKeyboard: Bool,
+         drawerOwnsKeyboard: @escaping () -> Bool,
+         reducedMotion: Bool) {
+        self.backgroundColor = backgroundColor
         let host = UIHostingController(rootView: root)
         host.safeAreaRegions = .container
         host.sizingOptions = []
         host.view.backgroundColor = backgroundColor
         host.view.insetsLayoutMarginsFromSafeArea = false
-        return host
+        self.host = host
+        if tracksContentKeyboard {
+            self.keyboardContainer = HMDrawerKeyboardContainer(
+                hosting: host.view,
+                drawerOwnsKeyboard: drawerOwnsKeyboard,
+                reducedMotion: reducedMotion)
+        }
+        super.init(nibName: nil, bundle: nil)
     }
 
-    func updateUIViewController(_ host: UIHostingController<Root>, context: Context) {
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = backgroundColor
+        let container: UIView = keyboardContainer ?? view
+        if let keyboardContainer {
+            keyboardContainer.frame = view.bounds
+            keyboardContainer.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            view.addSubview(keyboardContainer)
+        }
+        addChild(host)
+        host.view.frame = container.bounds
+        host.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        container.addSubview(host.view)
+        host.didMove(toParent: self)
+    }
+
+    func update(root: Root,
+                backgroundColor: UIColor,
+                drawerOwnsKeyboard: (() -> Bool)?,
+                reducedMotion: Bool) {
+        self.backgroundColor = backgroundColor
+        view.backgroundColor = backgroundColor
         host.rootView = root
         host.safeAreaRegions = .container
         host.sizingOptions = []
         host.view.backgroundColor = backgroundColor
+        host.view.insetsLayoutMarginsFromSafeArea = false
+        keyboardContainer?.update(drawerOwnsKeyboard: drawerOwnsKeyboard,
+                                  reducedMotion: reducedMotion)
+    }
+}
+
+/// 独立 UIHostingController 宿主：safeAreaRegions=.container、sizingOptions=[]、insetsLayoutMarginsFromSafeArea=false。
+/// 仅 content 宿主启用键盘跟踪；drawer 宿主不监听键盘，避免搜索键盘推动卡片。
+private struct HMDrawerHostingView<Root: View>: UIViewControllerRepresentable {
+    let root: Root
+    let backgroundColor: UIColor
+    var tracksContentKeyboard: Bool = false
+    var drawerOwnsKeyboard: (() -> Bool)? = nil
+    var reducedMotion: Bool = false
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    final class Coordinator {
+        var keyboardContainer: HMDrawerKeyboardContainer?
+    }
+
+    func makeUIViewController(context: Context) -> HMDrawerHostController<Root> {
+        let controller = HMDrawerHostController(root: root,
+                                                backgroundColor: backgroundColor,
+                                                tracksContentKeyboard: tracksContentKeyboard,
+                                                drawerOwnsKeyboard: drawerOwnsKeyboard ?? { false },
+                                                reducedMotion: reducedMotion)
+        context.coordinator.keyboardContainer = controller.keyboardContainer
+        return controller
+    }
+
+    func updateUIViewController(_ controller: HMDrawerHostController<Root>, context: Context) {
+        controller.update(root: root,
+                          backgroundColor: backgroundColor,
+                          drawerOwnsKeyboard: drawerOwnsKeyboard,
+                          reducedMotion: reducedMotion)
+        context.coordinator.keyboardContainer = controller.keyboardContainer
+    }
+
+    static func dismantleUIViewController(_ controller: HMDrawerHostController<Root>, coordinator: Coordinator) {
+        // 正常移除 child controller；这里只注销键盘观察者并清空 coordinator 引用。
+        coordinator.keyboardContainer?.invalidate()
+        coordinator.keyboardContainer = nil
     }
 }
 
@@ -392,8 +714,8 @@ private struct HMDrawerLayer: View {
 
 /// 聊天卡片图层：只订阅 progress/activeDrag 做平移 + 遮罩透明度。
 /// 聊天内容由独立 UIHostingController 托管（safeAreaRegions=.container，无自动键盘避让）；
-/// 抽屉打开/拖动时卡片保持固定，关闭时由本层监听键盘 frame，
-/// 把键盘与屏幕底部的重叠高度作为唯一一层底部 inset 加给卡片内容；
+/// 抽屉打开/拖动时卡片保持固定，关闭时由内容宿主的 HMDrawerKeyboardContainer 直接动画
+/// 子 hosting view 的 frame 做一层底部避让；卡片自身不再叠 SwiftUI keyboardOverlap padding。
 /// 内容自身不再垫 safeArea.bottom，ChatView 的 .ignoresSafeArea(.container, .bottom) 生效，统计条贴底。
 private struct HMDrawerCardLayer: View {
     @ObservedObject var motion: HMDrawerMotionModel
@@ -404,19 +726,11 @@ private struct HMDrawerCardLayer: View {
     let onScrimTap: () -> Void
     let hosted: AnyView
 
-    @State private var keyboardOverlap: CGFloat = 0
-
-    private var drawerOwnsKeyboard: Bool {
-        isPresented || motion.activeDrag || motion.progress > 0.001
-    }
-
     var body: some View {
         let p = motion.progress
-        let extraKeyboardBottom = drawerOwnsKeyboard ? 0 : max(0, keyboardOverlap)
         return ZStack(alignment: .topLeading) {
             HMDrawerColor.canvas
             hosted
-                .padding(.bottom, extraKeyboardBottom)
                 .allowsHitTesting(!isPresented && !motion.activeDrag)
                 .accessibilityHidden(isPresented)
             // 遮罩常驻渲染、仅 opacity 随 progress 连续变化：不按开合/拖动插入移除，消除灰闪。
@@ -436,63 +750,5 @@ private struct HMDrawerCardLayer: View {
                                           topTrailingRadius: corner,
                                           style: .continuous))
         .offset(x: p * width)
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
-            applyKeyboardOverlap(Self.dockedKeyboardOverlap(from: note), note: note)
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { note in
-            applyKeyboardOverlap(Self.dockedKeyboardOverlap(from: note), note: note)
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidChangeFrameNotification)) { note in
-            applyKeyboardOverlap(Self.dockedKeyboardOverlap(from: note), note: note)
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { note in
-            applyKeyboardOverlap(0, note: note)
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidHideNotification)) { _ in
-            applyKeyboardOverlap(0, note: nil)
-        }
-        .onChange(of: isPresented) { _, open in
-            // 只有抽屉真正提交打开（此时会收起键盘）才清零；拖动开始/取消不清零，
-            // 保证聊天键盘仍在时取消拖动能恢复原避让。
-            if open { keyboardOverlap = 0 }
-        }
-    }
-
-    private func applyKeyboardOverlap(_ next: CGFloat, note: Notification?) {
-        guard !drawerOwnsKeyboard else { return }
-        let clamped = max(0, next)
-        guard abs(clamped - keyboardOverlap) > 0.5 else { return }
-        if let note, let animation = Self.keyboardAnimation(from: note) {
-            withAnimation(animation) { keyboardOverlap = clamped }
-        } else {
-            keyboardOverlap = clamped
-        }
-    }
-
-    /// 键盘与屏幕底部重叠高度：仅贴住底边的停靠键盘生效；浮动/外接/收起键盘返回 0。
-    private static func dockedKeyboardOverlap(from note: Notification) -> CGFloat {
-        guard let rawFrame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect,
-              let window = HMDrawerSafeAreaProvider.keyWindow else { return 0 }
-        let frame = window.convert(rawFrame, from: nil)
-        let screenHeight = window.bounds.height
-        guard screenHeight > 1 else { return 0 }
-        guard frame.maxY >= screenHeight - 1, frame.minY < screenHeight - 1 else { return 0 }
-        let overlap = screenHeight - frame.minY
-        // 外接键盘的快捷栏/极小浮动条不视为软件键盘，overlap 归零。
-        return overlap > 120 ? min(overlap, screenHeight) : 0
-    }
-
-    private static func keyboardAnimation(from note: Notification) -> Animation? {
-        guard let duration = note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double,
-              duration > 0 else { return nil }
-        let curveRaw = (note.userInfo?[UIResponder.keyboardAnimationCurveUserInfoKey] as? Int)
-            ?? UIView.AnimationCurve.easeInOut.rawValue
-        switch UIView.AnimationCurve(rawValue: curveRaw) ?? .easeInOut {
-        case .easeInOut: return .easeInOut(duration: duration)
-        case .easeIn: return .easeIn(duration: duration)
-        case .easeOut: return .easeOut(duration: duration)
-        case .linear: return .linear(duration: duration)
-        default: return .easeOut(duration: duration)
-        }
     }
 }

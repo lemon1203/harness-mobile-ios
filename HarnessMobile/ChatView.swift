@@ -279,28 +279,68 @@ private struct ChatLoadOlderTrigger: View {
             .disabled(isLoading)
             .accessibilityLabel("重新加载更早的消息")
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 13)
         .padding(.vertical, 6)
         .frame(maxWidth: .infinity)
     }
 }
 
-/// 聊天页顶部柔和渐变（参考 OpenCode `SessionHeaderBackdrop`）：canvas 在顶部渐变到透明，
-/// 内容滚到叠层 header 后方时仍可读；不新增不透明实心标题条，不拦截滚动/点击。
+/// 会话页顶部渐变模糊带（参考 OpenCode `SessionHeaderBackdrop` / `SessionHeaderStyle`）：
+/// 从屏幕最顶端（含状态栏/灵动岛安全区）覆盖到胶囊下沿（safeTop + 64，最后 14pt 渐隐），
+/// 常规模式用 `.ultraThinMaterial` + canvas wash，Reduce Transparency 降级为不透明 wash，
+/// Increase Contrast 提高 wash 不透明度；不拦截滚动与点击。
 struct HMChatHeaderBackdrop: View {
-    var height: CGFloat = 96
+    @Environment(\.hmDrawerSafeTop) private var safeTop
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
-    var body: some View {
+    /// 胶囊位于 safeTop + 8、高 44 → 下沿 safeTop + 52；模糊带延到 safeTop + 64，最后 14pt 渐隐到 0。
+    private var bandHeight: CGFloat { max(64, safeTop + 64) }
+    private var fadeStart: CGFloat { bandHeight - 14 }
+    private var washOpacity: Double {
+        if reduceTransparency { return 1 }
+        return colorSchemeContrast == .increased ? 0.9 : 0.18
+    }
+
+    private var gradientStops: [Gradient.Stop] {
+        [
+            .init(color: .black.opacity(1), location: 0),
+            .init(color: .black.opacity(1), location: fadeStart / bandHeight),
+            .init(color: .black.opacity(0), location: 1),
+        ]
+    }
+
+    private var maskGradient: LinearGradient {
+        LinearGradient(stops: gradientStops, startPoint: .top, endPoint: .bottom)
+    }
+
+    private var washGradient: LinearGradient {
         LinearGradient(
             stops: [
-                .init(color: HMColor.canvas.opacity(1), location: 0),
-                .init(color: HMColor.canvas.opacity(0.92), location: 0.52),
+                .init(color: HMColor.canvas.opacity(washOpacity), location: 0),
+                .init(color: HMColor.canvas.opacity(washOpacity), location: fadeStart / bandHeight),
                 .init(color: HMColor.canvas.opacity(0), location: 1),
             ],
             startPoint: .top,
             endPoint: .bottom
         )
-        .frame(height: height)
+    }
+
+    var body: some View {
+        let material = Material.ultraThinMaterial
+        ZStack {
+            if !reduceTransparency {
+                Rectangle()
+                    .fill(material)
+                    .mask(maskGradient)
+            }
+            Rectangle()
+                .fill(washGradient)
+        }
+        .frame(height: bandHeight)
+        // 宿主 safeAreaRegions = .container：内容原点在安全区下方，向上偏移 safeTop 覆盖状态栏。
+        // 不能再叠加 .edgesIgnoringSafeArea(.top)，否则原点/覆盖区间会错位。
+        .offset(y: -safeTop)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }
@@ -311,10 +351,13 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
     /// 会话页由标题胶囊统一承接模式/权限浮层；为 nil 时（独立使用 ChatView）保留原底部 sheet 回退。
     var onOpenModePanel: (() -> Void)? = nil
     var onOpenPermissionPanel: (() -> Void)? = nil
+    var onOpenModelPanel: (() -> Void)? = nil
     /// 顶部叠层 header 高度（约 56pt）；只加在滚动内容顶部，内容仍可滚到 header 后方，不把 header 放进 ScrollView。
     var topContentInset: CGFloat = 0
     /// 轮次导航等外部跳转请求：目标消息稳定 UUID；本地窗口/滚动完成后清回 nil。
     var jumpMessageID: Binding<UUID?>? = nil
+    /// 父视图弹出的模型面板打开期间保持 composer 展开，避免背后折叠。
+    var externalPanelPresented: Bool = false
     @EnvironmentObject private var settings: AppSettings
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
@@ -359,6 +402,8 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
     @State private var statsDetailSection: StatsDetailSection = .session
     @State private var showPermissionPicker = false
     @State private var pendingPermissionChoice: PermissionOption?
+    @State private var composerPlaceholderNotice: String?
+    @State private var composerPlaceholderToken = 0
     /// 软键盘可见期间统计条从底部 VStack 移除，不随键盘顶起；输入栏仍由系统键盘安全区正常上推。
     @State private var isKeyboardVisible = false
     @FocusState private var composerFocused: Bool
@@ -436,12 +481,17 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
         reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.86)
     }
 
+    private var composerMorphAnimation: Animation? {
+        reduceMotion ? nil : .interpolatingSpring(mass: 1, stiffness: 555, damping: 47)
+    }
+
     private var isDangerPermission: Bool {
         store.currentPermission == "danger-full-access" || store.currentPermission == "auto"
     }
 
     private var composerActive: Bool {
         composerFocused || !draft.isEmpty || !pendingImages.isEmpty || !pendingFiles.isEmpty
+            || showAttachmentMenu || showModelPanel || externalPanelPresented
     }
 
     var body: some View {
@@ -477,6 +527,13 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
                 if !pendingForCurrentSession.isEmpty {
                     pendingBusyStrip
                 }
+            if let composerPlaceholderNotice {
+                HMNotice(text: composerPlaceholderNotice, tone: .info, icon: "info.circle.fill")
+                    .padding(.horizontal, 12)
+                    .padding(.top, 2)
+                    .padding(.bottom, 4)
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+            }
                 composer
                 // 统计条回到 composer 正下方（用户确认的底部布局），点开明细弹层能力保留。
                 if showsSessionStatsBar {
@@ -485,6 +542,7 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
                         statsDetailSection = section
                         showStatsDetail = true
                     }
+                    .transition(.opacity)
                 }
             }
 
@@ -1150,15 +1208,28 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
 
     private func timelineKeyboardEvents<Base: View>(_ base: Base) -> some View {
         return base
-            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
-                isKeyboardVisible = true
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { note in
+                applyKeyboardVisibility(true, note: note)
             }
-            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) { _ in
-                isKeyboardVisible = true
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) { note in
+                applyKeyboardVisibility(true, note: note)
             }
-            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidHideNotification)) { _ in
-                isKeyboardVisible = false
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { note in
+                applyKeyboardVisibility(false, note: note)
             }
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidHideNotification)) { note in
+                applyKeyboardVisibility(false, note: note)
+            }
+    }
+
+    /// 在同一 transaction 里用系统键盘 duration/curve 更新 isKeyboardVisible，
+    /// 让统计条收起与 composer 底部间距共用同一条过渡，不与 UIKit 容器动画打架。
+    private func applyKeyboardVisibility(_ visible: Bool, note: Notification) {
+        let animation = reduceMotion ? nil : HMKeyboardAnimation.animation(from: note)
+        withTransaction(Transaction(animation: animation)) {
+            isKeyboardVisible = visible
+            composerPlaceholderNotice = nil
+        }
     }
 
     private func timelineStatsAndSceneEvents<Base: View>(_ base: Base, proxy: ScrollViewProxy) -> some View {
@@ -1740,24 +1811,26 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .strokeBorder(HMColor.hairline, lineWidth: 0.8)
         )
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 13)
         .padding(.top, 6)
-        .padding(.bottom, showsSessionStatsBar ? 0 : 12)
+        .padding(.bottom, showsSessionStatsBar ? 0 : (isKeyboardVisible ? 6 : 12))
         .accessibilityElement(children: .combine)
     }
 
     private var writableComposer: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 0) {
             if store.capabilities.supportsComposerAttachments, let candidate = screenshotCoordinator.candidate {
                 recentScreenshotChip(candidate)
+                    .padding(.bottom, 6)
             }
             if store.capabilities.supportsComposerAttachments, !pendingImages.isEmpty {
                 attachmentTray
+                    .padding(.bottom, 6)
             }
             if store.capabilities.supportsComposerAttachments, !pendingFiles.isEmpty {
                 fileTray
+                    .padding(.bottom, 6)
             }
-
             if store.capabilities.supportsComposerAttachments, let imageError {
                 HStack(spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")
@@ -1768,72 +1841,68 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
                         .foregroundStyle(HMColor.danger)
                 }
                 .padding(.horizontal, 4)
+                .padding(.bottom, 6)
             }
 
-            ZStack(alignment: .topLeading) {
-                if draft.isEmpty {
-                    Text(store.capabilities.supportsComposerAttachments
-                         ? "发消息或创建任务，/ 调用指令，@ 文件或对话"
-                         : "发消息给远程 Agent…")
-                        .font(.system(size: 16 * settings.chatFontScale))
-                        .foregroundStyle(HMColor.textTertiary)
-                        .padding(.horizontal, 4)
-                        .padding(.top, 2)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
-                }
-                TextField("", text: draftBinding, axis: .vertical)
-                    .lineLimit(2...6)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 16 * settings.chatFontScale))
-                    .foregroundStyle(HMColor.textPrimary)
-                    .tint(HMColor.accent)
-                    .padding(.horizontal, 4)
-                    .padding(.top, 2)
-                    .disabled(!store.isReady)
-                    .focused($composerFocused)
-                    .accessibilityLabel("消息输入")
-            }
-            .frame(minHeight: 38, alignment: .topLeading)
-
-            // 模型 / 权限 / 忙碌方式已收进「+」托盘；此处最多一条轻量状态行（见 body 的 pendingBusyStrip / errorBanner）。
-
-            HStack(spacing: 6) {
-                if store.capabilities.supportsComposerAttachments {
-                    attachButton
-                }
-                Spacer(minLength: 2)
-
-                if store.isSending {
-                    if store.capabilities.supportsBusySend, hasDraftContent, !isRunningCommand {
-                        HMGlassChromeButton(systemName: "arrow.up", label: "以\(effectiveBusyMode.title)方式发送当前草稿") {
-                            sendBusyDraft()
+            // 整块输入栏只一层玻璃；外层固定三子视图（输入 / leading / trailing），
+            // 控件不按 composerActive 条件增删，聚焦与光标在折叠↔展开间保持稳定。
+            VStack(alignment: .leading, spacing: 0) {
+                HMComposerMorphLayout(progress: composerActive ? 1 : 0) {
+                    ZStack(alignment: .topLeading) {
+                        if draft.isEmpty {
+                            Text(composerActive
+                                 ? (store.capabilities.supportsComposerAttachments
+                                    ? "发消息或创建任务，/ 调用指令，@ 文件或对话"
+                                    : "发消息给远程 Agent…")
+                                 : "发消息")
+                                .font(.system(size: 16 * settings.chatFontScale))
+                                .foregroundStyle(HMColor.textTertiary)
+                                .lineLimit(1)
+                                .allowsHitTesting(false)
+                                .accessibilityHidden(true)
                         }
+                        TextField("", text: draftBinding, axis: .vertical)
+                            .lineLimit(1...6)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 16 * settings.chatFontScale))
+                            .foregroundStyle(HMColor.textPrimary)
+                            .tint(HMColor.accent)
+                            .disabled(!store.isReady)
+                            .focused($composerFocused)
+                            .accessibilityLabel("消息输入")
                     }
-                    if store.capabilities.canStop {
-                        stopButton
-                    } else if !store.capabilities.supportsBusySend {
-                        HMGlassChromeButton(systemName: "arrow.up", label: "当前状态不可发送", isEnabled: false) {
-                        }
+                    .background(
+                        // 折叠态把输入区可点高度扩到 44pt；背景在 TextField 之下，不阻挡点击/光标。
+                        Color.clear
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                guard !composerFocused, store.isReady else { return }
+                                composerFocused = true
+                            }
+                    )
+                    HStack(spacing: 2) {
+                        attachButton
+                        modelChip
+                        Spacer(minLength: 0)
                     }
-                } else {
-                    HMGlassChromeButton(systemName: "arrow.up", label: "发送消息", isEnabled: canSend) {
-                        sendDraft()
+                    HStack(spacing: 2) {
+                        micButton
+                        sendOrStopButton
                     }
                 }
             }
-            .animation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.82), value: store.isSending)
+            .padding(.horizontal, 6)
+            .padding(.top, composerActive ? 0 : 6)
+            .padding(.bottom, 6)
+            .modifier(HMGlassContainerModifier(cornerRadius: 28))
+            .animation(composerMorphAnimation, value: composerActive)
+            .padding(.horizontal, 13)
+            // 根视图已忽略 container 底部安全区：有统计条时由统计条紧接并负责底部显式留白；
+            // 无统计条且键盘隐藏保留 12pt；键盘可见保留 6pt，不贴死键盘。
+            .padding(.bottom, showsSessionStatsBar ? 0 : (isKeyboardVisible ? 6 : 12))
+            .padding(.top, 4)
         }
-        .padding(.horizontal, 14)
-        .padding(.top, 10)
-        .padding(.bottom, 8)
-        .modifier(HMGlassContainerModifier())
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: composerActive)
-        .padding(.horizontal, 12)
-        // 根视图已忽略 container 底部安全区：有统计条时由统计条紧接并负责底部显式留白；
-        // 无统计条且键盘隐藏保留 12pt；键盘可见保留 6pt，不贴死键盘。
-        .padding(.bottom, showsSessionStatsBar ? 0 : (isKeyboardVisible ? 6 : 12))
-        .padding(.top, 4)
     }
 
     private var attachmentTray: some View {
@@ -2017,9 +2086,99 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
     }
 
     private var attachButton: some View {
-        HMGlassChromeButton(systemName: "plus", label: "添加图片、拍照、文件或斜杠命令", isEnabled: store.isReady && !store.isSending) {
+        Button {
             HMHaptics.tap()
-            showAttachmentMenu = true
+            if store.capabilities.supportsComposerAttachments {
+                showAttachmentMenu = true
+            } else {
+                showComposerPlaceholder("远程附件与命令入口待接入")
+            }
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: 17, weight: .medium))
+                .imageScale(.large)
+                .foregroundStyle(HMColor.textPrimary)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!store.isReady || store.isSending)
+        .opacity((!store.isReady || store.isSending) ? 0.4 : 1)
+        .accessibilityLabel(store.capabilities.supportsComposerAttachments
+                            ? "添加图片、拍照、文件或斜杠命令"
+                            : "远程附件与命令入口待接入")
+    }
+
+    private var modelChip: some View {
+        Button {
+            HMHaptics.tap()
+            if let openModelPanel = onOpenModelPanel {
+                openModelPanel()
+            } else {
+                toggleModelPanel()
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Text(store.selectedModel?.name ?? "选择模型")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(HMColor.textPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                if let current = store.selectedModel, !current.efforts.isEmpty {
+                    let effort = store.selectedEffort ?? current.defaultEffort ?? ""
+                    if !effort.isEmpty {
+                        Text(effort.uppercased())
+                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                            .foregroundStyle(HMColor.accent)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2.5)
+                            .background(HMColor.accentSoft, in: Capsule())
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                }
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(HMColor.textTertiary)
+            }
+            .frame(height: 44)
+            .padding(.horizontal, 6)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(store.isSending || !composerActive)
+        .opacity(composerActive ? (store.isSending ? 0.55 : 1) : 0)
+        .offset(y: composerActive ? 0 : 6)
+        .blur(radius: composerActive ? 0 : 3)
+        .allowsHitTesting(composerActive && !store.isSending)
+        .accessibilityHidden(!composerActive)
+        .layoutPriority(1)
+        .accessibilityLabel("模型：\(store.selectedModel?.name ?? "未选择")，轻点切换模型")
+    }
+
+    private var micButton: some View {
+        Button {
+            HMHaptics.tap()
+            showComposerPlaceholder("语音输入暂未接入")
+        } label: {
+            Image(systemName: "mic")
+                .font(.system(size: 17, weight: .medium))
+                .imageScale(.large)
+                .foregroundStyle(HMColor.textSecondary)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("语音输入暂未接入")
+    }
+
+    private func showComposerPlaceholder(_ text: String) {
+        composerPlaceholderNotice = text
+        composerPlaceholderToken &+= 1
+        let token = composerPlaceholderToken
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.2) {
+            guard token == composerPlaceholderToken else { return }
+            composerPlaceholderNotice = nil
         }
     }
 
@@ -2061,47 +2220,6 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
         }
     }
 
-    private var modelPill: some View {
-        Button {
-            HMHaptics.tap()
-            toggleModelPanel()
-        } label: {
-            HStack(spacing: 5) {
-                Circle()
-                    .fill(store.selectedModel == nil ? HMColor.textTertiary : HMColor.accent)
-                    .frame(width: 6, height: 6)
-                Text(store.selectedModel?.name ?? "选择模型")
-                    .font(.system(size: 12.5, weight: .medium))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .foregroundStyle(HMColor.textPrimary)
-                if let current = store.selectedModel, !current.efforts.isEmpty {
-                    let effort = store.selectedEffort ?? current.defaultEffort ?? ""
-                    if !effort.isEmpty {
-                        Text(effort.uppercased())
-                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                            .foregroundStyle(HMColor.accent)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2.5)
-                            .background(HMColor.accentSoft, in: Capsule())
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
-                }
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 8.5, weight: .bold))
-                    .foregroundStyle(HMColor.textTertiary)
-            }
-            .frame(minHeight: 24)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(HMScaleButtonStyle())
-        .disabled(store.isSending)
-        .opacity(store.isSending ? 0.55 : 1)
-        .layoutPriority(1)
-        .accessibilityLabel("模型：\(store.selectedModel?.name ?? "未选择")，点击打开模型面板")
-    }
-
     private var pendingBusyStrip: some View {
         VStack(alignment: .leading, spacing: 6) {
             ForEach(pendingForCurrentSession) { item in
@@ -2134,13 +2252,6 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
         .padding(.bottom, 4)
     }
 
-    private var stopButton: some View {
-        HMGlassChromeButton(systemName: "stop.fill", label: "停止生成") {
-            HMHaptics.press()
-            store.cancelCurrentTurn()
-        }
-    }
-
     private var busyModeChip: some View {
         let mode = effectiveBusyMode
         return Button {
@@ -2168,78 +2279,86 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
         .accessibilityHint("当前默认：\(store.busyEnterMode.title)；轻点切换为\(mode.opposite.title)")
     }
 
-    private var busySendButton: some View {
+    private var stopButton: some View {
         Button {
-            sendBusyDraft()
+            HMHaptics.press()
+            store.cancelCurrentTurn()
         } label: {
             ZStack {
                 Circle()
-                    .fill(canSendBusy ? HMColor.accent : HMColor.surfaceMuted)
-                    .frame(width: 38, height: 38)
-                if store.busySendInFlight {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .tint(HMColor.accent)
-                } else {
-                    Image(systemName: "arrow.up")
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundStyle(canSendBusy ? HMColor.onInk : HMColor.textTertiary)
-                }
+                    .fill(HMColor.ink)
+                    .frame(width: 34, height: 34)
+                Image(systemName: "stop.fill")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(HMColor.onInk)
             }
-            .overlay(
-                Circle()
-                    .strokeBorder(canSendBusy || store.busySendInFlight ? Color.clear : HMColor.hairline, lineWidth: 0.8)
-                    .frame(width: 38, height: 38)
-            )
             .frame(width: 44, height: 44)
-            .contentShape(Circle())
+            .contentShape(Rectangle())
         }
-        .buttonStyle(HMScaleButtonStyle())
-        .disabled(!canSendBusy)
-        .accessibilityLabel("以\(effectiveBusyMode.title)方式发送当前草稿")
+        .buttonStyle(.plain)
+        .accessibilityLabel("停止生成")
+    }
+
+    private func sendCircle(enabled: Bool) -> some View {
+        return ZStack {
+            Circle()
+                .fill(HMColor.ink)
+                .frame(width: 34, height: 34)
+            Image(systemName: "arrow.up")
+                .font(.system(size: 17, weight: .medium))
+                .imageScale(.medium)
+                .foregroundStyle(HMColor.onInk)
+        }
+        .compositingGroup()
+        .opacity(enabled ? 1 : 0.3)
+        .frame(width: 44, height: 44)
+        .contentShape(Rectangle())
     }
 
     @ViewBuilder
     private var sendOrStopButton: some View {
-        if store.isSending {
+        // 仅当确实有草稿可忙发送或忙发送在途时才占用主按钮；否则空闲生成要让位给 Stop。
+        if store.isSending && store.capabilities.supportsBusySend && !isRunningCommand
+            && (canSendBusy || store.busySendInFlight) {
+            if store.busySendInFlight {
+                ZStack {
+                    Circle()
+                        .fill(HMColor.ink)
+                        .frame(width: 34, height: 34)
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(HMColor.onInk)
+                }
+                .frame(width: 44, height: 44)
+                .accessibilityLabel("正在发送当前草稿")
+            } else if canSendBusy {
+                Button {
+                    sendBusyDraft()
+                } label: {
+                    sendCircle(enabled: true)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("以\(effectiveBusyMode.title)方式发送当前草稿")
+            } else {
+                sendCircle(enabled: false)
+                    .accessibilityLabel("当前不可发送")
+                    .accessibilityAddTraits(.isButton)
+            }
+        } else if store.isSending && store.capabilities.canStop {
             stopButton
         } else if isRunningCommand {
-            ZStack {
-                Circle()
-                    .fill(HMColor.surfaceMuted)
-                    .frame(width: 38, height: 38)
-                ProgressView()
-                    .controlSize(.small)
-                    .tint(HMColor.textSecondary)
-            }
-            .overlay(
-                Circle()
-                    .strokeBorder(HMColor.hairline, lineWidth: 0.8)
-                    .frame(width: 38, height: 38)
-            )
-            .frame(width: 44, height: 44)
-            .accessibilityLabel("正在执行命令")
+            ProgressView()
+                .controlSize(.small)
+                .tint(HMColor.textSecondary)
+                .frame(width: 44, height: 44)
+                .accessibilityLabel("正在执行命令")
         } else {
             Button {
                 sendDraft()
             } label: {
-                ZStack {
-                    Circle()
-                        .fill(canSend ? AnyShapeStyle(HMColor.ink) : AnyShapeStyle(HMColor.surfaceMuted))
-                        .frame(width: 38, height: 38)
-                    Image(systemName: "arrow.up")
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundStyle(canSend ? HMColor.onInk : HMColor.textTertiary)
-                }
-                .overlay(
-                    Circle()
-                        .strokeBorder(canSend ? Color.clear : HMColor.hairline, lineWidth: 0.8)
-                        .frame(width: 38, height: 38)
-                )
-                .contentShape(Circle())
-                .frame(width: 44, height: 44)
+                sendCircle(enabled: canSend)
             }
-            .buttonStyle(HMScaleButtonStyle())
+            .buttonStyle(.plain)
             .disabled(!canSend)
             .accessibilityLabel("发送")
         }
@@ -3400,4 +3519,78 @@ func approvalReasonText(_ reason: String) -> String {
         return "申请一次性「\(mode)」权限：\(detail)"
     }
     return reason
+}
+
+// MARK: - 输入栏折叠 / 展开可动画布局（参考 OpenCode `ComposerLayout`）
+
+/// 三个稳定子视图（输入、leading(+ 与模型 chip)、trailing(mic 与发送/停止)）只改变位置/尺寸，
+/// 不替换身份，聚焦与光标在折叠↔展开之间保持一致；mic 永远在 trailing，modelChip 常驻 leading。
+/// - collapsed：整体 44pt，文本垂直居中、x≈52，+ 在左、mic + 发送/停止在右；
+/// - expanded：inputHeight + topInset(12) + rowGap(8) + 控件行 44，inputY = minY + 12，
+///   控件顶 = maxY - 44（文本底↔控件 8pt gap），文本左对齐到 x≈11。
+private struct HMComposerMorphLayout: Layout, Animatable {
+    var progress: CGFloat
+
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    private static let collapsedHeight: CGFloat = 44
+    private static let expandedTopInset: CGFloat = 12
+    private static let expandedRowGap: CGFloat = 8
+    private static let controlsHeight: CGFloat = 44
+    private static let collapsedTextX: CGFloat = 52
+    private static let expandedTextX: CGFloat = 11
+    private static let expandedRightInset: CGFloat = 4
+
+    private func textWidth(width: CGFloat, trailingWidth: CGFloat, progress p: CGFloat) -> CGFloat {
+        let collapsed = width - Self.collapsedTextX - trailingWidth - 8
+        let expanded = width - Self.expandedTextX - Self.expandedRightInset
+        return max(40, collapsed + (expanded - collapsed) * p)
+    }
+
+    private func measuredInputHeight(_ subview: LayoutSubviews.Element, width: CGFloat) -> CGFloat {
+        // TextField 实测高度，不设 6*24 硬上限，适配 chatFontScale 与动态大字。
+        max(24, subview.sizeThatFits(.init(width: width, height: nil)).height)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.width ?? 320
+        let p = min(max(progress, 0), 1)
+        let trailingWidth = subviews[2].sizeThatFits(.init(width: nil, height: Self.controlsHeight)).width
+        let inputHeight = measuredInputHeight(subviews[0],
+                                              width: textWidth(width: width, trailingWidth: trailingWidth, progress: p))
+        let collapsed = max(Self.collapsedHeight, inputHeight)
+        let expanded = inputHeight + Self.expandedTopInset + Self.expandedRowGap + Self.controlsHeight
+        return CGSize(width: width, height: collapsed + (expanded - collapsed) * p)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let p = min(max(progress, 0), 1)
+        let width = bounds.width
+        let trailingWidth = subviews[2].sizeThatFits(.init(width: nil, height: Self.controlsHeight)).width
+        let textX = Self.collapsedTextX + (Self.expandedTextX - Self.collapsedTextX) * p
+        let textW = textWidth(width: width, trailingWidth: trailingWidth, progress: p)
+        let inputHeight = measuredInputHeight(subviews[0], width: textW)
+        let collapsedHeight = max(Self.collapsedHeight, inputHeight)
+        let expandedHeight = inputHeight + Self.expandedTopInset + Self.expandedRowGap + Self.controlsHeight
+        let totalHeight = collapsedHeight + (expandedHeight - collapsedHeight) * p
+        let collapsedInputTop = bounds.minY + (collapsedHeight - inputHeight) / 2
+        let expandedInputTop = bounds.minY + Self.expandedTopInset
+        let inputTop = collapsedInputTop + (expandedInputTop - collapsedInputTop) * p
+        let controlsTop = bounds.minY + totalHeight - Self.controlsHeight
+        subviews[0].place(
+            at: CGPoint(x: bounds.minX + textX, y: inputTop),
+            proposal: .init(width: textW, height: inputHeight)
+        )
+        subviews[1].place(
+            at: CGPoint(x: bounds.minX, y: controlsTop),
+            proposal: .init(width: max(44, width - trailingWidth), height: Self.controlsHeight)
+        )
+        subviews[2].place(
+            at: CGPoint(x: bounds.maxX - trailingWidth, y: controlsTop),
+            proposal: .init(width: trailingWidth, height: Self.controlsHeight)
+        )
+    }
 }

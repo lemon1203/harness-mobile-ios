@@ -3819,6 +3819,8 @@ struct RemoteChatView: View {
     @State private var turnJumpTask: Task<Void, Never>?
     @State private var turnJumpError: String?
     @State private var showModelPanel = false
+    @State private var composerPlaceholderNotice: String?
+    @State private var composerPlaceholderToken = 0
     @State private var remoteStateRevision = 0
     @State private var didAttemptInitialPermissionLoad = false
 
@@ -3892,12 +3894,22 @@ struct RemoteChatView: View {
         let _ = taskNotificationPreferences.masterEnabled
         ZStack(alignment: .top) {
             ChatView(store: store,
+                     onOpenModelPanel: onOpenDrawer != nil ? openRemoteModelPanelFromComposer : nil,
                      topContentInset: onOpenDrawer != nil ? 56 : 0,
-                     jumpMessageID: $pendingJumpMessageID)
+                     jumpMessageID: $pendingJumpMessageID,
+                     externalPanelPresented: showModelPanel)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             if onOpenDrawer != nil {
                 HMChatHeaderBackdrop()
                 remoteRootHeader
+            }
+            if let composerPlaceholderNotice {
+                HMNotice(text: composerPlaceholderNotice, tone: .info, icon: "info.circle.fill")
+                    .padding(.horizontal, 16)
+                    .padding(.top, onOpenDrawer != nil ? 62 : 8)
+                    .allowsHitTesting(false)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+                    .zIndex(9)
             }
             if let activeHeaderMenu {
                 Color.black.opacity(0.07)
@@ -3970,6 +3982,8 @@ struct RemoteChatView: View {
             showModelPanel = false
             pendingInfoFollowUp = nil
             infoFollowUpToken &+= 1
+            composerPlaceholderNotice = nil
+            composerPlaceholderToken &+= 1
             activeSheet = nil
             turnJumpTask?.cancel()
             turnJumpTask = nil
@@ -4154,6 +4168,28 @@ struct RemoteChatView: View {
 
     private func closeRemoteModelPanel() {
         showModelPanel = false
+    }
+
+    private func openRemoteModelPanelFromComposer() {
+        guard liveRemoteState?.status == .online, liveRemoteState?.needsRepair != true else {
+            informComposerPlaceholder("当前未连接电脑，无法查看或切换远程模型。")
+            return
+        }
+        if let reason = remoteModelBlockedReason() {
+            informComposerPlaceholder(reason)
+            return
+        }
+        showModelPanel = true
+    }
+
+    private func informComposerPlaceholder(_ text: String) {
+        composerPlaceholderNotice = text
+        composerPlaceholderToken &+= 1
+        let token = composerPlaceholderToken
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.2) {
+            guard token == composerPlaceholderToken else { return }
+            composerPlaceholderNotice = nil
+        }
     }
 
     private var liveRemoteState: RemoteConnectionState? {

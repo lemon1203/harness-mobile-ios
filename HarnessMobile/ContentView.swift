@@ -820,8 +820,10 @@ struct ChatDetailView: View {
                 store: chat,
                 onOpenModePanel: { openHeaderPanel(.mode) },
                 onOpenPermissionPanel: { openHeaderPanel(.permission) },
+                onOpenModelPanel: { showModelSheet = true },
                 topContentInset: 56,
-                jumpMessageID: $pendingJumpMessageID
+                jumpMessageID: $pendingJumpMessageID,
+                externalPanelPresented: showModelSheet
             )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             HMChatHeaderBackdrop()
