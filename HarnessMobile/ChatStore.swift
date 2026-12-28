@@ -118,13 +118,13 @@ struct ApprovalInfo: Identifiable, Equatable {
     let detail: String?
     let reason: String?
     /// 远程审批卡：插件下发的审批身份（回答与结算帧按它比对）；本地构造默认 nil。
-    let approvalId: String? = nil
+    var approvalId: String? = nil
     /// 远程审批卡的事实行（电脑从工具参数折出的一句人话）；本地构造默认 nil。
-    let fact: String? = nil
+    var fact: String? = nil
     /// 事实行是否高亮（危险动作）；本地构造默认 false。
-    let factHighlight: Bool = false
+    var factHighlight: Bool = false
     /// 危险命令的原文（仅命令类工具有）；本地构造默认 nil。
-    let command: String? = nil
+    var command: String? = nil
     var id: String { requestId }
 }
 

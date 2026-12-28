@@ -6,7 +6,11 @@
 
 ## 当前状态（2026-12-29）
 
-- **最新版本：build 96（远程审批/提问交互 + #95 编译修复，本次提交待推送）**。build 96 内容：
+- **最新版本：build 97（#96 编译修复，本次提交待推送）**。build 97 修复：
+  - `ApprovalInfo` 新增的 `approvalId/fact/factHighlight/command` 从带默认值的 `let` 改为 `var`，让 Swift memberwise 初始化器真正接收第 6–9 个参数（远程审批卡构造不再报 extra arguments）。
+  - `ChatLoadOlderTrigger` 远程窗口展开调用改为 `load:` 在前、`lead: 1` 在后，符合 memberwise 参数顺序（不再报 argument 'load' must precede argument 'lead'）。
+  - 验证：`check.py` PASS（95 Swift）、两套 replay、`git diff --check` 0；Windows 无 swiftc，未本地编译；CI #97/真机待验收。
+- **build 96（`81f14e6`，已推送；CI #96 build 失败于两处参数顺序，由 build 97 修复）**：远程审批/提问交互 + #95 编译修复。build 96 内容：
   - **远程审批**：接 SSE `approval/requested|resolved` 与 `POST approval/respond`；审批卡展示官方字段（toolName、reason、fact/factHighlight、command 原文，command 可展开/等宽/选择），仅“允许一次/拒绝”两个插件真实支持的动作，不造 Always/remember；提交失败/409 not-pending/403 保留卡片并在卡内显示真实错误，`accepted:true` 才清卡；在途作答绑定会话/卡身份令牌，换卡/resync/结算后旧请求不会清掉新卡或写错错误；resync 清挂起卡，重连由插件补发。
   - **远程提问**：接 SSE `question/requested|resolved` 与 `POST question/respond`；新增原生 Sheet 问题卡：题头/题干（displayQuestion 本地化优先）、detail（Markdown/code/diff）、真实 http/https links、单选/多选选项与推荐标记、自定义输入（审批类 intent 隐藏，宿主不授权自由文本）、每题跳过/跳过全部、提交可用性、错误保留卡内；按官方 `{answers:[{id,selected,custom?}]}` 回传（单选 custom→selected:[]，多选保留选择+custom，跳过→selected:[]；推荐后缀仅在不与其它选项冲突时剥离）；换卡 `.id` + 草稿重置，避免串题。
   - **#95 编译修复**：`ChatView.swift` 的 `ChatTimelineRenderSnapshot.init` 非法 `for … where …, let turn` 改为合法循环 + `guard let turn`，语义不变；`grep` 全工程无同类模式。
@@ -112,7 +116,8 @@
 
 | build | 提交 | 内容 | 状态 |
 |---|---|---|---|
-| 96 | 本次提交 | 远程审批/提问交互（SSE approval/question 请求/结算、approval/question respond、官方字段审批卡/问题 Sheet、真实错误保留卡、在途令牌防换卡串写、CUA 选项限制）；修复 #95 ChatView for-where 编译错 | 本次推送；check.py（95 Swift）/两套 replay/diff check 通过；Kimi 独立审查 P0 无、P1/P2 已修；Windows 未编译；CI/真机待验收 |
+| 97 | 本次提交 | 修 #96 两处 Swift 编译错：ApprovalInfo 新字段改 `var` 使 memberwise init 接收；ChatLoadOlderTrigger 调用调整 `load`/`lead` 参数顺序 | 本次推送；check.py（95 Swift）/两套 replay/diff check 通过；Windows 未编译；CI/真机待验收 |
+| 96 | `81f14e6` | 远程审批/提问交互（SSE approval/question 请求/结算、approval/question respond、官方字段审批卡/问题 Sheet、真实错误保留卡、在途令牌防换卡串写、CUA 选项限制）；修复 #95 ChatView for-where 编译错 | 已推送；**CI #96 build 失败**（ApprovalInfo 默认 let 不进 memberwise init、ChatLoadOlderTrigger 参数顺序），由 build 97 修；真机待验收 |
 | 95 | `342f4e7` | 官方过程/运行状态对齐（隐藏降级说明、过程组卡、标题精简、60 帧鱼尾、官方蓝色+扫光）；每轮收口 footer/复制；上下文压缩单行 marker+摘要 sheet；远程非图片文件附件（收件箱上传+`@路径`）；顶部遮罩纯 canvas smoothstep；长会话双向窗口化/渲染快照/单次锚点补偿 + 远程缓存/增量历史/flow 版本/跳转批量暂存 | 已推送；**CI #95 build 失败**（`ChatView.swift:345` for-where 可选绑定），由 build 96 修；真机待验收 |
 | 94 | `bbe9ea7` | 远程历史图片真实加载/磁盘缓存（64MB 上限）/媒体页缩略图；画廊与单图预览按 OpenCode 默认查看器重做（黑底、控件隐藏+单击切换、左上 50pt 关闭、居中真实文件名、右下 48pt 胶囊保存/分享 44×44、下滑缩放淡出、解码缓存/saveToken） | 已推送；CI/真机待验收 |
 | 93 | `ee9427f` | 助手输出无头像全宽、去自建输入占位/光标；聊天流去文件卡片；远程 75ms 合并刷新；实时思考详情叠加/节流刷新/防无限转圈；官方 DSH 文案与状态保留 | 已推送；CI/真机待验收 |
@@ -246,7 +251,7 @@ Remove-Item "$repo\tools\dev_checks\__pycache__" -Recurse -Force -ErrorAction Si
 | Target / Scheme | HarnessMobile |
 | Bundle ID | com.lemon1203.harnessmobile |
 | URL Scheme | harnessmobile |
-| 版本 | MARKETING_VERSION `1.0.0`；CURRENT_PROJECT_VERSION 以 `project.yml` 为准（当前 build 96：远程审批/提问交互 + #95 编译修复，推送后 CI/真机验收） |
+| 版本 | MARKETING_VERSION `1.0.0`；CURRENT_PROJECT_VERSION 以 `project.yml` 为准（当前 build 97：#96 编译修复，推送后 CI/真机验收） |
 
 ## 产品定位与固定分工（长期约束）
 

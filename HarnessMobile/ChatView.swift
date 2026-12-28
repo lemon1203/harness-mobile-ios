@@ -884,8 +884,8 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
                         isLoading: false,
                         errorMessage: nil,
                         hiddenCount: start,
-                        lead: 1,
-                        load: { await loadOlderPart(start: start, ids: ids) }
+                        load: { await loadOlderPart(start: start, ids: ids) },
+                        lead: 1
                     )
                 }
             } else if start > 0 {
