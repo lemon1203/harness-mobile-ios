@@ -67,6 +67,9 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     @Published private(set) var optimisticSends: [OptimisticSend] = []
     @Published private(set) var liveMessages: [ChatMessage] = []
     @Published private(set) var streamingDraftText = ""
+    /// 远程 text-delta 的 75ms 合并缓冲：快输出按批刷新，避免逐 token 触发 @Published 刷屏。
+    private var pendingStreamingText = ""
+    private var streamingTextFlushTask: Task<Void, Never>?
     @Published private(set) var turnStartedAt: Date?
     @Published private(set) var turnEndedAt: Date?
     @Published private(set) var lastTurnFailed = false
@@ -117,6 +120,10 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     @Published private var olderLoadInFlight = false
     /// 过程块详情/补页缓存变更信号（只用于驱动 SwiftUI 重算；数据在下方的私有字典/集合）。
     @Published private(set) var activityRevision = 0
+    /// 实时思考正文节流刷新信号（高频 reasoning delta 不直接 bumpActivityRevision，避免清缓存/高频重绘）。
+    @Published private(set) var liveReasoningRevision = 0
+    private var reasoningDisplayDirty = false
+    private var reasoningDisplayFlushTask: Task<Void, Never>?
     private var rawLiveActivityGroup: ConversationActivityGroup?
     private var officialLiveTimeline: OfficialTurnTimeline?
     private var officialLivePendingStartIndex: Int?
@@ -564,7 +571,7 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
             } else if freshUnstartedSend {
                 outcome = "keptFreshUnstartedSend terminal=\(terminal.turn)"
             } else if isSending || rawLiveActivityGroup != nil || streamingDraftTurn != nil
-                        || streamingDraftMessageID != nil || !streamingDraftText.isEmpty
+                        || streamingDraftMessageID != nil || hasVisibleOrPendingStreamingText
                         || hasFinalAssistantForCurrentTurn {
                 let kind = terminalTurnKinds[terminal.turn] ?? terminal.kind
                 closeRuntimeForTerminal(turn: terminal.turn, kind: kind, endedAt: terminal.endedAt)
@@ -587,7 +594,7 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         isSending = false
         lastTurnFailed = canonical != "completed"
         turnEndedAt = endedAt ?? turnEndedAt ?? Date()
-        streamingDraftText = ""
+        resetStreamingDraftText()
         streamingDraftMessageID = nil
         streamingDraftTurn = nil
         hasFinalAssistantForCurrentTurn = false
@@ -736,6 +743,7 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         permissionTask = nil
         pendingAuthoritativeRefreshAfterOlderLoad = false
         officialLiveTimeline = nil
+        resetReasoningDisplayRefresh()
         officialLivePendingStartIndex = nil
         officialLiveToolArgsByCallID.removeAll()
         officialLiveLastStepNumber = nil
@@ -816,6 +824,59 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         return message == dismissedErrorMessage ? nil : message
     }
 
+    // MARK: - 流式正文 75ms 合并刷新
+
+    private var hasVisibleOrPendingStreamingText: Bool {
+        !streamingDraftText.isEmpty || !pendingStreamingText.isEmpty
+    }
+
+    private func appendStreamingTextDelta(_ text: String) {
+        guard !text.isEmpty else { return }
+        pendingStreamingText.append(text)
+        guard streamingTextFlushTask == nil else { return }
+        streamingTextFlushTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(75))
+            guard !Task.isCancelled else { return }
+            self?.flushStreamingTextDelta()
+        }
+    }
+
+    private func flushStreamingTextDelta() {
+        streamingTextFlushTask?.cancel()
+        streamingTextFlushTask = nil
+        guard !pendingStreamingText.isEmpty else { return }
+        streamingDraftText.append(pendingStreamingText)
+        pendingStreamingText = ""
+    }
+
+    private func resetStreamingDraftText() {
+        streamingTextFlushTask?.cancel()
+        streamingTextFlushTask = nil
+        pendingStreamingText = ""
+        if !streamingDraftText.isEmpty { streamingDraftText = "" }
+    }
+
+    // MARK: - 实时思考正文节流刷新（leading + 75ms trailing）
+
+    private func notifyReasoningDisplayChanged() {
+        reasoningDisplayDirty = true
+        guard reasoningDisplayFlushTask == nil else { return }
+        reasoningDisplayFlushTask = Task { @MainActor [weak self] in
+            self?.reasoningDisplayDirty = false
+            self?.liveReasoningRevision &+= 1
+            try? await Task.sleep(for: .milliseconds(75))
+            guard !Task.isCancelled, let self else { return }
+            self.reasoningDisplayFlushTask = nil
+            if self.reasoningDisplayDirty { self.notifyReasoningDisplayChanged() }
+        }
+    }
+
+    private func resetReasoningDisplayRefresh() {
+        reasoningDisplayFlushTask?.cancel()
+        reasoningDisplayFlushTask = nil
+        reasoningDisplayDirty = false
+    }
+
     var messages: [ChatMessage] {
         var result: [ChatMessage] = []
         var baselineSeqs = Set<Int>()
@@ -858,7 +919,8 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         for optimistic in optimisticSends where !baselineClientIDs.contains(optimistic.clientMessageId) {
             result.append(optimistic.message)
         }
-        if isSending, !hasFinalAssistantForCurrentTurn {
+        if isSending, !hasFinalAssistantForCurrentTurn,
+           !streamingDraftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let draftID: UUID
             if let existing = streamingDraftMessageID {
                 draftID = existing
@@ -1006,7 +1068,6 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
             if messageRow.activity != nil
                 || !messageRow.images.isEmpty
                 || !messageRow.unsupportedBlocks.isEmpty
-                || !(messageRow.metadata?.files.isEmpty ?? true)
                 || messageRow.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 return row
             }
@@ -1407,7 +1468,7 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
 
     var officialLiveTurnFlow: OfficialTurnFlow? {
         if let timeline = officialLiveTimeline {
-            return OfficialTurnFlow(timeline: timeline)
+            return OfficialTurnFlow(timeline: officialLiveOverlaidTimeline(timeline))
         }
         guard isSending, let raw = rawLiveActivityGroup else { return nil }
         var timeline = OfficialTurnTimeline(turn: raw.turn, startedAt: turnStartedAt,
@@ -1421,10 +1482,41 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
             else { timeline.entries.append(.tool(OfficialToolRecord(step: copy,
                                                                      startedAt: nil, order: index))) }
         }
-        return OfficialTurnFlow(timeline: timeline)
+        return OfficialTurnFlow(timeline: officialLiveOverlaidTimeline(timeline))
+    }
+
+    /// 实时流程叠加详情缓存/loading/error；实时文本更全时优先实时，liveness/state 始终以 live timeline 为准。
+    private func officialLiveOverlaidTimeline(_ timeline: OfficialTurnTimeline) -> OfficialTurnTimeline {
+        var overlaid = timeline
+        overlaid.entries = timeline.entries.map { entry in
+            switch entry {
+            case .reasoning(var step):
+                let liveText = step.reasoningText
+                let liveFlag = step.live
+                let liveState = step.state
+                applyDetailOverlay(&step, key: activityDetailKey(for: step))
+                if let liveText, !liveText.isEmpty, liveText.count > (step.reasoningText?.count ?? 0) {
+                    step.reasoningText = liveText
+                }
+                step.live = liveFlag
+                step.state = liveState
+                return .reasoning(step)
+            case .tool(var record):
+                let liveFlag = record.step.live
+                let liveState = record.step.state
+                applyDetailOverlay(&record.step, key: activityDetailKey(for: record.step))
+                record.step.live = liveFlag
+                record.step.state = liveState
+                return .tool(record)
+            default:
+                return entry
+            }
+        }
+        return overlaid
     }
 
     private func officialLiveReset(turn: Int?, startedAt: Date?) {
+        resetReasoningDisplayRefresh()
         officialLiveTimeline = OfficialTurnTimeline(turn: turn, startedAt: startedAt, endedAt: nil,
                                                     terminalKind: nil, isOpen: true, entries: [],
                                                     hasInterleavedInput: false, degradationNotes: [])
@@ -1487,6 +1579,7 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
                                                 live: true)
             officialLiveTimeline?.entries.append(.reasoning(step))
         }
+        notifyReasoningDisplayChanged()
     }
 
     private func officialLiveApplyToolDelta(_ chunk: JSONObject, turn: Int?, at time: Date?) {
@@ -1629,6 +1722,7 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
             }
         }
         officialLiveTimeline?.entries = entries
+        notifyReasoningDisplayChanged()
     }
 
     private func officialLiveApplyToolCall(_ data: JSONObject, at time: Date?) {
@@ -1674,7 +1768,10 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
             entries[index] = .reasoning(step)
             changed = true
         }
-        if changed { officialLiveTimeline?.entries = entries }
+        if changed {
+            officialLiveTimeline?.entries = entries
+            notifyReasoningDisplayChanged()
+        }
     }
 
     private func officialLiveApplyToolResult(_ data: JSONObject) {
@@ -1859,11 +1956,21 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         var entries = officialLiveTimeline?.entries ?? []
         for step in group.steps {
             if step.isThink {
-                let exists = entries.contains {
+                if let entryIndex = entries.firstIndex(where: {
                     if case .reasoning(let existing) = $0 { return existing.index == step.index }
                     return false
+                }), case .reasoning(var existing) = entries[entryIndex] {
+                    if let summary = step.summary, !summary.isEmpty { existing.summary = summary }
+                    if let state = step.state, !state.isEmpty {
+                        existing.state = state
+                        if state != "running" { existing.live = false }
+                    }
+                    if existing.seq == nil { existing.seq = step.seq }
+                    if existing.resultSeq == nil { existing.resultSeq = step.resultSeq }
+                    entries[entryIndex] = .reasoning(existing)
+                } else {
+                    entries.append(.reasoning(step))
                 }
-                if !exists { entries.append(.reasoning(step)) }
             } else if let callID = step.callID, !callID.isEmpty {
                 let exists = entries.contains {
                     if case .tool(let existing) = $0 { return existing.step.callID == callID }
@@ -2104,8 +2211,14 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
             guard (reply["ok"] as? Bool) != false, let raw = reply["step"] as? JSONObject else {
                 throw TurnOutlineResponseError(message: "步骤详情响应缺少 step。")
             }
-            stepDetailCache[key] = parseStepDetail(raw, keyPrefix: key)
-            stepDetailErrors.removeValue(forKey: key)
+            let overlay = parseStepDetail(raw, keyPrefix: key)
+            if kind == "think",
+               (overlay.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                stepDetailErrors[key] = "这一步暂无可显示的思考正文。"
+            } else {
+                stepDetailCache[key] = overlay
+                stepDetailErrors.removeValue(forKey: key)
+            }
         } catch is CancellationError {
             return
         } catch {
@@ -2556,7 +2669,7 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         turnStartedAt = nil
         turnEndedAt = nil
         activityItems = []
-        streamingDraftText = ""
+        resetStreamingDraftText()
         streamingDraftMessageID = UUID()
         streamingDraftTurn = nil
         hasFinalAssistantForCurrentTurn = false
@@ -2674,7 +2787,7 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         if sendTask != nil { sendTask = nil }
         didHandOffActiveSend = false
         isSending = false
-        streamingDraftText = ""
+        resetStreamingDraftText()
         streamingDraftMessageID = nil
         streamingDraftTurn = nil
         hasFinalAssistantForCurrentTurn = false
@@ -2856,7 +2969,7 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         if sendTask != nil { sendTask = nil }
         if wasPending {
             isSending = false
-            streamingDraftText = ""
+            resetStreamingDraftText()
             streamingDraftMessageID = nil
             streamingDraftTurn = nil
             hasFinalAssistantForCurrentTurn = false
@@ -3017,13 +3130,14 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         liveMessages.removeAll()
         rawLiveActivityGroup = nil
         officialLiveTimeline = nil
+        resetReasoningDisplayRefresh()
         officialLivePendingStartIndex = nil
         officialLiveToolArgsByCallID.removeAll()
         officialLiveLastStepNumber = nil
         liveChunkToolCallIDByIndex.removeAll()
         liveChunkActiveToolCallID = nil
         bumpActivityRevision()
-        streamingDraftText = ""
+        resetStreamingDraftText()
         streamingDraftMessageID = nil
         streamingDraftTurn = nil
         hasFinalAssistantForCurrentTurn = false
@@ -3100,7 +3214,7 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
             turnStartedAt = eventTime ?? Date()
             turnEndedAt = nil
             activityItems = []
-            streamingDraftText = ""
+            resetStreamingDraftText()
             let turn = incomingTurn
             if streamingDraftMessageID == nil
                 || (streamingDraftTurn != nil && turn != nil && streamingDraftTurn != turn)
@@ -3147,7 +3261,7 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
             if hasFinalAssistantForCurrentTurn {
                 // 同一轮里新的步骤开始重新流式输出：分配新的草稿 UUID，避免复用已落定的 assistant 消息。
                 hasFinalAssistantForCurrentTurn = false
-                streamingDraftText = ""
+                resetStreamingDraftText()
                 streamingDraftMessageID = UUID()
                 streamingDraftTurn = turn
             } else if streamingDraftMessageID == nil {
@@ -3155,7 +3269,7 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
                 streamingDraftTurn = turn
             } else if let turn, let current = streamingDraftTurn, turn != current {
                 // 没收到 turn/start 的换轮兜底。
-                streamingDraftText = ""
+                resetStreamingDraftText()
                 streamingDraftMessageID = UUID()
                 streamingDraftTurn = turn
                 turnStartedAt = eventTime ?? Date()
@@ -3164,7 +3278,7 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
             } else if let turn, streamingDraftTurn == nil {
                 streamingDraftTurn = turn
             }
-            streamingDraftText.append(text)
+            appendStreamingTextDelta(text)
             officialLiveApplyTextDelta(text, turn: turn, messageID: streamingDraftMessageID, at: eventTime)
 
         case "assistant/message":
@@ -3191,7 +3305,7 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
             officialLiveApplyAssistantMessage(data, messageObject: messageObject, turn: turn,
                                                at: eventTime, replyMessageID: finalizedMessageID)
             // 无论正文是否为空（纯工具步骤）：收口草稿；isSending 仍由 turn/end 决定。
-            streamingDraftText = ""
+            resetStreamingDraftText()
             streamingDraftMessageID = nil
             streamingDraftTurn = turn
             if isSending,
@@ -3317,6 +3431,7 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
                 setActionError("本轮达到最大输出长度（max-tokens），未完整完成。")
             }
             // 若流式正文未被 assistant/message 收口，保留已显示的草稿正文为最终可见消息，避免回复消失。
+            flushStreamingTextDelta()
             if !streamingDraftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 let draftID = streamingDraftMessageID ?? UUID()
                 let leftover = ChatMessage(role: .assistant,
@@ -3334,7 +3449,7 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
             } else {
                 scheduleStatsRefresh(delayMilliseconds: 320)
             }
-            streamingDraftText = ""
+            resetStreamingDraftText()
             streamingDraftMessageID = nil
             streamingDraftTurn = nil
             hasFinalAssistantForCurrentTurn = false

@@ -3224,9 +3224,6 @@ struct MessageBubble: View {
                                                    onOpenImage: onOpenImage)
             VStack(alignment: .leading, spacing: HMChatMetrics.clustered) {
                 ConversationRowView(row: .message(row), activityChoice: $activityChoice)
-                if !message.presentedFiles.isEmpty {
-                    presentedFilesCard
-                }
                 if let activityGroup, !activityGroup.isEmpty {
                     ConversationActivityGroupView(activity: activityGroup,
                                                   choice: $activityChoice,
@@ -3242,54 +3239,28 @@ struct MessageBubble: View {
         }
     }
 
-    /// 本机助手正文列严格保持 build45 布局：头像 26pt + spacing 10 = 36pt 缩进，
-    /// 空文本流式指示器、文件改动、用量页脚、复制按钮都在正文列内，顺序与样式一字不改。
+    /// 本机助手正文为无头像全宽内容列：用量页脚、复制按钮都在正文列内，顺序与样式不变。
     private var assistantMessage: some View {
-        HStack(alignment: .top, spacing: 10) {
-            HMAssistantAvatar()
-            VStack(alignment: .leading, spacing: HMChatMetrics.clustered) {
-                if let activityGroup, !activityGroup.isEmpty {
-                    ConversationActivityGroupView(activity: activityGroup,
-                                                  choice: $activityChoice,
-                                                  backend: activityBackend,
-                                                  timingText: nil,
-                                                  onLoadOlderSteps: onLoadOlderSteps,
-                                                  onLoadStepDetail: onLoadStepDetail)
-                }
-                if !message.text.isEmpty {
-                    HMMarkdownText(text: message.text, isStreaming: isStreaming)
-                } else if isStreaming {
-                    HMTypingIndicator()
-                }
-                if !message.presentedFiles.isEmpty {
-                    presentedFilesCard
-                }
-                if !message.changedFiles.isEmpty {
-                    ChangedFilesCard(files: message.changedFiles)
-                }
-                if let footer = message.footer {
-                    usageFooter(footer)
-                }
-                if showsCopyAction && !isStreaming {
-                    messageActionsRow
-                }
+        VStack(alignment: .leading, spacing: HMChatMetrics.clustered) {
+            if let activityGroup, !activityGroup.isEmpty {
+                ConversationActivityGroupView(activity: activityGroup,
+                                              choice: $activityChoice,
+                                              backend: activityBackend,
+                                              timingText: nil,
+                                              onLoadOlderSteps: onLoadOlderSteps,
+                                              onLoadStepDetail: onLoadStepDetail)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            if !message.text.isEmpty {
+                HMMarkdownText(text: message.text, isStreaming: isStreaming)
+            }
+            if let footer = message.footer {
+                usageFooter(footer)
+            }
+            if showsCopyAction && !isStreaming {
+                messageActionsRow
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private var presentedFilesCard: some View {
-        return ArtifactFileCard(title: "交付文件 · \(message.presentedFiles.count)",
-                                entries: message.presentedFiles.map { file in
-                                    ArtifactFileEntry.local(id: "presented-\(file.id)",
-                                                            path: file.path,
-                                                            description: file.description)
-                                },
-                                remoteInfoLoader: nil,
-                                remoteDownloader: nil,
-                                collapsedLimit: 4,
-                                dense: false)
     }
 
     private func usageFooter(_ footer: TurnUsageFooter) -> some View {
@@ -3317,63 +3288,18 @@ struct MessageBubble: View {
             Button {
                 onCopy?()
             } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                        .font(.system(size: 10.5, weight: .semibold))
-                    Text(copied ? "已复制" : "复制")
-                        .font(.system(size: 11.5, weight: .semibold))
-                }
+                Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                    .font(.system(size: 15, weight: .medium))
                 .foregroundStyle(copied ? HMColor.success : HMColor.textSecondary)
-                .padding(.horizontal, 10)
-                .frame(height: 28)
-                .background(HMColor.fillSoft.opacity(0.7), in: Capsule())
-                .overlay(Capsule().strokeBorder(copied ? HMColor.success.opacity(0.28) : HMColor.hairline,
-                                                lineWidth: 0.8))
-                .contentShape(Capsule())
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
             }
-            .buttonStyle(HMScaleButtonStyle())
+            .buttonStyle(.plain)
             .disabled(onCopy == nil)
             .accessibilityLabel(copied ? "已复制回复" : "复制回复")
             Spacer(minLength: 0)
         }
         .padding(.top, 1)
-    }
-}
-
-struct HMAssistantAvatar: View {
-    var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .fill(HMColor.brand)
-                .frame(width: 26, height: 26)
-            Image(systemName: "sparkles")
-                .font(.system(size: 11, weight: .bold))
-                .foregroundStyle(HMColor.brandOn)
-        }
-        .padding(.top, 1)
-        .accessibilityHidden(true)
-    }
-}
-
-struct ChangedFilesCard: View {
-    let files: [TurnChangedFile]
-
-    private var entries: [ArtifactFileEntry] {
-        files.map { file in
-            ArtifactFileEntry.local(id: "changed-\(file.id)",
-                                    path: file.path,
-                                    added: file.added,
-                                    removed: file.removed)
-        }
-    }
-
-    var body: some View {
-        ArtifactFileCard(title: "改动了 \(files.count) 个文件",
-                         entries: entries,
-                         remoteInfoLoader: nil,
-                         remoteDownloader: nil,
-                         collapsedLimit: 4,
-                         dense: false)
     }
 }
 

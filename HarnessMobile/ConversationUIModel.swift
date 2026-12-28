@@ -219,33 +219,16 @@ struct ConversationActivityGroup: Equatable {
     }
 }
 
-/// 远程元数据里的文件条目（展示/产出/改动）；只描述远端路径与标签，绝不当作本机可打开 URL。
-struct ConversationMetadataFile: Identifiable, Equatable {
-    enum Kind: String, Equatable {
-        case presented
-        case produced
-        case changed
-    }
-
-    let id: String
-    let path: String
-    let kind: Kind
-    var added: Int? = nil
-    var removed: Int? = nil
-}
-
 /// 元数据页脚：同一 turn 只在最终正文行显示一次，避免中间工具行重复刷屏。
+/// 文件事实（展示/产出/改动）不进入聊天流；文件仍由会话媒体页按真实数据展示。
 struct ConversationMetadata: Equatable {
-    /// 远程文件卡数据（展示/产出/改动），由元数据页脚渲染为可点的文件卡。
-    var files: [ConversationMetadataFile] = []
     var usageText: String? = nil
     var timingText: String? = nil
     var modelText: String? = nil
     var lifecycleText: String? = nil
 
     var isEmpty: Bool {
-        files.isEmpty
-            && usageText == nil && timingText == nil && modelText == nil && lifecycleText == nil
+        usageText == nil && timingText == nil && modelText == nil && lifecycleText == nil
     }
 }
 

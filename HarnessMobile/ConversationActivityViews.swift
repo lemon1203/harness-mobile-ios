@@ -70,14 +70,11 @@ struct ConversationActivityGroupView: View {
             VStack(alignment: .leading, spacing: 0) {
                 summaryRow
                 if isExpanded {
-                    HMDivider(leadingInset: 10)
+                    HMDivider()
                     expandedContent
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(HMColor.surface,
-                        in: RoundedRectangle(cornerRadius: HMChatMetrics.cardCornerRadius,
-                                             style: .continuous))
             .onChange(of: activity.turn) { _, _ in
                 expandedStepIDs = []
             }
@@ -132,7 +129,7 @@ struct ConversationActivityGroupView: View {
                     .accessibilityHidden(true)
             }
         }
-        .padding(.horizontal, HMChatMetrics.controlCornerRadius)
+        .padding(.horizontal, HMChatMetrics.compact)
         .padding(.vertical, HMChatMetrics.clustered)
         .contentShape(Rectangle())
     }

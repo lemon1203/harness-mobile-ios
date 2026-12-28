@@ -97,26 +97,7 @@ enum RemoteHistoryUIMapper {
             }
         }
 
-        var metadataFiles: [ConversationMetadataFile] = []
-        for (index, file) in item.presentedFiles.enumerated() {
-            metadataFiles.append(ConversationMetadataFile(id: "presented-\(index)-\(file.path)",
-                                                          path: file.path,
-                                                          kind: .presented))
-        }
-        for (index, path) in item.producedFiles.enumerated() {
-            metadataFiles.append(ConversationMetadataFile(id: "produced-\(index)-\(path)",
-                                                          path: path,
-                                                          kind: .produced))
-        }
-        for (index, change) in item.fileChanges.enumerated() {
-            metadataFiles.append(ConversationMetadataFile(id: "changed-\(index)-\(change.path)",
-                                                          path: change.path,
-                                                          kind: .changed,
-                                                          added: change.added,
-                                                          removed: change.removed))
-        }
         let metadata: ConversationMetadata? = showMetadata ? ConversationMetadata(
-            files: metadataFiles,
             usageText: usageText(item.usage),
             timingText: item.timing?.runMs.map { String(format: "%.1f 秒", $0 / 1000.0) },
             modelText: item.actualModel?.displayText,

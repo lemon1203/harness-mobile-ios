@@ -2,8 +2,8 @@ import Foundation
 import SwiftUI
 
 /// 统一聊天行展示组件：本机 MessageBubble 与远程只读历史共用同一套视觉与折叠规则。
-/// 样式严格遵循本机 ChatView.swift：48pt 左侧留白、UnevenRoundedRectangle(22/22/6/22)、
-/// HMAssistantAvatar + HMMarkdownText；活动展开策略由 AppSettings 统一控制。
+/// 样式严格遵循本机 ChatView.swift：无助手头像的全宽正文列 + HMMarkdownText；
+/// 活动展开策略由 AppSettings 统一控制。
 
 struct ConversationRowView: View {
     let row: ConversationRow
@@ -370,38 +370,34 @@ private struct ConversationMessageRowView: View {
     @ViewBuilder
     private var assistantMessage: some View {
         if assistantHasVisibleContent {
-            HStack(alignment: .top, spacing: 10) {
-                HMAssistantAvatar()
-                VStack(alignment: .leading, spacing: HMChatMetrics.clustered) {
-                    if !message.text.isEmpty {
-                        HMMarkdownText(text: message.text, isStreaming: message.isStreaming)
-                    }
-                    if message.showsAssistantImages, !message.images.isEmpty {
-                        VStack(alignment: .leading, spacing: HMChatMetrics.compact) {
-                            ForEach(message.images.indices, id: \.self) { imageIndex in
-                                ConversationImagePlaceholderView(image: message.images[imageIndex])
-                            }
+            VStack(alignment: .leading, spacing: HMChatMetrics.clustered) {
+                if !message.text.isEmpty {
+                    HMMarkdownText(text: message.text, isStreaming: message.isStreaming)
+                }
+                if message.showsAssistantImages, !message.images.isEmpty {
+                    VStack(alignment: .leading, spacing: HMChatMetrics.compact) {
+                        ForEach(message.images.indices, id: \.self) { imageIndex in
+                            ConversationImagePlaceholderView(image: message.images[imageIndex])
                         }
                     }
-                    if !message.unsupportedBlocks.isEmpty {
-                        ConversationUnsupportedBlocksView(blocks: message.unsupportedBlocks)
-                    }
-                    if settings.showsActivityBlock(for: activityBackend), let activity = message.activity, !activity.isEmpty {
-                        ConversationActivityGroupView(activity: activity,
-                                                      choice: $activityChoice,
-                                                      backend: activityBackend,
-                                                      waitingApproval: waitingApproval,
-                                                      timingText: activityTimingText,
-                                                      onLoadOlderSteps: onLoadOlderSteps,
-                                                      onLoadStepDetail: onLoadStepDetail)
-                    }
-                    if let metadata = message.metadata, !metadata.isEmpty {
-                        ConversationMetadataFooterView(metadata: metadata,
-                                                       artifactInfoLoader: artifactInfoLoader,
-                                                       artifactDownloader: artifactDownloader)
-                    }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                if !message.unsupportedBlocks.isEmpty {
+                    ConversationUnsupportedBlocksView(blocks: message.unsupportedBlocks)
+                }
+                if settings.showsActivityBlock(for: activityBackend), let activity = message.activity, !activity.isEmpty {
+                    ConversationActivityGroupView(activity: activity,
+                                                  choice: $activityChoice,
+                                                  backend: activityBackend,
+                                                  waitingApproval: waitingApproval,
+                                                  timingText: activityTimingText,
+                                                  onLoadOlderSteps: onLoadOlderSteps,
+                                                  onLoadStepDetail: onLoadStepDetail)
+                }
+                if let metadata = message.metadata, !metadata.isEmpty {
+                    ConversationMetadataFooterView(metadata: metadata,
+                                                   artifactInfoLoader: artifactInfoLoader,
+                                                   artifactDownloader: artifactDownloader)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -497,55 +493,14 @@ private struct ConversationMetadataFooterView: View {
         return meta.isEmpty ? nil : meta.joined(separator: " · ")
     }
 
-    private func remoteEntries(for kind: ConversationMetadataFile.Kind) -> [ArtifactFileEntry] {
-        metadata.files.filter { $0.kind == kind }.map { file in
-            let badge: String
-            switch kind {
-            case .presented: badge = "交付"
-            case .produced: badge = "产出"
-            case .changed: badge = "改动"
-            }
-            return ArtifactFileEntry.remote(id: file.id,
-                                            path: file.path,
-                                            badge: badge,
-                                            added: file.added,
-                                            removed: file.removed)
-        }
-    }
-
+    @ViewBuilder
     var body: some View {
-        VStack(alignment: .leading, spacing: HMChatMetrics.compact) {
-            let presented = remoteEntries(for: .presented)
-            let produced = remoteEntries(for: .produced)
-            let changed = remoteEntries(for: .changed)
-            if !presented.isEmpty {
-                ArtifactFileCard(title: "展示文件 · \(presented.count)",
-                                 entries: presented,
-                                 remoteInfoLoader: artifactInfoLoader,
-                                 remoteDownloader: artifactDownloader,
-                                 dense: true)
-            }
-            if !produced.isEmpty {
-                ArtifactFileCard(title: "产出文件 · \(produced.count)",
-                                 entries: produced,
-                                 remoteInfoLoader: artifactInfoLoader,
-                                 remoteDownloader: artifactDownloader,
-                                 dense: true)
-            }
-            if !changed.isEmpty {
-                ArtifactFileCard(title: "改动文件 · \(changed.count)",
-                                 entries: changed,
-                                 remoteInfoLoader: artifactInfoLoader,
-                                 remoteDownloader: artifactDownloader,
-                                 dense: true)
-            }
-            if let metaLine {
-                Text(metaLine)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(HMColor.textTertiary)
-                    .lineLimit(2)
-                    .textSelection(.enabled)
-            }
+        if let metaLine {
+            Text(metaLine)
+                .font(.system(size: 11.5))
+                .foregroundStyle(HMColor.textTertiary)
+                .lineLimit(2)
+                .textSelection(.enabled)
         }
     }
 }

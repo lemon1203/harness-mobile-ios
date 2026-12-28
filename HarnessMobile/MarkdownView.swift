@@ -176,6 +176,7 @@ enum HMMarkdownInline {
 struct HMMarkdownText: View {
     @EnvironmentObject private var settings: AppSettings
     let text: String
+    /// 保留流式参数兼容调用点；build 93 起不再在正文末尾追加自造光标/占位，仅渲染真实文本。
     var isStreaming: Bool = false
     /// 解析结果缓存：只在文本真正变化时重新解析；父视图（例如流式输出时的 ChatView）重绘时，
     /// 历史消息不会在每次 token 到达时被重复解析/重新排版，保证长会话 VStack 渲染仍然轻量。
@@ -227,10 +228,6 @@ struct HMMarkdownText: View {
                 case .code(let language, let content):
                     HMCodeBlockView(language: language, content: content)
                 }
-            }
-            if isStreaming {
-                HMTypingCaret()
-                    .padding(.top, -HMChatMetrics.compact)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -311,9 +308,6 @@ struct HMCodeBlockView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 7) {
-                Image(systemName: "chevron.left.forwardslash.chevron.right")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(HMColor.textTertiary)
                 Text(label)
                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
                     .foregroundStyle(HMColor.textSecondary)
@@ -322,24 +316,19 @@ struct HMCodeBlockView: View {
                 Button {
                     copy()
                 } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                            .font(.system(size: 10.5, weight: .semibold))
-                        Text(copied ? "已复制" : "复制")
-                            .font(.system(size: 11, weight: .medium))
-                    }
+                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                        .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(copied ? HMColor.success : HMColor.textSecondary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(HMColor.fillSoft, in: Capsule())
-                    .contentShape(Capsule())
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(HMScaleButtonStyle())
-                .accessibilityLabel("复制代码")
+                .accessibilityLabel(copied ? "已复制代码" : "复制代码")
             }
             .padding(.leading, 12)
-            .padding(.trailing, 8)
-            .padding(.vertical, 8)
+            .padding(.trailing, 4)
+            .padding(.vertical, 0)
+            .frame(minHeight: 44)
 
             HMDivider()
 
@@ -367,40 +356,6 @@ struct HMCodeBlockView: View {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
             copied = false
         }
-    }
-}
-
-/// 流式输出时跟在文本末尾的闪烁光标。
-struct HMTypingCaret: View {
-    @State private var visible = true
-
-    var body: some View {
-        Capsule()
-            .fill(HMColor.accent)
-            .frame(width: 7, height: 16)
-            .opacity(visible ? 1 : 0.15)
-            .onAppear {
-                withAnimation(.easeInOut(duration: 0.55).repeatForever(autoreverses: true)) {
-                    visible = false
-                }
-            }
-            .accessibilityHidden(true)
-    }
-}
-
-/// 助手消息还没有任何正文时的占位。
-struct HMTypingIndicator: View {
-    var body: some View {
-        HStack(spacing: 8) {
-            ProgressView()
-                .controlSize(.small)
-                .tint(HMColor.accent)
-            Text("正在组织回答…")
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(HMColor.textSecondary)
-        }
-        .padding(.vertical, 2)
-        .accessibilityElement(children: .combine)
     }
 }
 

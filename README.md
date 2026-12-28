@@ -4,13 +4,15 @@
 
 > 唯一详细交接文档是工作区根目录本地 `HANDOFF.md`（gitignored，不提交）：包含当前构建/提交/CI 状态、固定团队与协作铁律、环境命令（推送 443 wrapper、CI annotations 查询）、完整架构、远程协议事实、已知限制、下一步路线和常见坑。新会话先读它。
 
-## 当前状态（2026-12-28）
+## 当前状态（2026-12-29）
 
-- **最新版本：build 92（远程图片附件发送，本次提交待推送）**。build 92 内容：
-  - **能力拆分**：`supportsComposerAttachments` 表示图片能力（本机/远程可写均 true），新增 `supportsFileAttachments`（仅本机 true）；远程 `+` 打开拍照/相册图片入口，文件行只在本机显示；语音仍为占位。
-  - **网络层**：`AIHubDirectClient.uploadImage` 走 `upload/begin → chunk → finish`（失败/取消尽力 `abort`，v2 JSON）；`sendMessage` 支持 text+image（总图 ≤1.5MB 内联 base64，大图走 `uploadId`；纯图片可发；旧 4 参调用兼容）。
-  - **状态层**：`RemoteConversationStore` 草稿 text+images 快照/恢复；乐观图片立即显示；回声与历史按 `clientMessageId`/`seq` 保留本地像素，重进会话显示远程占位；上传阶段可本地取消并恢复草稿，已交给电脑端后走真实 `stopSession`；失败/不确定投递恢复文字+图片并复用幂等编号。
-  - **验证**：`check.py` PASS（94 Swift）、两套 replay ALL PASS、`git diff --check` 0；独立审查无 P0/P1，P2 关键项已修；Windows 无 swiftc，未本地编译；CI/真机待验收。
+- **最新版本：build 93（助手输出去自造占位 + 聊天流精简 + 实时思考与流式刷新，本次提交待推送）**。build 93 内容：
+  - **助手输出去自造占位 + OpenCode 简洁化**：移除本机/远程两处 `HMAssistantAvatar` 与 36pt 缩进，助手正文/过程卡/代码块从 16pt 内容边距全宽；只删自建 `HMTypingIndicator`（“正在组织回答…”）、`HMTypingCaret`（流式闪烁光标）与空流式草稿行；**官方 DSH 文案/组件原样保留**（`OfficialRunningStatusView`、深度求索中/正在分析请求/正在思考下一步、`OfficialProcessPresentation/Views`）；复制改 44×44 图标位；过程行去外层卡片背景；代码块 header 去左图标/文字胶囊，改语言标签 + 44×44 图标复制。
+  - **聊天流精简**：官方 DSH 不显示 `producedFiles/presentedFiles/fileChanges`；聊天时间线移除“展示文件/产出文件/改动文件/交付文件/改动了 N 个文件”等自加文件卡片（`ConversationMetadata.files`/`ConversationMetadataFile` 删除）；`SessionMediaSheet` 媒体页仍保留真实文件数据。
+  - **远程流式刷新**：远程 `text-delta` 改 75ms 合并刷新（对齐 OpenCode EventBatcher 批量；首个正文前不造空助手行；`turn/end` 先 flush 再收口）。OpenCode 并非逐字打字，而是约 75ms 批量 + 新块短暂渐显；本轮落批量刷新，未做逐字动画；本机 `ChatStore` 流式未改。
+  - **实时思考详情**：实时流程叠加 detail cache/loading/error，思考增量 leading+75ms 节流触发刷新，合并 live-steps settled summary/state；展开思考可实时看到正文，不再一直转圈；空 thought 给出明确错误而非无限加载。官方 DSH 思考“查看译文/查看原文”属实验插件 `cot-translation`，移动端尚未接入。
+  - **验证**：`check.py` PASS（94 Swift）、两套 replay ALL PASS、`git diff --check` 0；独立审查无 P0/P1，P2 已处理；Windows 无 swiftc，未本地编译；CI/真机待验收。
+- build 92（`e739ad4`，已推送）：远程图片附件发送（`supportsComposerAttachments`=图片能力、`supportsFileAttachments` 仅本机；`uploadImage` v2 分片 + `sendMessage` text+image ≤1.5MB 内联/大图 uploadId；远程草稿 text+images、乐观图片/回声/历史本地像素、上传取消与失败/不确定恢复、远程 `+` 图片入口）；CI/真机待验收。
 - build 91（`9276ae9`，已推送）：会话页主体排版与过程卡打磨（`HMChatMetrics`；`HMUserBubbleLayout` 78% 尾对齐/短文本收缩；Markdown 17pt/4.5 行距；代码 15pt 等宽；时间线 16/20 节奏；过程卡 14/10 与 4/8/12）；CI/真机结果未回传。
 - build 90（`7ca9ecd`，已推送）：会话交互与配对修复（配对页右滑、键盘 UIKit 容器、顶部模糊、OpenCode 式输入栏）；**CI #90 `build` 成功，用户真机测试通过**。build 90 修复：
   - **配对页右滑返回**：`AIHubPairingSheet` 的 Form 补 `.hmEnableInteractivePop()`，根页配对页右滑/返回按钮共用向右退出，配对中仍禁右滑。
@@ -100,7 +102,8 @@
 
 | build | 提交 | 内容 | 状态 |
 |---|---|---|---|
-| 92 | 本次提交 | 远程图片附件发送：能力位拆图片/文件；`AIHubDirectClient` 增加 v2 分片 upload 与带图 `session/send`（≤1.5MB 内联/大图 uploadId）；远程草稿 text+images、乐观/回声/历史本地像素缓存、上传取消与失败/不确定恢复；远程 `+` 打开图片入口 | 本次推送；check.py（94 Swift）/replay/diff check 通过；Windows 未编译；CI/真机待验收 |
+| 93 | 本次提交 | 助手输出无头像全宽、去自建输入占位/光标；聊天流去文件卡片；远程 75ms 合并刷新；实时思考详情叠加/节流刷新/防无限转圈；官方 DSH 文案与状态保留 | 本次推送；check.py（94 Swift）/replay/diff check 通过；独立审查无 P0/P1；Windows 未编译；CI/真机待验收 |
+| 92 | `e739ad4` | 远程图片附件发送：能力位拆图片/文件；`AIHubDirectClient` 增加 v2 分片 upload 与带图 `session/send`（≤1.5MB 内联/大图 uploadId）；远程草稿 text+images、乐观/回声/历史本地像素缓存、上传取消与失败/不确定恢复；远程 `+` 打开图片入口 | 已推送；CI/真机待验收 |
 | 91 | `9276ae9` | 会话主体排版：`HMChatMetrics` 令牌；用户气泡 `HMUserBubbleLayout` 78% 尾对齐/短文本收缩；Markdown 17pt/4.5 行距/标题 22·20·18/代码 15pt 等宽；时间线 16/20 节奏；过程卡外层 14/内层 10 与 4/8/12 间距 | 已推送；CI/真机结果未回传 |
 | 90 | `7ca9ecd` | 配对页右滑补手势桥接；键盘改标准 UIKit 容器单层 frame 动画 + 共享曲线同步统计条；顶部 `.ultraThinMaterial`+wash 覆盖状态栏到胶囊（safeTop+64）；输入栏 OpenCode 式单排↔两排 morph、模型 chip、远程 +/语音诚实占位、单层玻璃与图标尺寸对齐 | 已推送；CI #90 成功；用户真机测试通过 |
 | 89 | `e6489d6` | 修 build 88 CI 编译错：`ChatView` 调用参数顺序改回 `onOpenModePanel`/`onOpenPermissionPanel` → `topContentInset` → `jumpMessageID`；功能不变，build 号 89 | 已推送；CI/真机结果未回传 |
@@ -230,7 +233,7 @@ Remove-Item "$repo\tools\dev_checks\__pycache__" -Recurse -Force -ErrorAction Si
 | Target / Scheme | HarnessMobile |
 | Bundle ID | com.lemon1203.harnessmobile |
 | URL Scheme | harnessmobile |
-| 版本 | MARKETING_VERSION `1.0.0`；CURRENT_PROJECT_VERSION 以 `project.yml` 为准（当前 build 92：远程图片附件发送，推送后 CI/真机验收） |
+| 版本 | MARKETING_VERSION `1.0.0`；CURRENT_PROJECT_VERSION 以 `project.yml` 为准（当前 build 93：助手输出去占位 + 聊天流精简 + 实时思考与流式刷新，推送后 CI/真机验收） |
 
 ## 产品定位与固定分工（长期约束）
 
