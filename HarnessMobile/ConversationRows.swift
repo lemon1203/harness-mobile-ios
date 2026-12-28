@@ -81,6 +81,41 @@ struct ConversationRowHost: View {
     }
 }
 
+/// 用户气泡布局：把气泡贴在行尾，最大宽限制为行宽的 `fraction`；
+/// 短消息按内容收缩，长文本与长 URL 在 78% 处换行（对齐 OpenCode TrailingFractionLayout）。
+struct HMUserBubbleLayout: Layout {
+    var fraction: CGFloat
+
+    func sizeThatFits(
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) -> CGSize {
+        guard let subview = subviews.first else { return .zero }
+        let availableWidth = proposal.width ?? subview.sizeThatFits(.unspecified).width
+        let child = subview.sizeThatFits(
+            .init(width: availableWidth * fraction, height: proposal.height)
+        )
+        return .init(width: availableWidth, height: child.height)
+    }
+
+    func placeSubviews(
+        in bounds: CGRect,
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) {
+        guard let subview = subviews.first else { return }
+        let childProposal = ProposedViewSize(width: bounds.width * fraction, height: proposal.height)
+        let size = subview.sizeThatFits(childProposal)
+        subview.place(
+            at: .init(x: bounds.maxX - size.width, y: bounds.minY),
+            anchor: .topLeading,
+            proposal: childProposal
+        )
+    }
+}
+
 private struct ConversationMessageRowView: View {
     let message: ConversationMessageRow
     @Binding var activityChoice: Bool?
@@ -107,30 +142,33 @@ private struct ConversationMessageRowView: View {
     }
 
     private var userMessage: some View {
-        VStack(alignment: .trailing, spacing: 8) {
-            HStack(alignment: .bottom, spacing: 0) {
-                Spacer(minLength: 48)
+        VStack(alignment: .trailing, spacing: HMChatMetrics.clustered) {
+            HMUserBubbleLayout(fraction: HMChatMetrics.bubbleMaxWidthFraction) {
                 VStack(alignment: .leading, spacing: 0) {
                     if !message.images.isEmpty { userImagesView }
                     if !message.text.isEmpty {
                         Text(message.text)
-                            .font(.system(size: 16 * settings.chatFontScale))
+                            .font(HMChatMetrics.bodyFont(scale: settings.chatFontScale))
                             .foregroundStyle(HMColor.ink)
-                            .lineSpacing(4)
+                            .lineSpacing(HMChatMetrics.scaled(HMChatMetrics.bubbleLineSpacing,
+                                                              by: settings.chatFontScale))
                             .textSelection(.enabled)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, message.images.isEmpty ? 12 : 8)
+                            .padding(.horizontal, HMChatMetrics.bubbleHorizontal)
+                            .padding(.vertical, message.images.isEmpty
+                                     ? HMChatMetrics.bubbleVertical : HMChatMetrics.clustered)
                     }
                 }
                 .padding(message.images.isEmpty ? 0 : 6)
-                .background(HMColor.surfaceMuted,
-                            in: UnevenRoundedRectangle(topLeadingRadius: 22,
-                                                       bottomLeadingRadius: 22,
-                                                       bottomTrailingRadius: 6,
-                                                       topTrailingRadius: 22,
-                                                       style: .continuous))
+                .background(
+                    HMColor.surfaceMuted,
+                    in: UnevenRoundedRectangle(
+                        topLeadingRadius: HMChatMetrics.bubbleCornerRadius,
+                        bottomLeadingRadius: HMChatMetrics.bubbleCornerRadius,
+                        bottomTrailingRadius: HMChatMetrics.bubbleTail,
+                        topTrailingRadius: HMChatMetrics.bubbleCornerRadius,
+                        style: .continuous)
+                )
             }
-            .frame(maxWidth: .infinity, alignment: .trailing)
 
             if !message.unsupportedBlocks.isEmpty {
                 ConversationUnsupportedBlocksView(blocks: message.unsupportedBlocks)
@@ -334,12 +372,12 @@ private struct ConversationMessageRowView: View {
         if assistantHasVisibleContent {
             HStack(alignment: .top, spacing: 10) {
                 HMAssistantAvatar()
-                VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: HMChatMetrics.clustered) {
                     if !message.text.isEmpty {
                         HMMarkdownText(text: message.text, isStreaming: message.isStreaming)
                     }
                     if message.showsAssistantImages, !message.images.isEmpty {
-                        VStack(alignment: .leading, spacing: 5) {
+                        VStack(alignment: .leading, spacing: HMChatMetrics.compact) {
                             ForEach(message.images.indices, id: \.self) { imageIndex in
                                 ConversationImagePlaceholderView(image: message.images[imageIndex])
                             }
@@ -375,10 +413,10 @@ struct ConversationUnsupportedBlocksView: View {
     let blocks: [ConversationUnsupportedBlock]
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: HMChatMetrics.compact) {
             ForEach(blocks.indices, id: \.self) { blockIndex in
                 let block = blocks[blockIndex]
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: HMChatMetrics.compact) {
                     Text("未支持的内容块 · \(block.type)")
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(HMColor.textSecondary)
@@ -393,7 +431,9 @@ struct ConversationUnsupportedBlocksView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
-                .background(HMColor.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .background(HMColor.surface,
+                            in: RoundedRectangle(cornerRadius: HMChatMetrics.controlCornerRadius,
+                                                 style: .continuous))
             }
         }
     }
@@ -429,7 +469,9 @@ struct ConversationImagePlaceholderView: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(HMColor.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(HMColor.surface,
+                    in: RoundedRectangle(cornerRadius: HMChatMetrics.controlCornerRadius,
+                                         style: .continuous))
         .accessibilityElement(children: .combine)
         .accessibilityLabel(image.unavailable ? "图片不可用" : "远程图片附件，只读历史不展示内容")
     }
@@ -472,7 +514,7 @@ private struct ConversationMetadataFooterView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: HMChatMetrics.compact) {
             let presented = remoteEntries(for: .presented)
             let produced = remoteEntries(for: .produced)
             let changed = remoteEntries(for: .changed)
@@ -513,13 +555,13 @@ struct ConversationSystemRowView: View {
 
     var body: some View {
         let tint = tintColor(row.tint)
-        return HStack(alignment: .top, spacing: 9) {
+        return HStack(alignment: .top, spacing: HMChatMetrics.clustered) {
             Image(systemName: row.iconName)
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(tint)
                 .frame(width: 20)
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
+            VStack(alignment: .leading, spacing: HMChatMetrics.compact) {
+                HStack(spacing: HMChatMetrics.compact) {
                     Text(row.title)
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(HMColor.textPrimary)
@@ -545,10 +587,12 @@ struct ConversationSystemRowView: View {
             }
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 11)
-        .padding(.vertical, 9)
+        .padding(.horizontal, HMChatMetrics.standard)
+        .padding(.vertical, HMChatMetrics.clustered)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(HMColor.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(HMColor.surface,
+                    in: RoundedRectangle(cornerRadius: HMChatMetrics.cardCornerRadius,
+                                         style: .continuous))
         .accessibilityElement(children: .combine)
     }
 

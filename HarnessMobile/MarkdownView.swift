@@ -187,7 +187,7 @@ struct HMMarkdownText: View {
         _blocks = State(initialValue: HMMarkdownParser.parse(text))
     }
 
-    private var fontSize: CGFloat { 16 * settings.chatFontScale }
+    private var bodySize: CGFloat { HMChatMetrics.scaled(HMChatMetrics.bodySize, by: settings.chatFontScale) }
 
     /// 连续的非代码块合并成一个可选择的 Text；代码块保留独立视图（横向滚动 + 复制按钮）。
     private enum RenderSegment {
@@ -214,14 +214,14 @@ struct HMMarkdownText: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: HMChatMetrics.paragraphGap) {
             ForEach(0..<segments.count, id: \.self) { index in
                 switch segments[index] {
                 case .text(let textBlocks):
                     // 单个 Text 承载整段连续文本：SwiftUI 的 `.textSelection(.enabled)` 只能在同一个
                     // Text 内跨行拖动选择；原先每块/每行独立 Text 会把选区截断在单行或单块。
                     Text(combinedAttributed(textBlocks))
-                        .lineSpacing(3)
+                        .lineSpacing(HMChatMetrics.bodyLineSpacing(scale: settings.chatFontScale))
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 case .code(let language, let content):
@@ -230,7 +230,7 @@ struct HMMarkdownText: View {
             }
             if isStreaming {
                 HMTypingCaret()
-                    .padding(.top, -4)
+                    .padding(.top, -HMChatMetrics.compact)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -243,35 +243,43 @@ struct HMMarkdownText: View {
     /// 把连续的非代码块拼成单个 AttributedString，保留标题字号、行内粗体/代码、列表与引用样式。
     private func combinedAttributed(_ textBlocks: [HMMarkdownBlock]) -> AttributedString {
         var result = AttributedString()
+        let bodyTone = HMColor.textPrimary.opacity(HMChatMetrics.bodyTone)
         for (index, block) in textBlocks.enumerated() {
             if index > 0 {
                 var separator = AttributedString("\n\n")
-                separator.font = Font.system(size: fontSize)
+                separator.font = HMChatMetrics.bodyFont(scale: settings.chatFontScale)
                 result.append(separator)
             }
             var slice: AttributedString
+            var tone: Color
             switch block {
             case .paragraph(let content):
-                slice = HMMarkdownInline.attributed(content, fontSize: fontSize)
-                slice.foregroundColor = HMColor.textPrimary
+                slice = HMMarkdownInline.attributed(content, fontSize: bodySize)
+                tone = bodyTone
             case .heading(let level, let content):
                 slice = HMMarkdownInline.attributed(content, fontSize: headingSize(level))
-                slice.foregroundColor = HMColor.textPrimary
+                tone = HMColor.textPrimary
             case .bullet(let content):
-                slice = HMMarkdownInline.attributed("•  \(content)", fontSize: fontSize)
-                slice.foregroundColor = HMColor.textPrimary
+                slice = HMMarkdownInline.attributed("•  \(content)", fontSize: bodySize)
+                tone = bodyTone
             case .ordered(let marker, let content):
-                slice = HMMarkdownInline.attributed("\(marker)  \(content)", fontSize: fontSize)
-                slice.foregroundColor = HMColor.textPrimary
+                slice = HMMarkdownInline.attributed("\(marker)  \(content)", fontSize: bodySize)
+                tone = bodyTone
             case .quote(let content):
-                slice = HMMarkdownInline.attributed("│ \(content)", fontSize: fontSize)
-                slice.foregroundColor = HMColor.textSecondary
+                slice = HMMarkdownInline.attributed("│ \(content)", fontSize: bodySize)
+                tone = HMColor.textSecondary
             case .rule:
                 slice = AttributedString("────────────────")
-                slice.font = Font.system(size: fontSize)
-                slice.foregroundColor = HMColor.textTertiary
+                slice.font = HMChatMetrics.bodyFont(scale: settings.chatFontScale)
+                tone = HMColor.textTertiary
             case .code:
                 continue
+            }
+            // 按块类型把色调应用到同一个 AttributedString（正文、列表、标题、引用）；
+            // 遍历前先取 range，避免在修改 runs 时迭代。
+            let ranges = slice.runs.map(\.range)
+            for range in ranges {
+                slice[range].foregroundColor = tone
             }
             result.append(slice)
         }
@@ -279,14 +287,12 @@ struct HMMarkdownText: View {
     }
 
     private func headingSize(_ level: Int) -> CGFloat {
-        let base: CGFloat
         switch level {
-        case 1: base = 22
-        case 2: base = 20
-        case 3: base = 18
-        default: base = 16
+        case 1: return HMChatMetrics.scaled(HMChatMetrics.h1Size, by: settings.chatFontScale)
+        case 2: return HMChatMetrics.scaled(HMChatMetrics.h2Size, by: settings.chatFontScale)
+        case 3: return HMChatMetrics.scaled(HMChatMetrics.h3Size, by: settings.chatFontScale)
+        default: return bodySize
         }
-        return base * settings.chatFontScale
     }
 }
 
@@ -339,17 +345,17 @@ struct HMCodeBlockView: View {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 Text(content.isEmpty ? " " : content)
-                    .font(.system(size: 13 * settings.chatFontScale, design: .monospaced))
+                    .font(HMChatMetrics.codeFont(scale: settings.chatFontScale))
                     .foregroundStyle(HMColor.textPrimary)
-                    .lineSpacing(3)
+                    .lineSpacing(HMChatMetrics.codeLineSpacing(scale: settings.chatFontScale))
                     .textSelection(.enabled)
-                    .padding(12)
+                    .padding(HMChatMetrics.codePadding)
                     .fixedSize(horizontal: true, vertical: true)
             }
         }
-        .background(HMColor.codeSurface, in: RoundedRectangle(cornerRadius: HMMetrics.radiusM, style: .continuous))
+        .background(HMColor.codeSurface, in: RoundedRectangle(cornerRadius: HMChatMetrics.cardCornerRadius, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: HMMetrics.radiusM, style: .continuous)
+            RoundedRectangle(cornerRadius: HMChatMetrics.cardCornerRadius, style: .continuous)
                 .strokeBorder(HMColor.hairline, lineWidth: 0.8)
         )
     }

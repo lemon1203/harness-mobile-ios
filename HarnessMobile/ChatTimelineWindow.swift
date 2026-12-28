@@ -9,7 +9,7 @@ struct ChatTimelineWindow: Equatable {
     private var index = 0
 
     static let part = 16
-    static let rowSpacing: CGFloat = 18
+    static let rowSpacing: CGFloat = HMChatMetrics.flowGap
 
     static func back(from end: Int, weight: (Int) -> Int = { _ in 1 }) -> Int {
         var start = end

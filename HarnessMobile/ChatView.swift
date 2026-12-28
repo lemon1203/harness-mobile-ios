@@ -746,7 +746,7 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
                                      rows: [ChatMessage]) -> some View {
         let firstDrawnID: String? = ids.indices.contains(start) ? ids[start] : nil
         let drawnKey: [String]? = rows.isEmpty ? nil : [sessionKey, firstDrawnID ?? ""]
-        return VStack(alignment: .leading, spacing: ChatTimelineWindow.rowSpacing) {
+        return VStack(alignment: .leading, spacing: HMChatMetrics.flowGap) {
             if rows.isEmpty && !store.isSending {
                 emptyState
             }
@@ -777,6 +777,10 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
             }
             ForEach(rows) { message in
                 timelineMessageItem(message)
+                    .padding(.top, message.role == .user && rows.first?.id != message.id
+                             ? HMChatMetrics.turnGap - HMChatMetrics.flowGap : 0)
+                    .padding(.bottom, message.role == .user && message.id != rows.last?.id
+                             ? HMChatMetrics.turnGap - HMChatMetrics.flowGap : 0)
             }
             if store.showsLiveActivityBlock,
                store.turnStartedAt != nil,
@@ -792,10 +796,10 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
                 .id(chatBottomAnchorID)
                 .accessibilityHidden(true)
         }
-        .padding(.horizontal, HMMetrics.pagePadding)
+        .padding(.horizontal, HMChatMetrics.contentGutter)
         .padding(.top, 12 + topContentInset)
         .padding(.bottom, 2)
-        .frame(maxWidth: HMMetrics.readableWidth, alignment: .leading)
+        .frame(maxWidth: HMChatMetrics.readableWidth, alignment: .leading)
         .frame(maxWidth: .infinity)
         .onGeometryChange(for: ChatTimelineFill.self) { geometry in
             ChatTimelineFill(height: geometry.size.height,
@@ -965,7 +969,7 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
                 && !context.showSuffix && !context.showRunningStatus {
                 EmptyView()
             } else {
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: HMChatMetrics.clustered) {
                 if context.isUserAnchor {
                     if context.showCore { legacyTimelineMessageItem(message, suppressLegacyActivity: true) }
                     if context.showHeader, let header = context.header {
@@ -3201,7 +3205,7 @@ struct MessageBubble: View {
                                                    copied: false,
                                                    onCopy: nil,
                                                    onOpenImage: onOpenImage)
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: HMChatMetrics.clustered) {
                 ConversationRowView(row: .message(row), activityChoice: $activityChoice)
                 if !message.presentedFiles.isEmpty {
                     presentedFilesCard
@@ -3226,7 +3230,7 @@ struct MessageBubble: View {
     private var assistantMessage: some View {
         HStack(alignment: .top, spacing: 10) {
             HMAssistantAvatar()
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: HMChatMetrics.clustered) {
                 if let activityGroup, !activityGroup.isEmpty {
                     ConversationActivityGroupView(activity: activityGroup,
                                                   choice: $activityChoice,

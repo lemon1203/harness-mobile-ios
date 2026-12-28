@@ -75,7 +75,9 @@ struct ConversationActivityGroupView: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(HMColor.surface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .background(HMColor.surface,
+                        in: RoundedRectangle(cornerRadius: HMChatMetrics.cardCornerRadius,
+                                             style: .continuous))
             .onChange(of: activity.turn) { _, _ in
                 expandedStepIDs = []
             }
@@ -105,7 +107,7 @@ struct ConversationActivityGroupView: View {
     }
 
     private var summaryLabel: some View {
-        HStack(spacing: 7) {
+        HStack(spacing: HMChatMetrics.compact) {
             Circle()
                 .fill(summaryTint)
                 .frame(width: 6, height: 6)
@@ -130,13 +132,13 @@ struct ConversationActivityGroupView: View {
                     .accessibilityHidden(true)
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
+        .padding(.horizontal, HMChatMetrics.controlCornerRadius)
+        .padding(.vertical, HMChatMetrics.clustered)
         .contentShape(Rectangle())
     }
 
     private var expandedContent: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: HMChatMetrics.clustered) {
             if activity.stepsTruncated || activity.stepsLoadingMore || !(activity.stepsLoadError?.isEmpty ?? true) {
                 olderStepsControl
             }
@@ -147,7 +149,9 @@ struct ConversationActivityGroupView: View {
                         stepRow(step)
                     }
                 }
-                .background(HMColor.fillSoft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .background(HMColor.fillSoft,
+                            in: RoundedRectangle(cornerRadius: HMChatMetrics.controlCornerRadius,
+                                                 style: .continuous))
             }
             if isAutoLiveLimited {
                 Text("运行中仅展开最近 6 步，结束后自动收起；再次轻点摘要可展开全部步骤。")
@@ -162,9 +166,8 @@ struct ConversationActivityGroupView: View {
                     .padding(.vertical, 2)
             }
         }
-        .padding(.horizontal, 6)
-        .padding(.top, 8)
-        .padding(.bottom, 8)
+        .padding(.horizontal, HMChatMetrics.clustered)
+        .padding(.vertical, HMChatMetrics.clustered)
     }
 
     private var isAutoLiveLimited: Bool {
@@ -182,7 +185,7 @@ struct ConversationActivityGroupView: View {
     }
 
     private var olderStepsControl: some View {
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: HMChatMetrics.compact) {
             if let error = activity.stepsLoadError, !error.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 Text(error)
                     .font(.system(size: 11.5))
@@ -198,7 +201,7 @@ struct ConversationActivityGroupView: View {
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(HMColor.textSecondary)
                 }
-                .padding(.vertical, 3)
+                .padding(.vertical, HMChatMetrics.compact)
             } else if activity.stepsTruncated, let onLoadOlderSteps {
                 Button {
                     HMHaptics.tap()
@@ -217,9 +220,11 @@ struct ConversationActivityGroupView: View {
                         Spacer(minLength: 0)
                     }
                     .foregroundStyle(HMColor.accent)
-                    .padding(.horizontal, 9)
+                    .padding(.horizontal, HMChatMetrics.controlCornerRadius)
                     .frame(minHeight: 34)
-                    .background(HMColor.accentSoft, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .background(HMColor.accentSoft,
+                                in: RoundedRectangle(cornerRadius: HMChatMetrics.controlCornerRadius,
+                                                     style: .continuous))
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -256,8 +261,8 @@ struct ConversationActivityGroupView: View {
             }
             if isStepExpanded {
                 stepDetail(step)
-                    .padding(.horizontal, 8)
-                    .padding(.bottom, 8)
+                    .padding(.horizontal, HMChatMetrics.clustered)
+                    .padding(.bottom, HMChatMetrics.clustered)
             }
             if let visibleIndex, visibleIndex < visibleSteps.count - 1 {
                 HMDivider(leadingInset: 28)
@@ -272,14 +277,14 @@ struct ConversationActivityGroupView: View {
                 .foregroundStyle(stateColor(step.state, fallback: HMColor.textSecondary))
                 .frame(width: 16)
                 .padding(.top, 1)
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
+            VStack(alignment: .leading, spacing: HMChatMetrics.compact) {
+                HStack(spacing: HMChatMetrics.compact) {
                     Text(step.isThink ? "思考" : toolDisplayName(step.name ?? "工具"))
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(HMColor.textPrimary)
                         .lineLimit(1)
                     if let stateLabel = ConversationActivitySupport.stateLabel(step.state) {
-                        HStack(spacing: 3) {
+                        HStack(spacing: HMChatMetrics.compact) {
                             Circle()
                                 .fill(stateColor(step.state, fallback: HMColor.textTertiary))
                                 .frame(width: 5, height: 5)
@@ -309,8 +314,8 @@ struct ConversationActivityGroupView: View {
                 }
             }
         }
-        .padding(.horizontal, 5)
-        .padding(.vertical, 8)
+        .padding(.horizontal, HMChatMetrics.compact)
+        .padding(.vertical, HMChatMetrics.clustered)
         .contentShape(Rectangle())
     }
 
@@ -349,7 +354,7 @@ struct ConversationActivityGroupView: View {
 
     @ViewBuilder
     private func stepDetail(_ step: ConversationActivityStep) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
+        VStack(alignment: .leading, spacing: HMChatMetrics.compact) {
             if step.detailLoading && !step.detailAvailable {
                 HStack(spacing: 6) {
                     ProgressView()
@@ -359,9 +364,9 @@ struct ConversationActivityGroupView: View {
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(HMColor.textSecondary)
                 }
-                .padding(.vertical, 4)
+                .padding(.vertical, HMChatMetrics.compact)
             } else if let error = step.detailError, !step.detailAvailable {
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: HMChatMetrics.compact) {
                     Text(error)
                         .font(.system(size: 11.5))
                         .foregroundStyle(HMColor.danger)
@@ -371,7 +376,7 @@ struct ConversationActivityGroupView: View {
                             HMHaptics.tap()
                             onLoadStepDetail(step)
                         } label: {
-                            HStack(spacing: 5) {
+                            HStack(spacing: HMChatMetrics.compact) {
                                 Image(systemName: "arrow.clockwise")
                                     .font(.system(size: 10.5, weight: .semibold))
                                 Text("重试")
@@ -398,11 +403,13 @@ struct ConversationActivityGroupView: View {
                     .foregroundStyle(HMColor.textTertiary)
             }
         }
-        .padding(9)
+        .padding(HMChatMetrics.controlCornerRadius)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(HMColor.surface, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .background(HMColor.surface,
+                    in: RoundedRectangle(cornerRadius: HMChatMetrics.controlCornerRadius,
+                                         style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
+            RoundedRectangle(cornerRadius: HMChatMetrics.controlCornerRadius, style: .continuous)
                 .strokeBorder(HMColor.hairline, lineWidth: 0.7)
         )
     }
@@ -417,7 +424,7 @@ struct ConversationActivityGroupView: View {
             }
         } else {
             if let name = step.name, !name.isEmpty {
-                HStack(spacing: 5) {
+                HStack(spacing: HMChatMetrics.compact) {
                     Image(systemName: "wrench.and.screwdriver")
                         .font(.system(size: 10.5, weight: .semibold))
                     Text("工具：\(toolDisplayName(name))")
@@ -456,7 +463,7 @@ struct ConversationActivityGroupView: View {
             }
             if !step.diffs.isEmpty {
                 detailSection(title: "变更（\(step.diffs.count)）", systemImage: "doc.badge.ellipsis") {
-                    VStack(alignment: .leading, spacing: 7) {
+                    VStack(alignment: .leading, spacing: HMChatMetrics.compact) {
                         ForEach(step.diffs) { diff in
                             ConversationDiffDetailView(diff: diff)
                         }
@@ -465,7 +472,7 @@ struct ConversationActivityGroupView: View {
             }
         }
         if step.truncated {
-            HStack(spacing: 5) {
+            HStack(spacing: HMChatMetrics.compact) {
                 Image(systemName: "exclamationmark.circle")
                     .font(.system(size: 10.5, weight: .semibold))
                 Text("内容过长，已按电脑端上限截断，仅展示保留部分。")
@@ -484,8 +491,8 @@ struct ConversationActivityGroupView: View {
     private func detailSection<Content: View>(title: String,
                                               systemImage: String,
                                               @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 5) {
+        VStack(alignment: .leading, spacing: HMChatMetrics.compact) {
+            HStack(spacing: HMChatMetrics.compact) {
                 Image(systemName: systemImage)
                     .font(.system(size: 10, weight: .semibold))
                 Text(title)
@@ -513,7 +520,7 @@ private struct ConversationSelectableTextBlock: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: HMChatMetrics.compact) {
             if text.isEmpty {
                 Text(emptyText)
                     .font(.system(size: 11.5))
@@ -550,9 +557,11 @@ private struct ConversationSelectableTextBlock: View {
                 }
             }
         }
-        .padding(8)
+        .padding(HMChatMetrics.clustered)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(HMColor.fillSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .background(HMColor.fillSoft,
+                    in: RoundedRectangle(cornerRadius: HMChatMetrics.controlCornerRadius,
+                                         style: .continuous))
     }
 }
 
@@ -567,8 +576,8 @@ private struct ConversationDiffDetailView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 5) {
+        VStack(alignment: .leading, spacing: HMChatMetrics.compact) {
+            HStack(spacing: HMChatMetrics.compact) {
                 Image(systemName: "doc.text")
                     .font(.system(size: 10.5, weight: .semibold))
                 Text(diff.path)
@@ -606,17 +615,19 @@ private struct ConversationDiffDetailView: View {
                     .foregroundStyle(HMColor.textTertiary)
             }
         }
-        .padding(8)
+        .padding(HMChatMetrics.clustered)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(HMColor.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .background(HMColor.surface,
+                    in: RoundedRectangle(cornerRadius: HMChatMetrics.controlCornerRadius,
+                                         style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
+            RoundedRectangle(cornerRadius: HMChatMetrics.controlCornerRadius, style: .continuous)
                 .strokeBorder(HMColor.hairline, lineWidth: 0.6)
         )
     }
 
     private func diffBlock(title: String, text: String, tint: Color) -> some View {
-        return VStack(alignment: .leading, spacing: 2) {
+        return VStack(alignment: .leading, spacing: HMChatMetrics.compact) {
             Text(title)
                 .font(.system(size: 10.5, weight: .semibold))
                 .foregroundStyle(HMColor.textSecondary)

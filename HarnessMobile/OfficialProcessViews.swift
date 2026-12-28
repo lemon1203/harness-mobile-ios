@@ -150,7 +150,7 @@ struct OfficialFlowItemsView: View {
     var body: some View {
         if let control = olderControl,
            control.hasMore || control.loading || control.error != nil {
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: HMChatMetrics.compact) {
                 if let error = control.error, !error.isEmpty {
                     Text(error)
                         .font(.system(size: 12.5 * settings.chatFontScale))
@@ -231,13 +231,13 @@ struct OfficialProcessGroupView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: showsHeader && (open || bodyIsFlat) ? 8 : 0) {
+        VStack(alignment: .leading, spacing: showsHeader && (open || bodyIsFlat) ? HMChatMetrics.clustered : 0) {
             if showsHeader {
                 Button {
                     withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) { open.toggle() }
                     HMHaptics.tap()
                 } label: {
-                    HStack(spacing: 6) {
+                    HStack(spacing: HMChatMetrics.compact) {
                         OfficialIcon(asset: headerCategory.iconAsset,
                                      size: 16 * settings.chatFontScale,
                                      tint: HMColor.textSecondary)
@@ -342,13 +342,13 @@ struct OfficialReasoningRowView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: HMChatMetrics.compact) {
             Button {
                 withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) { expanded.toggle() }
                 HMHaptics.tap()
                 requestDetailIfNeeded()
             } label: {
-                HStack(spacing: 8) {
+                HStack(spacing: HMChatMetrics.clustered) {
                     OfficialIcon(asset: "OfficialIcon-think-outline",
                                  size: 16 * settings.chatFontScale,
                                  tint: HMColor.textSecondary)
@@ -385,14 +385,14 @@ struct OfficialReasoningRowView: View {
                     HMMarkdownText(text: bodyText, isStreaming: running)
                         .padding(.leading, 24)
                 } else if step.detailLoading {
-                    HStack(spacing: 8) {
+                    HStack(spacing: HMChatMetrics.clustered) {
                         ProgressView().controlSize(.mini)
                     }
                     .padding(.leading, 24)
-                    .padding(.vertical, 6)
+                    .padding(.vertical, HMChatMetrics.compact)
                     .accessibilityLabel("正在加载")
                 } else if let error = step.detailError, !error.isEmpty {
-                    HStack(spacing: 8) {
+                    HStack(spacing: HMChatMetrics.clustered) {
                         Text(error).font(.system(size: 13)).foregroundStyle(HMColor.danger)
                         Button("重新加载") {
                             requestedDetail = false
@@ -401,11 +401,11 @@ struct OfficialReasoningRowView: View {
                         .font(.system(size: 13, weight: .medium))
                     }
                     .padding(.leading, 24)
-                    .padding(.vertical, 6)
+                    .padding(.vertical, HMChatMetrics.compact)
                 } else if step.canLoadDetail {
                     ProgressView().controlSize(.mini)
                         .padding(.leading, 24)
-                        .padding(.vertical, 6)
+                        .padding(.vertical, HMChatMetrics.compact)
                         .accessibilityLabel("正在加载")
                         .onAppear { requestDetailIfNeeded() }
                 }
@@ -477,14 +477,14 @@ struct OfficialToolRowView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: HMChatMetrics.compact) {
             Button {
                 guard canExpand else { return }
                 withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) { expanded.toggle() }
                 HMHaptics.tap()
                 requestDetailIfNeeded()
             } label: {
-                HStack(spacing: 8) {
+                HStack(spacing: HMChatMetrics.clustered) {
                     OfficialIcon(asset: category.iconAsset,
                                  size: 16 * settings.chatFontScale,
                                  tint: phase == .error ? HMColor.danger
@@ -520,7 +520,7 @@ struct OfficialToolRowView: View {
             if expanded {
                 detailBody
                     .padding(.leading, 24)
-                    .padding(.bottom, 4)
+                    .padding(.bottom, HMChatMetrics.compact)
             }
         }
         .onChange(of: step.detailError) { _, _ in requestedDetail = false }
@@ -556,15 +556,15 @@ struct OfficialToolRowView: View {
     @ViewBuilder
     private var detailBody: some View {
         if step.detailLoading && !hasDetail {
-            HStack(spacing: 8) {
+            HStack(spacing: HMChatMetrics.clustered) {
                 ProgressView().controlSize(.mini)
             }
-            .padding(.vertical, 4)
+            .padding(.vertical, HMChatMetrics.compact)
             .accessibilityLabel("正在加载")
         } else {
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: HMChatMetrics.standard) {
                 if let error = step.detailError, !error.isEmpty {
-                    HStack(spacing: 8) {
+                    HStack(spacing: HMChatMetrics.clustered) {
                         Text(error).font(.system(size: 13)).foregroundStyle(HMColor.danger)
                         Button("重新加载") {
                             requestedDetail = false
@@ -597,7 +597,7 @@ struct OfficialToolRowView: View {
                             }
                             .font(.system(size: 13, weight: .medium))
                             .foregroundStyle(HMColor.textSecondary)
-                            .padding(.top, 4)
+                            .padding(.top, HMChatMetrics.compact)
                         }
                     }
                 }
@@ -624,7 +624,7 @@ struct OfficialToolRowView: View {
 
     private func detailSection<Content: View>(title: String,
                                               @ViewBuilder content: () -> Content) -> some View {
-        return VStack(alignment: .leading, spacing: 4) {
+        return VStack(alignment: .leading, spacing: HMChatMetrics.compact) {
             Text(title)
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(HMColor.textTertiary)
@@ -655,8 +655,8 @@ private struct OfficialInlineDiffView: View {
     let diff: ConversationFileDiff
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
+        VStack(alignment: .leading, spacing: HMChatMetrics.compact) {
+            HStack(spacing: HMChatMetrics.compact) {
                 Text(diff.path)
                     .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(HMColor.textPrimary)
@@ -706,7 +706,7 @@ struct OfficialRetryRowView: View {
                     withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) { expanded.toggle() }
                     HMHaptics.tap()
                 } label: {
-                    HStack(spacing: 8) {
+                    HStack(spacing: HMChatMetrics.clustered) {
                         OfficialIcon(asset: state.iconAsset,
                                      size: 16 * settings.chatFontScale,
                                      tint: state.isFailed ? HMColor.danger : HMColor.textSecondary)
@@ -739,7 +739,7 @@ struct OfficialRetryRowView: View {
                 .accessibilityAddTraits(.isButton)
 
                 if expanded {
-                    VStack(alignment: .leading, spacing: 4) {
+                    VStack(alignment: .leading, spacing: HMChatMetrics.compact) {
                         if let delay = state.delayDetail {
                             Text(delay).font(.system(size: 13)).foregroundStyle(HMColor.textSecondary)
                         }
@@ -752,7 +752,7 @@ struct OfficialRetryRowView: View {
                         }
                     }
                     .padding(.leading, 24)
-                    .padding(.bottom, 4)
+                    .padding(.bottom, HMChatMetrics.compact)
                 }
             }
         }
@@ -773,7 +773,7 @@ struct OfficialTurnNoticeRow: View {
             case .stopped, .credential, .quota:
                 Circle().fill(HMColor.textTertiary).frame(width: 8, height: 8).padding(.top, 6)
             }
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: HMChatMetrics.compact) {
                 if let title = notice.title, !title.isEmpty {
                     Text(title)
                         .font(.system(size: 13.5 * settings.chatFontScale, weight: .medium))
