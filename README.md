@@ -6,12 +6,12 @@
 
 ## 当前状态（2026-12-28）
 
-- **最新版本：build 91（会话页主体排版与过程卡打磨，本次提交待推送）**。build 91 内容：
-  - 新增 `HMChatMetrics`：正文 17pt×chatFontScale、行距 4.5、色阶 0.92、标题 22/20/18、段距 16、气泡 18/6 圆角与 14/10 内边距、代码 15pt 等宽/行距 3、卡片 14/内层 10、4/8/12/16/20 节奏令牌。
-  - 用户消息改用 `HMUserBubbleLayout`（尾对齐、78% 最大宽、短文本收缩、长文本在 78% 换行，恢复图片气泡 6pt 留白）；时间线默认间距 16，用户消息上下各 20。
-  - 助手 Markdown 正文 17pt、4.5 行距、色阶 0.92；标题、引用、列表、块间分隔保持；代码块圆角 14、15pt 等宽/行距 3/内边距 12。
-  - 过程卡/系统行外层圆角 14、内层 10，组内节奏统一 4/8/12；不改过程语义、折叠策略与远程协议。
-  - 验证：`check.py` PASS（94 Swift）、两套 replay ALL PASS、`git diff --check` 0；独立审查 P1/P2 已修；Windows 无 swiftc，未本地编译；CI/真机待验收。
+- **最新版本：build 92（远程图片附件发送，本次提交待推送）**。build 92 内容：
+  - **能力拆分**：`supportsComposerAttachments` 表示图片能力（本机/远程可写均 true），新增 `supportsFileAttachments`（仅本机 true）；远程 `+` 打开拍照/相册图片入口，文件行只在本机显示；语音仍为占位。
+  - **网络层**：`AIHubDirectClient.uploadImage` 走 `upload/begin → chunk → finish`（失败/取消尽力 `abort`，v2 JSON）；`sendMessage` 支持 text+image（总图 ≤1.5MB 内联 base64，大图走 `uploadId`；纯图片可发；旧 4 参调用兼容）。
+  - **状态层**：`RemoteConversationStore` 草稿 text+images 快照/恢复；乐观图片立即显示；回声与历史按 `clientMessageId`/`seq` 保留本地像素，重进会话显示远程占位；上传阶段可本地取消并恢复草稿，已交给电脑端后走真实 `stopSession`；失败/不确定投递恢复文字+图片并复用幂等编号。
+  - **验证**：`check.py` PASS（94 Swift）、两套 replay ALL PASS、`git diff --check` 0；独立审查无 P0/P1，P2 关键项已修；Windows 无 swiftc，未本地编译；CI/真机待验收。
+- build 91（`9276ae9`，已推送）：会话页主体排版与过程卡打磨（`HMChatMetrics`；`HMUserBubbleLayout` 78% 尾对齐/短文本收缩；Markdown 17pt/4.5 行距；代码 15pt 等宽；时间线 16/20 节奏；过程卡 14/10 与 4/8/12）；CI/真机结果未回传。
 - build 90（`7ca9ecd`，已推送）：会话交互与配对修复（配对页右滑、键盘 UIKit 容器、顶部模糊、OpenCode 式输入栏）；**CI #90 `build` 成功，用户真机测试通过**。build 90 修复：
   - **配对页右滑返回**：`AIHubPairingSheet` 的 Form 补 `.hmEnableInteractivePop()`，根页配对页右滑/返回按钮共用向右退出，配对中仍禁右滑。
   - **键盘弹起/收回过渡**：移除卡片层 SwiftUI `keyboardOverlap` padding 与逐帧 hosting root 重设，改标准 `HMDrawerHostController` containment + `HMDrawerKeyboardContainer` 的 UIKit 单层 frame 动画；`HMKeyboardAnimation` 共享真实 duration/curve 同步统计条与输入栏；只跟踪聊天输入框的键盘，抽屉接管/打开时收键盘并归零。
@@ -100,7 +100,8 @@
 
 | build | 提交 | 内容 | 状态 |
 |---|---|---|---|
-| 91 | 本次提交 | 会话主体排版：`HMChatMetrics` 令牌；用户气泡 `HMUserBubbleLayout` 78% 尾对齐/短文本收缩；Markdown 17pt/4.5 行距/标题 22·20·18/代码 15pt 等宽；时间线 16/20 节奏；过程卡外层 14/内层 10 与 4/8/12 间距 | 本次推送；check.py（94 Swift）/replay/diff check 通过；Windows 未编译；CI/真机待验收 |
+| 92 | 本次提交 | 远程图片附件发送：能力位拆图片/文件；`AIHubDirectClient` 增加 v2 分片 upload 与带图 `session/send`（≤1.5MB 内联/大图 uploadId）；远程草稿 text+images、乐观/回声/历史本地像素缓存、上传取消与失败/不确定恢复；远程 `+` 打开图片入口 | 本次推送；check.py（94 Swift）/replay/diff check 通过；Windows 未编译；CI/真机待验收 |
+| 91 | `9276ae9` | 会话主体排版：`HMChatMetrics` 令牌；用户气泡 `HMUserBubbleLayout` 78% 尾对齐/短文本收缩；Markdown 17pt/4.5 行距/标题 22·20·18/代码 15pt 等宽；时间线 16/20 节奏；过程卡外层 14/内层 10 与 4/8/12 间距 | 已推送；CI/真机结果未回传 |
 | 90 | `7ca9ecd` | 配对页右滑补手势桥接；键盘改标准 UIKit 容器单层 frame 动画 + 共享曲线同步统计条；顶部 `.ultraThinMaterial`+wash 覆盖状态栏到胶囊（safeTop+64）；输入栏 OpenCode 式单排↔两排 morph、模型 chip、远程 +/语音诚实占位、单层玻璃与图标尺寸对齐 | 已推送；CI #90 成功；用户真机测试通过 |
 | 89 | `e6489d6` | 修 build 88 CI 编译错：`ChatView` 调用参数顺序改回 `onOpenModePanel`/`onOpenPermissionPanel` → `topContentInset` → `jumpMessageID`；功能不变，build 号 89 | 已推送；CI/真机结果未回传 |
 | 88 | `dd9bab6` | 真机反馈：根 hosting controller `safeAreaRegions=.container` 排除键盘避让 + 抽屉/内容宿主 `.container`/`sizingOptions=[]`、移除双算 padding、统计条恢复贴底；权限 Picker 统一 22×22 图标盒/固定列；远程模型卡接入 `agentTeam.enabled` + `session/team-mode` 真实团队开关；本机/远程聊天页 header 叠层合并为同一页（topContentInset 56 + 顶部渐变）；扩展/设置/添加远程电脑统一右侧推入整页、右滑向右退出 | 已推送；**CI #88 编译失败**（`ChatView` 参数顺序错误），由 build 89 修 |
@@ -229,7 +230,7 @@ Remove-Item "$repo\tools\dev_checks\__pycache__" -Recurse -Force -ErrorAction Si
 | Target / Scheme | HarnessMobile |
 | Bundle ID | com.lemon1203.harnessmobile |
 | URL Scheme | harnessmobile |
-| 版本 | MARKETING_VERSION `1.0.0`；CURRENT_PROJECT_VERSION 以 `project.yml` 为准（当前 build 91：会话主体排版与过程卡打磨，推送后 CI/真机验收） |
+| 版本 | MARKETING_VERSION `1.0.0`；CURRENT_PROJECT_VERSION 以 `project.yml` 为准（当前 build 92：远程图片附件发送，推送后 CI/真机验收） |
 
 ## 产品定位与固定分工（长期约束）
 

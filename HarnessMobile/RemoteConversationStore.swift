@@ -22,6 +22,7 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         let clientMessageId: String
         let text: String
         let message: ChatMessage
+        let restoreImages: [PendingImageAttachment]
 
         var id: String { clientMessageId }
     }
@@ -29,6 +30,7 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     private struct PendingRetry: Equatable {
         let text: String
         let clientMessageId: String
+        var images: [Data] = []
     }
 
     private struct ActivityStepDetailOverlay {
@@ -107,6 +109,9 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     private var streamNoticeText: String?
     private var activeSendClientMessageID: String?
     private var pendingRetry: PendingRetry?
+    private var sendTask: Task<Void, Never>?
+    private var didHandOffActiveSend = false
+    private var activeRestoreSnapshot: (clientMessageId: String, text: String, images: [PendingImageAttachment])?
     private var stopRequestInFlight = false
     /// 远程历史翻页请求在途（同一时间只允许一个历史请求；与 `history.isLoadingOlder` 一起驱动顶部“加载中”）。
     @Published private var olderLoadInFlight = false
@@ -157,6 +162,12 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     private var streamingDraftMessageID: UUID?
     private var streamingDraftTurn: Int?
     private var hasFinalAssistantForCurrentTurn = false
+
+    /// 当前 store 生命周期内的本地图片缓存：只缓存本次会话发出的图片像素，历史重进/切会话无缓存时仍走占位。
+    private var localSentImagesByClientID: [String: [ChatImageAttachment]] = [:]
+    private var localSentImagesBySeq: [Int: [ChatImageAttachment]] = [:]
+    private static let maxOutboundImages = 20
+    private static let inlineImageByteLimit = 1_500_000
 
     private static let reconnectNotice = "实时连接中断，正在重连…"
 
@@ -581,6 +592,9 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         streamingDraftTurn = nil
         hasFinalAssistantForCurrentTurn = false
         activeSendClientMessageID = nil
+        didHandOffActiveSend = false
+        activeRestoreSnapshot = nil
+        sendTask = nil
         if let raw = rawLiveActivityGroup, raw.turn == nil || (raw.turn ?? 0) <= turn {
             if historyTerminalTurns.contains(turn) {
                 // 权威历史已含该轮终态：清 live 覆盖层，直接改用历史里的已完成过程组与终态元数据。
@@ -630,7 +644,7 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         let rawTurn = rawLiveActivityGroup?.turn.map(String.init) ?? "-"
         let rawLife = rawLiveActivityGroup?.lifecycleState ?? "-"
         let rawSteps = rawLiveActivityGroup?.steps.count ?? 0
-        return "send=\(isSending ? 1 : 0) raw=\(rawTurn):\(rawLife):\(rawSteps) lastEnd=\(lastEndedLiveTurn.map(String.init) ?? "-") terms=\(terminalLiveTurns.count) pending=\(optimisticSends.count) activeSend=\(activeSendClientMessageID != nil ? 1 : 0) draft=\(streamingDraftMessageID != nil ? 1 : 0) draftTurn=\(streamingDraftTurn.map(String.init) ?? "-") final=\(hasFinalAssistantForCurrentTurn ? 1 : 0)"
+        return "send=\(isSending ? 1 : 0) raw=\(rawTurn):\(rawLife):\(rawSteps) lastEnd=\(lastEndedLiveTurn.map(String.init) ?? "-") terms=\(terminalLiveTurns.count) pending=\(optimisticSends.count) activeSend=\(activeSendClientMessageID != nil ? 1 : 0) handoff=\(didHandOffActiveSend ? 1 : 0) draft=\(streamingDraftMessageID != nil ? 1 : 0) draftTurn=\(streamingDraftTurn.map(String.init) ?? "-") final=\(hasFinalAssistantForCurrentTurn ? 1 : 0)"
     }
 
     private func diagnosticHistorySummary() -> String {
@@ -704,6 +718,16 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     }
 
     func cancel() {
+        // prompt 已交给电脑端时不要取消 sendTask：让它自然收尾，避免 getDelivery 在取消态失败后误恢复草稿重发。
+        // 旧 store 随页面释放，sendTask 的 [weak self] 在 store 释放后自然返回。
+        if !didHandOffActiveSend {
+            sendTask?.cancel()
+            sendTask = nil
+            didHandOffActiveSend = false
+            activeRestoreSnapshot = nil
+            localSentImagesByClientID.removeAll()
+            localSentImagesBySeq.removeAll()
+        }
         postTurnRefreshTask?.cancel()
         postTurnRefreshTask = nil
         modelCatalogTask?.cancel()
@@ -934,12 +958,31 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
                 }
             }
         }
+        if role == .user,
+           let localImages = localSentImagesForUserItem(item),
+           !localImages.isEmpty {
+            message.images = localImages
+            localSentImagesBySeq[item.seq] = localImages
+        }
         return message
+    }
+
+    /// 本次 store 生命周期内发出的图片按 clientMessageId 或 seq 命中历史/回声用户项时才注入真实像素。
+    private func localSentImagesForUserItem(_ item: RemoteHistoryItem) -> [ChatImageAttachment]? {
+        if let cid = normalizedClientMessageID(item.clientMessageId),
+           let images = localSentImagesByClientID[cid], !images.isEmpty {
+            return images
+        }
+        return localSentImagesBySeq[item.seq]
     }
 
     // MARK: - 统一富行映射（复用 RemoteHistoryUIMapper / ConversationRowView）
 
     func conversationRow(for message: ChatMessage) -> ConversationRow? {
+        // 命中本地真实图片的 user 项：让 ChatView 走 MessageBubble/LocalChatUIMapper，可点开预览。
+        if message.role == .user, !message.images.isEmpty {
+            return nil
+        }
         guard let item = historyItemByMessageID[message.id] else { return nil }
         let showMetadata = metadataRowIDsCache.contains(item.id)
         var row = RemoteHistoryUIMapper.row(for: item, showMetadata: showMetadata)
@@ -2388,10 +2431,10 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         draftStore.consumeFocus(for: key)
     }
 
-    private func restoreDraftIfEmpty(_ text: String) {
-        guard !text.isEmpty else { return }
+    private func restoreDraftIfEmpty(_ text: String, images: [PendingImageAttachment] = []) {
+        guard !text.isEmpty || !images.isEmpty else { return }
         objectWillChange.send()
-        draftStore.restoreTextIfEmpty(text, for: currentDraftKey)
+        draftStore.restoreIfEmpty(text: text, images: images, for: currentDraftKey)
     }
 
     func dismissError() {
@@ -2430,7 +2473,7 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
             || activeSendClientMessageID == clientMessageId
     }
 
-    // MARK: - 发送（M2a：仅文本；乐观 + 幂等 clientMessageId + delivery 核对 + 草稿恢复）
+    // MARK: - 发送（build 92：文本/图片；乐观 + 幂等 clientMessageId + delivery 核对 + 草稿恢复）
 
     func send(_ rawText: String, images: [Data], busyMode: BusyEnterMode?) {
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2438,15 +2481,19 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
             setActionError("当前为远程只读模式，无法发送消息。")
             return
         }
-        guard images.isEmpty else {
-            setActionError("当前远程会话暂不支持发送图片附件，文字草稿已保留。")
+        guard images.count <= Self.maxOutboundImages else {
+            setActionError("每条消息最多附带 \(Self.maxOutboundImages) 张图片，请先移除部分图片。")
+            return
+        }
+        guard images.allSatisfy({ !$0.isEmpty }) else {
+            setActionError("存在无法读取的空图片，请重新添加后再发送。")
             return
         }
         if busyMode != nil, !capabilities.supportsBusySend {
             setActionError("当前远程会话暂不支持排队或插话，请等待本轮回复完成。")
             return
         }
-        guard !text.isEmpty else { return }
+        guard !text.isEmpty || !images.isEmpty else { return }
         guard isReady, currentSessionID != nil else {
             setActionError("远程会话尚未准备好，请稍后再试。")
             return
@@ -2454,7 +2501,7 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         guard !isSending, activeSendClientMessageID == nil else { return }
 
         let clientMessageId: String
-        if let retry = pendingRetry, retry.text == text {
+        if let retry = pendingRetry, retry.text == text, retry.images == images {
             clientMessageId = retry.clientMessageId
         } else {
             clientMessageId = UUID().uuidString.lowercased()
@@ -2463,17 +2510,46 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
 
         let draftKey = currentDraftKey
         let draftTextSnapshot = draftStore.text(for: draftKey)
+        let draftImageSnapshot = draftStore.images(for: draftKey)
         let hadDraft = !draftTextSnapshot.isEmpty
-            || !draftStore.images(for: draftKey).isEmpty
+            || !draftImageSnapshot.isEmpty
             || !draftStore.files(for: draftKey).isEmpty
         let restoreText = draftTextSnapshot.isEmpty ? text : draftTextSnapshot
+        let restoreImages = draftImageSnapshot.isEmpty
+            ? images.enumerated().map { index, data in
+                PendingImageAttachment(data: data,
+                                       mediaType: "image/jpeg",
+                                       name: "photo-\(index + 1).jpg")
+            }
+            : draftImageSnapshot
         if hadDraft { clearDraft(for: draftKey) }
 
+        let localImages = restoreImages.map {
+            ChatImageAttachment.local(data: $0.data, name: $0.name, mediaType: $0.mediaType)
+        }
+        localSentImagesByClientID[clientMessageId] = localImages
         let optimistic = OptimisticSend(clientMessageId: clientMessageId,
                                         text: text,
-                                        message: ChatMessage(role: .user, text: text, id: UUID(), sourceSeq: nil))
+                                         message: ChatMessage(role: .user,
+                                                              text: text,
+                                                              imageAttachments: localImages,
+                                                              id: UUID(),
+                                                              sourceSeq: nil),
+                                        restoreImages: restoreImages)
         optimisticSends.append(optimistic)
         activeSendClientMessageID = clientMessageId
+        activeRestoreSnapshot = (clientMessageId, restoreText, restoreImages)
+        didHandOffActiveSend = false
+        sendTask?.cancel()
+        sendTask = Task { @MainActor [weak self] in
+            await self?.performSend(text: text,
+                                    images: images,
+                                    clientMessageId: clientMessageId,
+                                    restoreText: restoreText,
+                                    restoreImages: restoreImages)
+            guard let self, self.activeSendClientMessageID == clientMessageId else { return }
+            self.sendTask = nil
+        }
         clearLiveActivityForNewSendIfNeeded()
         isSending = true
         lastTurnFailed = false
@@ -2488,10 +2564,6 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         streamNoticeText = nil
         modelErrorText = nil
         dismissedErrorMessage = history.errorMessage
-
-        Task { @MainActor [weak self] in
-            await self?.performSend(text: text, clientMessageId: clientMessageId, restoreText: restoreText)
-        }
     }
 
     private func setActionError(_ message: String) {
@@ -2499,13 +2571,25 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         transientErrorText = message
     }
 
-    private func performSend(text: String, clientMessageId: String, restoreText: String) async {
+    private func performSend(text: String,
+                             images: [Data],
+                             clientMessageId: String,
+                             restoreText: String,
+                             restoreImages: [PendingImageAttachment]) async {
         do {
             let client = try makeClient()
+            let outboundImages = try await prepareOutboundImages(images,
+                                                                 client: client,
+                                                                 sessionID: sessionID,
+                                                                 restoreImages: restoreImages)
+            guard isPendingSend(clientMessageId) else { return }
+            // 图片已上传完成、即将投递 prompt：此后取消走 stopSession，而不是本地撤回。
+            didHandOffActiveSend = true
             let reply = try await client.sendMessage(sessionId: sessionID,
                                                      text: text,
                                                      mode: nil,
-                                                     clientMessageId: clientMessageId)
+                                                     clientMessageId: clientMessageId,
+                                                     images: outboundImages)
             guard isPendingSend(clientMessageId) else { return }
             if (reply["handledAs"] as? String) == "command" {
                 handleCommandAccepted(clientMessageId: clientMessageId)
@@ -2517,8 +2601,68 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
             streamNoticeText = nil
         } catch {
             guard isPendingSend(clientMessageId) else { return }
-            await handleSendFailure(error, text: text, clientMessageId: clientMessageId, restoreText: restoreText)
+            if !didHandOffActiveSend && !images.isEmpty {
+                handleImageUploadFailure(error,
+                                         clientMessageId: clientMessageId,
+                                         restoreText: restoreText,
+                                         restoreImages: restoreImages)
+                return
+            }
+            await handleSendFailure(error,
+                                    text: text,
+                                    clientMessageId: clientMessageId,
+                                    restoreText: restoreText,
+                                    restoreImages: restoreImages)
         }
+    }
+
+    /// 总原始字节 ≤ 1.5MB 全部 inline；否则逐张走 upload/begin→chunk→finish，失败 abort。
+    private func prepareOutboundImages(_ images: [Data],
+                                       client: AIHubDirectClient,
+                                       sessionID sid: String,
+                                       restoreImages: [PendingImageAttachment]) async throws -> [AIHubOutboundImage] {
+        guard !images.isEmpty else { return [] }
+        let totalBytes = images.reduce(0) { $0 + $1.count }
+        if totalBytes <= Self.inlineImageByteLimit {
+            return images.map { AIHubOutboundImage(mediaType: "image/jpeg", name: nil, source: .inline($0)) }
+        }
+        var result: [AIHubOutboundImage] = []
+        result.reserveCapacity(images.count)
+        for (index, data) in images.enumerated() {
+            try Task.checkCancellation()
+            let name = index < restoreImages.count ? restoreImages[index].name : "photo-\(index + 1).jpg"
+            let uploadID = try await client.uploadImage(sessionId: sid, data: data, mediaType: "image/jpeg", name: name)
+            try Task.checkCancellation()
+            result.append(AIHubOutboundImage(mediaType: "image/jpeg", name: name, source: .uploaded(uploadId: uploadID)))
+        }
+        return result
+    }
+
+    /// 上传发生在 prompt 投递之前：不清能力位，恢复文字+图片草稿并报真实中文原因。
+    private func handleImageUploadFailure(_ error: Error,
+                                          clientMessageId: String,
+                                          restoreText: String,
+                                          restoreImages: [PendingImageAttachment]) {
+        let isPermission = (error as? AIHubDirectError).map { hub in
+            if case .permissionDenied = hub { return true }
+            if case .http(let status, _, _, _) = hub { return status == 403 }
+            return false
+        } ?? false
+        let message = isPermission
+            ? "无法发送图片：当前电脑端未授予文件传输（transfer）权限，文字和图片草稿已保留。"
+            : "图片上传失败：\(Self.cleanDetail(errorMessage(of: error)))，草稿已保留。"
+        appendDiagnostic("image upload failed \(diagnosticErrorSummary(error))")
+        failPendingSend(clientMessageId: clientMessageId,
+                        restoreText: restoreText,
+                        restoreImages: restoreImages,
+                        errorMessage: message,
+                        keepRetryID: false)
+    }
+
+    /// 去掉错误文案尾部句号，避免与后续中文分句标点叠用。
+    private static func cleanDetail(_ raw: String) -> String {
+        let detail = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return detail.hasSuffix("。") ? String(detail.dropLast()) : detail
     }
 
     private func handleCommandAccepted(clientMessageId: String) {
@@ -2526,6 +2670,9 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         optimisticSends.remove(at: index)
         if activeSendClientMessageID == clientMessageId { activeSendClientMessageID = nil }
         if pendingRetry?.clientMessageId == clientMessageId { pendingRetry = nil }
+        if activeRestoreSnapshot?.clientMessageId == clientMessageId { activeRestoreSnapshot = nil }
+        if sendTask != nil { sendTask = nil }
+        didHandOffActiveSend = false
         isSending = false
         streamingDraftText = ""
         streamingDraftMessageID = nil
@@ -2537,11 +2684,13 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     private func handleSendFailure(_ error: Error,
                                    text: String,
                                    clientMessageId: String,
-                                   restoreText: String) async {
+                                   restoreText: String,
+                                   restoreImages: [PendingImageAttachment]) async {
         guard let hub = error as? AIHubDirectError else {
             await resolveUncertainSend(error: error,
                                        clientMessageId: clientMessageId,
-                                       restoreText: restoreText)
+                                       restoreText: restoreText,
+                                       restoreImages: restoreImages)
             return
         }
         switch hub {
@@ -2550,20 +2699,24 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
                 downgradeToReadOnly()
                 failPendingSend(clientMessageId: clientMessageId,
                                 restoreText: restoreText,
+                                restoreImages: restoreImages,
                                 errorMessage: "发送被拒绝：\(hub.localizedDescription)",
                                 keepRetryID: false)
             } else if status == 404 || code == "session-not-found" {
                 failPendingSend(clientMessageId: clientMessageId,
                                 restoreText: restoreText,
+                                restoreImages: restoreImages,
                                 errorMessage: "会话不存在或已在电脑端删除，无法发送。",
                                 keepRetryID: false)
             } else if status >= 500 {
                 await resolveUncertainSend(error: hub,
                                            clientMessageId: clientMessageId,
-                                           restoreText: restoreText)
+                                           restoreText: restoreText,
+                                           restoreImages: restoreImages)
             } else {
                 failPendingSend(clientMessageId: clientMessageId,
                                 restoreText: restoreText,
+                                restoreImages: restoreImages,
                                 errorMessage: "发送失败：\(hub.localizedDescription)",
                                 keepRetryID: false)
             }
@@ -2571,36 +2724,45 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
             downgradeToReadOnly()
             failPendingSend(clientMessageId: clientMessageId,
                             restoreText: restoreText,
+                            restoreImages: restoreImages,
                             errorMessage: "发送被拒绝：\(hub.localizedDescription)",
                             keepRetryID: false)
         case .outsideAllowed, .sessionActive:
             failPendingSend(clientMessageId: clientMessageId,
                             restoreText: restoreText,
+                            restoreImages: restoreImages,
                             errorMessage: "发送失败：\(hub.localizedDescription)",
                             keepRetryID: false)
         case .network, .invalidResponse, .invalidTicket:
             await resolveUncertainSend(error: hub,
                                        clientMessageId: clientMessageId,
-                                       restoreText: restoreText)
+                                       restoreText: restoreText,
+                                       restoreImages: restoreImages)
         case .decryptionFailed, .unsupportedCompression:
             // 服务端已响应但客户端无法解码：结果不明，先确认投递状态再决定恢复草稿/保留等待。
             await resolveUncertainSend(error: hub,
                                        clientMessageId: clientMessageId,
-                                       restoreText: restoreText)
+                                       restoreText: restoreText,
+                                       restoreImages: restoreImages)
         case .rateLimited:
             failPendingSend(clientMessageId: clientMessageId,
                             restoreText: restoreText,
+                            restoreImages: restoreImages,
                             errorMessage: hub.localizedDescription,
                             keepRetryID: true)
         case .unauthorized, .invalidCredentials, .invalidBaseURL, .invalidRequest:
             failPendingSend(clientMessageId: clientMessageId,
                             restoreText: restoreText,
+                            restoreImages: restoreImages,
                             errorMessage: "发送失败：\(hub.localizedDescription)",
                             keepRetryID: false)
         }
     }
 
-    private func resolveUncertainSend(error: Error, clientMessageId: String, restoreText: String) async {
+    private func resolveUncertainSend(error: Error,
+                                      clientMessageId: String,
+                                      restoreText: String,
+                                      restoreImages: [PendingImageAttachment]) async {
         guard isPendingSend(clientMessageId) else { return }
         do {
             let client = try makeClient()
@@ -2615,6 +2777,7 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
             }
             failPendingSend(clientMessageId: clientMessageId,
                             restoreText: restoreText,
+                            restoreImages: restoreImages,
                             errorMessage: "消息未送达电脑端，已恢复草稿；重试将复用同一请求编号。",
                             keepRetryID: true)
         } catch let deliveryError as AIHubDirectError {
@@ -2624,17 +2787,20 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
                 if status == 404 || code == "session-not-found" {
                     failPendingSend(clientMessageId: clientMessageId,
                                     restoreText: restoreText,
+                                    restoreImages: restoreImages,
                                     errorMessage: "会话不存在或已在电脑端删除，无法发送。",
                                     keepRetryID: false)
                 } else if status == 403 {
                     downgradeToReadOnly()
                     failPendingSend(clientMessageId: clientMessageId,
                                     restoreText: restoreText,
+                                    restoreImages: restoreImages,
                                     errorMessage: "无法确认发送结果：\(deliveryError.localizedDescription)",
                                     keepRetryID: true)
                 } else {
                     failPendingSend(clientMessageId: clientMessageId,
                                     restoreText: restoreText,
+                                    restoreImages: restoreImages,
                                     errorMessage: "发送结果尚未确认（\(errorMessage(of: deliveryError))），已恢复草稿；可直接重试，将复用同一请求编号。",
                                     keepRetryID: true)
                 }
@@ -2642,16 +2808,19 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
                 downgradeToReadOnly()
                 failPendingSend(clientMessageId: clientMessageId,
                                 restoreText: restoreText,
+                                restoreImages: restoreImages,
                                 errorMessage: "无法确认发送结果：\(deliveryError.localizedDescription)",
                                 keepRetryID: true)
             case .unauthorized, .invalidCredentials, .invalidBaseURL:
                 failPendingSend(clientMessageId: clientMessageId,
                                 restoreText: restoreText,
+                                restoreImages: restoreImages,
                                 errorMessage: "无法确认发送结果：\(deliveryError.localizedDescription)",
                                 keepRetryID: true)
             default:
                 failPendingSend(clientMessageId: clientMessageId,
                                 restoreText: restoreText,
+                                restoreImages: restoreImages,
                                 errorMessage: "发送结果尚未确认（\(errorMessage(of: deliveryError))），已恢复草稿；可直接重试，将复用同一请求编号。",
                                 keepRetryID: true)
             }
@@ -2659,6 +2828,7 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
             guard isPendingSend(clientMessageId) else { return }
             failPendingSend(clientMessageId: clientMessageId,
                             restoreText: restoreText,
+                            restoreImages: restoreImages,
                             errorMessage: "发送结果尚未确认（\(error.localizedDescription)），已恢复草稿；可直接重试，将复用同一请求编号。",
                             keepRetryID: true)
         }
@@ -2666,6 +2836,7 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
 
     private func failPendingSend(clientMessageId: String,
                                  restoreText: String,
+                                 restoreImages: [PendingImageAttachment],
                                  errorMessage: String,
                                  keepRetryID: Bool) {
         let wasPending = optimisticSends.contains { $0.clientMessageId == clientMessageId }
@@ -2674,17 +2845,22 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         if activeSendClientMessageID == clientMessageId { activeSendClientMessageID = nil }
         if keepRetryID {
             pendingRetry = PendingRetry(text: restoreText.trimmingCharacters(in: .whitespacesAndNewlines),
-                                        clientMessageId: clientMessageId)
+                                        clientMessageId: clientMessageId,
+                                        images: restoreImages.map(\.data))
         } else if pendingRetry?.clientMessageId == clientMessageId {
             pendingRetry = nil
         }
+        localSentImagesByClientID.removeValue(forKey: clientMessageId)
+        if activeRestoreSnapshot?.clientMessageId == clientMessageId { activeRestoreSnapshot = nil }
+        didHandOffActiveSend = false
+        if sendTask != nil { sendTask = nil }
         if wasPending {
             isSending = false
             streamingDraftText = ""
             streamingDraftMessageID = nil
             streamingDraftTurn = nil
             hasFinalAssistantForCurrentTurn = false
-            restoreDraftIfEmpty(restoreText)
+            restoreDraftIfEmpty(restoreText, images: restoreImages)
         }
         setActionError(errorMessage)
     }
@@ -2693,6 +2869,23 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
 
     func cancelCurrentTurn() {
         guard isSending, capabilities.canStop, !stopRequestInFlight else { return }
+        if let cid = activeSendClientMessageID, !didHandOffActiveSend {
+            // 上传/等待受理阶段尚未把 prompt 交给电脑端：本地取消并恢复草稿，不发 stopSession。
+            let snapshot = activeRestoreSnapshot
+            sendTask?.cancel()
+            sendTask = nil
+            let restoreText = snapshot?.text ?? optimisticSends.first(where: { $0.clientMessageId == cid })?.text ?? ""
+            let restoreImages = snapshot?.images ?? optimisticSends.first(where: { $0.clientMessageId == cid })?.restoreImages ?? []
+            failPendingSend(clientMessageId: cid,
+                            restoreText: restoreText,
+                            restoreImages: restoreImages,
+                            errorMessage: "已取消发送，草稿已恢复。",
+                            keepRetryID: false)
+            // 用户主动取消不是错误：草稿已恢复，不显示红色错误横幅。
+            transientErrorText = nil
+            streamNoticeText = nil
+            return
+        }
         stopRequestInFlight = true
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -3059,13 +3252,41 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
                     activeSendClientMessageID = nil
                 }
                 if pendingRetry?.clientMessageId == optimistic.clientMessageId { pendingRetry = nil }
+                if activeRestoreSnapshot?.clientMessageId == optimistic.clientMessageId {
+                    activeRestoreSnapshot = nil
+                }
+                didHandOffActiveSend = false
+                if sendTask != nil { sendTask = nil }
                 let finalText = text.isEmpty ? optimistic.text : text
-                let live = ChatMessage(role: .user, text: finalText, id: id, sourceSeq: seq, turn: turn)
+                let localImages = localSentImagesByClientID[optimistic.clientMessageId]
+                    ?? optimistic.message.images
+                if !localImages.isEmpty, let seq { localSentImagesBySeq[seq] = localImages }
+                let live = ChatMessage(role: .user,
+                                       text: finalText,
+                                       imageAttachments: localImages,
+                                       id: id,
+                                       sourceSeq: seq,
+                                       turn: turn)
                 upsertLiveMessage(live, seq: seq)
             } else if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 let rawID = stringValue(messageObject["id"]) ?? stringValue(data["id"])
                 let id = finalMessageID(seq: seq, rawID: rawID, preferDraft: false)
-                let live = ChatMessage(role: .user, text: text, id: id, sourceSeq: seq, turn: turn)
+                let localImages: [ChatImageAttachment]
+                if let cid = clientID.flatMap({ normalizedClientMessageID($0) }),
+                   let cached = localSentImagesByClientID[cid] {
+                    localImages = cached
+                } else if let seq, let cached = localSentImagesBySeq[seq] {
+                    localImages = cached
+                } else {
+                    localImages = []
+                }
+                if !localImages.isEmpty, let seq { localSentImagesBySeq[seq] = localImages }
+                let live = ChatMessage(role: .user,
+                                       text: text,
+                                       imageAttachments: localImages,
+                                       id: id,
+                                       sourceSeq: seq,
+                                       turn: turn)
                 upsertLiveMessage(live, seq: seq)
             }
 
@@ -3126,6 +3347,9 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
                 }
             }
             activeSendClientMessageID = nil
+            didHandOffActiveSend = false
+            activeRestoreSnapshot = nil
+            sendTask = nil
 
         case "session/live-steps":
             guard let sid = ConversationActivitySupport.stringValue(payload["sessionId"]),
@@ -3642,6 +3866,9 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         if let active = activeSendClientMessageID,
            !optimisticSends.contains(where: { $0.clientMessageId == active }) {
             activeSendClientMessageID = nil
+            didHandOffActiveSend = false
+            activeRestoreSnapshot = nil
+            sendTask = nil
         }
         if let retry = pendingRetry, confirmed.contains(retry.clientMessageId) {
             pendingRetry = nil

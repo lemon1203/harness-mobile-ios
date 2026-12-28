@@ -23,7 +23,10 @@ struct AgentCapabilities: Equatable {
     var supportsSessionFork: Bool = false
     /// 仅本机 DSH 界面：欢迎页里的工作区选择/新建工作区、输入栏附件入口、生成中排队/插话发送。
     var supportsLocalWorkspaceSetup: Bool = false
+    /// 输入栏是否提供图片附件（拍照/相册）能力；当前远程与本机均支持图片。
     var supportsComposerAttachments: Bool = false
+    /// 输入栏是否提供任意文件附件能力；仅本机 DSH 上传工作区 uploads/，远程暂不支持。
+    var supportsFileAttachments: Bool = false
     var supportsBusySend: Bool = false
 
     /// 本机 DSH 的完整能力预设（当前本机入口全部可用）。
@@ -43,16 +46,18 @@ struct AgentCapabilities: Equatable {
         supportsSessionFork: true,
         supportsLocalWorkspaceSetup: true,
         supportsComposerAttachments: true,
+        supportsFileAttachments: true,
         supportsBusySend: true
     )
 
     /// 远程只读历史首版能力：仅读取/分页/手动刷新，所有写入口关闭。
     static let aiHubReadOnly = AgentCapabilities()
 
-    /// AI Hub 直连可写档（M2a）：可发送文本、可停止；其余模型/审批/目标/团队/工作台/会话管理与本地专属 UI 全部关闭。
+    /// AI Hub 直连可写档（build 92）：可发送文本/图片、可停止；不支持任意文件附件与本地专属 UI。
     static let aiHubWritable = AgentCapabilities(
         canSend: true,
-        canStop: true
+        canStop: true,
+        supportsComposerAttachments: true
     )
 }
 

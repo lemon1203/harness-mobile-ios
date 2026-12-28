@@ -20,7 +20,7 @@ struct ComposerAttachmentSheet<Store: ConversationStoreProtocol>: View {
                     if !store.slashCommands.isEmpty {
                         commandsCard
                     }
-                    Text("拍照/相册图片按所选质量压缩后加入草稿；文件会复制到当前工作区 uploads/ 并在发送时附带相对路径；生成中暂不可添加附件。")
+                    Text(footerNote)
                         .font(.system(size: 11.5))
                         .foregroundStyle(HMColor.textTertiary)
                         .lineSpacing(2)
@@ -52,16 +52,28 @@ struct ComposerAttachmentSheet<Store: ConversationStoreProtocol>: View {
     /// 媒体/附件入口统一分组：拍照 → 从相册选择图片 → 添加文件（附件），三行同样式。
     private var mediaCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HMSettingRowHeader(icon: "paperclip", title: "添加附件", subtitle: "拍照、相册与本地文件", tint: HMColor.accent)
+            HMSettingRowHeader(icon: "paperclip",
+                               title: "添加附件",
+                               subtitle: store.capabilities.supportsFileAttachments ? "拍照、相册与本地文件" : "拍照与相册图片",
+                               tint: HMColor.accent)
             VStack(spacing: 8) {
                 actionRow(icon: "camera", title: "拍照", subtitle: "按当前图片质量处理后加入草稿", action: onTakePhoto)
                 actionRow(icon: "photo.on.rectangle", title: "从相册选择图片", subtitle: "最多选择 20 张，按下方图片质量预处理", action: onPickPhoto)
-                // 文件选择器由 UIKit 从附件 sheet 之上呈现，关闭后统一收起本 sheet，避免同链 dismiss 竞态。
-                actionRow(icon: "paperclip", title: "添加文件（附件）", subtitle: "复制到工作区 uploads/，可多选", dismissBeforeAction: false, action: onPickFile)
+                if store.capabilities.supportsFileAttachments {
+                    // 文件选择器由 UIKit 从附件 sheet 之上呈现，关闭后统一收起本 sheet，避免同链 dismiss 竞态。
+                    actionRow(icon: "paperclip", title: "添加文件（附件）", subtitle: "复制到工作区 uploads/，可多选", dismissBeforeAction: false, action: onPickFile)
+                }
             }
         }
         .padding(.horizontal, 4)
         .padding(.vertical, 8)
+    }
+
+    private var footerNote: String {
+        if store.capabilities.supportsFileAttachments {
+            return "拍照/相册图片按所选质量压缩后加入草稿；文件会复制到当前工作区 uploads/ 并在发送时附带相对路径；生成中暂不可添加附件。"
+        }
+        return "拍照/相册图片按所选质量压缩后加入草稿，发送到当前远程电脑端会话；生成中暂不可添加图片。"
     }
 
     private var qualityCard: some View {

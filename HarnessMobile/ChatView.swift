@@ -1831,7 +1831,7 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
                 attachmentTray
                     .padding(.bottom, 6)
             }
-            if store.capabilities.supportsComposerAttachments, !pendingFiles.isEmpty {
+            if store.capabilities.supportsFileAttachments, !pendingFiles.isEmpty {
                 fileTray
                     .padding(.bottom, 6)
             }
@@ -1855,12 +1855,10 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
                     ZStack(alignment: .topLeading) {
                         if draft.isEmpty {
                             Text(composerActive
-                                 ? (store.capabilities.supportsComposerAttachments
-                                    ? "发消息或创建任务，/ 调用指令，@ 文件或对话"
-                                    : "发消息给远程 Agent…")
+                                 ? composerPlaceholderText
                                  : "发消息")
-                                .font(.system(size: 16 * settings.chatFontScale))
-                                .foregroundStyle(HMColor.textTertiary)
+                                 .font(.system(size: 16 * settings.chatFontScale))
+                                 .foregroundStyle(HMColor.textTertiary)
                                 .lineLimit(1)
                                 .allowsHitTesting(false)
                                 .accessibilityHidden(true)
@@ -2108,9 +2106,28 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
         .buttonStyle(.plain)
         .disabled(!store.isReady || store.isSending)
         .opacity((!store.isReady || store.isSending) ? 0.4 : 1)
-        .accessibilityLabel(store.capabilities.supportsComposerAttachments
-                            ? "添加图片、拍照、文件或斜杠命令"
-                            : "远程附件与命令入口待接入")
+        .accessibilityLabel(attachButtonAccessibilityLabel)
+    }
+
+    /// 展开态输入栏占位按能力区分：本机保持原长文案；仅图片能力提示图片；无附件能力保持诚实占位。
+    private var composerPlaceholderText: String {
+        if store.capabilities.supportsFileAttachments {
+            return "发消息或创建任务，/ 调用指令，@ 文件或对话"
+        }
+        if store.capabilities.supportsComposerAttachments {
+            return "发消息或添加图片…"
+        }
+        return "发消息给远程 Agent…"
+    }
+
+    private var attachButtonAccessibilityLabel: String {
+        if store.capabilities.supportsFileAttachments {
+            return "添加图片、拍照、文件或斜杠命令"
+        }
+        if store.capabilities.supportsComposerAttachments {
+            return "添加图片或拍照"
+        }
+        return "远程附件与命令入口待接入"
     }
 
     private var modelChip: some View {

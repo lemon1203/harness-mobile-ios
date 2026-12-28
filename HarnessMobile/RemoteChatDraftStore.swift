@@ -72,6 +72,15 @@ final class RemoteChatDraftStore: ObservableObject {
         setText(text, for: key)
     }
 
+    /// 发送失败/取消一次性回填文字与图片：仅当当前草稿完全为空时写入，无内容不写。
+    func restoreIfEmpty(text: String, images: [PendingImageAttachment], for key: String) {
+        guard (drafts[key]?.isEmpty ?? true), !text.isEmpty || !images.isEmpty else { return }
+        var draft = drafts[key] ?? Draft()
+        draft.text = text
+        draft.images = images
+        store(draft, for: key)
+    }
+
     func noteFocus(for key: String) {
         focusKey = key
     }

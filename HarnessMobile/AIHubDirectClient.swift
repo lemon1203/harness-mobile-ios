@@ -89,6 +89,18 @@ struct AIHubSessionActivity: Equatable {
     }
 }
 
+/// 远端消息里的图片块：内联字节（`data`）或分片上传完成后的 `uploadId`（由插件在 session/send 时换回内联）。
+struct AIHubOutboundImage: Equatable {
+    enum Source: Equatable {
+        case inline(Data)
+        case uploaded(uploadId: String)
+    }
+
+    let mediaType: String
+    let name: String?
+    let source: Source
+}
+
 enum AIHubDirectError: Error, LocalizedError, Equatable {
     case invalidBaseURL
     case invalidTicket
@@ -1063,26 +1075,173 @@ final class AIHubDirectClient {
 
     // MARK: - M2a 写入（发送/停止需要 input 权限；仅完整配对档具备，readonly/approve 会得到 403）
 
-    /// POST `/api/mobile/v1/session/send`：发送单文本消息或 `/` 命令；clientMessageId 幂等。
+    // MARK: - 远程图片上传（仅 v2 JSON 分片，不协商 caps.wire=bin；权限与请求上限由插件处理）
+
+    /// POST `/api/mobile/v1/upload/begin` → `upload/chunk` → `upload/finish`（v2 JSON 分支，不传 caps/destPath）。
+    /// 成功后返回 uploadId，可交给 `AIHubOutboundImage.Source.uploaded(uploadId:)` 随 `session/send` 发送。
+    /// 任一步失败/取消都会尽力 `upload/abort`（取消时先发 abort 再抛 CancellationError），再抛原错误。
+    /// 不记录/打印图片字节、base64 或上传内容；错误沿用现有 AIHubDirectError 映射。
+    func uploadImage(sessionId: String, data: Data, mediaType: String, name: String) async throws -> String {
+        let trimmedSessionId = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedSessionId.isEmpty else { throw AIHubDirectError.invalidRequest("缺少 sessionId。") }
+        guard !data.isEmpty else { throw AIHubDirectError.invalidRequest("图片数据不能为空。") }
+        let safeName = Self.safeUploadName(name)
+
+        try Task.checkCancellation()
+        let beginReply = try await send(method: "POST",
+                                        path: "upload/begin",
+                                        jsonBody: ["name": safeName, "sessionId": trimmedSessionId])
+        guard (beginReply["ok"] as? Bool) == true,
+              let rawUploadID = beginReply["uploadId"] as? String else {
+            throw AIHubDirectError.invalidResponse
+        }
+        let uploadId = rawUploadID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !uploadId.isEmpty else { throw AIHubDirectError.invalidResponse }
+        let chunkSize = Self.uploadChunkSize(from: beginReply["chunkSize"])
+
+        do {
+            var offset = 0
+            var index = 0
+            while offset < data.count {
+                try Task.checkCancellation()
+                let end = min(offset + chunkSize, data.count)
+                let slice = data.subdata(in: offset..<end)
+                let reply = try await send(method: "POST",
+                                           path: "upload/chunk",
+                                           jsonBody: [
+                                               "uploadId": uploadId,
+                                               "index": index,
+                                               "data": slice.base64EncodedString(),
+                                           ])
+                try Task.checkCancellation()
+                // 插件 v2 成功回 `{ok:true, received, receivedBytes}`；只要没有明确 ok:false 即视为该片已收。
+                if (reply["ok"] as? Bool) == false { throw AIHubDirectError.invalidResponse }
+                offset = end
+                index += 1
+            }
+
+            try Task.checkCancellation()
+            let finishReply = try await send(method: "POST",
+                                             path: "upload/finish",
+                                             jsonBody: ["uploadId": uploadId])
+            guard (finishReply["ok"] as? Bool) == true else { throw AIHubDirectError.invalidResponse }
+            return uploadId
+        } catch {
+            await abortUpload(uploadId: uploadId)
+            if error is CancellationError || Task.isCancelled { throw CancellationError() }
+            throw error
+        }
+    }
+
+    /// 尽力回收未完成的上传；abort 自身的任何失败都忽略。
+    /// 用非结构化 Task 脱离调用方的取消状态：已取消的 Task 里直接 await URLSession 会被立即取消，abort 就发不出去。
+    private func abortUpload(uploadId: String) async {
+        let client = self
+        let task = Task {
+            _ = try? await client.send(method: "POST",
+                                       path: "upload/abort",
+                                       jsonBody: ["uploadId": uploadId])
+        }
+        await task.value
+    }
+
+    /// 上传文件名清洗（与插件 sanitizeName 同口径）：只取最后一段、替换文件系统保留/控制字符、压缩空白、
+    /// 去前导点、限长 120 字符并尽量保留扩展名；清洗后为空则保底 "image.jpg"。
+    private static func safeUploadName(_ raw: String) -> String {
+        let slashed = raw.replacingOccurrences(of: "\\", with: "/")
+        let base = slashed.split(separator: "/", omittingEmptySubsequences: false).last.map { String($0) } ?? ""
+        var replaced = ""
+        replaced.reserveCapacity(base.count)
+        for ch in base {
+            let hasControlScalar = ch.unicodeScalars.contains { scalar in
+                scalar.value < 0x20 || scalar.value == 0x7f
+            }
+            let isReserved = ch == "/" || ch == "\\" || ch == ":" || ch == "*"
+                || ch == "?" || ch == "\"" || ch == "<" || ch == ">" || ch == "|"
+            replaced.append((hasControlScalar || isReserved) ? "_" : ch)
+        }
+        var cleaned = replaced
+            .split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: " ")
+        while cleaned.hasPrefix(".") { cleaned.removeFirst() }
+        cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return "image.jpg" }
+        guard cleaned.count > 120 else { return cleaned }
+
+        var ext = ""
+        if let dot = cleaned.lastIndex(of: "."), dot > cleaned.startIndex {
+            ext = String(cleaned[dot...].prefix(16))
+        }
+        let stem = cleaned.prefix(max(0, 120 - ext.count))
+        return String(stem) + ext
+    }
+
+    /// 读取 upload/begin 的 chunkSize（NSNumber/Int/Double 均可，取整）；非有限、非正或缺失回退 256 KiB，上限夹到 2 MiB。
+    private static func uploadChunkSize(from raw: Any?) -> Int {
+        let fallback = 256 * 1024
+        let maximum = 2 * 1024 * 1024
+        let numeric: Double?
+        if let number = raw as? NSNumber {
+            numeric = number.doubleValue
+        } else if let value = raw as? Int {
+            numeric = Double(value)
+        } else if let value = raw as? Double {
+            numeric = value
+        } else {
+            numeric = nil
+        }
+        guard let numeric, numeric.isFinite, numeric >= 1 else { return fallback }
+        let integral = numeric.rounded(.down)
+        guard integral >= 1 else { return fallback }
+        return Int(min(integral, Double(maximum)))
+    }
+
+    /// POST `/api/mobile/v1/session/send`：发送文本、图片（内联 data 或分片上传后的 uploadId）或纯图片消息；
+    /// clientMessageId 幂等。`images` 放在参数末尾并带默认值，旧的 `sendMessage(sessionId:text:mode:clientMessageId:)` 调用保持兼容。
     func sendMessage(sessionId: String,
                      text: String,
                      mode: String? = nil,
-                     clientMessageId: String = UUID().uuidString.lowercased()) async throws -> JSONObject {
+                     clientMessageId: String = UUID().uuidString.lowercased(),
+                     images: [AIHubOutboundImage] = []) async throws -> JSONObject {
         let trimmedSessionId = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedSessionId.isEmpty else { throw AIHubDirectError.invalidRequest("缺少 sessionId。") }
         let trimmedClientID = clientMessageId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedClientID.isEmpty, trimmedClientID.count <= 200 else {
             throw AIHubDirectError.invalidRequest("clientMessageId 无效：需要 1–200 个字符。")
         }
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 允许纯图片：text 去空白为空但 images 非空；两者都空才拒绝。
+        guard !trimmedText.isEmpty || !images.isEmpty else {
             throw AIHubDirectError.invalidRequest("消息内容不能为空。")
         }
         if let mode, mode != "queue" && mode != "steer" {
             throw AIHubDirectError.invalidRequest("mode 仅支持 queue 或 steer。")
         }
+        var content: [JSONObject] = []
+        if !trimmedText.isEmpty {
+            content.append(["type": "text", "text": text])
+        }
+        for image in images {
+            var block: JSONObject = ["type": "image", "mediaType": image.mediaType]
+            if let name = image.name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+                block["name"] = name
+            }
+            switch image.source {
+            case .inline(let data):
+                guard !data.isEmpty else { throw AIHubDirectError.invalidRequest("图片数据不能为空。") }
+                block["data"] = data.base64EncodedString()
+            case .uploaded(let uploadId):
+                let trimmedUploadID = uploadId.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmedUploadID.isEmpty else {
+                    throw AIHubDirectError.invalidRequest("图片 uploadId 不能为空。")
+                }
+                block["uploadId"] = trimmedUploadID
+            }
+            content.append(block)
+        }
         var body: JSONObject = [
             "sessionId": trimmedSessionId,
-            "content": [["type": "text", "text": text]],
+            "content": content,
             "clientMessageId": trimmedClientID,
         ]
         if let mode { body["mode"] = mode }
