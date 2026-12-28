@@ -6,7 +6,12 @@
 
 ## 当前状态（2026-12-29）
 
-- **最新版本：build 95（官方过程/运行状态对齐、上下文压缩折叠、远程非图片文件附件、顶部遮罩与长会话性能，本次提交待推送）**。build 95 内容：
+- **最新版本：build 96（远程审批/提问交互 + #95 编译修复，本次提交待推送）**。build 96 内容：
+  - **远程审批**：接 SSE `approval/requested|resolved` 与 `POST approval/respond`；审批卡展示官方字段（toolName、reason、fact/factHighlight、command 原文，command 可展开/等宽/选择），仅“允许一次/拒绝”两个插件真实支持的动作，不造 Always/remember；提交失败/409 not-pending/403 保留卡片并在卡内显示真实错误，`accepted:true` 才清卡；在途作答绑定会话/卡身份令牌，换卡/resync/结算后旧请求不会清掉新卡或写错错误；resync 清挂起卡，重连由插件补发。
+  - **远程提问**：接 SSE `question/requested|resolved` 与 `POST question/respond`；新增原生 Sheet 问题卡：题头/题干（displayQuestion 本地化优先）、detail（Markdown/code/diff）、真实 http/https links、单选/多选选项与推荐标记、自定义输入（审批类 intent 隐藏，宿主不授权自由文本）、每题跳过/跳过全部、提交可用性、错误保留卡内；按官方 `{answers:[{id,selected,custom?}]}` 回传（单选 custom→selected:[]，多选保留选择+custom，跳过→selected:[]；推荐后缀仅在不与其它选项冲突时剥离）；换卡 `.id` + 草稿重置，避免串题。
+  - **#95 编译修复**：`ChatView.swift` 的 `ChatTimelineRenderSnapshot.init` 非法 `for … where …, let turn` 改为合法循环 + `guard let turn`，语义不变；`grep` 全工程无同类模式。
+  - **验证**：`check.py` PASS（95 Swift）、两套 replay、`git diff --check` 0；Kimi `workbuddygjb/kimi-k3.2-flash` 独立审查（无 P0，P1/P2 已修）；Windows 无 swiftc，未本地编译；CI #96/真机待验收。
+- **build 95（`342f4e7`，已推送；CI #95 build 失败于 ChatView.swift:345，由 build 96 修复）：官方过程/运行状态对齐、上下文压缩折叠、远程非图片文件附件、顶部遮罩与长会话性能。**
   - **过程与运行状态**：聊天 UI 隐藏历史重建降级说明；过程组展开内容整组收进圆角卡；思考/工具行只留官方标题；鱼尾用官方 60 帧 APNG 精灵图 3.0s 循环；运行态文字/鱼尾改官方亮/暗蓝，过程标题/计时文字改 15° 左→右高光带扫过；复制/用量/时间只在每轮收口后的最终助手回复显示。
   - **上下文压缩**：远程 compaction 行不再展开完整摘要，改官方式单行 marker（上下文已压缩 · 已压缩 N 条历史记录…），点按后用独立 sheet 查看完整摘要 Markdown；running/failed 有对应状态。
   - **远程文件附件**：`+` 菜单新增非图片文件附件；文件经 `upload/begin→chunk→finish` 上传到电脑端本会话收件箱，以 `@路径`（含空格 `@"路径"`）随 text 发送；支持纯文件/图文混发，失败/取消恢复文字+图片+文件草稿并保留暂存，成功后清理暂存。
@@ -100,14 +105,15 @@
 - build 56 = **M2a 远程可对话首版**：统一 `ChatView` 里的远程会话支持发送文本、停止生成、SSE v2 实时流（`/session/stream`）、重连退避、`resync-required` 回退权威快照、乐观消息 + `clientMessageId` 幂等 + `/session/delivery` 不确定结果核对 + 失败恢复草稿 + 403 降级只读。
 - 之前关键节点：build 49 修完 5 条真机 UI/行为反馈（用户确认没问题）；build 52/53 抽取 `ConversationStoreProtocol` 并把 `ChatView` 等泛型化（CI 编译错由 53 修，用户真机确认本机回归正常）；build 54 远程只读接入统一 `ChatView`（`RemoteConversationStore` 只读版，真机可用，但暴露“更早消息加载卡住”）；build 55 修为连续翻页 drain；build 56 重写 `RemoteConversationStore` 加入发送/停止/SSE，并保留 55 的修复；build 57 以独立游标显式单页替代 55 的 drain。
 - **本机回归正常**（build 53 真机确认）。**build 54 真机确认**统一 ChatView 远程只读页可显示、无闪退。
-- **仍缺（后续）**：远程审批/提问交互、语音、远程 Agent 权限/团队切换、目标/待办/统计、队列/插话、远程 `/session/search`、真实未读/已读、Compact/真实会话导出、APNs 后台推送尚未接；远程模型切换（`session/models` + `session/select-model`）和远程新建会话（`session/new`）已在 build 79 接入；远程非图片文件附件已在 build 95 接入；媒体列表基于已加载消息中的图片/文件/链接（不额外全量索引服务端；build 94 起远程历史图片会真实加载并缓存，未加载/不可用时诚实占位）；会话信息中未读/压缩/分享只保留占位，本机删除走真实回收站，远程无删除/回收站端点故隐藏；远程写动作（置顶/重命名/分叉/归档/取消归档/工作区重命名/加目录/删除）已在 build 78 按真实插件端点与权限门控接入；斜杠命令只提示不显示输出；旧 `RemoteHistoryView/Store` 暂留回退。
+- **仍缺（后续）**：语音、远程 Agent 权限/团队切换、目标/待办/统计、队列/插话、远程 `/session/search`、真实未读/已读、Compact/真实会话导出、APNs 后台推送尚未接；远程模型切换（`session/models` + `session/select-model`）和远程新建会话（`session/new`）已在 build 79 接入；远程非图片文件附件已在 build 95 接入；远程审批/提问交互已在 build 96 接入；媒体列表基于已加载消息中的图片/文件/链接（不额外全量索引服务端；build 94 起远程历史图片会真实加载并缓存，未加载/不可用时诚实占位）；会话信息中未读/压缩/分享只保留占位，本机删除走真实回收站，远程无删除/回收站端点故隐藏；远程写动作（置顶/重命名/分叉/归档/取消归档/工作区重命名/加目录/删除）已在 build 78 按真实插件端点与权限门控接入；斜杠命令只提示不显示输出；旧 `RemoteHistoryView/Store` 暂留回退。
 - 未提交的 ESM 模拟器 WIP（`nodejs-project/patches/plugins/ios-runtime/{node-cli,node-worker-harness}.mjs`、`nodejs-project/tests/node-esm.test.mjs`）**永久不推**，不要混入任何提交。
 
 ## 最近版本
 
 | build | 提交 | 内容 | 状态 |
 |---|---|---|---|
-| 95 | 本次提交 | 官方过程/运行状态对齐（隐藏降级说明、过程组卡、标题精简、60 帧鱼尾、官方蓝色+扫光）；每轮收口 footer/复制；上下文压缩单行 marker+摘要 sheet；远程非图片文件附件（收件箱上传+`@路径`）；顶部遮罩纯 canvas smoothstep；长会话双向窗口化/渲染快照/单次锚点补偿 + 远程缓存/增量历史/flow 版本/跳转批量暂存 | 本次推送；check.py（95 Swift）/两套 replay/diff check 通过；hy4.1-flash + Kimi 审查 P0/P1 已修；Windows 未编译；CI/真机待验收 |
+| 96 | 本次提交 | 远程审批/提问交互（SSE approval/question 请求/结算、approval/question respond、官方字段审批卡/问题 Sheet、真实错误保留卡、在途令牌防换卡串写、CUA 选项限制）；修复 #95 ChatView for-where 编译错 | 本次推送；check.py（95 Swift）/两套 replay/diff check 通过；Kimi 独立审查 P0 无、P1/P2 已修；Windows 未编译；CI/真机待验收 |
+| 95 | `342f4e7` | 官方过程/运行状态对齐（隐藏降级说明、过程组卡、标题精简、60 帧鱼尾、官方蓝色+扫光）；每轮收口 footer/复制；上下文压缩单行 marker+摘要 sheet；远程非图片文件附件（收件箱上传+`@路径`）；顶部遮罩纯 canvas smoothstep；长会话双向窗口化/渲染快照/单次锚点补偿 + 远程缓存/增量历史/flow 版本/跳转批量暂存 | 已推送；**CI #95 build 失败**（`ChatView.swift:345` for-where 可选绑定），由 build 96 修；真机待验收 |
 | 94 | `bbe9ea7` | 远程历史图片真实加载/磁盘缓存（64MB 上限）/媒体页缩略图；画廊与单图预览按 OpenCode 默认查看器重做（黑底、控件隐藏+单击切换、左上 50pt 关闭、居中真实文件名、右下 48pt 胶囊保存/分享 44×44、下滑缩放淡出、解码缓存/saveToken） | 已推送；CI/真机待验收 |
 | 93 | `ee9427f` | 助手输出无头像全宽、去自建输入占位/光标；聊天流去文件卡片；远程 75ms 合并刷新；实时思考详情叠加/节流刷新/防无限转圈；官方 DSH 文案与状态保留 | 已推送；CI/真机待验收 |
 | 92 | `e739ad4` | 远程图片附件发送：能力位拆图片/文件；`AIHubDirectClient` 增加 v2 分片 upload 与带图 `session/send`（≤1.5MB 内联/大图 uploadId）；远程草稿 text+images、乐观/回声/历史本地像素缓存、上传取消与失败/不确定恢复；远程 `+` 打开图片入口 | 已推送；CI/真机待验收 |
@@ -240,7 +246,7 @@ Remove-Item "$repo\tools\dev_checks\__pycache__" -Recurse -Force -ErrorAction Si
 | Target / Scheme | HarnessMobile |
 | Bundle ID | com.lemon1203.harnessmobile |
 | URL Scheme | harnessmobile |
-| 版本 | MARKETING_VERSION `1.0.0`；CURRENT_PROJECT_VERSION 以 `project.yml` 为准（当前 build 95：官方过程/运行态、压缩折叠、远程文件附件、顶部遮罩与长会话性能，推送后 CI/真机验收） |
+| 版本 | MARKETING_VERSION `1.0.0`；CURRENT_PROJECT_VERSION 以 `project.yml` 为准（当前 build 96：远程审批/提问交互 + #95 编译修复，推送后 CI/真机验收） |
 
 ## 产品定位与固定分工（长期约束）
 

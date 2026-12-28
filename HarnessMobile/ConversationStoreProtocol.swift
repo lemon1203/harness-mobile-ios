@@ -26,10 +26,18 @@ protocol ConversationStoreProtocol: ObservableObject {
 
     var pendingApproval: ApprovalInfo? { get }
     var isRespondingApproval: Bool { get }
+    /// 审批作答失败（409 not-pending / 403 / 网络）时保留卡片并显示的真实错误；无错误为 nil。
+    var approvalErrorText: String? { get }
     var lastTurnFailed: Bool { get }
     var turnStartedAt: Date? { get }
     var turnEndedAt: Date? { get }
     var activityItems: [ActivityItem] { get }
+
+    /// 远程提问卡：当前等待作答的一批题；本地/无提问为 nil。
+    var pendingQuestion: PendingQuestionRequest? { get }
+    var isRespondingQuestion: Bool { get }
+    /// 提问作答失败（409/400/网络）时保留卡片并显示的真实错误；无错误为 nil。
+    var questionErrorText: String? { get }
 
     // MARK: - 历史分页状态（只读）
 
@@ -113,6 +121,7 @@ protocol ConversationStoreProtocol: ObservableObject {
     func cancelCurrentTurn()
     func executeSlashCommand(_ line: String, images: [Data]) async -> SlashCommandResult
     func respondApproval(allow: Bool)
+    func respondQuestion(_ answers: [UserQuestionAnswerItem])
     func setPermission(_ value: String) async
     func dismissError()
 
@@ -134,6 +143,15 @@ protocol ConversationStoreProtocol: ObservableObject {
     func resumeGoal() async throws
     func editGoal(objective: String) async throws
     func clearGoal() async throws
+}
+
+/// 本地默认：本机 DSH 不实现远程提问卡，读为空态、作答为空操作；`ConversationStore` 无需覆写。
+extension ConversationStoreProtocol {
+    var approvalErrorText: String? { nil }
+    var pendingQuestion: PendingQuestionRequest? { nil }
+    var isRespondingQuestion: Bool { false }
+    var questionErrorText: String? { nil }
+    func respondQuestion(_ answers: [UserQuestionAnswerItem]) { }
 }
 
 /// 本机 DSH 实现显式遵循统一聊天界面协议（零行为改动；原有 `ConversationStore` 成员全部保留）。

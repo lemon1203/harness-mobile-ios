@@ -117,7 +117,65 @@ struct ApprovalInfo: Identifiable, Equatable {
     let callId: String?
     let detail: String?
     let reason: String?
+    /// 远程审批卡：插件下发的审批身份（回答与结算帧按它比对）；本地构造默认 nil。
+    let approvalId: String? = nil
+    /// 远程审批卡的事实行（电脑从工具参数折出的一句人话）；本地构造默认 nil。
+    let fact: String? = nil
+    /// 事实行是否高亮（危险动作）；本地构造默认 false。
+    let factHighlight: Bool = false
+    /// 危险命令的原文（仅命令类工具有）；本地构造默认 nil。
+    let command: String? = nil
     var id: String { requestId }
+}
+
+/// 远程提问卡的单个选项（`options[]` 项）。
+struct UserQuestionOption: Equatable, Identifiable {
+    let label: String
+    let description: String?
+    var id: String { label }
+}
+
+/// 远程提问卡的一道题；只保留插件转发的作答/展示字段，宿主内部句柄（如 callId）不外泄。
+struct UserQuestionItem: Equatable, Identifiable {
+    let id: String
+    let question: String
+    let header: String?
+    let detail: String?
+    /// `code` / `diff` 等详情格式，原样透传；无值时 nil。
+    let detailFormat: String?
+    let links: [String]
+    let options: [UserQuestionOption]
+    let multiSelect: Bool
+    /// `intent.kind`（`plan-review` / `approval` / …）；无 intent 时 nil。
+    let intentKind: String?
+    /// `intent.approve` / `intent.reject` 标签（授权卡用）。
+    let approveLabel: String?
+    let rejectLabel: String?
+    /// `intent.display.question` 按 zh-Hans 优先选出的题面；无则 nil。
+    let displayQuestion: String?
+    /// `intent.display.detail` 按 zh-Hans 优先选出的说明；无则 nil。
+    let displayDetail: String?
+}
+
+/// 一条仍在等待手机作答的远程提问请求（同一 rpcId 一批题）。
+struct PendingQuestionRequest: Equatable, Identifiable {
+    let rpcId: String
+    let sessionId: String
+    let questions: [UserQuestionItem]
+    var id: String { rpcId }
+}
+
+/// 提问提交时单题的答案；`custom` 非空才携带。
+struct UserQuestionAnswerItem: Equatable {
+    let id: String
+    let selected: [String]
+    let custom: String?
+
+    init(id: String, selected: [String], custom: String? = nil) {
+        self.id = id
+        self.selected = selected
+        self.custom = custom
+    }
 }
 
 struct ActivityItem: Identifiable, Equatable {

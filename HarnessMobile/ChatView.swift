@@ -342,7 +342,8 @@ private final class ChatTimelineRenderSnapshot<Store: ConversationStoreProtocol>
         indexByID = idIndex
 
         var assistants: [Int: [String]] = [:]
-        for message in all where message.role == .assistant, let turn = message.turn, !message.text.isEmpty {
+        for message in all where message.role == .assistant && !message.text.isEmpty {
+            guard let turn = message.turn else { continue }
             assistants[turn, default: []].append(message.id.uuidString)
         }
         assistantIDsByTurn = assistants
@@ -565,6 +566,13 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
         )
     }
 
+    private var questionSheetBinding: Binding<PendingQuestionRequest?> {
+        Binding(
+            get: { store.pendingQuestion },
+            set: { _ in }
+        )
+    }
+
     private var panelAnimation: Animation? {
         reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.86)
     }
@@ -644,9 +652,21 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
             }
         }
         .sheet(item: approvalBinding) { approval in
-            ApprovalSheet(approval: approval, isBusy: store.isRespondingApproval) { allow in
+            ApprovalSheet(approval: approval, isBusy: store.isRespondingApproval, errorText: store.approvalErrorText) { allow in
                 store.respondApproval(allow: allow)
             }
+            .id(approval.requestId)
+            .interactiveDismissDisabled(true)
+        }
+        .sheet(item: questionSheetBinding) { request in
+            QuestionSheet(
+                request: request,
+                isBusy: store.isRespondingQuestion,
+                errorText: store.questionErrorText
+            ) { answers in
+                store.respondQuestion(answers)
+            }
+            .id(request.rpcId)
             .interactiveDismissDisabled(true)
         }
         .sheet(isPresented: $showGoalSheet) {
@@ -3507,7 +3527,44 @@ struct MessageBubble: View {
 struct ApprovalSheet: View {
     let approval: ApprovalInfo
     let isBusy: Bool
+    let errorText: String?
     let onDecision: (Bool) -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var commandExpanded = false
+
+    private var factText: String? {
+        guard let raw = approval.fact?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        return raw
+    }
+
+    private var commandText: String? {
+        guard let raw = approval.command?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        return raw
+    }
+
+    private var detailText: String? {
+        guard let raw = approval.detail?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        return raw
+    }
+
+    private var reasonText: String? {
+        guard let raw = approval.reason?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        return raw
+    }
+
+    /// 后端不同来源可能把同一段路径/命令同时填进 detail、fact、command；只保留一份，避免重复刷屏。
+    private var showsDetail: Bool {
+        guard let detail = detailText else { return false }
+        if detail == factText || detail == commandText { return false }
+        if let fact = factText, fact.contains(detail), detail.count < fact.count { return false }
+        return true
+    }
+
+    private var showsCommand: Bool {
+        guard let command = commandText else { return false }
+        return command != factText
+    }
 
     var body: some View {
         NavigationStack {
@@ -3536,11 +3593,25 @@ struct ApprovalSheet: View {
 
                     VStack(alignment: .leading, spacing: 0) {
                         approvalRow(icon: "wrench.and.screwdriver", title: "操作", value: toolDisplayName(approval.toolName))
-                        if let detail = approval.detail, !detail.isEmpty {
+                        if let fact = factText {
+                            HMDivider(leadingInset: 29)
+                            approvalRow(
+                                icon: approval.factHighlight ? "exclamationmark.triangle.fill" : "doc.text",
+                                title: "请求内容",
+                                value: fact,
+                                valueColor: approval.factHighlight ? HMColor.warning : HMColor.textPrimary,
+                                bold: approval.factHighlight
+                            )
+                        }
+                        if showsCommand, let command = commandText {
+                            HMDivider(leadingInset: 29)
+                            commandRow(command)
+                        }
+                        if showsDetail, let detail = detailText {
                             HMDivider(leadingInset: 29)
                             approvalRow(icon: "scope", title: "目标", value: shortenToolPath(detail), mono: true)
                         }
-                        if let reason = approval.reason, !reason.isEmpty {
+                        if let reason = reasonText, reason != factText {
                             HMDivider(leadingInset: 29)
                             approvalRow(icon: "text.alignleft", title: "说明", value: approvalReasonText(reason))
                         }
@@ -3548,6 +3619,10 @@ struct ApprovalSheet: View {
                     .padding(.horizontal, 14)
                     .padding(.vertical, 3)
                     .hmCard(radius: 18, fill: HMColor.surface, shadow: false)
+
+                    if let errorText, !errorText.isEmpty {
+                        quietErrorLine(errorText)
+                    }
 
                     HStack(alignment: .top, spacing: 8) {
                         Image(systemName: "lock.shield")
@@ -3562,37 +3637,9 @@ struct ApprovalSheet: View {
                     }
                     .padding(.horizontal, 2)
 
-                    VStack(spacing: 10) {
-                        Button {
-                            HMHaptics.press()
-                            onDecision(true)
-                        } label: {
-                            HStack(spacing: 8) {
-                                if isBusy {
-                                    ProgressView()
-                                        .controlSize(.small)
-                                } else {
-                                    Image(systemName: "checkmark")
-                                        .font(.system(size: 13, weight: .bold))
-                                }
-                                Text("允许一次")
-                            }
-                        }
-                        .buttonStyle(HMButtonStyle(kind: .primary, height: 50))
-                        .disabled(isBusy)
-
-                        Button(role: .destructive) {
-                            HMHaptics.tap()
-                            onDecision(false)
-                        } label: {
-                            HStack(spacing: 8) {
-                                Image(systemName: "xmark")
-                                    .font(.system(size: 12, weight: .bold))
-                                Text("拒绝")
-                            }
-                        }
-                        .buttonStyle(HMButtonStyle(kind: .destructive, height: 50))
-                        .disabled(isBusy)
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 10) { approvalActions }
+                        VStack(spacing: 10) { approvalActions }
                     }
                     .padding(.top, 4)
                 }
@@ -3609,11 +3656,18 @@ struct ApprovalSheet: View {
     }
 
     @ViewBuilder
-    private func approvalRow(icon: String, title: String, value: String, mono: Bool = false) -> some View {
+    private func approvalRow(
+        icon: String,
+        title: String,
+        value: String,
+        mono: Bool = false,
+        valueColor: Color = HMColor.textPrimary,
+        bold: Bool = false
+    ) -> some View {
         HStack(alignment: .top, spacing: 11) {
             Image(systemName: icon)
                 .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(HMColor.textTertiary)
+                .foregroundStyle(bold ? valueColor : HMColor.textTertiary)
                 .frame(width: 18)
                 .padding(.top, 2)
             VStack(alignment: .leading, spacing: 3) {
@@ -3622,14 +3676,141 @@ struct ApprovalSheet: View {
                     .foregroundStyle(HMColor.textTertiary)
                     .tracking(0.4)
                 Text(value)
-                    .font(mono ? .system(size: 13, weight: .medium, design: .monospaced) : .system(size: 14, weight: .medium))
-                    .foregroundStyle(HMColor.textPrimary)
+                    .font(mono
+                        ? .system(size: 13, weight: bold ? .semibold : .medium, design: .monospaced)
+                        : .system(size: 14, weight: bold ? .semibold : .medium))
+                    .foregroundStyle(valueColor)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 0)
         }
         .padding(.vertical, 11)
+    }
+
+    private var approvalActions: some View {
+        Group {
+            approvalActionButton(title: "允许一次", kind: .primary, showsProgress: isBusy) {
+                HMHaptics.press()
+                onDecision(true)
+            }
+            approvalActionButton(title: "拒绝", kind: .destructive, showsProgress: false) {
+                HMHaptics.tap()
+                onDecision(false)
+            }
+        }
+    }
+
+    private enum ApprovalActionKind {
+        case primary, destructive
+    }
+
+    private func approvalActionButton(
+        title: String,
+        kind: ApprovalActionKind,
+        showsProgress: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            ZStack {
+                Text(title)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(kind == .primary ? HMColor.onInk : HMColor.danger)
+                    .opacity(showsProgress ? 0 : 1)
+                if showsProgress {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(HMColor.onInk)
+                }
+            }
+            .frame(maxWidth: .infinity, minHeight: 48)
+            .background(
+                (kind == .primary ? HMColor.ink : HMColor.danger.opacity(0.09)),
+                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(kind == .primary ? Color.clear : HMColor.danger.opacity(0.35), lineWidth: 1)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .disabled(isBusy)
+        .accessibilityLabel(title)
+    }
+
+    /// 先给一行摘要；点开后查看完整命令原文（等宽、可选择、滚动）。
+    @ViewBuilder
+    private func commandRow(_ command: String) -> some View {
+        let flattened = command.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        HStack(alignment: .top, spacing: 11) {
+            Image(systemName: "terminal")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(HMColor.textTertiary)
+                .frame(width: 18)
+                .padding(.top, 2)
+            VStack(alignment: .leading, spacing: 5) {
+                Text("命令")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(HMColor.textTertiary)
+                    .tracking(0.4)
+                Button {
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) {
+                        commandExpanded.toggle()
+                    }
+                } label: {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(flattened)
+                            .font(.system(size: 12.5, design: .monospaced))
+                            .foregroundStyle(HMColor.textPrimary)
+                            .lineLimit(commandExpanded ? nil : 2)
+                            .truncationMode(.tail)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Image(systemName: commandExpanded ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(HMColor.textSecondary)
+                            .accessibilityHidden(true)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("命令摘要：\(flattened)")
+                .accessibilityValue(commandExpanded ? "已展开" : "已折叠")
+                .accessibilityHint(commandExpanded ? "收起命令原文" : "展开查看完整命令")
+                if commandExpanded {
+                    ScrollView([.horizontal, .vertical]) {
+                        Text("\(Text(verbatim: "$ ").foregroundStyle(HMColor.textTertiary))\(Text(verbatim: command))")
+                            .font(.system(size: 12, weight: .regular, design: .monospaced))
+                            .foregroundStyle(HMColor.textPrimary)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: true, vertical: true)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 40, maxHeight: 170, alignment: .topLeading)
+                    .padding(10)
+                    .background(HMColor.codeSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.vertical, 11)
+    }
+
+    @ViewBuilder
+    private func quietErrorLine(_ message: String) -> some View {
+        Label {
+            Text(message)
+                .font(.footnote)
+                .foregroundStyle(HMColor.textSecondary)
+                .lineLimit(3)
+                .textSelection(.enabled)
+        } icon: {
+            Image(systemName: "exclamationmark.circle")
+                .font(.footnote)
+        }
+        .foregroundStyle(HMColor.textSecondary)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -3665,6 +3846,436 @@ func approvalReasonText(_ reason: String) -> String {
         return "申请一次性「\(mode)」权限：\(detail)"
     }
     return reason
+}
+
+// MARK: - 远程提问弹层（ask_user_question / plan-review / approval）
+
+private struct QuestionDraft {
+    var selected: [String] = []
+    var custom: String = ""
+    var skipped: Bool = false
+}
+
+private struct QuestionSheet: View {
+    let request: PendingQuestionRequest
+    let isBusy: Bool
+    let errorText: String?
+    let onSubmit: ([UserQuestionAnswerItem]) -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var drafts: [String: QuestionDraft] = [:]
+
+    private var sheetTitle: String {
+        switch request.questions.first?.intentKind {
+        case "plan-review": return "计划待审"
+        case "approval": return "需要授权"
+        default: return "等待你的回答"
+        }
+    }
+
+    private var subtitle: String {
+        switch request.questions.first?.intentKind {
+        case "plan-review": return "模型提交了执行计划，请审阅后选择或补充说明。"
+        case "approval": return "模型需要你的确认才能继续，请选择官方选项。"
+        default: return "模型正在等待你的回答，选择选项或直接输入。"
+        }
+    }
+
+    /// CUA 授权卡：宿主约定自由文本永不授权且 custom 非空等同拒绝，只渲染官方选项。
+    private func allowsCustom(_ question: UserQuestionItem) -> Bool {
+        question.intentKind != "approval"
+    }
+
+    private var canSubmit: Bool {
+        !isBusy && !request.questions.isEmpty && request.questions.allSatisfy { isAnswered($0) }
+    }
+
+    private func draft(for question: UserQuestionItem) -> QuestionDraft {
+        drafts[question.id] ?? QuestionDraft()
+    }
+
+    private func setDraft(_ value: QuestionDraft, for question: UserQuestionItem) {
+        drafts[question.id] = value
+    }
+
+    private func trimmedCustom(_ text: String) -> String {
+        text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func isAnswered(_ question: UserQuestionItem) -> Bool {
+        let draft = draft(for: question)
+        return draft.skipped || !draft.selected.isEmpty
+            || (allowsCustom(question) && !trimmedCustom(draft.custom).isEmpty)
+    }
+
+    private func pick(_ option: UserQuestionOption, in question: UserQuestionItem) {
+        var next = draft(for: question)
+        next.skipped = false
+        if question.multiSelect {
+            if next.selected.contains(option.label) {
+                next.selected.removeAll { $0 == option.label }
+            } else {
+                next.selected.append(option.label)
+            }
+        } else {
+            next.selected = [option.label]
+            next.custom = ""
+        }
+        setDraft(next, for: question)
+    }
+
+    private func customBinding(_ question: UserQuestionItem) -> Binding<String> {
+        Binding(
+            get: { self.draft(for: question).custom },
+            set: { text in
+                guard self.allowsCustom(question) else { return }
+                var next = self.draft(for: question)
+                next.custom = text
+                next.skipped = false
+                if !question.multiSelect && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    next.selected = []
+                }
+                self.drafts[question.id] = next
+            }
+        )
+    }
+
+    private func toggleSkip(_ question: UserQuestionItem) {
+        var next = draft(for: question)
+        next.skipped.toggle()
+        if next.skipped {
+            next.selected = []
+            next.custom = ""
+        }
+        setDraft(next, for: question)
+    }
+
+    private func submit() {
+        guard canSubmit else { return }
+        HMHaptics.press()
+        onSubmit(assembleAnswers())
+    }
+
+    private func skipAll() {
+        guard !isBusy, !request.questions.isEmpty else { return }
+        HMHaptics.tap()
+        onSubmit(request.questions.map { UserQuestionAnswerItem(id: $0.id, selected: []) })
+    }
+
+    /// 官方口径：跳过 → selected:[]；单选自定义 → selected:[] + custom；
+    /// 多选保留 selected + custom；空 custom 不传；推荐后缀在提交时尽量剥离。
+    private func assembleAnswers() -> [UserQuestionAnswerItem] {
+        request.questions.map { question in
+            let current = draft(for: question)
+            if current.skipped {
+                return UserQuestionAnswerItem(id: question.id, selected: [])
+            }
+            let custom = allowsCustom(question) ? trimmedCustom(current.custom) : ""
+            let selected = current.selected.map { Self.cleanedOptionLabel($0, options: question.options) }
+            if !question.multiSelect {
+                if !custom.isEmpty {
+                    return UserQuestionAnswerItem(id: question.id, selected: [], custom: custom)
+                }
+                return UserQuestionAnswerItem(id: question.id, selected: selected)
+            }
+            return UserQuestionAnswerItem(id: question.id, selected: selected, custom: custom.isEmpty ? nil : custom)
+        }
+    }
+
+    private static func recommendedSuffixLength(_ label: String) -> Int? {
+        let lower = label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        for suffix in ["(推荐)", "（推荐）", "(recommended)", "（recommended）"] {
+            if lower.hasSuffix(suffix) { return suffix.count }
+        }
+        return nil
+    }
+
+    private static func displayOptionLabel(_ label: String) -> String {
+        guard let length = recommendedSuffixLength(label) else { return label }
+        return String(label.trimmingCharacters(in: .whitespacesAndNewlines).dropLast(length))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 仅当剥离后的文案不与同题其它选项原名冲突时才去后缀（如 ["A", "A (推荐)"] 保留原 label）。
+    private static func cleanedOptionLabel(_ label: String, options: [UserQuestionOption]) -> String {
+        let stripped = displayOptionLabel(label)
+        guard stripped != label else { return label }
+        if options.contains(where: { $0.label == stripped }) { return label }
+        return stripped
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(subtitle)
+                            .font(.system(size: 13))
+                            .foregroundStyle(HMColor.textSecondary)
+                        if request.questions.count > 1 {
+                            Text("共 \(request.questions.count) 个问题")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(HMColor.textTertiary)
+                        }
+                    }
+
+                    ForEach(Array(request.questions.enumerated()), id: \.offset) { index, question in
+                        questionCard(question, index: index)
+                    }
+
+                    if let errorText, !errorText.isEmpty {
+                        errorRow(errorText)
+                    }
+                }
+                .padding(.horizontal, 18)
+                .padding(.top, 14)
+                .padding(.bottom, 20)
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                VStack(spacing: 10) {
+                    Button {
+                        submit()
+                    } label: {
+                        HStack(spacing: 8) {
+                            if isBusy {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Image(systemName: "paperplane.fill")
+                                    .font(.system(size: 13, weight: .semibold))
+                            }
+                            Text(isBusy ? "正在提交…" : "提交回答")
+                        }
+                    }
+                    .buttonStyle(HMButtonStyle(kind: .primary, height: 50))
+                    .disabled(!canSubmit)
+
+                    Button {
+                        skipAll()
+                    } label: {
+                        Text("跳过全部")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(HMColor.textSecondary)
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isBusy)
+                }
+                .padding(.horizontal, 20)
+                .padding(.top, 10)
+                .padding(.bottom, 12)
+                .background(HMColor.canvas)
+            }
+            .navigationTitle(sheetTitle)
+            .navigationBarTitleDisplayMode(.inline)
+        }
+        .hmSolidSheet()
+        .presentationDetents([.large])
+        .presentationContentInteraction(.scrolls)
+        .presentationDragIndicator(.hidden)
+        .onChange(of: request.rpcId) { _, _ in drafts.removeAll() }
+    }
+
+    @ViewBuilder
+    private func questionCard(_ question: UserQuestionItem, index: Int) -> some View {
+        let current = draft(for: question)
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 8) {
+                if request.questions.count > 1 {
+                    Text("\(index + 1)/\(request.questions.count)")
+                        .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(HMColor.textTertiary)
+                }
+                if let header = question.header, !header.isEmpty {
+                    Text(header)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(HMColor.textSecondary)
+                        .lineLimit(2)
+                }
+                Spacer(minLength: 0)
+                Button {
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) {
+                        toggleSkip(question)
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: current.skipped ? "forward.end.fill" : "forward.end")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text(current.skipped ? "已跳过" : "跳过")
+                    }
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(current.skipped ? HMColor.warning : HMColor.textSecondary)
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 44)
+                    .background(HMColor.fillSoft, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(isBusy)
+                .accessibilityLabel(current.skipped ? "取消跳过第\(index + 1)题" : "跳过第\(index + 1)题")
+            }
+
+            let localizedPrompt = question.displayQuestion?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let prompt = (localizedPrompt?.isEmpty == false ? localizedPrompt : nil) ?? question.question
+            Text(prompt)
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(HMColor.textPrimary)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityAddTraits(.isHeader)
+
+            if let detail = (question.displayDetail ?? question.detail), !detail.isEmpty {
+                detailView(detail, format: question.detailFormat)
+            }
+
+            let links = question.links.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            if !links.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(links.enumerated()), id: \.offset) { _, link in
+                        if let url = URL(string: link),
+                           let scheme = url.scheme?.lowercased(),
+                           scheme == "http" || scheme == "https" {
+                            Link(destination: url) {
+                                Text(link)
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(HMColor.accent)
+                                    .underline()
+                                    .textSelection(.enabled)
+                            }
+                        } else {
+                            Text(link)
+                                .font(.system(size: 12))
+                                .foregroundStyle(HMColor.textSecondary)
+                                .textSelection(.enabled)
+                        }
+                    }
+                }
+            }
+
+            if !question.options.isEmpty {
+                VStack(spacing: 0) {
+                    ForEach(Array(question.options.enumerated()), id: \.offset) { optionIndex, option in
+                        if optionIndex > 0 { HMDivider(leadingInset: 34) }
+                        optionRow(option, in: question)
+                    }
+                }
+                .background(HMColor.canvas, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            }
+
+            if !current.skipped && allowsCustom(question) {
+                let placeholder = question.options.isEmpty
+                    ? "输入你的答案"
+                    : (question.multiSelect ? "补充你的答案" : "用自己的话回答")
+                TextField(placeholder, text: customBinding(question), axis: .vertical)
+                    .font(.system(size: 14))
+                    .foregroundStyle(HMColor.textPrimary)
+                    .lineLimit(1...5)
+                    .padding(.horizontal, 14)
+                    .frame(minHeight: 44)
+                    .padding(.vertical, 8)
+                    .background(HMColor.field, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .disabled(isBusy)
+                    .accessibilityLabel("第\(index + 1)题自定义回答")
+            }
+        }
+        .padding(14)
+        .hmCard(radius: 18, fill: HMColor.surface, shadow: false)
+    }
+
+    private func optionRow(_ option: UserQuestionOption, in question: UserQuestionItem) -> some View {
+        return Button {
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) {
+                pick(option, in: question)
+            }
+        } label: {
+            let selected = draft(for: question).selected.contains(option.label)
+            let recommended = Self.recommendedSuffixLength(option.label) != nil
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                Image(systemName: selected
+                    ? (question.multiSelect ? "checkmark.square.fill" : "checkmark.circle.fill")
+                    : (question.multiSelect ? "square" : "circle"))
+                    .font(.system(size: 18, weight: .medium))
+                    .foregroundStyle(selected ? HMColor.ink : HMColor.textTertiary)
+                    .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+                    .frame(width: 22)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(Self.displayOptionLabel(option.label))
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(HMColor.textPrimary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if recommended {
+                            Text("推荐")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(HMColor.textSecondary)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(HMColor.control, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    if let description = option.description, !description.isEmpty {
+                        Text(description)
+                            .font(.system(size: 12))
+                            .foregroundStyle(HMColor.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .contentShape(Rectangle())
+            .background(selected ? HMColor.accentSurface.opacity(0.7) : Color.clear)
+        }
+        .buttonStyle(.plain)
+        .disabled(isBusy || draft(for: question).skipped)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(draft(for: question).selected.contains(option.label) ? .isSelected : [])
+    }
+
+    @ViewBuilder
+    private func detailView(_ text: String, format: String?) -> some View {
+        if format == "code" || format == "diff" {
+            ScrollView([.horizontal, .vertical]) {
+                Text(text)
+                    .font(.system(size: 12, weight: .regular, design: .monospaced))
+                    .foregroundStyle(HMColor.textPrimary)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: true, vertical: true)
+            }
+            .frame(maxWidth: .infinity, minHeight: 44, maxHeight: 220, alignment: .topLeading)
+            .padding(11)
+            .background(HMColor.codeSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        } else {
+            ScrollView {
+                HMMarkdownText(text: text, isStreaming: false)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: 280)
+            .padding(11)
+            .background(HMColor.canvas, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+    }
+
+    @ViewBuilder
+    private func errorRow(_ message: String) -> some View {
+        Label {
+            Text(message)
+                .font(.footnote)
+                .foregroundStyle(HMColor.textSecondary)
+                .lineLimit(3)
+                .textSelection(.enabled)
+        } icon: {
+            Image(systemName: "exclamationmark.circle")
+                .font(.footnote)
+        }
+        .foregroundStyle(HMColor.textSecondary)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+    }
 }
 
 // MARK: - 输入栏折叠 / 展开可动画布局（参考 OpenCode `ComposerLayout`）

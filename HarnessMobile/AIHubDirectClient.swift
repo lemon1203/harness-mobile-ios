@@ -1320,6 +1320,51 @@ final class AIHubDirectClient {
         return try await send(method: "POST", path: "session/stop", jsonBody: ["sessionId": trimmed])
     }
 
+    /// POST `/api/mobile/v1/approval/respond`：把手机侧的审批结论交回电脑端。
+    /// body `{rpcId, sessionId, approvalId, outcome, reason?}`；`outcome` 仅 `allowed-once` / `rejected`（本地 guard）。
+    /// `reason` 去空白后非空才携带。409 `not-pending` / 403 等错误由调用方保留卡片并显示真实错误。
+    func respondApproval(sessionId: String,
+                         rpcId: String,
+                         approvalId: String,
+                         outcome: String,
+                         reason: String? = nil) async throws -> JSONObject {
+        let sid = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !sid.isEmpty else { throw AIHubDirectError.invalidRequest("缺少 sessionId。") }
+        let rid = rpcId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rid.isEmpty else { throw AIHubDirectError.invalidRequest("缺少 rpcId。") }
+        let aid = approvalId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !aid.isEmpty else { throw AIHubDirectError.invalidRequest("缺少 approvalId。") }
+        guard outcome == "allowed-once" || outcome == "rejected" else {
+            throw AIHubDirectError.invalidRequest("outcome 仅支持 allowed-once 或 rejected。")
+        }
+        var body: JSONObject = [
+            "rpcId": rid,
+            "sessionId": sid,
+            "approvalId": aid,
+            "outcome": outcome,
+        ]
+        if let reason {
+            let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { body["reason"] = trimmed }
+        }
+        return try await send(method: "POST", path: "approval/respond", jsonBody: body)
+    }
+
+    /// POST `/api/mobile/v1/question/respond`：交回手机侧的提问答案。
+    /// body `{rpcId, sessionId, answer:{answers:[{id, selected, custom?}]}}`。
+    /// 409 `not-pending` / 400 `bad-request` 由调用方保留卡片并显示真实错误。
+    func respondQuestion(sessionId: String, rpcId: String, answers: [[String: Any]]) async throws -> JSONObject {
+        let sid = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !sid.isEmpty else { throw AIHubDirectError.invalidRequest("缺少 sessionId。") }
+        let rid = rpcId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rid.isEmpty else { throw AIHubDirectError.invalidRequest("缺少 rpcId。") }
+        return try await send(method: "POST",
+                              path: "question/respond",
+                              jsonBody: ["rpcId": rid,
+                                         "sessionId": sid,
+                                         "answer": ["answers": answers]])
+    }
+
     /// GET `/api/mobile/v1/session/delivery`：核对宿主是否接受某条 clientMessageId。
     func getDelivery(sessionId: String, clientMessageId: String) async throws -> JSONObject {
         let trimmedSessionID = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)

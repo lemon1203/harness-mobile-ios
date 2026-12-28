@@ -104,6 +104,37 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     @Published private(set) var remotePermissionLoadErrorText: String?
     @Published private(set) var remotePermissionBusy = false
 
+    // MARK: - 远程审批 / 提问卡（SSE 挂起；作答或结算后清空）
+
+    /// 远程审批卡：插件 SSE `approval/requested` 挂起；`approval/resolved` 或作答成功后清空。
+    @Published private(set) var pendingApproval: ApprovalInfo?
+    /// 审批正在提交中（按钮禁用）。
+    @Published private(set) var isRespondingApproval = false
+    /// 审批作答失败（409 not-pending / 403 / 网络）的真实错误；保留卡片期间展示，不静默清卡。
+    @Published private(set) var approvalErrorText: String?
+    /// 远程提问卡：插件 SSE `question/requested` 挂起；`question/resolved` 或作答成功后清空。
+    @Published private(set) var pendingQuestion: PendingQuestionRequest?
+    /// 提问正在提交中（按钮禁用）。
+    @Published private(set) var isRespondingQuestion = false
+    /// 提问作答失败（409 not-pending / 400 bad-request / 网络）的真实错误；保留卡片期间展示。
+    @Published private(set) var questionErrorText: String?
+
+    // 在途作答令牌：绑定本次提交的会话与卡身份。旧 Task 返回后据此判定是否仍能影响当前卡，
+    // 避免换卡/resync 后旧请求的 accepted 清掉新卡、旧失败/defer 写错错误或复位新卡的 busy。
+    struct ApprovalRespondToken: Equatable {
+        let id: UUID
+        let sessionID: String
+        let rpcID: String
+        let approvalID: String
+    }
+    struct QuestionRespondToken: Equatable {
+        let id: UUID
+        let sessionID: String
+        let rpcID: String
+    }
+    private var approvalRespondToken: ApprovalRespondToken?
+    private var questionRespondToken: QuestionRespondToken?
+
     /// 由 RemoteChatView 注入的 input/在线/归档门控；nil 表示不额外限制（兼容独立使用 store）。
     var remotePermissionGate: (() -> String?)?
 
@@ -2506,8 +2537,6 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
 
     // MARK: - 轮次 / 审批 / 活动过程 / 历史分页 / 本机专属默认
 
-    var pendingApproval: ApprovalInfo? { nil }
-    var isRespondingApproval: Bool { false }
     var hasMoreHistory: Bool { history.hasMore }
     var isLoadingOlderHistory: Bool { history.isLoadingOlder || olderLoadInFlight }
     var olderHistoryError: String? { history.olderErrorMessage }
@@ -3837,6 +3866,15 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         officialLiveLastStepNumber = nil
         liveChunkToolCallIDByIndex.removeAll()
         liveChunkActiveToolCallID = nil
+        // resync 会按最新游标重连，插件接入时会补发真正仍挂起的卡；本地悬挂的卡、错误与在途令牌一并清掉，避免重连后残留幽灵卡。
+        pendingApproval = nil
+        approvalErrorText = nil
+        approvalRespondToken = nil
+        isRespondingApproval = false
+        pendingQuestion = nil
+        questionErrorText = nil
+        questionRespondToken = nil
+        isRespondingQuestion = false
         bumpActivityRevision()
         resetStreamingDraftText()
         streamingDraftMessageID = nil
@@ -4192,8 +4230,84 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
                 diagnosticFlag("permissionPreset")
             }
 
+        case "approval/requested":
+            // 插件 SSE 帧：payload 顶层即卡帧（无 data 包装）；只认本会话的卡。
+            guard let sid = stringValue(payload["sessionId"]), sid == sessionID else { break }
+            let approvalRPC = stringValue(payload["rpcId"]) ?? ""
+            guard !approvalRPC.isEmpty else { break }
+            let newApprovalID = stringValue(payload["approvalId"])
+            // 换卡：若在途提交绑定的是另一张卡，作废旧令牌并复位提交态/错误，旧 Task 返回后不得影响新卡。
+            if let current = approvalRespondToken,
+               current.rpcID != approvalRPC || current.approvalID != (newApprovalID ?? "") {
+                approvalRespondToken = nil
+                isRespondingApproval = false
+                approvalErrorText = nil
+            }
+            pendingApproval = ApprovalInfo(
+                requestId: approvalRPC,
+                toolName: stringValue(payload["toolName"]) ?? "tool",
+                callId: nil,
+                detail: nil,
+                reason: stringValue(payload["reason"]),
+                approvalId: newApprovalID,
+                fact: stringValue(payload["fact"]),
+                factHighlight: ConversationActivitySupport.boolValue(payload["factHighlight"]) ?? false,
+                command: stringValue(payload["command"])
+            )
+            if approvalRespondToken == nil { isRespondingApproval = false }
+            approvalErrorText = nil
+            diagnosticFlag("approvalRequested")
+
+        case "approval/resolved":
+            guard let sid = stringValue(payload["sessionId"]), sid == sessionID else { break }
+            // 结算：无论是否匹配，作废在途令牌并复位提交态，避免旧 Task 返回后误清/误写。
+            if approvalRespondToken != nil {
+                approvalRespondToken = nil
+                isRespondingApproval = false
+            }
+            let resolvedApprovalID = stringValue(payload["approvalId"])
+            let resolvedRequestID = stringValue(payload["rpcId"])
+            if let current = pendingApproval {
+                let approvalMatches = resolvedApprovalID.map { current.approvalId == $0 } ?? false
+                let requestMatches = resolvedRequestID.map { $0 == current.requestId } ?? false
+                if approvalMatches || requestMatches {
+                    pendingApproval = nil
+                    approvalErrorText = nil
+                    diagnosticFlag("approvalResolved")
+                }
+            }
+
+        case "question/requested":
+            guard let sid = stringValue(payload["sessionId"]), sid == sessionID else { break }
+            guard let questionRPC = stringValue(payload["rpcId"]), !questionRPC.isEmpty else { break }
+            let items = parseQuestionItems(payload["questions"])
+            guard !items.isEmpty else { break }
+            // 换卡：在途提交绑定的是另一批题时作废旧令牌并复位提交态/错误。
+            if let current = questionRespondToken, current.rpcID != questionRPC {
+                questionRespondToken = nil
+                isRespondingQuestion = false
+                questionErrorText = nil
+            }
+            pendingQuestion = PendingQuestionRequest(rpcId: questionRPC, sessionId: sid, questions: items)
+            if questionRespondToken == nil { isRespondingQuestion = false }
+            questionErrorText = nil
+            diagnosticFlag("questionRequested")
+
+        case "question/resolved":
+            guard let sid = stringValue(payload["sessionId"]), sid == sessionID else { break }
+            if questionRespondToken != nil {
+                questionRespondToken = nil
+                isRespondingQuestion = false
+            }
+            guard let resolvedRPC = stringValue(payload["questionRpcId"]) else { break }
+            if pendingQuestion?.rpcId == resolvedRPC {
+                pendingQuestion = nil
+                questionErrorText = nil
+                diagnosticFlag("questionResolved")
+            }
+
         default:
-            // heartbeat / 工具调用/结果 / 审批/提问/投影/队列/工作流/未知事件：M2a 安全忽略。
+            // heartbeat / 工具调用/结果 / 投影/队列/工作流/未知事件：M2a 安全忽略。
             break
         }
         return .applied
@@ -4588,6 +4702,89 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         return text
     }
 
+    /// 从插件 `question/requested` 的 `questions` 数组解析提问卡；容错：`id`/`question` 必填，缺项整题丢弃。
+    /// 只保留插件转发的作答/展示字段；`intent.display` 按 zh-Hans 优先取题面/说明。
+    private func parseQuestionItems(_ raw: Any?) -> [UserQuestionItem] {
+        guard let entries = raw as? [Any] else { return [] }
+        var items: [UserQuestionItem] = []
+        for entry in entries {
+            guard let object = entry as? JSONObject,
+                  let id = stringValue(object["id"]), !id.isEmpty,
+                  let question = stringValue(object["question"]), !question.isEmpty else { continue }
+
+            let rawOptions = object["options"] as? [Any] ?? []
+            var options: [UserQuestionOption] = []
+            for rawOption in rawOptions {
+                guard let option = rawOption as? JSONObject,
+                      let label = stringValue(option["label"]), !label.isEmpty else { continue }
+                options.append(UserQuestionOption(label: label, description: stringValue(option["description"])))
+            }
+
+            var links: [String] = []
+            if let rawLinks = object["links"] as? [Any] {
+                for rawLink in rawLinks {
+                    let text: String?
+                    if let link = rawLink as? String {
+                        text = stringValue(link)
+                    } else if let link = rawLink as? JSONObject {
+                        text = stringValue(link["displayText"])
+                            ?? stringValue(link["text"])
+                            ?? stringValue(link["label"])
+                            ?? stringValue(link["url"])
+                            ?? stringValue(link["href"])
+                    } else {
+                        text = nil
+                    }
+                    if let text, !text.isEmpty { links.append(text) }
+                }
+            }
+
+            var intentKind: String?
+            var approveLabel: String?
+            var rejectLabel: String?
+            var displayQuestion: String?
+            var displayDetail: String?
+            if let intent = object["intent"] as? JSONObject {
+                intentKind = stringValue(intent["kind"])
+                approveLabel = stringValue(intent["approve"])
+                rejectLabel = stringValue(intent["reject"])
+                if let display = intent["display"] as? JSONObject {
+                    displayQuestion = pickDisplayText(display["question"])
+                    displayDetail = pickDisplayText(display["detail"])
+                }
+            }
+
+            items.append(UserQuestionItem(
+                id: id,
+                question: question,
+                header: stringValue(object["header"]),
+                detail: stringValue(object["detail"]),
+                detailFormat: stringValue(object["detailFormat"]),
+                links: links,
+                options: options,
+                multiSelect: ConversationActivitySupport.boolValue(object["multiSelect"]) ?? false,
+                intentKind: intentKind,
+                approveLabel: approveLabel,
+                rejectLabel: rejectLabel,
+                displayQuestion: displayQuestion,
+                displayDetail: displayDetail
+            ))
+        }
+        return items
+    }
+
+    /// 多语言文案表取值：zh-Hans 优先，其次 zh / en，再退到第一个非空字符串值。
+    private func pickDisplayText(_ raw: Any?) -> String? {
+        guard let table = raw as? JSONObject else { return stringValue(raw) }
+        for key in ["zh-Hans", "zh-Hans-CN", "zh", "en"] {
+            if let text = stringValue(table[key]), !text.isEmpty { return text }
+        }
+        for value in table.values {
+            if let text = stringValue(value), !text.isEmpty { return text }
+        }
+        return nil
+    }
+
     private func textFromBlocks(_ value: Any?) -> String {
         if let text = value as? String { return text }
         guard let blocks = value as? [Any] else { return "" }
@@ -4717,8 +4914,131 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         SlashCommandResult(kind: .error, text: "远程会话当前仅支持文本消息，暂不支持执行斜杠命令。")
     }
 
+    /// 提交远程审批结论（POST `approval/respond`）。仅 `accepted: true` 才清卡；
+    /// 409 not-pending / 403 / 网络等错误保留卡片并写入真实错误，绝不静默清卡。
+    /// 在途 Task 绑定本次令牌与卡身份：只有令牌仍当前、会话未切、当前卡与发起时一致，才清卡/写错误；
+    /// defer 也只复位自己那次 busy，换卡/resync/结算后旧 Task 返回不得影响新卡。
     func respondApproval(allow: Bool) {
-        // M2a：不接收/回应远程审批。
+        guard !isRespondingApproval else { return }
+        guard let approval = pendingApproval else { return }
+        let approvalID = approval.approvalId ?? ""
+        guard !approvalID.isEmpty else {
+            approvalErrorText = "这张审批卡缺少审批编号，无法提交，请回桌面端处理。"
+            return
+        }
+        let sid = sessionID
+        guard !sid.isEmpty else {
+            approvalErrorText = "会话尚未就绪，无法提交审批。"
+            return
+        }
+        let rpcID = approval.requestId
+        let outcome = allow ? "allowed-once" : "rejected"
+        let token = ApprovalRespondToken(id: UUID(), sessionID: sid, rpcID: rpcID, approvalID: approvalID)
+        approvalRespondToken = token
+        isRespondingApproval = true
+        approvalErrorText = nil
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                // 只有令牌仍当前（未被换卡/结算/resync 作废）才复位本次 busy。
+                if self.approvalRespondToken == token {
+                    self.approvalRespondToken = nil
+                    self.isRespondingApproval = false
+                }
+            }
+            guard self.approvalRespondToken == token, self.sessionID == sid else { return }
+            do {
+                let client = try self.makeClient()
+                let reply = try await client.respondApproval(sessionId: sid,
+                                                             rpcId: rpcID,
+                                                             approvalId: approvalID,
+                                                             outcome: outcome)
+                try Task.checkCancellation()
+                guard self.approvalRespondToken == token, self.sessionID == sid else { return }
+                guard (reply["ok"] as? Bool) != false,
+                      (reply["accepted"] as? Bool) == true else {
+                    throw AIHubDirectError.invalidResponse
+                }
+                // 只有令牌仍当前且当前卡与发起时一致，才清卡。
+                guard self.pendingApproval?.requestId == rpcID,
+                      self.pendingApproval?.approvalId == approvalID else { return }
+                self.pendingApproval = nil
+                self.approvalErrorText = nil
+            } catch is CancellationError {
+                // 取消：保留卡片，令牌与 busy 由 defer 复位。
+            } catch {
+                guard self.approvalRespondToken == token, self.sessionID == sid else { return }
+                guard self.pendingApproval?.requestId == rpcID,
+                      self.pendingApproval?.approvalId == approvalID else { return }
+                self.approvalErrorText = "提交审批失败：\(self.errorMessage(of: error))"
+                appendDiagnostic("approval respond failed \(diagnosticErrorSummary(error))")
+            }
+        }
+    }
+
+    /// 提交远程提问答案（POST `question/respond`）。校验答案数/题号与请求一一对应；
+    /// 仅 `accepted: true` 才清卡；409/400/网络等错误保留卡片并写入真实错误。
+    /// 在途 Task 绑定本次令牌与卡身份，换卡/resync/结算后旧 Task 返回不得影响新卡。
+    func respondQuestion(_ answers: [UserQuestionAnswerItem]) {
+        guard !isRespondingQuestion, let request = pendingQuestion else { return }
+        let sid = sessionID
+        guard !sid.isEmpty else {
+            questionErrorText = "会话尚未就绪，无法提交回答。"
+            return
+        }
+        let questionIDs = request.questions.map(\.id)
+        guard answers.count == questionIDs.count else {
+            questionErrorText = "回答数量与题目数量不一致，请重新提交。"
+            return
+        }
+        guard Set(answers.map(\.id)) == Set(questionIDs) else {
+            questionErrorText = "回答缺少题目或包含未知题目，请重新提交。"
+            return
+        }
+        let payload: [[String: Any]] = answers.map { item in
+            var entry: [String: Any] = ["id": item.id, "selected": item.selected]
+            if let custom = item.custom, !custom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                entry["custom"] = custom
+            }
+            return entry
+        }
+        let rpcID = request.rpcId
+        let token = QuestionRespondToken(id: UUID(), sessionID: sid, rpcID: rpcID)
+        questionRespondToken = token
+        isRespondingQuestion = true
+        questionErrorText = nil
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.questionRespondToken == token {
+                    self.questionRespondToken = nil
+                    self.isRespondingQuestion = false
+                }
+            }
+            guard self.questionRespondToken == token, self.sessionID == sid else { return }
+            do {
+                let client = try self.makeClient()
+                let reply = try await client.respondQuestion(sessionId: sid,
+                                                             rpcId: rpcID,
+                                                             answers: payload)
+                try Task.checkCancellation()
+                guard self.questionRespondToken == token, self.sessionID == sid else { return }
+                guard (reply["ok"] as? Bool) != false,
+                      (reply["accepted"] as? Bool) == true else {
+                    throw AIHubDirectError.invalidResponse
+                }
+                guard self.pendingQuestion?.rpcId == rpcID else { return }
+                self.pendingQuestion = nil
+                self.questionErrorText = nil
+            } catch is CancellationError {
+                // 取消：保留卡片，令牌与 busy 由 defer 复位。
+            } catch {
+                guard self.questionRespondToken == token, self.sessionID == sid else { return }
+                guard self.pendingQuestion?.rpcId == rpcID else { return }
+                self.questionErrorText = "提交回答失败：\(self.errorMessage(of: error))"
+                appendDiagnostic("question respond failed \(diagnosticErrorSummary(error))")
+            }
+        }
     }
 
     func setPermission(_ value: String) async {
