@@ -6,7 +6,10 @@
 
 ## 当前状态（2026-12-30）
 
-- **最新版本：build 104（可维护性第六批：拆分 `ContentView.swift`，本次提交待推送）**。build 104 内容：
+- **最新版本：build 105（可维护性第七批：拆分 `ProvidersView.swift`，本次提交待推送）**。build 105 内容：
+  - 纯结构拆分、零行为变化：`ProvidersView.swift`（1,427 行）按顶层视图类型拆为 5 个文件、合计 1,431 行：`ProvidersView.swift` 264（MARK 模型供应商列表 + private ProviderEditorRoute + ProvidersView 全部成员）、`OfficialDeepSeekEditorView.swift` 151（MARK + OfficialDeepSeekEditorView，private→internal）、`ProviderEditorView.swift` 361（MARK + ProviderEditorView）、`FetchModelsView.swift` 264（MARK + FetchModelsView）、`ModelConfigView.swift` 391（MARK + ModelConfigView，含体内 Sections/Reasoning helpers/Save）。
+  - 可见性放宽仅 1 处：`OfficialDeepSeekEditorView` 由 private struct 改 internal（被 ProvidersView 跨文件构造；显式 `init(chat:)` 随 struct 变 internal）；`ProviderEditorRoute` 保持 private 同文件；6 个顶层类型块逐字节等价（唯一差异即该 1 行）、0 丢失 0 多余；独立审查 `reviewer-7` PASS 无 P0/P1/P2；`check.py` PASS（158 Swift）、`verify_pure_move` v2 PASS（1,431 行）、两套 replay PASS、`git diff --check` 0（含新文件 EOF 空白检查）、敏感扫描 0；Windows 无 swiftc，未本地编译；CI #105/真机待验收。
+- **build 104（`4e3056e`，已推送；CI #104 编译通过）**：可维护性第六批：`ContentView.swift` 2,100 行拆为 4 文件 2,110 行（ContentView 589 / ChatDetailView 537 / LocalSidebarPage 833 / HMRootUtility 151）；仅 2 处顶层类型 private→internal；`reviewer-6` PASS。build 104 内容：
   - 纯结构拆分、零行为变化：`ContentView.swift`（2,100 行）拆为 4 个文件、合计 2,110 行：`ContentView.swift` 589（根视图 ContentView 全部成员：6 @StateObject / 10 @State 等）、`ChatDetailView.swift` 537（聊天详情视图，含私有嵌套 ChatDetailSheet/LocalSessionInfoFollowUp、标题胶囊浮层、会话信息 Sheet）、`LocalSidebarPage.swift` 833（顶部 SidebarDeletePrompt/SidebarNotice/PendingSessionMenuAction 三个私有辅助 struct + LocalWorkspacePrompt/LocalSidebarAlert + 本机侧边栏页全部成员）、`HMRootUtility.swift` 151（HMRootAddWorkspacePresentation、HMRootUtilitySheet、RootProvidersPage、HMRootUtilityOverlay）。
   - 可见性放宽仅 2 处：顶层 `HMRootAddWorkspacePresentation`（`enum`）与 `HMRootUtilityOverlay`（`struct`）由 private 改 internal（被 ContentView.swift 跨文件使用/构造）；其余 5 个私有辅助类型只在 LocalSidebarPage.swift 内用保持 private；0 处 private(set) 改动；12 个顶层类型块逐块等价、0 丢失 0 多余、非可见性差异 0；独立审查 `reviewer-6`（kimi-k3.2-flash）PASS 无 P0/P1/P2；`check.py` PASS（154 Swift）、`verify_pure_move` v2 PASS（2,110 行）、两套 replay PASS、`git diff --check` 0（含新文件 EOF 空白检查）、敏感扫描 0；Windows 无 swiftc，未本地编译；CI #104/真机待验收。
 - **build 103（`c5a2283`，已推送；CI #103 编译通过）**：可维护性第五批：拆分 `AIHubDirectClient.swift`（2,435 行 → 12 文件 2,486 行，最大 547）；放宽 29 处 private→internal（含 `AIHubServerFailure`）；`reviewer-5` PASS。build 103 内容：
@@ -136,7 +139,8 @@
 
 | build | 提交 | 内容 | 状态 |
 |---|---|---|---|
-| 104 | 本次提交 | 可维护性第六批：`ContentView.swift` 2,100 行纯移动拆为 4 文件 2,110 行：ContentView 589 / ChatDetailView 537 / LocalSidebarPage 833 / HMRootUtility 151；零行为变化，仅 2 处顶层类型 private→internal；其余私有辅助类型随 LocalSidebarPage 同文件 | 本次推送；check.py（154 Swift）/verify_pure_move v2/两套 replay/diff check（含 staged EOF）/敏感扫描通过；独立审查 reviewer-6 PASS 无 P0/P1/P2；Windows 未编译；CI #104/真机待验收 |
+| 105 | 本次提交 | 可维护性第七批：`ProvidersView.swift` 1,427 行纯移动拆为 5 文件 1,431 行：ProvidersView 264 / OfficialDeepSeekEditorView 151 / ProviderEditorView 361 / FetchModelsView 264 / ModelConfigView 391；零行为变化，仅 1 处顶层类型 private→internal | 本次推送；check.py（158 Swift）/verify_pure_move v2/两套 replay/diff check（含 staged EOF）/敏感扫描通过；独立审查 reviewer-7 PASS 无 P0/P1/P2；Windows 未编译；CI #105/真机待验收 |
+| 104 | `4e3056e` | 可维护性第六批：`ContentView.swift` 2,100 行纯移动拆为 4 文件 2,110 行：ContentView 589 / ChatDetailView 537 / LocalSidebarPage 833 / HMRootUtility 151；零行为变化，仅 2 处顶层类型 private→internal；其余私有辅助类型随 LocalSidebarPage 同文件 | 已推送（4e3056e）；check.py（154 Swift）/verify_pure_move v2/两套 replay/diff check（含 staged EOF）/敏感扫描通过；独立审查 reviewer-6 PASS 无 P0/P1/P2；CI #104 编译通过（夜间轮询 attempt 2，2026-12-30 07:41 CST；attempt 1 排队超时由 auto-retry 自动重跑）；真机待验收 |
 | 103 | `c5a2283` | 可维护性第五批：`AIHubDirectClient.swift` 2,435 行纯移动拆为 12 文件 2,486 行（最大 547）：AIHubDirectClient 32 / AIHubDirectModels 117 / AIHubDirectError 193 / +Pairing 140 / +Request 228 / +Read 63 / +Write 170 / +Directory 190 / +Messaging 326 / +TransportSupport 343 / +Stream 137 / +FileTransfer 547；零行为变化，29 处 private→internal（含 AIHubServerFailure） | 已推送（c5a2283）；check.py（151 Swift）/verify_pure_move v2/两套 replay/diff check（含 staged EOF）/敏感扫描通过；独立审查 reviewer-5 PASS 无 P0/P1/P2；CI #103 编译通过（夜间轮询 attempt 3，2026-12-30 07:00 CST；attempt 1/2 排队超时由 auto-retry 自动重跑）；真机待验收 |
 | 102 | `2651c69` | 可维护性第四批：`RemoteConnectionsView.swift` 3,322 行纯移动拆为 11 文件 3,354 行（最大 588）：RemoteConnectionModels 416 / RemoteConnectionState 568 + WriteActions 588 + Directory 188 / ConnectionRegistry 175 / RemoteConnectionsView 127 / AIHubPairingSheet 400 / AIHubQRScannerScreen 85 / RemoteConnectionDetailView 520 / RemoteSessionRowView 62 / RemoteNetworkLinesSheet 225；零行为变化，32 处可见性放宽；`check.py` 暴露规则加固（嵌套 private 类型 + 多行签名） | 已推送（2651c69）；check.py（140 Swift）/verify_pure_move v2/两套 replay/diff check（含 staged EOF）/敏感扫描通过；独立审查 reviewer-4 首轮 1 个 P0 → 修复后复审 PASS 无 P0/P1/P2；CI #102 编译通过（夜间轮询，2026-12-30 06:08 CST）；真机待验收 |
 | 101 | `7f2b5e3` | 可维护性第三批：`ChatView.swift` 4,353 行纯移动拆为主文件 356 行 + 5 个 `extension ChatView` 文件（126–1,013 行）+ `ChatTimelineSupport.swift` 448 行 + 6 个独立视图文件（113–432 行），共 13 文件 4,427 行均 <1,200；零行为变化，86 处 private→internal；`@State` 等存储属性留主类 | 已推送（7f2b5e3）；check.py（130 Swift）/verify_pure_move v2/两套 replay/diff check/敏感扫描通过；独立审查 reviewer-3 PASS 无 P0/P1/P2；CI #101 编译通过（夜间轮询，2026-12-30 05:35 CST）；真机待验收 |
@@ -201,7 +205,7 @@
 
 ```
 ├── project.yml                              XcodeGen 工程（iOS 26.0，SWIFT_VERSION 5.0，CURRENT_PROJECT_VERSION 以它为准）
-├── HarnessMobile/                           SwiftUI 前端（154 个 Swift 文件；build 67 新增 SessionDrawer，build 78 新增本地元数据/标签/任务通知/会话信息，build 79 新增媒体/本机连接诊断，build 82 新增 RemoteAddWorkspaceSheet，build 86 新增 RemotePermissionSupport，build 99 将 RemoteConversationStore 拆为主文件 + 8 个职责 extension + RemoteChatView.swift，build 100 将 ChatStore 拆为主文件 + ChatModels.swift + 13 个职责 extension，build 101 将 ChatView 拆为主文件 + 5 个职责 extension + ChatTimelineSupport.swift + 6 个独立视图文件，build 102 将 RemoteConnectionsView 拆为模型/状态/注册表/视图 11 个文件，build 103 将 AIHubDirectClient 拆为模型/错误/主类 + 9 个职责 extension 共 12 个文件，build 104 将 ContentView 拆为根视图/聊天详情/本机侧栏/根级弹层 4 个文件）
+├── HarnessMobile/                           SwiftUI 前端（158 个 Swift 文件；build 67 新增 SessionDrawer，build 78 新增本地元数据/标签/任务通知/会话信息，build 79 新增媒体/本机连接诊断，build 82 新增 RemoteAddWorkspaceSheet，build 86 新增 RemotePermissionSupport，build 99 将 RemoteConversationStore 拆为主文件 + 8 个职责 extension + RemoteChatView.swift，build 100 将 ChatStore 拆为主文件 + ChatModels.swift + 13 个职责 extension，build 101 将 ChatView 拆为主文件 + 5 个职责 extension + ChatTimelineSupport.swift + 6 个独立视图文件，build 102 将 RemoteConnectionsView 拆为模型/状态/注册表/视图 11 个文件，build 103 将 AIHubDirectClient 拆为模型/错误/主类 + 9 个职责 extension 共 12 个文件，build 104 将 ContentView 拆为根视图/聊天详情/本机侧栏/根级弹层 4 个文件，build 105 将 ProvidersView 拆为 5 个视图文件）
 │   ├── SessionDrawer/                       安静会话行/动作模型/缓存/overlay 组件；本机根页复用其行与动作，overlay 保留但当前不挂载
 │   ├── ContentView.swift（build 104 起 4 文件）  根视图 ContentView + ChatDetailView.swift（聊天详情/标题胶囊浮层/会话信息 Sheet）+ LocalSidebarPage.swift（本机侧边栏：工作区与会话、会话删除）+ HMRootUtility.swift（HMRootAddWorkspacePresentation/HMRootUtilitySheet/RootProvidersPage/HMRootUtilityOverlay）
 │   ├── ChatView.swift                       build 101 起：统一泛型 ChatView<Store: ConversationStoreProtocol> 主文件（存储属性/body）+ 5 个职责 extension（+Timeline/+HistoryJump/+EmptyState/+Composer/+SlashCommands）+ ChatTimelineSupport.swift + GoalBarView/TodoPanelView/SessionStatsBar/MessageBubble/ApprovalSheet/QuestionSheet 独立视图文件
@@ -229,7 +233,7 @@
 │   ├── RemoteNetworkLines.swift             RemoteNetworkLineKind / 延迟探测状态 / 自动|手动模式
 │   ├── RemoteHistoryModels.swift            远程历史解析/合并/折叠展示模型（旧只读页与 RemoteHistoryStore 仍用）
 │   ├── RemoteHistoryStore.swift / RemoteHistoryView.swift / RemoteHistoryRowViews.swift   旧只读实现（保留回退，新入口已不走）
-│   ├── ProvidersView.swift / SettingsView.swift / SettingsDetailPages.swift / SettingsComponents.swift / SettingsTeaRoomPage.swift / AppSettings.swift
+│   ├── ProvidersView.swift（build 105 起 5 文件：ProvidersView.swift + OfficialDeepSeekEditorView.swift + ProviderEditorView.swift + FetchModelsView.swift + ModelConfigView.swift） / SettingsView.swift / SettingsDetailPages.swift / SettingsComponents.swift / SettingsTeaRoomPage.swift / AppSettings.swift
 │   ├── ExtensionsView.swift / WebSearchSettingsView.swift / WebSearchEngineSpecs.swift    扩展 Tab：手机内置五引擎网页搜索与获取
 │   ├── Theme.swift / SidebarComponents.swift / MarkdownView.swift / WorkbenchView.swift / AddWorkspaceView.swift / HMSolidActionSheet.swift / InteractivePopGesture.swift / NodeHost.swift / WebEngine.swift / KeychainStore.swift / Diagnostics.swift 等
 ├── nodejs-project/                          内嵌 Node 引擎与 iOS 兼容层（官方 @deepseek-ai/dsh 0.3.0-rc.4 + dsh-web-search-free 1.11.1 + 自研 patches）
@@ -280,7 +284,7 @@ Remove-Item "$repo\tools\dev_checks\__pycache__" -Recurse -Force -ErrorAction Si
 | Target / Scheme | HarnessMobile |
 | Bundle ID | com.lemon1203.harnessmobile |
 | URL Scheme | harnessmobile |
-| 版本 | MARKETING_VERSION `1.0.0`；CURRENT_PROJECT_VERSION 以 `project.yml` 为准（当前 build 104：可维护性第六批，拆分 ContentView；CI/真机待验收） |
+| 版本 | MARKETING_VERSION `1.0.0`；CURRENT_PROJECT_VERSION 以 `project.yml` 为准（当前 build 105：可维护性第七批，拆分 ProvidersView；CI/真机待验收） |
 
 ## 产品定位与固定分工（长期约束）
 
