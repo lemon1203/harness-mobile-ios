@@ -6,7 +6,10 @@
 
 ## 当前状态（2026-12-29）
 
-- **最新版本：build 97（#96 编译修复，本次提交待推送）**。build 97 修复：
+- **最新版本：build 98（#97 编译修复，本次提交待推送）**。build 98 修复：
+  - `ChatView.swift` 实时活动块条件：`snapshot.lastMessageID` 是 `UUID`，原代码误用 `.role`/`activityGroup(for:)`；改为读取 `snapshot.messages.last`（`ChatMessage`）判断尾部角色与活动组，消除 CI #97 的 `value of type 'UUID' has no member 'role'` 编译错。
+  - 同步 README 架构段为 build 97 当前能力（远程审批/提问、图片与文件附件、历史图片缓存/画廊、实时工具/思考、缓存与窗口化）；验证 `check.py`（95 Swift）/两套 replay/`git diff --check` 0；Windows 无 swiftc，未本地编译；CI #98/真机待验收。
+- **build 97（`4d8ca36`，已推送；CI #97 build 失败于 ChatView.swift:929，由 build 98 修复）**：修 #96 编译错。build 97 修复：
   - `ApprovalInfo` 新增的 `approvalId/fact/factHighlight/command` 从带默认值的 `let` 改为 `var`，让 Swift memberwise 初始化器真正接收第 6–9 个参数（远程审批卡构造不再报 extra arguments）。
   - `ChatLoadOlderTrigger` 远程窗口展开调用改为 `load:` 在前、`lead: 1` 在后，符合 memberwise 参数顺序（不再报 argument 'load' must precede argument 'lead'）。
   - 验证：`check.py` PASS（95 Swift）、两套 replay、`git diff --check` 0；Windows 无 swiftc，未本地编译；CI #97/真机待验收。
@@ -116,7 +119,8 @@
 
 | build | 提交 | 内容 | 状态 |
 |---|---|---|---|
-| 97 | 本次提交 | 修 #96 两处 Swift 编译错：ApprovalInfo 新字段改 `var` 使 memberwise init 接收；ChatLoadOlderTrigger 调用调整 `load`/`lead` 参数顺序 | 本次推送；check.py（95 Swift）/两套 replay/diff check 通过；Windows 未编译；CI/真机待验收 |
+| 98 | 本次提交 | 修 #97 编译错：ChatView 实时活动块条件改用 `snapshot.messages.last`（ChatMessage）判断 role/activityGroup，不再把 UUID 当消息；同步 README 架构段 | 本次推送；check.py（95 Swift）/两套 replay/diff check 通过；Windows 未编译；CI/真机待验收 |
+| 97 | `4d8ca36` | 修 #96 两处 Swift 编译错：ApprovalInfo 新字段改 `var` 使 memberwise init 接收；ChatLoadOlderTrigger 调用调整 `load`/`lead` 参数顺序 | 已推送；**CI #97 build 失败**（`ChatView.swift:929` UUID 误用 role/activityGroup），由 build 98 修；真机待验收 |
 | 96 | `81f14e6` | 远程审批/提问交互（SSE approval/question 请求/结算、approval/question respond、官方字段审批卡/问题 Sheet、真实错误保留卡、在途令牌防换卡串写、CUA 选项限制）；修复 #95 ChatView for-where 编译错 | 已推送；**CI #96 build 失败**（ApprovalInfo 默认 let 不进 memberwise init、ChatLoadOlderTrigger 参数顺序），由 build 97 修；真机待验收 |
 | 95 | `342f4e7` | 官方过程/运行状态对齐（隐藏降级说明、过程组卡、标题精简、60 帧鱼尾、官方蓝色+扫光）；每轮收口 footer/复制；上下文压缩单行 marker+摘要 sheet；远程非图片文件附件（收件箱上传+`@路径`）；顶部遮罩纯 canvas smoothstep；长会话双向窗口化/渲染快照/单次锚点补偿 + 远程缓存/增量历史/flow 版本/跳转批量暂存 | 已推送；**CI #95 build 失败**（`ChatView.swift:345` for-where 可选绑定），由 build 96 修；真机待验收 |
 | 94 | `bbe9ea7` | 远程历史图片真实加载/磁盘缓存（64MB 上限）/媒体页缩略图；画廊与单图预览按 OpenCode 默认查看器重做（黑底、控件隐藏+单击切换、左上 50pt 关闭、居中真实文件名、右下 48pt 胶囊保存/分享 44×44、下滑缩放淡出、解码缓存/saveToken） | 已推送；CI/真机待验收 |
@@ -230,17 +234,17 @@ $repo='G:\IOS\Harness Mobile'
 Remove-Item "$repo\tools\dev_checks\__pycache__" -Recurse -Force -ErrorAction SilentlyContinue
 ```
 
-- 推送前：逐行审 diff → `check.py` PASS → `git diff --check` → secret scan 0 → `git add -- <明确文件>`（绝不带入 ESM WIP）→ commit → SSH 443 推送（见 `HANDOFF.md` §8）→ `ls-remote` 核对远端 SHA → `git update-ref refs/remotes/origin/main <sha>`。**只有用户明确说“推送”才 commit/push；一次授权一次。**
+- 推送前：逐行审 diff → `check.py` PASS → `git diff --check` → secret scan 0 → `git add -- <明确文件>`（绝不带入 ESM WIP）→ commit → SSH 443 推送（见 `HANDOFF.md` §6）→ `ls-remote` 核对远端 SHA → `git update-ref refs/remotes/origin/main <sha>`。**只有用户明确说“推送”才 commit/push；一次授权一次。**
 - 本机引擎运行数据在 App 沙盒 `Application Support/harness-mobile/`：`node-host.json`（含一次性 launch token，勿外传）、`engine.log`、`home/.dsh/`、`workspace/`、`workspaces/<uuid>/`、`tmp/` 等。
 
 ## 架构要点
 
 - **本机**：`NodeHost` 后台启动 `nodejs-project/main.mjs` → 官方 DSH web profile（launchUrl 认证）→ `WebEngineClient` 走 `POST /api/<method>` 与 `/api/remote.mux` WebSocket；`ConversationStore` 驱动 `ChatView`。
-- **统一聊天**：`ChatView<Store: ConversationStoreProtocol>` 只认协议（状态只读属性 + 草稿/发送/停止/审批/模型/预设/团队/目标/分页/新建工作区及 build 57 翻页/富行差异项）；本机 `ConversationStore` 扩展遵循；远程 `RemoteConversationStore` 实现同一协议。视图差异用 `AgentCapabilities`：`.localDSH` 全开；`.aiHubWritable`（M2a：仅 canSend/canStop）与 `.aiHubReadOnly`。`ContentView.ChatDetailView`、工作台/设置/侧栏/会话管理仍用具体本机 `ConversationStore`。
+- **统一聊天**：`ChatView<Store: ConversationStoreProtocol>` 只认协议（状态只读属性 + 草稿/发送/停止/审批/提问/模型/预设/团队/目标/分页/新建工作区及 build 57 翻页/富行差异项）；本机 `ConversationStore` 扩展遵循；远程 `RemoteConversationStore` 实现同一协议。视图差异用 `AgentCapabilities`：`.localDSH` 全开；`.aiHubWritable` 现含 `canSend/canStop/supportsComposerAttachments/supportsFileAttachments/canRespondApproval/canRespondQuestion`（模型/权限/团队按远程能力另门控）；`.aiHubReadOnly` 全关。`ContentView.ChatDetailView`、工作台/设置/侧栏/会话管理仍用具体本机 `ConversationStore`。
 - **远程连接**：`RemoteConnectionsView` 管理档案（UserDefaults 非敏感信息 + Keychain 凭据）；线路只来自电脑下发（配对二维码 + `/connection-info`）：lan/direct/ipv6/自建 relay/Cloudflare；自动模式直连优先、不可达走 relay/Cloudflare、直连恢复切回（25ms 防抖）；手动模式固定；**不做**第三方厂商线路、手机手填中转、裸 TCP、Tailcat/P2P。
-- **远程会话（M2a + build 57）**：`RemoteChatView` → `RemoteConversationStore`：`RemoteHistoryStore` 首屏取 `limit=50&thin=1` 权威页；更早历史由用户顶部下拉松手/按钮显式一次一页（`limit=50`，独立 `nextOlderBeforeSeq`，仅严格前进的 `page.oldestSeq` 推进，server `hasMore=false` 才到头；空页/无可见新增不等于到头；游标停滞报可重试错误）；翻页不改 `streamCursor/lastSeq`。SSE `/session/stream` 实时流（`AIHubSessionStream` 逐帧解 v2 AES-GCM，`AIHubE2EE.sseAAD`，frameSeq 每连接每条 data 帧从 1 递增，重连重新从 1；当前不协商 gzip）；发送 `POST /session/send`（文本、幂等 `clientMessageId`、无 mode）；不确定结果 `GET /session/delivery` 核对；停止 `POST /session/stop`（等 `turn/end`）；403 降级只读并恢复草稿；断线退避重连；普通 `session/resync-required` 回退权威快照，`final:true` 只重连不重建。历史项全部进入统一时间线：纯正文走原 MessageBubble，工具调用/思考步骤/只读图片/未知块走共享富行，结构化行（压缩/重试/命令/唤醒/问答/turn 错误/中止/超限/未知/workflow 兜底）可见。SSE 实时工具活动、审批/提问、附件/画廊、模型/权限/团队/目标/统计、队列插话仍未接（工具/审批等事件只推进 seq 游标）。
-- **协议事实**：详见 `HANDOFF.md` §5 与 `nodejs-project/tests/aihub-remote-contract.md`（以 HANDOFF 的最新核对结论为准：SSE 明文是裸事件、无 `session/event` 外壳；心跳加密帧也占 frameSeq；send/stop 需 `input` 仅 full 档；400 业务错误是 v2 加密信封；`/session/messages` 为权威快照）。
-- **本机执行层**：`nodejs-project/patches/plugins/ios-runtime/` 自研 bash/沙箱/网络策略/只读 curl/茶话间 FileBrowser/离线 git/sqlite3(rg 等)，默认拒绝网络，显式授权策略；真机已验证多项（见 HANDOFF §8）。
+- **远程会话（build 97 现状）**：`RemoteChatView` → `RemoteConversationStore`：`RemoteHistoryStore` 首屏取 `limit=50&thin=1` 权威页；更早历史由用户顶部下拉松手/按钮显式一次一页（`limit=50`，独立 `nextOlderBeforeSeq`，仅严格前进的 `page.oldestSeq` 推进，server `hasMore=false` 才到头；空页/无可见新增不等于到头；游标停滞报可重试错误）；翻页不改 `streamCursor/lastSeq`。SSE `/session/stream` 实时流（`AIHubSessionStream` 逐帧解 v2 AES-GCM、`AIHubE2EE.sseAAD`，重连重新计数）；发送 `POST /session/send`（文本/图片/文件附件，幂等 `clientMessageId`）；不确定结果 `GET /session/delivery` 核对；停止 `POST /session/stop`（等 `turn/end`）；403 降级只读并恢复草稿；断线退避重连；`session/resync-required` 回退权威快照，`final:true` 只重连不重建。历史项全部进入统一时间线：纯正文/富行/结构化系统行；已接实时工具活动与思考、远程图片与历史图片缓存/画廊、非图片文件附件、审批/提问、模型选择、Agent 权限/团队、工作区/会话写动作、轮次导航、长会话窗口化；历史缓存快照/增量、flow 版本、`jumpToTurn` 批量暂存。仍未接：远程真实未读/已读、远程目标/待办统计、远程 `/session/searchStream`、队列/插话、远程回收站/删除（仅归档）、Compact/导出、APNs/后台推送、语音、本机提问卡 UI。
+- **协议事实**：详见 `HANDOFF.md` §4 与 `nodejs-project/tests/aihub-remote-contract.md`（以 HANDOFF 的最新核对结论为准：SSE 明文是裸事件、无 `session/event` 外壳；心跳加密帧也占 frameSeq；send/stop 需 `input` 仅 full 档；400 业务错误是 v2 加密信封；`/session/messages` 为权威快照）。
+- **本机执行层**：`nodejs-project/patches/plugins/ios-runtime/` 自研 bash/沙箱/网络策略/只读 curl/茶话间 FileBrowser/离线 git/sqlite3(rg 等)，默认拒绝网络，显式授权策略；历史验证见 HANDOFF-archive.md。
 - **搜索**：手机内置 `dsh-web-search-free@1.11.1`，五引擎优先级 tinyfish → keenable → anysearch → baidu → searxng；密钥只存本机 DSH profile 插件配置，不进仓库/日志。
 
 ## 命名
@@ -251,7 +255,7 @@ Remove-Item "$repo\tools\dev_checks\__pycache__" -Recurse -Force -ErrorAction Si
 | Target / Scheme | HarnessMobile |
 | Bundle ID | com.lemon1203.harnessmobile |
 | URL Scheme | harnessmobile |
-| 版本 | MARKETING_VERSION `1.0.0`；CURRENT_PROJECT_VERSION 以 `project.yml` 为准（当前 build 97：#96 编译修复，推送后 CI/真机验收） |
+| 版本 | MARKETING_VERSION `1.0.0`；CURRENT_PROJECT_VERSION 以 `project.yml` 为准（当前 build 98：#97 编译修复，推送后 CI/真机验收） |
 
 ## 产品定位与固定分工（长期约束）
 

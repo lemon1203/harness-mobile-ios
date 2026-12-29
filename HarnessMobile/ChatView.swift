@@ -926,8 +926,8 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
             if reachTail,
                store.showsLiveActivityBlock,
                store.turnStartedAt != nil,
-               snapshot.lastMessageID?.role != .assistant,
-               snapshot.lastMessageID.flatMap { store.activityGroup(for: $0) } == nil,
+               snapshot.messages.last?.role != .assistant,
+               snapshot.messages.last.flatMap { store.activityGroup(for: $0) } == nil,
                store.liveActivityGroup != nil {
                 ActivityBlock(store: store, backend: store.activityDisplayBackend)
                     .id("activity-live")
