@@ -1,0 +1,690 @@
+import Foundation
+import SwiftUI
+
+@MainActor
+extension RemoteConversationStore {
+
+    // MARK: - SSE 生命周期与重连
+
+    internal func runStreamLoop(token: UUID) async {
+        var attempt = 0
+        var serverRetryMs: Int?
+        while !Task.isCancelled, streamTaskToken == token {
+            var receivedAny = false
+            var needsResync = false
+            var severeFailure = false
+            var endedCleanly = false
+            do {
+                let client = try makeClient()
+                let cursor = streamCursor > 0 ? streamCursor : nil
+                appendDiagnostic("stream connect cursor=\(cursor.map(String.init) ?? "0") attempt=\(attempt)")
+                let stream = client.sessionStream(sessionId: sessionID, lastSeq: cursor)
+                for try await event in stream {
+                    if Task.isCancelled || streamTaskToken != token { return }
+                    receivedAny = true
+                    if let retry = event.retryMs, retry > 0 { serverRetryMs = retry }
+                    if let seq = event.seq, seq > streamCursor { streamCursor = seq }
+                    clearStreamNotice()
+                    let result = applyStreamEvent(event)
+                    if result == .resyncRequired {
+                        needsResync = true
+                        break
+                    }
+                    if result == .reconnectOnly {
+                        endedCleanly = true
+                        break
+                    }
+                }
+                if Task.isCancelled || streamTaskToken != token { return }
+                appendDiagnostic("stream EOF endedCleanly=\(endedCleanly ? 1 : 0) needsResync=\(needsResync ? 1 : 0) received=\(receivedAny ? 1 : 0) cursor=\(streamCursor)")
+                if needsResync {
+                    await recoverFromResync(token: token)
+                    if Task.isCancelled || streamTaskToken != token { return }
+                    attempt = 0
+                    continue
+                }
+                // 正常 EOF：连接被服务端关闭/收尾，按退避重连。
+                if !endedCleanly, transientErrorText == nil || streamNoticeText != nil {
+                    setStreamNotice(Self.reconnectNotice)
+                }
+            } catch {
+                if Task.isCancelled || streamTaskToken != token { return }
+                if error is CancellationError { return }
+                appendDiagnostic("stream error \(diagnosticErrorSummary(error)) cursor=\(streamCursor)")
+                severeFailure = handleStreamFailure(error)
+            }
+            if Task.isCancelled || streamTaskToken != token { return }
+            let retryAttempt = receivedAny ? 0 : attempt
+            let delayMs = reconnectDelayMs(attempt: retryAttempt,
+                                           serverRetryMs: serverRetryMs,
+                                           severe: severeFailure)
+            appendDiagnostic("stream reconnect delay=\(delayMs) attempt=\(retryAttempt) severe=\(severeFailure ? 1 : 0) cursor=\(streamCursor)")
+            attempt = receivedAny ? 1 : attempt + 1
+            try? await Task.sleep(nanoseconds: UInt64(delayMs) * 1_000_000)
+        }
+    }
+
+    private func handleStreamFailure(_ error: Error) -> Bool {
+        guard let hub = error as? AIHubDirectError else {
+            setStreamNotice("实时连接异常：\(error.localizedDescription)")
+            return false
+        }
+        switch hub {
+        case .unauthorized, .invalidCredentials, .invalidBaseURL, .invalidTicket:
+            setStreamNotice("实时连接鉴权失败：\(hub.localizedDescription)")
+            return true
+        case .http(let status, _, _, _) where status == 403:
+            downgradeToReadOnly()
+            setStreamNotice("实时连接被拒绝：\(hub.localizedDescription)")
+            return true
+        case .permissionDenied:
+            downgradeToReadOnly()
+            setStreamNotice("实时连接被拒绝：\(hub.localizedDescription)")
+            return true
+        case .network:
+            setStreamNotice(Self.reconnectNotice)
+            return false
+        default:
+            setStreamNotice("实时连接异常：\(hub.localizedDescription)")
+            return false
+        }
+    }
+
+    private func reconnectDelayMs(attempt: Int, serverRetryMs: Int?, severe: Bool) -> Int {
+        let cap = severe ? 60_000 : 15_000
+        let floor = severe ? 10_000 : 500
+        var delay = min(max(serverRetryMs ?? 1_000, floor), cap)
+        let doublings = min(max(attempt, 0), 5)
+        for _ in 0..<doublings {
+            delay = min(delay * 2, cap)
+            if delay == cap { break }
+        }
+        return max(delay, 500)
+    }
+
+    /// resync-required：丢弃 live/draft overlay，回退权威快照并用最新 lastSeq 继续重连。
+    private func recoverFromResync(token: UUID) async {
+        let before = diagnosticSnapshot()
+        appendDiagnostic("resync begin \(diagnosticSnapshot())")
+        liveMessages.removeAll()
+        rawLiveActivityGroup = nil
+        officialLiveTimeline = nil
+        resetReasoningDisplayRefresh()
+        officialLivePendingStartIndex = nil
+        officialLiveToolArgsByCallID.removeAll()
+        officialLiveLastStepNumber = nil
+        liveChunkToolCallIDByIndex.removeAll()
+        liveChunkActiveToolCallID = nil
+        // resync 会按最新游标重连，插件接入时会补发真正仍挂起的卡；本地悬挂的卡、错误与在途令牌一并清掉，避免重连后残留幽灵卡。
+        pendingApproval = nil
+        approvalErrorText = nil
+        approvalRespondToken = nil
+        isRespondingApproval = false
+        pendingQuestion = nil
+        questionErrorText = nil
+        questionRespondToken = nil
+        isRespondingQuestion = false
+        bumpActivityRevision()
+        resetStreamingDraftText()
+        streamingDraftMessageID = nil
+        streamingDraftTurn = nil
+        hasFinalAssistantForCurrentTurn = false
+        clearStreamNotice()
+        await history.load()
+        guard !Task.isCancelled, streamTaskToken == token else { return }
+        appendDiagnostic("resync history loaded \(diagnosticHistorySummary())")
+        streamCursor = max(streamCursor, history.lastSeq)
+        reconcileOptimisticWithHistory()
+        // 快照是权威：若没有仍在等确认的乐观发送，就把实时轮次状态交还给后续流事件重建，避免 resync 后卡在“生成中”。
+        let awaitingOptimistic = !optimisticSends.isEmpty
+        isSending = awaitingOptimistic
+        if !awaitingOptimistic {
+            turnStartedAt = nil
+            turnEndedAt = nil
+        }
+        reconcileRuntimeStateWithAuthoritativeHistory("resync")
+        appendDiagnostic("resync done \(diagnosticHistorySummary()) before[\(before)] after[\(diagnosticSnapshot())]")
+    }
+
+    // MARK: - SSE reducer（裸事件；仅消费正文/轮次相关类型，其余安全忽略）
+
+    private func applyStreamEvent(_ event: AIHubSSEEvent) -> StreamApplyResult {
+        diagnosticCurrentEventFlags.removeAll()
+        let before = diagnosticSnapshot()
+        let payload = event.payload
+        let type = event.type ?? "-"
+        let data = payload["data"] as? JSONObject ?? [:]
+        let dataTurn = ConversationActivitySupport.intValue(data["turn"]).map(String.init) ?? "-"
+        let payloadTurn = ConversationActivitySupport.intValue(payload["turn"]).map(String.init) ?? "-"
+        let full = ConversationActivitySupport.boolValue(payload["full"]).map { $0 ? "1" : "0" } ?? "-"
+        let chunkType = (data["chunk"] as? JSONObject).flatMap { $0["type"] as? String } ?? "-"
+        let reasonKind = (data["reason"] as? JSONObject).flatMap { $0["kind"] as? String } ?? "-"
+        let result = applyStreamEventBody(event)
+        let after = diagnosticSnapshot()
+        let flags = diagnosticCurrentEventFlags.isEmpty ? "-" : diagnosticCurrentEventFlags.joined(separator: ",")
+        let resultName: String
+        switch result {
+        case .applied: resultName = "applied"
+        case .reconnectOnly: resultName = "reconnectOnly"
+        case .resyncRequired: resultName = "resyncRequired"
+        }
+        appendDiagnostic("ev type=\(type) chunk=\(chunkType) endKind=\(reasonKind) seq=\(event.seq.map(String.init) ?? "-") dataTurn=\(dataTurn) payloadTurn=\(payloadTurn) full=\(full) result=\(resultName) flags=\(flags) cursor=\(streamCursor) before[\(before)] after[\(after)]")
+        return result
+    }
+
+    private func applyStreamEventBody(_ event: AIHubSSEEvent) -> StreamApplyResult {
+        let payload = event.payload
+        let type = event.type ?? ""
+        let data = payload["data"] as? JSONObject ?? [:]
+        let seq = event.seq
+        let eventTime = normalizedDate(numberValue(payload["time"]))
+
+        switch type {
+        case "session/resync-required":
+            // 三种语义：普通缺口（重建快照）、oldestSeq=0 译文更新（按缺口重建）、final=true 流正常收尾（只重连）。
+            let rawFinal: Any?
+            if let value = payload["final"] {
+                rawFinal = value
+            } else {
+                rawFinal = data["final"]
+            }
+            let isFinal = (rawFinal as? Bool) ?? (((numberValue(rawFinal) ?? 0) != 0))
+            return isFinal ? .reconnectOnly : .resyncRequired
+
+        case "turn/start":
+            let incomingTurn = intValue(data["turn"])
+            if let incomingTurn, isFinishedTurnNumber(incomingTurn) {
+                // 重放/迟到的旧轮 turn/start：turn/end 已权威收口，直接忽略。
+                break
+            }
+            isSending = true
+            lastTurnFailed = false
+            turnStartedAt = eventTime ?? Date()
+            turnEndedAt = nil
+            activityItems = []
+            resetStreamingDraftText()
+            let turn = incomingTurn
+            if streamingDraftMessageID == nil
+                || (streamingDraftTurn != nil && turn != nil && streamingDraftTurn != turn)
+                || hasFinalAssistantForCurrentTurn {
+                streamingDraftMessageID = UUID()
+            }
+            streamingDraftTurn = turn ?? streamingDraftTurn
+            hasFinalAssistantForCurrentTurn = false
+            transientErrorText = nil
+            streamNoticeText = nil
+            beginLiveActivityTurn(turn: turn)
+            officialLiveReset(turn: turn ?? streamingDraftTurn ?? rawLiveActivityGroup?.turn,
+                              startedAt: turnStartedAt)
+
+        case "assistant/chunk":
+            guard let chunk = data["chunk"] as? JSONObject else { break }
+            let chunkType = chunk["type"] as? String
+            let chunkTurn = intValue(data["turn"])
+            if chunkType == "tool-call-delta" {
+                applyLiveToolCallDelta(chunk, turn: chunkTurn)
+                officialLiveApplyToolDelta(chunk, turn: chunkTurn, at: eventTime)
+                break
+            }
+            if chunkType == "reasoning-delta" {
+                if !isFinishedLiveTurn(chunkTurn) {
+                    officialLiveApplyReasoningDelta(chunk, turn: chunkTurn, at: eventTime)
+                }
+                break
+            }
+            guard chunkType == "text-delta",
+                  let text = chunk["text"] as? String, !text.isEmpty else { break }
+            let turn = intValue(data["turn"])
+            if isFinishedLiveTurn(turn) {
+                // 同一轮在 turn/end 之后迟到的正文增量：不复活 isSending / 草稿。
+                break
+            }
+            if !isSending {
+                clearLiveActivityForNewSendIfNeeded()
+                isSending = true
+                lastTurnFailed = false
+                turnEndedAt = nil
+                if turnStartedAt == nil { turnStartedAt = eventTime ?? Date() }
+            }
+            if hasFinalAssistantForCurrentTurn {
+                // 同一轮里新的步骤开始重新流式输出：分配新的草稿 UUID，避免复用已落定的 assistant 消息。
+                hasFinalAssistantForCurrentTurn = false
+                resetStreamingDraftText()
+                streamingDraftMessageID = UUID()
+                streamingDraftTurn = turn
+            } else if streamingDraftMessageID == nil {
+                streamingDraftMessageID = UUID()
+                streamingDraftTurn = turn
+            } else if let turn, let current = streamingDraftTurn, turn != current {
+                // 没收到 turn/start 的换轮兜底。
+                resetStreamingDraftText()
+                streamingDraftMessageID = UUID()
+                streamingDraftTurn = turn
+                turnStartedAt = eventTime ?? Date()
+                turnEndedAt = nil
+                lastTurnFailed = false
+            } else if let turn, streamingDraftTurn == nil {
+                streamingDraftTurn = turn
+            }
+            appendStreamingTextDelta(text)
+            officialLiveApplyTextDelta(text, turn: turn, messageID: streamingDraftMessageID, at: eventTime)
+
+        case "assistant/message":
+            guard let messageObject = data["message"] as? JSONObject else { break }
+            let text = textFromBlocks(messageObject["content"])
+            let turn = intValue(data["turn"])
+            if isFinishedLiveTurn(turn) {
+                // 已终态轮的迟到/重放落定消息由权威历史负责展示，不重新打开本轮草稿/终态标记。
+                break
+            }
+            hasFinalAssistantForCurrentTurn = true
+            var finalizedMessageID: UUID?
+            if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let rawID = stringValue(messageObject["id"]) ?? stringValue(data["id"])
+                let id = finalMessageID(seq: seq, rawID: rawID, preferDraft: true)
+                finalizedMessageID = id
+                var message = ChatMessage(role: .assistant, text: text, id: id, sourceSeq: seq, turn: turn)
+                if let eventTime {
+                    let usageSource: Any? = data["usage"] ?? messageObject["usage"]
+                    message.footer = TurnUsageFooter(totalTokens: usageTotal(usageSource), time: eventTime)
+                }
+                upsertLiveMessage(message, seq: seq)
+            }
+            officialLiveApplyAssistantMessage(data, messageObject: messageObject, turn: turn,
+                                               at: eventTime, replyMessageID: finalizedMessageID)
+            // 无论正文是否为空（纯工具步骤）：收口草稿；isSending 仍由 turn/end 决定。
+            resetStreamingDraftText()
+            streamingDraftMessageID = nil
+            streamingDraftTurn = turn
+            if isSending,
+               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || data["usage"] != nil || messageObject["usage"] != nil {
+                // turn/end 可能丢失/乱序/在收尾时断流：最终 assistant/message 后短延迟拉权威历史与终态对账。
+                schedulePostTurnHistoryRefresh(delayMilliseconds: 400)
+            }
+
+        case "tool/call":
+            officialLiveApplyToolCall(data, at: eventTime)
+
+        case "llm/retry":
+            officialLiveApplyRetry(data, started: false, at: eventTime)
+
+        case "llm/retry-started":
+            officialLiveApplyRetry(data, started: true, at: eventTime)
+
+        case "step/start", "step/end":
+            if let step = intValue(data["step"]) {
+                officialLiveLastStepNumber = max(officialLiveLastStepNumber ?? step, step)
+                if type == "step/end" { officialLiveCloseStep(step) }
+            }
+
+        case "user/message":
+            if let role = stringValue(data["role"]), role != "user" { break }
+            let messageObject: JSONObject
+            if data["role"] != nil {
+                messageObject = data
+            } else if let nested = data["message"] as? JSONObject {
+                messageObject = nested
+            } else {
+                messageObject = data
+            }
+            let source = (messageObject["source"] as? JSONObject) ?? (data["source"] as? JSONObject)
+            if let kind = stringValue(source?["kind"]), !kind.isEmpty, kind != "user" {
+                // 非用户来源（上下文注入/提醒/插件）不当作远程用户气泡。
+                break
+            }
+            let text = userVisibleText(messageObject["content"])
+            let turn = intValue(data["turn"])
+            if !(officialLiveTimeline?.entries.isEmpty ?? true) {
+                officialLiveTimeline?.hasInterleavedInput = true
+            }
+            let clientID = clientMessageIdentity(message: messageObject, source: source)
+            if let cid = clientID,
+               let normalizedCID = normalizedClientMessageID(cid),
+               let index = optimisticSends.firstIndex(where: { $0.clientMessageId == normalizedCID }) {
+                let optimistic = optimisticSends.remove(at: index)
+                let id: UUID
+                if let seq, let existing = seqMessageIDs[seq] {
+                    id = existing
+                } else {
+                    id = optimistic.message.id
+                    if let seq { seqMessageIDs[seq] = id }
+                }
+                if activeSendClientMessageID == optimistic.clientMessageId {
+                    activeSendClientMessageID = nil
+                }
+                if pendingRetry?.clientMessageId == optimistic.clientMessageId { pendingRetry = nil }
+                if activeRestoreSnapshot?.clientMessageId == optimistic.clientMessageId {
+                    activeRestoreSnapshot = nil
+                }
+                didHandOffActiveSend = false
+                if sendTask != nil { sendTask = nil }
+                let finalText = text.isEmpty ? optimistic.text : text
+                let localImages = localSentImagesByClientID[optimistic.clientMessageId]
+                    ?? optimistic.message.images
+                if !localImages.isEmpty, let seq {
+                    localSentImagesBySeq[seq] = localImages
+                    remapHistoryUserItems(seq: seq)
+                }
+                let live = ChatMessage(role: .user,
+                                       text: finalText,
+                                       imageAttachments: localImages,
+                                       id: id,
+                                       sourceSeq: seq,
+                                       turn: turn)
+                upsertLiveMessage(live, seq: seq)
+            } else if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let rawID = stringValue(messageObject["id"]) ?? stringValue(data["id"])
+                let id = finalMessageID(seq: seq, rawID: rawID, preferDraft: false)
+                let localImages: [ChatImageAttachment]
+                if let cid = clientID.flatMap({ normalizedClientMessageID($0) }),
+                   let cached = localSentImagesByClientID[cid] {
+                    localImages = cached
+                } else if let seq, let cached = localSentImagesBySeq[seq] {
+                    localImages = cached
+                } else {
+                    localImages = []
+                }
+                if !localImages.isEmpty, let seq {
+                    localSentImagesBySeq[seq] = localImages
+                    remapHistoryUserItems(seq: seq)
+                }
+                let live = ChatMessage(role: .user,
+                                       text: text,
+                                       imageAttachments: localImages,
+                                       id: id,
+                                       sourceSeq: seq,
+                                       turn: turn)
+                upsertLiveMessage(live, seq: seq)
+            }
+
+        case "turn/end":
+            let reason = data["reason"] as? JSONObject
+            let kind = stringValue(reason?["kind"]) ?? "completed"
+            let endedTurn = intValue(data["turn"]) ?? rawLiveActivityGroup?.turn ?? streamingDraftTurn
+            if let endedTurn {
+                markTurnTerminal(turn: endedTurn, kind: kind, endedAt: eventTime)
+                if var raw = rawLiveActivityGroup, raw.turn == nil {
+                    raw.turn = endedTurn
+                    rawLiveActivityGroup = raw
+                }
+            }
+            isSending = false
+            turnEndedAt = eventTime ?? Date()
+            lastTurnFailed = kind != "completed"
+            if kind == "error" {
+                let err = reason?["error"] as? JSONObject
+                let message = stringValue(err?["message"])
+                // 持久错误横幅：不写 streamNoticeText，避免随后的心跳/重连提示把本轮错误清掉。
+                if let message, !message.isEmpty {
+                    setActionError(message)
+                } else {
+                    setActionError("本轮执行出错（error）。")
+                }
+            } else if kind == "max-tokens" {
+                setActionError("本轮达到最大输出长度（max-tokens），未完整完成。")
+            }
+            // 若流式正文未被 assistant/message 收口，保留已显示的草稿正文为最终可见消息，避免回复消失。
+            flushStreamingTextDelta()
+            if !streamingDraftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let draftID = streamingDraftMessageID ?? UUID()
+                let leftover = ChatMessage(role: .assistant,
+                                           text: streamingDraftText,
+                                           id: draftID,
+                                           sourceSeq: nil,
+                                           turn: streamingDraftTurn)
+                upsertLiveMessage(leftover, seq: nil)
+            }
+            finishLiveActivityTurn(kind: kind)
+            officialLiveClose(turn: endedTurn, kind: kind, reason: reason, at: eventTime)
+            markLiveTurnTail(turn: endedTurn, at: eventTime ?? turnEndedAt ?? Date())
+            if rawLiveActivityGroup != nil {
+                // 历史刷新完成时 refreshRemote() 会拉取权威统计，无需再发一次。
+                schedulePostTurnHistoryRefresh()
+            } else {
+                scheduleStatsRefresh(delayMilliseconds: 320)
+            }
+            resetStreamingDraftText()
+            streamingDraftMessageID = nil
+            streamingDraftTurn = nil
+            hasFinalAssistantForCurrentTurn = false
+            // 轮次已结束：不再等待发送请求的阶段标记；若有未对账的乐观行，保留到 user/message 或权威快照去重。
+            if let active = activeSendClientMessageID,
+               optimisticSends.contains(where: { $0.clientMessageId == active }) {
+                // user/message 未到达（或 clientMessageId 未匹配上）：用权威历史快照对账，避免用户气泡停留在助手回复之后。
+                Task { @MainActor [weak self] in
+                    await self?.refreshRemote()
+                }
+            }
+            activeSendClientMessageID = nil
+            didHandOffActiveSend = false
+            activeRestoreSnapshot = nil
+            sendTask = nil
+
+        case "session/live-steps":
+            guard let sid = ConversationActivitySupport.stringValue(payload["sessionId"]),
+                  sid == sessionID else { break }
+            let full = ConversationActivitySupport.boolValue(payload["full"]) ?? false
+            let turn = intValue(payload["turn"])
+            let rawSteps = payload["steps"] as? [JSONObject] ?? []
+            applyLiveStepsFrame(full: full, turn: turn, rawSteps: rawSteps)
+
+        case "tool/result":
+            applyLiveToolResult(data)
+
+        case "permission/preset":
+            if let value = RemotePermissionSupport.permissionValue(from: event) {
+                remotePermissionValue = value
+                remotePermissionErrorText = nil
+                diagnosticFlag("permissionPreset")
+            }
+
+        case "approval/requested":
+            // 插件 SSE 帧：payload 顶层即卡帧（无 data 包装）；只认本会话的卡。
+            guard let sid = stringValue(payload["sessionId"]), sid == sessionID else { break }
+            let approvalRPC = stringValue(payload["rpcId"]) ?? ""
+            guard !approvalRPC.isEmpty else { break }
+            let newApprovalID = stringValue(payload["approvalId"])
+            // 换卡：若在途提交绑定的是另一张卡，作废旧令牌并复位提交态/错误，旧 Task 返回后不得影响新卡。
+            if let current = approvalRespondToken,
+               current.rpcID != approvalRPC || current.approvalID != (newApprovalID ?? "") {
+                approvalRespondToken = nil
+                isRespondingApproval = false
+                approvalErrorText = nil
+            }
+            pendingApproval = ApprovalInfo(
+                requestId: approvalRPC,
+                toolName: stringValue(payload["toolName"]) ?? "tool",
+                callId: nil,
+                detail: nil,
+                reason: stringValue(payload["reason"]),
+                approvalId: newApprovalID,
+                fact: stringValue(payload["fact"]),
+                factHighlight: ConversationActivitySupport.boolValue(payload["factHighlight"]) ?? false,
+                command: stringValue(payload["command"])
+            )
+            if approvalRespondToken == nil { isRespondingApproval = false }
+            approvalErrorText = nil
+            diagnosticFlag("approvalRequested")
+
+        case "approval/resolved":
+            guard let sid = stringValue(payload["sessionId"]), sid == sessionID else { break }
+            // 结算：无论是否匹配，作废在途令牌并复位提交态，避免旧 Task 返回后误清/误写。
+            if approvalRespondToken != nil {
+                approvalRespondToken = nil
+                isRespondingApproval = false
+            }
+            let resolvedApprovalID = stringValue(payload["approvalId"])
+            let resolvedRequestID = stringValue(payload["rpcId"])
+            if let current = pendingApproval {
+                let approvalMatches = resolvedApprovalID.map { current.approvalId == $0 } ?? false
+                let requestMatches = resolvedRequestID.map { $0 == current.requestId } ?? false
+                if approvalMatches || requestMatches {
+                    pendingApproval = nil
+                    approvalErrorText = nil
+                    diagnosticFlag("approvalResolved")
+                }
+            }
+
+        case "question/requested":
+            guard let sid = stringValue(payload["sessionId"]), sid == sessionID else { break }
+            guard let questionRPC = stringValue(payload["rpcId"]), !questionRPC.isEmpty else { break }
+            let items = parseQuestionItems(payload["questions"])
+            guard !items.isEmpty else { break }
+            // 换卡：在途提交绑定的是另一批题时作废旧令牌并复位提交态/错误。
+            if let current = questionRespondToken, current.rpcID != questionRPC {
+                questionRespondToken = nil
+                isRespondingQuestion = false
+                questionErrorText = nil
+            }
+            pendingQuestion = PendingQuestionRequest(rpcId: questionRPC, sessionId: sid, questions: items)
+            if questionRespondToken == nil { isRespondingQuestion = false }
+            questionErrorText = nil
+            diagnosticFlag("questionRequested")
+
+        case "question/resolved":
+            guard let sid = stringValue(payload["sessionId"]), sid == sessionID else { break }
+            if questionRespondToken != nil {
+                questionRespondToken = nil
+                isRespondingQuestion = false
+            }
+            guard let resolvedRPC = stringValue(payload["questionRpcId"]) else { break }
+            if pendingQuestion?.rpcId == resolvedRPC {
+                pendingQuestion = nil
+                questionErrorText = nil
+                diagnosticFlag("questionResolved")
+            }
+
+        default:
+            // heartbeat / 工具调用/结果 / 投影/队列/工作流/未知事件：M2a 安全忽略。
+            break
+        }
+        return .applied
+    }
+
+
+    func respondApproval(allow: Bool) {
+        guard !isRespondingApproval else { return }
+        guard let approval = pendingApproval else { return }
+        let approvalID = approval.approvalId ?? ""
+        guard !approvalID.isEmpty else {
+            approvalErrorText = "这张审批卡缺少审批编号，无法提交，请回桌面端处理。"
+            return
+        }
+        let sid = sessionID
+        guard !sid.isEmpty else {
+            approvalErrorText = "会话尚未就绪，无法提交审批。"
+            return
+        }
+        let rpcID = approval.requestId
+        let outcome = allow ? "allowed-once" : "rejected"
+        let token = ApprovalRespondToken(id: UUID(), sessionID: sid, rpcID: rpcID, approvalID: approvalID)
+        approvalRespondToken = token
+        isRespondingApproval = true
+        approvalErrorText = nil
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                // 只有令牌仍当前（未被换卡/结算/resync 作废）才复位本次 busy。
+                if self.approvalRespondToken == token {
+                    self.approvalRespondToken = nil
+                    self.isRespondingApproval = false
+                }
+            }
+            guard self.approvalRespondToken == token, self.sessionID == sid else { return }
+            do {
+                let client = try self.makeClient()
+                let reply = try await client.respondApproval(sessionId: sid,
+                                                             rpcId: rpcID,
+                                                             approvalId: approvalID,
+                                                             outcome: outcome)
+                try Task.checkCancellation()
+                guard self.approvalRespondToken == token, self.sessionID == sid else { return }
+                guard (reply["ok"] as? Bool) != false,
+                      (reply["accepted"] as? Bool) == true else {
+                    throw AIHubDirectError.invalidResponse
+                }
+                // 只有令牌仍当前且当前卡与发起时一致，才清卡。
+                guard self.pendingApproval?.requestId == rpcID,
+                      self.pendingApproval?.approvalId == approvalID else { return }
+                self.pendingApproval = nil
+                self.approvalErrorText = nil
+            } catch is CancellationError {
+                // 取消：保留卡片，令牌与 busy 由 defer 复位。
+            } catch {
+                guard self.approvalRespondToken == token, self.sessionID == sid else { return }
+                guard self.pendingApproval?.requestId == rpcID,
+                      self.pendingApproval?.approvalId == approvalID else { return }
+                self.approvalErrorText = "提交审批失败：\(self.errorMessage(of: error))"
+                appendDiagnostic("approval respond failed \(diagnosticErrorSummary(error))")
+            }
+        }
+    }
+
+    /// 提交远程提问答案（POST `question/respond`）。校验答案数/题号与请求一一对应；
+    /// 仅 `accepted: true` 才清卡；409/400/网络等错误保留卡片并写入真实错误。
+    /// 在途 Task 绑定本次令牌与卡身份，换卡/resync/结算后旧 Task 返回不得影响新卡。
+    func respondQuestion(_ answers: [UserQuestionAnswerItem]) {
+        guard !isRespondingQuestion, let request = pendingQuestion else { return }
+        let sid = sessionID
+        guard !sid.isEmpty else {
+            questionErrorText = "会话尚未就绪，无法提交回答。"
+            return
+        }
+        let questionIDs = request.questions.map(\.id)
+        guard answers.count == questionIDs.count else {
+            questionErrorText = "回答数量与题目数量不一致，请重新提交。"
+            return
+        }
+        guard Set(answers.map(\.id)) == Set(questionIDs) else {
+            questionErrorText = "回答缺少题目或包含未知题目，请重新提交。"
+            return
+        }
+        let payload: [[String: Any]] = answers.map { item in
+            var entry: [String: Any] = ["id": item.id, "selected": item.selected]
+            if let custom = item.custom, !custom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                entry["custom"] = custom
+            }
+            return entry
+        }
+        let rpcID = request.rpcId
+        let token = QuestionRespondToken(id: UUID(), sessionID: sid, rpcID: rpcID)
+        questionRespondToken = token
+        isRespondingQuestion = true
+        questionErrorText = nil
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.questionRespondToken == token {
+                    self.questionRespondToken = nil
+                    self.isRespondingQuestion = false
+                }
+            }
+            guard self.questionRespondToken == token, self.sessionID == sid else { return }
+            do {
+                let client = try self.makeClient()
+                let reply = try await client.respondQuestion(sessionId: sid,
+                                                             rpcId: rpcID,
+                                                             answers: payload)
+                try Task.checkCancellation()
+                guard self.questionRespondToken == token, self.sessionID == sid else { return }
+                guard (reply["ok"] as? Bool) != false,
+                      (reply["accepted"] as? Bool) == true else {
+                    throw AIHubDirectError.invalidResponse
+                }
+                guard self.pendingQuestion?.rpcId == rpcID else { return }
+                self.pendingQuestion = nil
+                self.questionErrorText = nil
+            } catch is CancellationError {
+                // 取消：保留卡片，令牌与 busy 由 defer 复位。
+            } catch {
+                guard self.questionRespondToken == token, self.sessionID == sid else { return }
+                guard self.pendingQuestion?.rpcId == rpcID else { return }
+                self.questionErrorText = "提交回答失败：\(self.errorMessage(of: error))"
+                appendDiagnostic("question respond failed \(diagnosticErrorSummary(error))")
+            }
+        }
+    }
+
+
+}

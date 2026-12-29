@@ -1,0 +1,398 @@
+import Foundation
+import Combine
+import SwiftUI
+import UIKit
+
+@MainActor
+extension RemoteConversationStore {
+
+    // MARK: - 远程模型目录 / 切换（仅会话级，不修改电脑默认）
+
+    /// 轻量显式触发：仅在门控允许时发一次裸 `/permission`，不随每次 refresh 重复发送命令。
+    func startRemotePermissionLoad() {
+        let sid = sessionID
+        guard !sid.isEmpty else { return }
+        permissionTask?.cancel()
+        permissionTask = Task { @MainActor [weak self] in
+            await self?.loadRemotePermission(sessionID: sid)
+        }
+    }
+
+    /// 主动读取当前会话权限（使用 makeClient() 调用 RemotePermissionSupport.load）；门控不满足时直接返回。
+    func loadRemotePermission() async {
+        await loadRemotePermission(sessionID: sessionID)
+    }
+
+    private func loadRemotePermission(sessionID sid: String) async {
+        if let blocked = remotePermissionGate?() {
+            remotePermissionLoadErrorText = blocked
+            return
+        }
+        do {
+            let client = try makeClient()
+            let snapshot = try await RemotePermissionSupport.load(client: client, sessionId: sid)
+            try Task.checkCancellation()
+            guard sessionID == sid else { return }
+            remotePermissionValue = snapshot.value
+            remotePermissionOptions = snapshot.options
+            remotePermissionErrorText = nil
+            remotePermissionLoadErrorText = nil
+            appendDiagnostic("permission loaded options=\(snapshot.options.count)")
+        } catch is CancellationError {
+            return
+        } catch {
+            guard sessionID == sid else { return }
+            remotePermissionLoadErrorText = errorMessage(of: error)
+            appendDiagnostic("permission load failed \(diagnosticErrorSummary(error))")
+        }
+    }
+
+    /// 切换当前会话权限（使用 makeClient() 调用 RemotePermissionSupport.set）；成功用返回值更新真实状态。
+    func setRemotePermission(_ value: String) async {
+        guard !remotePermissionBusy else { return }
+        if let blocked = remotePermissionGate?() {
+            remotePermissionErrorText = blocked
+            return
+        }
+        let sid = sessionID
+        guard !sid.isEmpty else {
+            remotePermissionErrorText = "远程会话尚未就绪，无法切换权限。"
+            return
+        }
+        guard !isSending else {
+            remotePermissionErrorText = "正在生成，停止后可切换权限。"
+            return
+        }
+        remotePermissionBusy = true
+        remotePermissionErrorText = nil
+        remotePermissionLoadErrorText = nil
+        defer { remotePermissionBusy = false }
+        do {
+            let client = try makeClient()
+            let snapshot = try await RemotePermissionSupport.set(client: client, sessionId: sid, value: value)
+            try Task.checkCancellation()
+            guard sessionID == sid else { return }
+            remotePermissionValue = snapshot.value
+            remotePermissionOptions = snapshot.options
+            remotePermissionErrorText = nil
+            remotePermissionLoadErrorText = nil
+            appendDiagnostic("permission set ok options=\(snapshot.options.count)")
+        } catch is CancellationError {
+            return
+        } catch {
+            guard sessionID == sid else { return }
+            remotePermissionErrorText = errorMessage(of: error)
+            appendDiagnostic("permission set failed \(diagnosticErrorSummary(error))")
+        }
+    }
+
+    var remotePermissionName: String {
+        guard !remotePermissionValue.isEmpty else { return "" }
+        if let hit = remotePermissionOptions.first(where: { $0.value == remotePermissionValue }) {
+            return hit.name
+        }
+        return ConversationStore.permissionDisplayName(value: remotePermissionValue, fallback: remotePermissionValue)
+    }
+
+    /// 异步读取 session/models；不阻塞 load()/isReady，失败保留当前显示并记录真实错误。
+    func startModelCatalogLoad(fresh: Bool = false) {
+        modelCatalogTask?.cancel()
+        let sid = sessionID
+        guard !sid.isEmpty else { return }
+        if models.isEmpty { modelCatalogState = .loading }
+        modelCatalogTask = Task { @MainActor [weak self] in
+            await self?.loadModelCatalog(fresh: fresh, sessionID: sid)
+        }
+    }
+
+    private func loadModelCatalog(fresh: Bool, sessionID sid: String) async {
+        do {
+            let client = try makeClient()
+            let reply = try await client.sessionModels(sessionId: sid, fresh: fresh)
+            try Task.checkCancellation()
+            guard sessionID == sid else { return }
+            guard (reply["ok"] as? Bool) != false else { throw AIHubDirectError.invalidResponse }
+            applyModelCatalog(reply)
+            appendDiagnostic("models loaded count=\(models.count)")
+        } catch is CancellationError {
+            return
+        } catch {
+            guard sessionID == sid else { return }
+            if models.isEmpty {
+                modelCatalogState = .unavailable(errorMessage(of: error))
+            }
+            appendDiagnostic("models load failed \(diagnosticErrorSummary(error))")
+        }
+    }
+
+    private func applyModelCatalog(_ reply: JSONObject) {
+        var choices: [ModelChoice] = []
+        for group in reply["groups"] as? [JSONObject] ?? [] {
+            let provider = (group["id"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !provider.isEmpty else { continue }
+            let rawProviderName = (group["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let providerName = rawProviderName.isEmpty ? provider : rawProviderName
+            for raw in group["models"] as? [JSONObject] ?? [] {
+                let modelID = (raw["id"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !modelID.isEmpty else { continue }
+                let rawName = (raw["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let name = rawName.isEmpty ? modelID : rawName
+                let reasoning = raw["reasoning"] as? JSONObject
+                var efforts: [String] = []
+                var seenEfforts = Set<String>()
+                for item in reasoning?["efforts"] as? [JSONObject] ?? [] {
+                    let rawID = (item["id"] as? String ?? item["name"] as? String ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !rawID.isEmpty, seenEfforts.insert(rawID).inserted else { continue }
+                    efforts.append(rawID)
+                }
+                let rawDefault = (reasoning?["defaultEffort"] as? String ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                choices.append(ModelChoice(provider: provider,
+                                           providerName: providerName,
+                                           model: modelID,
+                                           name: name,
+                                           efforts: efforts,
+                                           defaultEffort: rawDefault.isEmpty ? nil : rawDefault))
+            }
+        }
+        models = choices
+
+        let current = (reply["current"] as? JSONObject) ?? (reply["defaultModel"] as? JSONObject)
+        let provider = (current?["provider"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let model = (current?["model"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawEffort = (current?["reasoningEffort"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let effort = rawEffort.isEmpty ? nil : rawEffort
+        if !provider.isEmpty, !model.isEmpty {
+            if let match = choices.first(where: { $0.provider == provider && $0.model == model }) {
+                selectedModel = match
+                selectedEffort = effort ?? match.defaultEffort
+            } else {
+                // 当前模型不在返回目录里：保留真实 provider/model 作展示，不伪造目录项或 provider 名称。
+                selectedModel = ModelChoice(provider: provider,
+                                            providerName: provider,
+                                            model: model,
+                                            name: model,
+                                            efforts: effort.map { [$0] } ?? [],
+                                            defaultEffort: effort)
+                selectedEffort = effort
+            }
+        } else if let first = choices.first {
+            selectedModel = first
+            selectedEffort = first.defaultEffort
+        } else {
+            selectedModel = nil
+            selectedEffort = nil
+        }
+        modelCatalogState = choices.isEmpty ? .unavailable("远程电脑没有返回可切换的模型。") : .ready
+        modelErrorText = nil
+    }
+
+    /// 对话页 header 用：目录已加载时优先会话当前选择；未加载/失败时回退历史真实最新模型，不猜默认值。
+    var headerModelDisplayName: String? {
+        if let selected = selectedModel?.name.trimmingCharacters(in: .whitespacesAndNewlines), !selected.isEmpty {
+            return selected
+        }
+        return latestModelDisplayName
+    }
+
+    /// 统计只随首屏/权威刷新/生成收口拉取，不跟每个 token 走；迟到响应按 sessionID + 代次丢弃，失败保留旧值或空态。
+    internal func scheduleStatsRefresh(delayMilliseconds: Int = 0) {
+        diagnosticFlag("stats(\(delayMilliseconds)ms)")
+        statsTask?.cancel()
+        let sid = sessionID
+        let generation = UUID()
+        statsGeneration = generation
+        statsTask = Task { @MainActor [weak self] in
+            if delayMilliseconds > 0 {
+                do {
+                    try await Task.sleep(for: .milliseconds(delayMilliseconds))
+                } catch {
+                    return
+                }
+            }
+            guard !Task.isCancelled, let self,
+                  self.sessionID == sid,
+                  self.statsGeneration == generation else { return }
+            do {
+                let client = try self.makeClient()
+                let projections = try await client.sessionStats(sessionId: sid)
+                guard !Task.isCancelled,
+                      self.sessionID == sid,
+                      self.statsGeneration == generation,
+                      self.statsSessionID == nil || self.statsSessionID == sid else { return }
+                self.sessionStats = ConversationStore.parseSessionStats(projections)
+                self.applyTeamProjection(projections)
+                self.statsSessionID = sid
+                self.reconcileRuntimeStateWithAuthoritativeHistory("stats")
+            } catch is CancellationError {
+                // 被更新的请求或取消取代。
+            } catch {
+                // 统计是辅助信息：保留已有值（或空态），不打断聊天、不写错误横幅。
+            }
+        }
+    }
+
+    /// 仅当 host 在 projections 中返回 `agentTeam` 键时开启 canManageTeam，旧宿主诚实隐藏该行。
+    private func applyTeamProjection(_ projections: JSONObject) {
+        var updated = capabilities
+        if let agentTeam = projections["agentTeam"] as? JSONObject {
+            updated.canManageTeam = true
+            teamEnabled = (agentTeam["enabled"] as? Bool) ?? false
+        } else {
+            updated.canManageTeam = false
+            teamEnabled = false
+        }
+        capabilities = updated
+    }
+
+
+    var permissionOptions: [PermissionOption] { [] }
+    var currentPermission: String { "readonly" }
+    var currentPermissionDisplayName: String { capabilities.canSend ? "可输入" : "只读" }
+    var agentPresets: [AgentPresetOption] { [] }
+    var agentPresetError: String? { nil }
+    var selectedPreset: String { "chat" }
+    var slashCommands: [SlashCommandOption] { [] }
+    var sessions: [SessionRow] { [] }
+    var workspaces: [WorkspaceRow] { [] }
+    var workspaceForNewSession: String? { nil }
+    var goal: SessionGoal? { nil }
+    var todos: [SessionTodoItem] { [] }
+
+    func setPermission(_ value: String) async {
+        await setRemotePermission(value)
+    }
+
+    func refreshAgentPresets() async {
+        // 远程不加载本机模式目录。
+    }
+
+    func refreshSlashCommands() async {
+        // 远程不加载本机命令目录。
+    }
+
+    func switchPreset(_ preset: String) async {
+        // 远程不切换本机模式。
+    }
+
+    /// 切换远程会话当前模型（POST session/select-model，input 权限）；成功后更新当前选择，失败保留原选择并暴露真实错误。
+    func selectModel(_ choice: ModelChoice, effort: String?) async {
+        guard !isSending else {
+            modelErrorText = "正在生成，停止后可切换模型。"
+            return
+        }
+        let sid = sessionID
+        guard !sid.isEmpty else {
+            modelErrorText = "会话尚未就绪，无法切换模型。"
+            return
+        }
+        let previousModel = selectedModel
+        let previousEffort = selectedEffort
+        modelErrorText = nil
+        do {
+            let client = try makeClient()
+            let reply = try await client.selectModel(sessionId: sid,
+                                                     provider: choice.provider,
+                                                     model: choice.model,
+                                                     reasoningEffort: effort)
+            guard sessionID == sid else { return }
+            guard (reply["ok"] as? Bool) != false else { throw AIHubDirectError.invalidResponse }
+            selectedModel = models.first(where: { $0.id == choice.id }) ?? choice
+            let selected = reply["selected"] as? JSONObject
+            let current = reply["current"] as? JSONObject
+            let repliedEffort = (selected?["reasoningEffort"] as? String ?? current?["reasoningEffort"] as? String ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !repliedEffort.isEmpty {
+                selectedEffort = repliedEffort
+            } else {
+                selectedEffort = effort ?? selectedModel?.defaultEffort
+            }
+            modelErrorText = nil
+            appendDiagnostic("model select ok provider=\(choice.provider)")
+        } catch {
+            guard sessionID == sid else { return }
+            selectedModel = previousModel
+            selectedEffort = previousEffort
+            modelErrorText = "切换模型失败：\(errorMessage(of: error))"
+            appendDiagnostic("model select failed \(diagnosticErrorSummary(error))")
+        }
+    }
+
+    func setTeamEnabled(_ enabled: Bool) async {
+        guard capabilities.canManageTeam else {
+            transientErrorText = "当前电脑端不支持切换智能体团队协作。"
+            return
+        }
+        if let blocked = remotePermissionGate?() {
+            transientErrorText = blocked
+            return
+        }
+        guard !isSending else {
+            transientErrorText = "正在生成，停止后可切换智能体团队协作。"
+            return
+        }
+        let sid = sessionID
+        guard !sid.isEmpty else {
+            transientErrorText = "远程会话尚未就绪，无法切换智能体团队协作。"
+            return
+        }
+        let previous = teamEnabled
+        do {
+            let client = try makeClient()
+            let reply = try await client.setTeamMode(sessionId: sid, enabled: enabled)
+            try Task.checkCancellation()
+            guard sessionID == sid else { return }
+            guard (reply["ok"] as? Bool) != false else { throw AIHubDirectError.invalidResponse }
+            teamEnabled = (reply["enabled"] as? Bool) ?? enabled
+            transientErrorText = nil
+            scheduleStatsRefresh()
+        } catch is CancellationError {
+            return
+        } catch {
+            guard sessionID == sid else { return }
+            teamEnabled = previous
+            transientErrorText = Self.teamModeErrorMessage(error, enabled: enabled)
+            appendDiagnostic("team mode set failed \(diagnosticErrorSummary(error))")
+        }
+    }
+
+    private static func teamModeErrorMessage(_ error: Error, enabled: Bool) -> String {
+        let action = enabled ? "开启" : "关闭"
+        if let hub = error as? AIHubDirectError {
+            switch hub.failureCode {
+            case "host-unavailable":
+                return "电脑端未启用团队协作能力，无法\(action)智能体团队协作。"
+            case "TEAM_LEAD_REQUIRED":
+                return "只有根会话可以\(action)智能体团队协作，子会话无法修改。"
+            default:
+                break
+            }
+        }
+        return "无法\(action)智能体团队协作：\(error.localizedDescription)"
+    }
+
+    func startNewSession(in workspace: WorkspaceRow?) async {
+        // 远程不新建会话。
+    }
+
+    func createWorkspace(title: String) async throws -> WorkspaceRow {
+        throw AIHubDirectError.invalidRequest("远程会话暂不支持新建工作区。")
+    }
+
+    func pauseGoal() async throws {
+        throw AIHubDirectError.invalidRequest("远程会话暂不支持暂停目标。")
+    }
+
+    func resumeGoal() async throws {
+        throw AIHubDirectError.invalidRequest("远程会话暂不支持恢复目标。")
+    }
+
+    func editGoal(objective: String) async throws {
+        throw AIHubDirectError.invalidRequest("远程会话暂不支持编辑目标。")
+    }
+
+    func clearGoal() async throws {
+        throw AIHubDirectError.invalidRequest("远程会话暂不支持清除目标。")
+    }
+}

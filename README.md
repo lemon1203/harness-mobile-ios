@@ -4,11 +4,12 @@
 
 > 唯一详细交接文档是工作区根目录本地 `HANDOFF.md`（gitignored，不提交）：包含当前构建/提交/CI 状态、固定团队与协作铁律、环境命令（推送 443 wrapper、CI annotations 查询）、完整架构、远程协议事实、已知限制、下一步路线和常见坑。新会话先读它。
 
-## 当前状态（2026-12-29）
+## 当前状态（2026-12-30）
 
-- **最新版本：build 98（#97 编译修复，本次提交待推送）**。build 98 修复：
-  - `ChatView.swift` 实时活动块条件：`snapshot.lastMessageID` 是 `UUID`，原代码误用 `.role`/`activityGroup(for:)`；改为读取 `snapshot.messages.last`（`ChatMessage`）判断尾部角色与活动组，消除 CI #97 的 `value of type 'UUID' has no member 'role'` 编译错。
-  - 同步 README 架构段为 build 97 当前能力（远程审批/提问、图片与文件附件、历史图片缓存/画廊、实时工具/思考、缓存与窗口化）；验证 `check.py`（95 Swift）/两套 replay/`git diff --check` 0；Windows 无 swiftc，未本地编译；CI #98/真机待验收。
+- **最新版本：build 99（可维护性第一批：拆分 `RemoteConversationStore.swift`，本次提交待推送）**。build 99 内容：
+  - 纯结构拆分、零行为变化：`RemoteConversationStore.swift`（5,881 行）拆为 `RemoteConversationStore.swift`（284 行：全部存储属性、嵌套类型、`init`、33 个 `@Published` 声明留在主类）+ 8 个同类型 `@MainActor extension` 文件（`+Lifecycle` 505 / `+ModelsPermissions` 398 / `+HistoryTimeline` 783 / `+ProcessTimeline` 922 / `+ActivityProcess` 872 / `+SendDraft` 630 / `+SSE` 690 / `+Attachments` 177 行）+ `RemoteChatView.swift`（706 行，原样移出）。结果 10 个文件、合计 5,967 行，全部 <1,200 行。
+  - 仅放宽可见性 197 处（165 处 `private`→`internal`、32 处 `@Published private(set)`→`internal(set)`；含字符串插值裸调用的 `diagnosticErrorSummary`/`diagnosticHistorySummary` 等）；基线 5,880 行逐行/357 个成员等价核对 0 丢失 0 重复 0 非允许差异；`check.py` PASS（104 Swift）、两套 replay PASS、`git diff --check` 0、staged 敏感扫描 0；独立审查 `workbuddygjb/kimi-k3.2-flash` PASS 无 P0/P1/P2；Windows 无 swiftc，未本地编译；CI #99/真机待验收。
+- **build 98（`cbdd014`，已推送；CI #98/真机结果未回传）**：`ChatView.swift` 实时活动块条件改读 `snapshot.messages.last`（`ChatMessage`）判断尾部角色与活动组，修 CI #97 的 `value of type 'UUID' has no member 'role'` 编译错；同步 README 架构段为 build 97 当前能力。
 - **build 97（`4d8ca36`，已推送；CI #97 build 失败于 ChatView.swift:929，由 build 98 修复）**：修 #96 编译错。build 97 修复：
   - `ApprovalInfo` 新增的 `approvalId/fact/factHighlight/command` 从带默认值的 `let` 改为 `var`，让 Swift memberwise 初始化器真正接收第 6–9 个参数（远程审批卡构造不再报 extra arguments）。
   - `ChatLoadOlderTrigger` 远程窗口展开调用改为 `load:` 在前、`lead: 1` 在后，符合 memberwise 参数顺序（不再报 argument 'load' must precede argument 'lead'）。
@@ -119,7 +120,8 @@
 
 | build | 提交 | 内容 | 状态 |
 |---|---|---|---|
-| 98 | 本次提交 | 修 #97 编译错：ChatView 实时活动块条件改用 `snapshot.messages.last`（ChatMessage）判断 role/activityGroup，不再把 UUID 当消息；同步 README 架构段 | 本次推送；check.py（95 Swift）/两套 replay/diff check 通过；Windows 未编译；CI/真机待验收 |
+| 99 | 本次提交 | 可维护性第一批：`RemoteConversationStore.swift` 5,881 行纯移动拆为主文件 284 行 + 8 个职责 extension（398–922 行）+ `RemoteChatView.swift` 706 行，共 10 文件 5,967 行均 <1,200；零行为变化，仅 197 处可见性放宽（private→internal、private(set)→internal(set)） | 本次推送；check.py（104 Swift）/两套 replay/diff check/敏感扫描通过；独立审查 kimi-k3.2-flash PASS 无 P0/P1/P2；Windows 未编译；CI #99/真机待验收 |
+| 98 | `cbdd014` | 修 #97 编译错：ChatView 实时活动块条件改用 `snapshot.messages.last`（ChatMessage）判断 role/activityGroup，不再把 UUID 当消息；同步 README 架构段 | 已推送；check.py（95 Swift）/两套 replay/diff check 通过；Windows 未编译；CI #98/真机结果未回传 |
 | 97 | `4d8ca36` | 修 #96 两处 Swift 编译错：ApprovalInfo 新字段改 `var` 使 memberwise init 接收；ChatLoadOlderTrigger 调用调整 `load`/`lead` 参数顺序 | 已推送；**CI #97 build 失败**（`ChatView.swift:929` UUID 误用 role/activityGroup），由 build 98 修；真机待验收 |
 | 96 | `81f14e6` | 远程审批/提问交互（SSE approval/question 请求/结算、approval/question respond、官方字段审批卡/问题 Sheet、真实错误保留卡、在途令牌防换卡串写、CUA 选项限制）；修复 #95 ChatView for-where 编译错 | 已推送；**CI #96 build 失败**（ApprovalInfo 默认 let 不进 memberwise init、ChatLoadOlderTrigger 参数顺序），由 build 97 修；真机待验收 |
 | 95 | `342f4e7` | 官方过程/运行状态对齐（隐藏降级说明、过程组卡、标题精简、60 帧鱼尾、官方蓝色+扫光）；每轮收口 footer/复制；上下文压缩单行 marker+摘要 sheet；远程非图片文件附件（收件箱上传+`@路径`）；顶部遮罩纯 canvas smoothstep；长会话双向窗口化/渲染快照/单次锚点补偿 + 远程缓存/增量历史/flow 版本/跳转批量暂存 | 已推送；**CI #95 build 失败**（`ChatView.swift:345` for-where 可选绑定），由 build 96 修；真机待验收 |
@@ -178,14 +180,15 @@
 
 ```
 ├── project.yml                              XcodeGen 工程（iOS 26.0，SWIFT_VERSION 5.0，CURRENT_PROJECT_VERSION 以它为准）
-├── HarnessMobile/                           SwiftUI 前端（93 个 Swift 文件；build 67 新增 SessionDrawer，build 78 新增本地元数据/标签/任务通知/会话信息，build 79 新增媒体/本机连接诊断，build 82 新增 RemoteAddWorkspaceSheet，build 86 新增 RemotePermissionSupport）
+├── HarnessMobile/                           SwiftUI 前端（104 个 Swift 文件；build 67 新增 SessionDrawer，build 78 新增本地元数据/标签/任务通知/会话信息，build 79 新增媒体/本机连接诊断，build 82 新增 RemoteAddWorkspaceSheet，build 86 新增 RemotePermissionSupport，build 99 将 RemoteConversationStore 拆为主文件 + 8 个职责 extension + RemoteChatView.swift）
 │   ├── SessionDrawer/                       安静会话行/动作模型/缓存/overlay 组件；本机根页复用其行与动作，overlay 保留但当前不挂载
 │   ├── ContentView.swift                    四 Tab 真实根页：本机工作区/会话列表、远程档案管理、扩展、设置；本机工作区入口与动作完整保留
 │   ├── ChatView.swift                       统一泛型 ChatView<Store: ConversationStoreProtocol>（本机与远程共用）+ ActivityBlock 等
 │   ├── ChatStore.swift                      ConversationStore：本机 DSH 官方 API 状态机（流式/分页/审批/模型/供应商/草稿/统计…）
 │   ├── ConversationStoreProtocol.swift      统一聊天状态协议 @MainActor ObservableObject（含 build 57 翻页/富行差异项）
 │   ├── AgentBackend.swift                   BackendKind / AgentCapabilities（localDSH、aiHubReadOnly、aiHubWritable）/ AgentBackend 协议 / LocalDSHBackend
-│   ├── RemoteConversationStore.swift        远程统一 store（读取/富行历史/显式单页/乐观发送/停止/SSE/重连/resync/共享草稿/403 降级）+ RemoteChatView 包装
+│   ├── RemoteConversationStore.swift        远程统一 store 主类（build 99 起：存储属性/嵌套类型/init/@Published 核心）+ 8 个同类型职责 extension 文件（+Lifecycle/+ModelsPermissions/+HistoryTimeline/+ProcessTimeline/+ActivityProcess/+SendDraft/+SSE/+Attachments，纯移动拆分）
+│   ├── RemoteChatView.swift                 build 99 从 RemoteConversationStore.swift 移出的统一远程聊天页包装（含会话信息 Sheet/真实动作）
 │   ├── RemoteChatDraftStore.swift           远程会话共享草稿（App 根持有、仅内存、profile+session 隔离）
 │   ├── RemoteHistoryPagingViews.swift       远程顶部更早历史状态栏 + iOS18 下拉松手单页触发器
 │   ├── ConversationUIModel.swift / ConversationRows.swift   协议无关统一行模型与共享视图组件
@@ -255,7 +258,7 @@ Remove-Item "$repo\tools\dev_checks\__pycache__" -Recurse -Force -ErrorAction Si
 | Target / Scheme | HarnessMobile |
 | Bundle ID | com.lemon1203.harnessmobile |
 | URL Scheme | harnessmobile |
-| 版本 | MARKETING_VERSION `1.0.0`；CURRENT_PROJECT_VERSION 以 `project.yml` 为准（当前 build 98：#97 编译修复，推送后 CI/真机验收） |
+| 版本 | MARKETING_VERSION `1.0.0`；CURRENT_PROJECT_VERSION 以 `project.yml` 为准（当前 build 99：可维护性第一批，拆分 RemoteConversationStore；CI/真机待验收） |
 
 ## 产品定位与固定分工（长期约束）
 

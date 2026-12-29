@@ -1,0 +1,922 @@
+import Foundation
+import SwiftUI
+
+@MainActor
+extension RemoteConversationStore {
+
+    // MARK: - 官方过程时间线（远程历史确定性近似 + 实时 SSE 顺序）
+
+    private func officialHistoryDate(_ raw: Double?) -> Date? {
+        normalizedDate(raw)
+    }
+
+    private func officialRemoteRawArgs(_ value: Any?) -> String? {
+        if let text = value as? String { return text.isEmpty ? nil : text }
+        guard let value, JSONSerialization.isValidJSONObject(value),
+              let data = try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]),
+              let text = String(data: data, encoding: .utf8) else { return nil }
+        return text
+    }
+
+    private func officialToolResultText(_ raw: Any?) -> String? {
+        if let text = raw as? String { return text.isEmpty ? nil : text }
+        guard let blocks = raw as? [JSONObject] else { return nil }
+        let text = blocks.filter { ($0["type"] as? String) == "text" }
+            .compactMap { $0["text"] as? String }.joined(separator: "\n")
+        return text.isEmpty ? nil : text
+    }
+
+    private func officialRemoteStep(for raw: RemoteTurnStep,
+                                    turn: Int,
+                                    open: Bool,
+                                    inline: RemoteToolCall?) -> ConversationActivityStep {
+        let isThink = raw.kind == "think"
+        var state = raw.state ?? inline?.state
+        if isThink, state == nil { state = open ? "running" : "ok" }
+        if !isThink, state == nil { state = open ? "running" : "ok" }
+        let name = raw.name ?? inline?.name
+        let argsRaw = isThink ? nil : inline?.argsRaw
+        let output = isThink ? nil : inline?.output
+        let kind = isThink ? "think" : "tool"
+        let callID = isThink ? nil : (raw.callId ?? inline?.callId)
+        let summary: String?
+        if isThink {
+            summary = raw.summary
+        } else {
+            let detail = OfficialToolDetail.summary(toolName: name, rawArgs: argsRaw)
+            summary = detail ?? (raw.summary?.isEmpty == false ? raw.summary : inline?.phase?.displayText ?? name)
+        }
+        let step = ConversationActivityStep(
+            kind: kind,
+            name: name,
+            summary: summary,
+            state: state,
+            callID: callID,
+            turn: turn,
+            index: raw.index,
+            seq: raw.seq,
+            resultSeq: raw.resultSeq,
+            detailAvailable: isThink ? false : (argsRaw != nil || output != nil),
+            canLoadDetail: isThink ? raw.index != nil : !(callID ?? "").isEmpty,
+            argsRaw: argsRaw,
+            output: output,
+            errorText: (!isThink && (state == "error" || state == "failed")) ? output : nil
+        )
+        return step
+    }
+
+    /// 远程历史：不声称同 assistant/message 内严格原始交织；用 blocks 相对序 + steps.seq/index + 回复分隔，
+    /// 同 seq 同时含过程与正文时采用稳定近似并写入 degradationNotes（须插件补 sourceIndex 才能严格）。
+    private func buildOfficialRemoteHistoryFlow(turn targetTurn: Int) -> OfficialTurnFlow? {
+        let historyRevision = turnFlowHistoryRevision[targetTurn, default: 0]
+        let draftTurn = streamingDraftTurn ?? rawLiveActivityGroup?.turn
+        let hasDraftForTurn = isSending && !hasFinalAssistantForCurrentTurn
+            && !streamingDraftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && draftTurn == targetTurn
+        let liveEvidence = liveMessages.contains(where: { $0.turn == targetTurn }) || hasDraftForTurn
+        if let cached = officialHistoryFlowCache[targetTurn],
+           cached.historyRevision == historyRevision,
+           cached.activityRevision == activityRevision,
+           cached.liveEvidence == liveEvidence {
+            return cached.flow
+        }
+        // 按 turn 分桶（含 lifecycle "turn-N" 行），顺序为 (seq,id)；不再全量过滤/排序 history.items。
+        let targetItems = historyItemsByFlowTurn[targetTurn] ?? []
+        guard !targetItems.isEmpty || liveEvidence else {
+            officialHistoryFlowCache[targetTurn] = OfficialHistoryFlowCacheEntry(flow: nil,
+                                                                                 historyRevision: historyRevision,
+                                                                                 activityRevision: activityRevision,
+                                                                                 liveEvidence: liveEvidence)
+            return nil
+        }
+
+        var timeline = OfficialTurnTimeline(turn: targetTurn, startedAt: nil, endedAt: nil,
+                                            terminalKind: nil, isOpen: false, entries: [],
+                                            hasInterleavedInput: false, degradationNotes: [])
+        var lifecycleStates: [(item: RemoteHistoryItem, state: String)] = []
+        for item in targetItems {
+            if let raw = item.turnLifecycleState?.lowercased(), !raw.isEmpty {
+                lifecycleStates.append((item, raw))
+                if timeline.startedAt == nil {
+                    timeline.startedAt = officialHistoryDate(item.turnLifecycleStartedAt)
+                }
+                if let ended = officialHistoryDate(item.turnLifecycleEndedAt) { timeline.endedAt = ended }
+            }
+        }
+        let terminalStates: Set<String> = ["completed", "aborted", "error", "max-tokens", "interrupted", "forked"]
+        if let terminal = lifecycleStates.last(where: { terminalStates.contains($0.state) }) {
+            timeline.terminalKind = terminal.state
+            timeline.isOpen = false
+        } else if lifecycleStates.contains(where: { $0.state == "running" }) {
+            timeline.isOpen = true
+        } else if !targetItems.isEmpty {
+            // 旧宿主/缺生命周期字段：保持过程可见，标记降级，不用工具/正文时间冒充官方起止时间。
+            timeline.terminalKind = "completed"
+            timeline.isOpen = false
+            timeline.degradationNotes.append("远程历史缺少 turnLifecycle，按已完成展示且不显示耗时")
+        }
+
+        // 所有 inline tool-call（可能只带三张轮尾卡参数；其余在 /session/step 按需取）。
+        var inlineTools: [String: RemoteToolCall] = [:]
+        for item in targetItems {
+            for call in item.toolCalls where !call.callId.isEmpty {
+                inlineTools[call.callId] = call
+            }
+        }
+
+        // turnProcess 摘要工具统一来源：steps 按 seq/index 归位；无 seq 的步骤稳定放最前。
+        let processSteps = targetItems.flatMap { $0.turnProcess?.steps ?? [] }
+        var stepsBySeq: [Int: [(index: Int, step: RemoteTurnStep)]] = [:]
+        var seqlessSteps: [(index: Int, step: RemoteTurnStep)] = []
+        for (index, raw) in processSteps.enumerated() {
+            if let seq = raw.seq { stepsBySeq[seq, default: []].append((index, raw)) }
+            else { seqlessSteps.append((index, raw)) }
+        }
+        for seq in stepsBySeq.keys {
+            stepsBySeq[seq]?.sort {
+                let leftIndex = $0.step.index ?? Int.max
+                let rightIndex = $1.step.index ?? Int.max
+                return leftIndex == rightIndex ? $0.index < $1.index : leftIndex < rightIndex
+            }
+        }
+        let usesProcessSteps = !processSteps.isEmpty
+        if !usesProcessSteps, targetItems.contains(where: { !$0.toolCalls.isEmpty }) {
+            timeline.degradationNotes.append("远程历史缺少 turnProcess 步骤清单：工具行按所属消息块稳定近似排序")
+        }
+        var usedStepKeys = Set<String>()
+        var mixedSeqs = Set<Int>()
+        var replyMeta: [(messageID: String, hasToolCall: Bool, seq: Int)] = []
+        var seenRetryIDs = Set<String>()
+        var structuredTurnError = false
+        var structuredMaxTokens = false
+        var structuredAborted = false
+
+        func appendProcessStep(_ raw: RemoteTurnStep) {
+            let inline = raw.callId.flatMap { inlineTools[$0] }
+            var step = officialRemoteStep(for: raw, turn: targetTurn, open: timeline.isOpen, inline: inline)
+            applyDetailOverlay(&step, key: activityDetailKey(for: step))
+            if step.isThink {
+                timeline.entries.append(.reasoning(step))
+            } else {
+                let order = timeline.entries.count
+                timeline.entries.append(.tool(OfficialToolRecord(step: step, startedAt: nil, order: order)))
+            }
+        }
+
+        if !seqlessSteps.isEmpty {
+            for (_, raw) in seqlessSteps { appendProcessStep(raw) }
+            timeline.degradationNotes.append("部分远程过程步骤缺少 seq：按返回顺序前置")
+        }
+
+        for item in targetItems {
+            let seqSteps = stepsBySeq[item.seq] ?? []
+
+            if item.kind == "retry" {
+                let retryID = item.id
+                guard seenRetryIDs.insert(retryID).inserted else { continue }
+                let status = item.status?.lowercased()
+                let phase: OfficialRetryChain.Phase = status == "started" ? .started
+                    : (status == "cancelled" ? .cancelled : .scheduled)
+                let chain = OfficialRetryChain(
+                    retryId: retryID,
+                    turn: item.turn ?? targetTurn,
+                    step: item.step,
+                    retry: item.retry ?? 1,
+                    maxRetries: item.maxRetries,
+                    mode: nil,
+                    delayMs: item.delayMs,
+                    phase: phase,
+                    failureCode: item.retryFailureCode,
+                    failureMessage: item.retryFailureMessage ?? item.errorText,
+                    scheduledAt: item.time.map { Date(timeIntervalSince1970: $0 > 100_000_000_000 ? $0 / 1000 : $0) },
+                    updatedAt: nil,
+                    confirmedFailed: nil
+                )
+                timeline.entries.append(.retry(chain))
+                continue
+            }
+            if item.kind == "turn-error" {
+                structuredTurnError = true
+                let detail = OfficialRetryPresentation.localizedFailure(
+                    code: item.errorCode, message: item.errorText ?? item.detailMessage ?? item.text)
+                    ?? item.errorText ?? item.detailMessage ?? item.text
+                let stoppedTitle = item.errorCode == "ACCOUNT_SIGNED_OUT" || item.errorCode == "INTERRUPTED"
+                timeline.entries.append(.notice(OfficialTurnNotice(
+                    id: item.id, kind: .error,
+                    title: stoppedTitle ? OfficialCopy.taskStopped : OfficialCopy.turnError,
+                    detail: detail, code: item.errorCode)))
+                continue
+            }
+            if item.kind == "max-tokens" {
+                structuredMaxTokens = true
+                timeline.entries.append(.notice(OfficialTurnNotice(id: item.id, kind: .maxTokens,
+                                                                   title: OfficialCopy.maxTokens,
+                                                                   detail: OfficialCopy.maxTokensHint, code: nil)))
+                continue
+            }
+            if item.kind == "turn-aborted" {
+                structuredAborted = true
+                timeline.entries.append(.notice(OfficialTurnNotice(id: item.id, kind: .stopped,
+                                                                   title: OfficialCopy.stoppedLabel,
+                                                                   detail: nil, code: nil)))
+                continue
+            }
+            if item.role == "user" {
+                // 远程历史可见输入出现在过程开始之后（steering）：整轮保持展开；不伪造排序之外的细节。
+                if !timeline.entries.isEmpty { timeline.hasInterleavedInput = true }
+                continue
+            }
+            guard item.role == "assistant" else { continue }
+            let hasText = !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+            // 有 turnProcess 时步骤由清单给顺序；否则退回 item 自身 tool-call 块（老宿主降级）。
+            if seqSteps.isEmpty, !usesProcessSteps {
+                var blockIndex = 0
+                for block in item.blocks {
+                    if case .toolCall(let call) = block {
+                        let step = ConversationActivityStep(
+                            kind: "tool", name: call.name,
+                            summary: OfficialToolDetail.summary(toolName: call.name, rawArgs: call.argsRaw)
+                                ?? call.phase?.displayText,
+                            state: call.state ?? (timeline.isOpen ? "running" : "ok"),
+                            callID: call.callId.isEmpty ? nil : call.callId,
+                            turn: targetTurn, seq: item.seq,
+                            detailAvailable: call.argsRaw != nil || call.output != nil,
+                            canLoadDetail: !call.callId.isEmpty,
+                            argsRaw: call.argsRaw, output: call.output,
+                            errorText: call.state == "error" ? call.output : nil)
+                        var applied = step
+                        applyDetailOverlay(&applied, key: activityDetailKey(for: applied))
+                        timeline.entries.append(.tool(OfficialToolRecord(step: applied, startedAt: nil,
+                                                                         order: timeline.entries.count)))
+                        blockIndex += 1
+                    }
+                }
+            } else if seqSteps.isEmpty, usesProcessSteps, hasText {
+                // 此条是阶段/最终回复；其过程步骤已在其它 seq 或不存在。
+            } else if !seqSteps.isEmpty, hasText {
+                mixedSeqs.insert(item.seq)
+            }
+            for (_, raw) in seqSteps {
+                let key = "\(raw.kind)|\(raw.callId ?? "")|\(raw.seq ?? -1)|\(raw.index ?? -1)"
+                if usedStepKeys.insert(key).inserted { appendProcessStep(raw) }
+            }
+
+            if hasText {
+                let messageID = baselineMessageID(for: item).uuidString
+                var blockIndex = 0
+                for block in item.blocks {
+                    if case .text(let text) = block, !text.isEmpty {
+                        let replyID = "\(messageID)-\(blockIndex)"
+                        timeline.entries.append(.reply(OfficialReplyRecord(
+                            id: replyID, messageID: messageID, text: text, isFinal: false)))
+                    }
+                    blockIndex += 1
+                }
+                let hasToolCallBlock = item.blocks.contains {
+                    if case .toolCall = $0 { return true }
+                    return false
+                }
+                replyMeta.append((messageID: messageID, hasToolCall: hasToolCallBlock, seq: item.seq))
+            }
+        }
+
+        // 步骤 seq 未匹配任何可见 history item（例如增量页缺口）：仍按稳定顺序补出，不丢过程。
+        if usesProcessSteps {
+            for raw in processSteps {
+                guard raw.seq != nil else { continue }
+                let key = "\(raw.kind)|\(raw.callId ?? "")|\(raw.seq ?? -1)|\(raw.index ?? -1)"
+                if usedStepKeys.insert(key).inserted { appendProcessStep(raw) }
+            }
+        }
+
+        if let final = replyMeta.last(where: { !$0.hasToolCall }) {
+            for index in timeline.entries.indices {
+                guard case .reply(var reply) = timeline.entries[index],
+                      reply.messageID == final.messageID else { continue }
+                reply = OfficialReplyRecord(id: reply.id, messageID: reply.messageID,
+                                            text: reply.text, isFinal: true)
+                timeline.entries[index] = .reply(reply)
+            }
+        }
+
+        // 终态收口：运行步骤按 stopped；重试历史不猜最后一步失败，只对终态 scheduled 标 cancelled。
+        if !timeline.isOpen, timeline.terminalKind != nil {
+            for index in timeline.entries.indices {
+                switch timeline.entries[index] {
+                case .tool(var record):
+                    let phase = OfficialToolPresentation.phase(record.step.state)
+                    if phase == .running || phase == .preparing {
+                        record.step.state = "stopped"
+                        timeline.entries[index] = .tool(record)
+                    }
+                case .retry(var chain):
+                    if chain.phase == .scheduled { chain.phase = .cancelled }
+                    timeline.entries[index] = .retry(chain)
+                default:
+                    break
+                }
+            }
+            if let kind = timeline.terminalKind {
+                if kind == "error", !structuredTurnError {
+                    let terminalItem = lifecycleStates.last(where: { terminalStates.contains($0.state) })?.item
+                    let code = terminalItem?.errorCode
+                    let rawDetail = terminalItem?.errorText ?? terminalItem?.detailMessage
+                    let detail = OfficialRetryPresentation.localizedFailure(code: code, message: rawDetail)
+                        ?? rawDetail
+                    let stoppedTitle = code == "ACCOUNT_SIGNED_OUT" || code == "INTERRUPTED"
+                    timeline.entries.append(.notice(OfficialTurnNotice(
+                        id: "history-error-\(targetTurn)", kind: .error,
+                        title: stoppedTitle ? OfficialCopy.taskStopped : OfficialCopy.turnError,
+                        detail: detail ?? "本轮执行出错（error）。", code: code)))
+                } else if kind == "max-tokens", !structuredMaxTokens {
+                    timeline.entries.append(.notice(OfficialTurnNotice(
+                        id: "history-max-\(targetTurn)", kind: .maxTokens,
+                        title: OfficialCopy.maxTokens, detail: OfficialCopy.maxTokensHint, code: nil)))
+                } else if (kind == "aborted" || kind == "interrupted"), !structuredAborted {
+                    timeline.entries.append(.notice(OfficialTurnNotice(
+                        id: "history-stop-\(targetTurn)", kind: .stopped,
+                        title: OfficialCopy.stoppedLabel, detail: nil, code: nil)))
+                }
+            }
+        }
+        if !mixedSeqs.isEmpty {
+            timeline.degradationNotes.append("远程历史同 seq 同时含过程与正文，缺少 sourceIndex：采用过程先、正文后的稳定近似")
+        }
+        var existingStepIDs = Set<String>()
+        for entry in timeline.entries {
+            switch entry {
+            case .reasoning(let step): _ = existingStepIDs.insert(step.id)
+            case .tool(let record): _ = existingStepIDs.insert(record.step.id)
+            default: break
+            }
+        }
+        var olderEntries: [OfficialTurnEntry] = []
+        for raw in olderStepsByTurn[targetTurn] ?? [] where !existingStepIDs.contains(raw.id) {
+            var step = raw
+            applyDetailOverlay(&step, key: activityDetailKey(for: step))
+            if step.isThink {
+                olderEntries.append(.reasoning(step))
+            } else {
+                olderEntries.append(.tool(OfficialToolRecord(step: step, startedAt: nil,
+                                                             order: -1_000_000 + olderEntries.count)))
+            }
+        }
+        timeline.entries.insert(contentsOf: olderEntries.map { entry -> OfficialTurnEntry in
+            if case .tool(var record) = entry {
+                record.order = 0
+                return .tool(record)
+            }
+            return entry
+        }, at: 0)
+        var flow = OfficialTurnFlow(timeline: timeline)
+        let truncated = targetItems.contains { $0.turnProcess?.stepsTruncated == true }
+        flow.olderStepsHasMore = olderStepsHasMoreByTurn[targetTurn] ?? truncated
+        flow.olderStepsLoading = olderStepsLoadingTurns.contains(targetTurn)
+        flow.olderStepsError = olderStepsErrorsByTurn[targetTurn]
+        officialHistoryFlowCache[targetTurn] = OfficialHistoryFlowCacheEntry(flow: flow,
+                                                                             historyRevision: historyRevision,
+                                                                             activityRevision: activityRevision,
+                                                                             liveEvidence: liveEvidence)
+        return flow
+    }
+
+    func officialTurnFlow(forTurn turn: Int) -> OfficialTurnFlow? {
+        let live = officialLiveTurnFlow
+        if isSending, let live, live.timeline.turn == turn || live.timeline.turn == nil {
+            return live
+        }
+        if let historyFlow = buildOfficialRemoteHistoryFlow(turn: turn) {
+            if let live, live.timeline.turn == turn,
+               live.timeline.terminalKind != nil,
+               historyFlow.timeline.terminalKind == nil || historyFlow.timeline.isOpen {
+                return live
+            }
+            if historyFlow.timeline.terminalKind != nil || historyFlow.timeline.isOpen {
+                return historyFlow
+            }
+        }
+        if let live, live.timeline.turn == turn { return live }
+        return buildOfficialRemoteHistoryFlow(turn: turn)
+    }
+
+    var officialLiveTurnFlow: OfficialTurnFlow? {
+        if let timeline = officialLiveTimeline {
+            return OfficialTurnFlow(timeline: officialLiveOverlaidTimeline(timeline))
+        }
+        guard isSending, let raw = rawLiveActivityGroup else { return nil }
+        var timeline = OfficialTurnTimeline(turn: raw.turn, startedAt: turnStartedAt,
+                                            endedAt: turnEndedAt, terminalKind: nil,
+                                            isOpen: true, entries: [], hasInterleavedInput: false,
+                                            degradationNotes: ["实时过程来自 live-steps 摘要（尚无 chunk 顺序）"])
+        for (index, step) in raw.steps.enumerated() {
+            var copy = step
+            copy.live = OfficialToolPresentation.phase(copy.state) == .running
+            if copy.isThink { timeline.entries.append(.reasoning(copy)) }
+            else { timeline.entries.append(.tool(OfficialToolRecord(step: copy,
+                                                                     startedAt: nil, order: index))) }
+        }
+        return OfficialTurnFlow(timeline: officialLiveOverlaidTimeline(timeline))
+    }
+
+    /// 实时流程叠加详情缓存/loading/error；实时文本更全时优先实时，liveness/state 始终以 live timeline 为准。
+    private func officialLiveOverlaidTimeline(_ timeline: OfficialTurnTimeline) -> OfficialTurnTimeline {
+        var overlaid = timeline
+        overlaid.entries = timeline.entries.map { entry in
+            switch entry {
+            case .reasoning(var step):
+                let liveText = step.reasoningText
+                let liveFlag = step.live
+                let liveState = step.state
+                applyDetailOverlay(&step, key: activityDetailKey(for: step))
+                if let liveText, !liveText.isEmpty, liveText.count > (step.reasoningText?.count ?? 0) {
+                    step.reasoningText = liveText
+                }
+                step.live = liveFlag
+                step.state = liveState
+                return .reasoning(step)
+            case .tool(var record):
+                let liveFlag = record.step.live
+                let liveState = record.step.state
+                applyDetailOverlay(&record.step, key: activityDetailKey(for: record.step))
+                record.step.live = liveFlag
+                record.step.state = liveState
+                return .tool(record)
+            default:
+                return entry
+            }
+        }
+        return overlaid
+    }
+
+    internal func officialLiveReset(turn: Int?, startedAt: Date?) {
+        resetReasoningDisplayRefresh()
+        officialLiveTimeline = OfficialTurnTimeline(turn: turn, startedAt: startedAt, endedAt: nil,
+                                                    terminalKind: nil, isOpen: true, entries: [],
+                                                    hasInterleavedInput: false, degradationNotes: [])
+        officialLivePendingStartIndex = nil
+        officialLiveToolArgsByCallID.removeAll()
+        officialLiveLastStepNumber = nil
+    }
+
+    @discardableResult
+    private func officialLiveEnsure(turn: Int?, at time: Date?) -> Bool {
+        if officialLiveTimeline == nil {
+            officialLiveReset(turn: turn ?? streamingDraftTurn ?? rawLiveActivityGroup?.turn,
+                              startedAt: turnStartedAt ?? time)
+        }
+        let resolved = turn ?? streamingDraftTurn ?? rawLiveActivityGroup?.turn
+        if let resolved, officialLiveTimeline?.turn == nil { officialLiveTimeline?.turn = resolved }
+        if let resolved, let ended = lastEndedLiveTurn, isFinishedLiveTurn(resolved), resolved <= ended {
+            // 已终态轮迟到帧只允许更新已存在项，不重新打开时间线。
+            return officialLiveTimeline?.turn == resolved
+        }
+        return officialLiveTimeline?.isOpen == true
+    }
+
+    private func officialLiveMarkPendingIfNeeded() {
+        if officialLivePendingStartIndex == nil {
+            officialLivePendingStartIndex = officialLiveTimeline?.entries.count ?? 0
+        }
+    }
+
+    internal func officialLiveApplyReasoningDelta(_ chunk: JSONObject, turn: Int?, at time: Date?) {
+        let index = ConversationActivitySupport.intValue(chunk["index"])
+            ?? ConversationActivitySupport.intValue(chunk["blockIndex"]) ?? 0
+        guard let delta = chunk["text"] as? String, !delta.isEmpty,
+              officialLiveEnsure(turn: turn, at: time) else { return }
+        officialLiveMarkPendingIfNeeded()
+        let resolvedTurn = officialLiveTimeline?.turn
+        let id = ConversationActivityStep.stableID(kind: "think", callId: nil,
+                                                    turn: resolvedTurn, seq: nil, index: index)
+        if var entries = officialLiveTimeline?.entries,
+           let entryIndex = entries.firstIndex(where: {
+               if case .reasoning(let step) = $0 { return step.id == id }
+               return false
+           }), case .reasoning(var step) = entries[entryIndex] {
+            let text = (step.reasoningText ?? "") + delta
+            step.reasoningText = text
+            step.summary = ConversationActivitySupport.reasoningSummary(text)
+            step.state = "running"
+            step.live = true
+            entries[entryIndex] = .reasoning(step)
+            officialLiveTimeline?.entries = entries
+        } else {
+            let step = ConversationActivityStep(kind: "think",
+                                                summary: ConversationActivitySupport.reasoningSummary(delta),
+                                                state: "running",
+                                                turn: resolvedTurn,
+                                                index: index,
+                                                detailAvailable: true,
+                                                canLoadDetail: true,
+                                                reasoningText: delta,
+                                                live: true)
+            officialLiveTimeline?.entries.append(.reasoning(step))
+        }
+        notifyReasoningDisplayChanged()
+    }
+
+    internal func officialLiveApplyToolDelta(_ chunk: JSONObject, turn: Int?, at time: Date?) {
+        guard officialLiveEnsure(turn: turn, at: time) else { return }
+        officialLiveFinishStreamingReasoning()
+        let chunkIndex = intValue(chunk["index"])
+        let callID = stringValue(chunk["id"])
+            ?? chunkIndex.flatMap { liveChunkToolCallIDByIndex[$0] }
+            ?? liveChunkActiveToolCallID
+        guard let callID, !callID.isEmpty else { return }
+        officialLiveMarkPendingIfNeeded()
+        let name = stringValue(chunk["name"]) ?? officialLiveTimeline?.entries.compactMap { entry -> String? in
+            if case .tool(let record) = entry, record.step.callID == callID { return record.step.name }
+            return nil
+        }.first
+        let argDelta = stringValue(chunk["arguments"]) ?? stringValue(chunk["argumentsDelta"])
+            ?? stringValue(chunk["argumentsText"])
+        if let argDelta { officialLiveToolArgsByCallID[callID, default: ""] += argDelta }
+        let args = officialLiveToolArgsByCallID[callID]
+        let resolvedTurn = officialLiveTimeline?.turn
+        let state = "running"
+        let id = ConversationActivityStep.stableID(kind: "tool", callId: callID, turn: resolvedTurn,
+                                                    seq: nil, index: nil)
+        if var entries = officialLiveTimeline?.entries,
+           let entryIndex = entries.firstIndex(where: {
+               if case .tool(let record) = $0 { return record.step.id == id }
+               return false
+           }), case .tool(var record) = entries[entryIndex] {
+            if let name, !name.isEmpty { record.step.name = name }
+            record.step.argsRaw = args
+            record.step.summary = OfficialToolDetail.summary(toolName: record.step.name, rawArgs: args)
+                ?? record.step.summary
+            record.step.detailAvailable = args != nil || record.step.output != nil
+            entries[entryIndex] = .tool(record)
+            officialLiveTimeline?.entries = entries
+        } else {
+            let step = ConversationActivityStep(id: id, kind: "tool", name: name,
+                                                summary: OfficialToolDetail.summary(toolName: name, rawArgs: args),
+                                                state: state, callID: callID,
+                                                turn: resolvedTurn,
+                                                detailAvailable: args != nil,
+                                                canLoadDetail: true,
+                                                argsRaw: args, live: true)
+            let order = officialLiveTimeline?.entries.count ?? 0
+            let record = OfficialToolRecord(step: step, startedAt: time, order: order)
+            let entry = OfficialTurnEntry.tool(record)
+            officialLiveTimeline?.entries.append(entry)
+        }
+    }
+
+    internal func officialLiveApplyTextDelta(_ text: String, turn: Int?, messageID: UUID?, at time: Date?) {
+        guard !text.isEmpty, officialLiveEnsure(turn: turn, at: time) else { return }
+        officialLiveMarkPendingIfNeeded()
+        let id = (messageID ?? streamingDraftMessageID ?? UUID()).uuidString
+        if var entries = officialLiveTimeline?.entries {
+            // 正文开始输出时，此前仍在流式的推理已结束（官方 ReasoningRow 的 running 只属于当前块）。
+            var changed = false
+            for index in entries.indices {
+                if case .reasoning(var step) = entries[index],
+                   step.live || OfficialToolPresentation.phase(step.state) == .running {
+                    step.live = false
+                    step.state = "ok"
+                    entries[index] = .reasoning(step)
+                    changed = true
+                }
+            }
+            if changed { officialLiveTimeline?.entries = entries }
+        }
+        if var entries = officialLiveTimeline?.entries,
+           let entryIndex = entries.firstIndex(where: {
+               if case .reply(let reply) = $0 { return reply.messageID == id }
+               return false
+           }), case .reply(var reply) = entries[entryIndex] {
+            reply = OfficialReplyRecord(id: reply.id, messageID: id,
+                                        text: reply.text + text, isFinal: false)
+            entries[entryIndex] = .reply(reply)
+            officialLiveTimeline?.entries = entries
+        } else {
+            officialLiveTimeline?.entries.append(.reply(OfficialReplyRecord(
+                id: id, messageID: id, text: text, isFinal: false)))
+        }
+    }
+
+    internal func officialLiveApplyAssistantMessage(_ data: JSONObject,
+                                                    messageObject: JSONObject,
+                                                    turn: Int?,
+                                                    at time: Date?,
+                                                    replyMessageID: UUID?) {
+        guard officialLiveEnsure(turn: turn, at: time) else { return }
+        var entries = officialLiveTimeline?.entries ?? []
+        let pendingStart = officialLivePendingStartIndex
+        let blocks = messageObject["content"] as? [JSONObject] ?? data["content"] as? [JSONObject] ?? []
+        if let pendingStart, pendingStart <= entries.count {
+            // 流式草稿/增量被本条完整 assistant/message 原子替换；保留此前已落定步骤。
+            entries.removeSubrange(pendingStart..<entries.count)
+        }
+        officialLivePendingStartIndex = nil
+        let resolvedTurn = officialLiveTimeline?.turn
+        let text = blocks.filter { ($0["type"] as? String) == "text" }
+            .compactMap { $0["text"] as? String }.joined()
+        var replyInserted = false
+        for (index, block) in blocks.enumerated() {
+            let blockType = block["type"] as? String ?? ""
+            if blockType == "reasoning" || blockType == "thinking" {
+                let reasoning = block["text"] as? String ?? ""
+                guard !reasoning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+                let step = ConversationActivityStep(kind: "think",
+                                                    summary: ConversationActivitySupport.reasoningSummary(reasoning),
+                    state: "ok",
+                    turn: resolvedTurn, index: index,
+                    detailAvailable: true,
+                    canLoadDetail: true,
+                    reasoningText: reasoning, live: false)
+                entries.append(.reasoning(step))
+            } else if blockType == "tool-call" {
+                let callID = (block["id"] as? String) ?? (block["callId"] as? String) ?? ""
+                let name = block["name"] as? String
+                let args = officialRemoteRawArgs(block["arguments"])
+                let state = (block["state"] as? String) ?? "running"
+                let step = ConversationActivityStep(kind: "tool", name: name,
+                                                    summary: OfficialToolDetail.summary(toolName: name, rawArgs: args),
+                                                    state: state,
+                                                    callID: callID.isEmpty ? nil : callID,
+                                                    turn: resolvedTurn, detailAvailable: args != nil,
+                                                    canLoadDetail: !callID.isEmpty,
+                                                    argsRaw: args, live: true)
+                if !callID.isEmpty, let existing = entries.firstIndex(where: {
+                    if case .tool(let record) = $0 { return record.step.callID == callID }
+                    return false
+                }), case .tool(var record) = entries[existing] {
+                    record.step = step
+                    entries[existing] = .tool(record)
+                } else {
+                    entries.append(.tool(OfficialToolRecord(step: step, startedAt: time, order: entries.count)))
+                }
+            } else if blockType == "text", !text.isEmpty, !replyInserted {
+                replyInserted = true
+                let id = (replyMessageID ?? streamingDraftMessageID ?? UUID()).uuidString
+                entries.append(.reply(OfficialReplyRecord(id: id, messageID: id, text: text, isFinal: false)))
+            }
+        }
+        officialLiveTimeline?.entries = entries
+        notifyReasoningDisplayChanged()
+    }
+
+    internal func officialLiveApplyToolCall(_ data: JSONObject, at time: Date?) {
+        let eventTurn = intValue(data["turn"])
+        if let eventTurn, isFinishedTurnNumber(eventTurn) { return }
+        guard officialLiveEnsure(turn: eventTurn, at: time) else { return }
+        officialLiveFinishStreamingReasoning()
+        guard let callID = stringValue(data["callId"]) ?? stringValue(data["id"]), !callID.isEmpty else { return }
+        let name = stringValue(data["name"])
+        let args = officialRemoteRawArgs(data["arguments"])
+        let state = stringValue(data["state"]) ?? "running"
+        var entries = officialLiveTimeline?.entries ?? []
+        let id = ConversationActivityStep.stableID(kind: "tool", callId: callID,
+                                                    turn: officialLiveTimeline?.turn, seq: nil, index: nil)
+        if let existing = entries.firstIndex(where: {
+            if case .tool(let record) = $0 { return record.step.id == id }
+            return false
+        }), case .tool(var record) = entries[existing] {
+            if let name { record.step.name = name }
+            if let args { record.step.argsRaw = args }
+            record.step.state = state
+            record.step.summary = OfficialToolDetail.summary(toolName: record.step.name, rawArgs: record.step.argsRaw)
+            entries[existing] = .tool(record)
+        } else {
+            let step = ConversationActivityStep(id: id, kind: "tool", name: name,
+                                                summary: OfficialToolDetail.summary(toolName: name, rawArgs: args),
+                                                state: state, callID: callID,
+                                                turn: officialLiveTimeline?.turn,
+                                                detailAvailable: args != nil,
+                                                canLoadDetail: true, argsRaw: args, live: true)
+            entries.append(.tool(OfficialToolRecord(step: step, startedAt: time, order: entries.count)))
+        }
+        officialLiveTimeline?.entries = entries
+    }
+
+    private func officialLiveFinishStreamingReasoning() {
+        guard var entries = officialLiveTimeline?.entries else { return }
+        var changed = false
+        for index in entries.indices {
+            guard case .reasoning(var step) = entries[index], step.live else { continue }
+            step.live = false
+            step.state = "ok"
+            entries[index] = .reasoning(step)
+            changed = true
+        }
+        if changed {
+            officialLiveTimeline?.entries = entries
+            notifyReasoningDisplayChanged()
+        }
+    }
+
+    internal func officialLiveApplyToolResult(_ data: JSONObject) {
+        let message = data["message"] as? JSONObject ?? [:]
+        let source = message["source"] as? JSONObject ?? data["source"] as? JSONObject
+        guard let callID = stringValue(data["callId"]) ?? stringValue(data["toolCallId"])
+            ?? stringValue(message["toolCallId"]) ?? stringValue(source?["callId"]), !callID.isEmpty,
+              var timeline = officialLiveTimeline,
+              let eventTurn = intValue(data["turn"]) ?? timeline.turn,
+              timeline.turn == nil || timeline.turn == eventTurn else { return }
+        if timeline.turn == nil { timeline.turn = eventTurn; officialLiveTimeline?.turn = eventTurn }
+        let messageIsError = (message["isError"] as? Bool) == true
+            || (data["error"] != nil && !(data["error"] is NSNull))
+        let errorCode = (data["error"] as? JSONObject)?["code"] as? String
+        let state = (errorCode == "stopped" || errorCode == "aborted" || errorCode == "cancelled") ? "stopped"
+            : (messageIsError ? "error" : "ok")
+        let output = officialToolResultText(message["content"]) ?? stringValue(data["output"])
+        let errorText = ConversationActivitySupport.errorText(data["error"])
+            ?? ConversationActivitySupport.errorText(message["error"])
+        var entries = timeline.entries
+        let id = ConversationActivityStep.stableID(kind: "tool", callId: callID,
+                                                    turn: timeline.turn, seq: nil, index: nil)
+        if let existing = entries.firstIndex(where: {
+            if case .tool(let record) = $0 { return record.step.id == id || record.step.callID == callID }
+            return false
+        }), case .tool(var record) = entries[existing] {
+            record.step.state = state
+            if let output { record.step.output = output }
+            if let errorText { record.step.errorText = errorText }
+            record.step.live = timeline.isOpen
+            record.step.detailAvailable = record.step.argsRaw != nil || output != nil || errorText != nil
+            entries[existing] = .tool(record)
+        } else if timeline.isOpen || timeline.terminalKind != nil {
+            let step = ConversationActivityStep(id: id, kind: "tool", state: state,
+                                                callID: callID, turn: timeline.turn,
+                                                detailAvailable: output != nil || errorText != nil,
+                                                canLoadDetail: true, output: output,
+                                                errorText: errorText, live: timeline.isOpen)
+            entries.append(.tool(OfficialToolRecord(step: step, startedAt: nil, order: entries.count)))
+        }
+        officialLiveTimeline?.entries = entries
+    }
+
+    internal func officialLiveApplyRetry(_ data: JSONObject, started: Bool, at time: Date?) {
+        let eventTurn = intValue(data["turn"]) ?? officialLiveTimeline?.turn ?? streamingDraftTurn
+        if let eventTurn, isFinishedTurnNumber(eventTurn) { return }
+        guard officialLiveEnsure(turn: eventTurn, at: time) else { return }
+        guard let retryId = stringValue(data["retryId"]), !retryId.isEmpty else { return }
+        let failure = data["failure"] as? JSONObject
+        var entries = officialLiveTimeline?.entries ?? []
+        if let index = entries.firstIndex(where: {
+            if case .retry(let chain) = $0 { return chain.retryId == retryId }
+            return false
+        }), case .retry(var chain) = entries[index] {
+            if let retry = intValue(data["retry"]) { chain.retry = retry }
+            if let turn = intValue(data["turn"]) { chain.turn = turn }
+            if let step = intValue(data["step"]) { chain.step = step }
+            if let max = intValue(data["maxRetries"]) { chain.maxRetries = max }
+            if let mode = stringValue(data["mode"]) { chain.mode = mode }
+            if let delay = numberValue(data["delayMs"]) { chain.delayMs = delay }
+            if started {
+                chain.phase = .started
+                chain.inFlight = true
+                chain.failureCode = nil
+                chain.failureMessage = nil
+            } else {
+                chain.phase = .scheduled
+                chain.inFlight = false
+                chain.scheduledAt = time
+                chain.failureCode = stringValue(failure?["code"])
+                chain.failureMessage = stringValue(failure?["message"])
+            }
+            chain.updatedAt = time
+            entries[index] = .retry(chain)
+        } else {
+            var chain = OfficialRetryChain(
+                retryId: retryId, turn: eventTurn, step: intValue(data["step"]),
+                retry: intValue(data["retry"]) ?? 1,
+                maxRetries: intValue(data["maxRetries"]), mode: stringValue(data["mode"]),
+                delayMs: numberValue(data["delayMs"]),
+                phase: started ? .started : .scheduled,
+                failureCode: started ? nil : stringValue(failure?["code"]),
+                failureMessage: started ? nil : stringValue(failure?["message"]),
+                scheduledAt: started ? nil : time, updatedAt: time)
+            chain.inFlight = started
+            entries.append(.retry(chain))
+        }
+        officialLiveTimeline?.entries = entries
+    }
+
+    internal func officialLiveClose(turn: Int?, kind: String, reason: JSONObject?, at time: Date?) {
+        if let endedTurn = turn, let current = officialLiveTimeline?.turn,
+           current != endedTurn, officialLiveTimeline?.isOpen == true {
+            return
+        }
+        if officialLiveTimeline == nil {
+            officialLiveReset(turn: turn ?? streamingDraftTurn ?? rawLiveActivityGroup?.turn,
+                              startedAt: turnStartedAt)
+        }
+        officialLiveTimeline?.turn = turn ?? officialLiveTimeline?.turn
+        officialLiveTimeline?.endedAt = time ?? Date()
+        officialLiveTimeline?.terminalKind = kind
+        officialLiveTimeline?.isOpen = false
+        var entries = officialLiveTimeline?.entries ?? []
+        for index in entries.indices {
+            switch entries[index] {
+            case .tool(var record):
+                let phase = OfficialToolPresentation.phase(record.step.state)
+                if phase == .running || phase == .preparing {
+                    record.step.state = "stopped"
+                    record.step.live = false
+                    entries[index] = .tool(record)
+                } else {
+                    record.step.live = false
+                    entries[index] = .tool(record)
+                }
+            case .reasoning(var step):
+                if OfficialToolPresentation.phase(step.state) == .running { step.state = "ok" }
+                step.live = false
+                entries[index] = .reasoning(step)
+            case .retry(var chain):
+                chain.inFlight = false
+                if chain.phase == .scheduled { chain.phase = .cancelled }
+                if chain.phase == .started {
+                    if let step = chain.step, let last = officialLiveLastStepNumber {
+                        chain.confirmedFailed = kind == "error" && step == last
+                    } else {
+                        chain.confirmedFailed = nil
+                    }
+                }
+                entries[index] = .retry(chain)
+            default:
+                break
+            }
+        }
+        let error = reason?["error"] as? JSONObject
+        if kind == "error" {
+            let code = stringValue(error?["code"])
+            let message = stringValue(error?["message"])
+            let localized = OfficialRetryPresentation.localizedFailure(code: code, message: message)
+            let title = (code == "ACCOUNT_SIGNED_OUT" || code == "INTERRUPTED") ? OfficialCopy.taskStopped : OfficialCopy.turnError
+            entries.append(.notice(OfficialTurnNotice(id: "live-error-\(turn.map(String.init) ?? "current")",
+                                                      kind: .error, title: title,
+                                                      detail: localized ?? "本轮执行出错（error）。", code: code)))
+        } else if kind == "max-tokens" {
+            entries.append(.notice(OfficialTurnNotice(id: "live-max-\(turn.map(String.init) ?? "current")",
+                                                      kind: .maxTokens, title: OfficialCopy.maxTokens,
+                                                      detail: OfficialCopy.maxTokensHint, code: nil)))
+        } else if kind == "aborted" || kind == "interrupted" {
+            entries.append(.notice(OfficialTurnNotice(id: "live-stop-\(turn.map(String.init) ?? "current")",
+                                                      kind: .stopped, title: OfficialCopy.stoppedLabel,
+                                                      detail: nil, code: nil)))
+        }
+        officialLiveTimeline?.entries = entries
+        officialLivePendingStartIndex = nil
+    }
+
+    internal func officialLiveCloseStep(_ step: Int) {
+        guard var entries = officialLiveTimeline?.entries else { return }
+        for index in entries.indices {
+            guard case .retry(var chain) = entries[index] else { continue }
+            if chain.step == step {
+                if chain.phase == .scheduled {
+                    chain.phase = .cancelled
+                    chain.inFlight = false
+                    entries[index] = .retry(chain)
+                } else if chain.phase == .started, chain.inFlight {
+                    chain.inFlight = false
+                    entries[index] = .retry(chain)
+                }
+            }
+        }
+        officialLiveTimeline?.entries = entries
+    }
+
+    internal func officialLiveMergeMissingSteps(_ group: ConversationActivityGroup) {
+        if officialLiveTimeline == nil {
+            // 只建一个空壳，保留紧随其后的 opening 与非步骤顺序；需要进入 pending 以免后续 full/false 误触发 isSending。
+            guard isSending else { return }
+            guard officialLiveEnsure(turn: group.turn, at: turnStartedAt) else { return }
+        }
+        var entries = officialLiveTimeline?.entries ?? []
+        for step in group.steps {
+            if step.isThink {
+                if let entryIndex = entries.firstIndex(where: {
+                    if case .reasoning(let existing) = $0 { return existing.index == step.index }
+                    return false
+                }), case .reasoning(var existing) = entries[entryIndex] {
+                    if let summary = step.summary, !summary.isEmpty { existing.summary = summary }
+                    if let state = step.state, !state.isEmpty {
+                        existing.state = state
+                        if state != "running" { existing.live = false }
+                    }
+                    if existing.seq == nil { existing.seq = step.seq }
+                    if existing.resultSeq == nil { existing.resultSeq = step.resultSeq }
+                    entries[entryIndex] = .reasoning(existing)
+                } else {
+                    entries.append(.reasoning(step))
+                }
+            } else if let callID = step.callID, !callID.isEmpty {
+                let exists = entries.contains {
+                    if case .tool(let existing) = $0 { return existing.step.callID == callID }
+                    return false
+                }
+                if !exists {
+                    entries.append(.tool(OfficialToolRecord(step: step, startedAt: nil, order: entries.count)))
+                }
+            }
+        }
+        officialLiveTimeline?.entries = entries
+    }
+
+
+}
