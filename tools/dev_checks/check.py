@@ -403,9 +403,9 @@ def check_private_members_cross_file(swift_files: list[Path], root: Path, errors
 
 
 def check_private_type_exposure(swift_files: list[Path], root: Path, errors: list[str]) -> None:
-    """同文件内：非 private 成员不得在签名里使用【顶层】private/fileprivate 类型
-    （Swift 会报 'method must be fileprivate because its result uses a private type'）。
-    只检查顶层 private 类型，并且跳过它自身成员体（private 类型里的隐式 internal 成员合法）。"""
+    """同文件内：非 private 成员不得在签名里使用 private/fileprivate 类型（顶层或嵌套都算）。
+    Swift 会报 'method must be fileprivate because its parameter/result uses a private type'。
+    跳过 private 类型自身成员体（其内部隐式 internal 成员合法）；多行签名会拼到 '{' 为止再检查。"""
     for path in swift_files:
         rel = path.relative_to(root).as_posix()
         masked = mask_swift(path.read_text(encoding="utf-8"))
@@ -415,11 +415,9 @@ def check_private_type_exposure(swift_files: list[Path], root: Path, errors: lis
         for line in lines:
             depth_before.append(depth)
             depth += line.count("{") - line.count("}")
-        priv_top: dict[str, int] = {}
+        priv_types: dict[str, int] = {}
         hidden_ranges: list[tuple[int, int]] = []
         for lineno, line in enumerate(lines, 1):
-            if depth_before[lineno - 1] != 0:
-                continue
             m = _MEMBER_DECL_ANY.match(line)
             if not m:
                 continue
@@ -431,14 +429,15 @@ def check_private_type_exposure(swift_files: list[Path], root: Path, errors: lis
             nm = re.match(r"([A-Za-z_]\w*)", m.group("rest"))
             if not nm:
                 continue
-            priv_top.setdefault(nm.group(1), lineno)
+            priv_types.setdefault(nm.group(1), lineno)
+            d0 = depth_before[lineno - 1]
             body_end = len(lines)
             for j in range(lineno + 1, len(lines) + 1):
-                if depth_before[j - 1] == 0:
+                if depth_before[j - 1] <= d0:
                     body_end = j - 1
                     break
             hidden_ranges.append((lineno, body_end))
-        if not priv_top:
+        if not priv_types:
             continue
         for lineno, line in enumerate(lines, 1):
             if any(a <= lineno <= b for a, b in hidden_ranges):
@@ -449,13 +448,19 @@ def check_private_type_exposure(swift_files: list[Path], root: Path, errors: lis
             toks = set(_MOD_TOKEN.findall(m.group("mods")))
             if {"private", "fileprivate", "private(set)", "fileprivate(set)"} & toks:
                 continue
-            if m.group("kind") not in {"func", "var", "let", "typealias", "init", "subscript"}:
+            kind = m.group("kind")
+            if kind not in {"func", "var", "let", "typealias", "init", "subscript"}:
                 continue
-            rest = m.group("rest")
-            for tname, tline in priv_top.items():
-                if re.search(r"(?<![A-Za-z0-9_])" + re.escape(tname) + r"(?![A-Za-z0-9_])", rest):
+            text = m.group("rest")
+            if kind in {"func", "init", "subscript"}:
+                k = lineno  # 0-based index of the line after `lineno`
+                while "{" not in text and k < len(lines) and (k - lineno) < 16:
+                    text += " " + lines[k]
+                    k += 1
+            for tname, tline in priv_types.items():
+                if re.search(r"(?<![A-Za-z0-9_])" + re.escape(tname) + r"(?![A-Za-z0-9_])", text):
                     errors.append(
-                        f"{rel}:{lineno}: 非 private 的 {m.group('kind')} 签名里使用了顶层 private 类型 '{tname}'"
+                        f"{rel}:{lineno}: 非 private 的 {kind} 签名里使用了 private 类型 '{tname}'"
                         f"（声明在 {rel}:{tline}）。Swift 要求该成员至少与该类型同可见性：放宽类型为 internal，或把该成员收回 private/同文件使用"
                     )
 
