@@ -7,7 +7,8 @@
 检查项：
   1. Swift：注释/字符串/插值掩码后检查括号配对；禁止把 C 的 `char` 写进 Swift
      （应为 `c c har`）；检查指针泛型参数是否以大写字母开头；import 白名单；
-     顶层类型重名；冲突标记残留。
+     顶层类型重名；跨文件引用 private/fileprivate 成员（含字符串插值里的裸调用、
+     Self./self. 访问、private(set) 跨文件写入）；冲突标记残留。
   2. JavaScript：node --check（main.mjs、shim、patches 等）。
   3. JSON：解析 nodejs-project 下的 package.json。
   4. YAML：project.yml、workflow、patches（可选，需要 PyYAML 或 js-yaml）。
@@ -181,6 +182,13 @@ def check_balance(masked: str, rel: str, errors: list[str]) -> None:
         errors.append(f"{rel}:{line}:{col}: '{ch}' 未闭合")
 
 
+_VALID_IMPORT_LINE = re.compile(
+    r"^[ \t]*(?:@testable[ \t]+)?import[ \t]+"
+    r"(?:(?:typealias|struct|class|enum|protocol|let|var|func)[ \t]+)?"
+    r"([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)[ \t]*$"
+)
+
+
 def check_swift_file(path: Path, root: Path, errors: list[str]) -> None:
     rel = path.relative_to(root).as_posix()
     text = path.read_text(encoding="utf-8")
@@ -210,11 +218,16 @@ def check_swift_file(path: Path, root: Path, errors: list[str]) -> None:
             line, col = line_col(masked, m.start())
             errors.append(f"{rel}:{line}:{col}: 指针泛型参数 '{arg}' 不是有效的 Swift 类型（是否漏写 c c har / Int8？）")
 
-    # import 白名单
-    for m in re.finditer(r"(?m)^\s*import\s+([A-Za-z_][A-Za-z0-9_]*)\s*$", masked):
-        module = m.group(1)
+    # import 语法 + 白名单（避免 `import import X` 这类非法写法被静默跳过）
+    for m in re.finditer(r"(?m)^[ \t]*(?:@testable[ \t]+)?import\b[^\n]*$", masked):
+        raw_line = m.group(0)
+        vm = _VALID_IMPORT_LINE.match(raw_line)
+        line, col = line_col(masked, m.start())
+        if not vm:
+            errors.append(f"{rel}:{line}:{col}: import 语法非法：'{raw_line.strip()[:80]}'")
+            continue
+        module = vm.group(1).split(".")[0]
         if module not in SWIFT_IMPORT_ALLOWLIST:
-            line, col = line_col(masked, m.start())
             errors.append(f"{rel}:{line}:{col}: import {module} 不在白名单内（确认 Xcode/NodeMobile 是否提供）")
 
     # `some` 返回前缺少 return（简易启发式仅看单行声明后无大括号的）
@@ -243,6 +256,208 @@ def check_top_level_types(swift_files: list[Path], root: Path, errors: list[str]
                 errors.append(f"{rel}:{line}: 顶层类型 {name} 与 {seen[name]} 重复")
             else:
                 seen[name] = f"{rel}:{line}"
+
+
+# ---------------------------------------------------------------------------
+# 跨文件 private/fileprivate 成员引用（拆分大文件后最容易踩的 Swift 访问控制坑）
+#
+# 纯名字扫描会误报（不同文件里的局部变量/参数经常和 private 属性同名），所以这里只在
+# 「另一个文件声明或 extension 了同一个类型」时检查——只有这种情况下，裸标识符才可能
+# 被编译器解析成那个类型的 private 成员。属于启发式检查，依赖本仓库 4 空格缩进风格：
+#   - 只统计缩进恰好 4 空格的类型成员（嵌套类型成员是 8 空格，不在范围内）；
+#   - 修饰符顺序任意（`nonisolated private static func`、`final private func`、
+#     `lazy private var`、`internal private(set) var` 都要识别）；
+#   - `Self.xxx` / `self.xxx` / `self?.xxx` / `\(xxx())` 插值裸调用都算引用；
+#   - 同名成员若还有非 private 重载（例如 internal `foo()` + private `foo(bar:)`），
+#     按名字无法区分，跳过以免误报。
+# ---------------------------------------------------------------------------
+
+_MODIFIER_TOKEN = (
+    r"(?:private|fileprivate|internal|public|open|package|static|final|class|override|mutating|"
+    r"nonisolated|isolated|lazy|weak|unowned|dynamic|required|convenience|optional|borrowing|"
+    r"consuming|indirect)(?:\([^)]*\))?"
+)
+_ATTRS = r"(?:@[A-Za-z_]\w*(?:\([^)]*\))?\s+)*"
+_TOP_LEVEL_TYPE = re.compile(
+    r"^(?:@[A-Za-z_]\w*(?:\([^)]*\))?\s+)*"
+    r"(?:(?:private|fileprivate|internal|public|open|package)\s+)?(?:(?:final|indirect)\s+)?"
+    r"(?:class|struct|enum|actor|extension|protocol)\s+([A-Za-z_]\w*)"
+)
+_MEMBER_LINE = re.compile(
+    r"^ {4}" + _ATTRS +
+    r"(?P<mods>(?:" + _MODIFIER_TOKEN + r"\s+)*)"
+    r"(?P<kind>func|var|let|struct|enum|class|actor|typealias|protocol|init|subscript|deinit)\b\s*(?P<rest>.*)$"
+)
+_MEMBER_DECL_ANY = re.compile(
+    r"^ {0,4}" + _ATTRS +
+    r"(?P<mods>(?:" + _MODIFIER_TOKEN + r"\s+)*)"
+    r"(?P<kind>func|var|let|struct|enum|class|actor|typealias|protocol|init|subscript)\b\s*(?P<rest>.*)$"
+)
+_MOD_TOKEN = re.compile(r"[a-z]+(?:\([^)]*\))?")
+_PRIVATE_SET_STORE_METHODS = (
+    "append|insert|remove|removeFirst|removeLast|removeAll|removeValue|updateValue|merge|"
+    "formUnion|formIntersection|formSuffix|subtract|sort|reverse|shuffle|reserveCapacity|"
+    "withUnsafeMutableBufferPointer"
+)
+
+
+def _scan_private_members(masked: str):
+    """返回 (本文件顶层类型/扩展名集合, private 成员, private(set) 属性, 非 private 成员名集合)。"""
+    owners: set[str] = set()
+    members: list[tuple[str, str, str, str, int]] = []
+    private_sets: list[tuple[str, str, int]] = []
+    public_members: set[tuple[str, str]] = set()
+    current: str | None = None
+    for lineno, line in enumerate(masked.splitlines(), 1):
+        top = _TOP_LEVEL_TYPE.match(line)
+        if top:
+            current = top.group(1)
+            owners.add(current)
+            continue
+        if line.startswith("}"):
+            current = None
+            continue
+        if current is None:
+            continue
+        m = _MEMBER_LINE.match(line)
+        if not m:
+            continue
+        toks = set(_MOD_TOKEN.findall(m.group("mods")))
+        kind = m.group("kind")
+        if kind in {"init", "deinit", "subscript"}:
+            continue
+        nm = re.match(r"([A-Za-z_]\w*)", m.group("rest"))
+        if not nm:
+            continue
+        name = nm.group(1)
+        if "private" in toks or "fileprivate" in toks:
+            vis = "fileprivate" if "fileprivate" in toks else "private"
+            members.append((current, vis, kind, name, lineno))
+        elif ("private(set)" in toks or "fileprivate(set)" in toks) and kind in {"var", "let"}:
+            private_sets.append((current, name, lineno))
+        elif kind in {"func", "var", "let"}:
+            public_members.add((current, name))
+    return owners, members, private_sets, public_members
+
+
+def check_private_members_cross_file(swift_files: list[Path], root: Path, errors: list[str]) -> None:
+    parsed = {}
+    for path in swift_files:
+        masked = mask_swift(path.read_text(encoding="utf-8"))
+        parsed[path] = (masked, *_scan_private_members(masked))
+
+    for path in swift_files:
+        _masked, owners, members, private_sets, public_members = parsed[path]
+        rel = path.relative_to(root).as_posix()
+        others = []
+        for other in swift_files:
+            if other == path:
+                continue
+            o_masked, o_owners, _, _, _ = parsed[other]
+            if owners & o_owners:
+                others.append((other, o_masked, o_owners))
+        if not others:
+            continue
+
+        for owner, vis, kind, name, decl_line in members:
+            if (owner, name) in public_members:
+                continue
+            word = re.compile(r"(?<![A-Za-z0-9_])" + re.escape(name) + r"(?![A-Za-z0-9_])")
+            for other, o_masked, o_owners in others:
+                if owner not in o_owners:
+                    continue
+                hits = [ln for ln, line in enumerate(o_masked.splitlines(), 1) if word.search(line)]
+                if not hits:
+                    continue
+                orel = other.relative_to(root).as_posix()
+                sample = ", ".join(str(n) for n in hits[:3]) + ("…" if len(hits) > 3 else "")
+                errors.append(
+                    f"{orel}:{hits[0]}: 跨文件引用了 {owner} 的 {vis} 成员 '{name}'（声明在 {rel}:{decl_line}；"
+                    f"本文件共 {len(hits)} 处：{sample}）。private/fileprivate 仅同文件可见：放宽为 internal，或把使用方移回声明文件"
+                )
+
+        for owner, name, decl_line in private_sets:
+            if (owner, name) in public_members:
+                continue
+            prefix = r"(?:(?:self|Self)\s*\??\.\s*)?"
+            assign = re.compile(
+                r"(?<![A-Za-z0-9_.])" + prefix + re.escape(name)
+                + r"\s*(?:=(?!=)|\+=|-=|\*=|/=|%=|\|=|\^=|<<=|>>=|&[+\-*]?=|\?\?=)"
+            )
+            mutate = re.compile(
+                r"(?<![A-Za-z0-9_.])" + prefix + re.escape(name) + r"\s*\.(?:" + _PRIVATE_SET_STORE_METHODS + r")\b"
+            )
+            for other, o_masked, o_owners in others:
+                if owner not in o_owners:
+                    continue
+                for ln, line in enumerate(o_masked.splitlines(), 1):
+                    m = assign.search(line) or mutate.search(line)
+                    if not m:
+                        continue
+                    orel = other.relative_to(root).as_posix()
+                    errors.append(
+                        f"{orel}:{ln}: 跨文件写入了 {owner} 的 private(set) 属性 '{name}'（'{m.group(0).strip()}'，"
+                        f"声明在 {rel}:{decl_line}）。private(set) 的 setter 仅同文件可见：放宽 setter 为 internal(set)，或把写入移回声明文件"
+                    )
+                    break
+
+
+def check_private_type_exposure(swift_files: list[Path], root: Path, errors: list[str]) -> None:
+    """同文件内：非 private 成员不得在签名里使用【顶层】private/fileprivate 类型
+    （Swift 会报 'method must be fileprivate because its result uses a private type'）。
+    只检查顶层 private 类型，并且跳过它自身成员体（private 类型里的隐式 internal 成员合法）。"""
+    for path in swift_files:
+        rel = path.relative_to(root).as_posix()
+        masked = mask_swift(path.read_text(encoding="utf-8"))
+        lines = masked.splitlines()
+        depth_before: list[int] = []
+        depth = 0
+        for line in lines:
+            depth_before.append(depth)
+            depth += line.count("{") - line.count("}")
+        priv_top: dict[str, int] = {}
+        hidden_ranges: list[tuple[int, int]] = []
+        for lineno, line in enumerate(lines, 1):
+            if depth_before[lineno - 1] != 0:
+                continue
+            m = _MEMBER_DECL_ANY.match(line)
+            if not m:
+                continue
+            toks = set(_MOD_TOKEN.findall(m.group("mods")))
+            if not ({"private", "fileprivate"} & toks):
+                continue
+            if m.group("kind") not in {"struct", "enum", "class", "actor", "typealias", "protocol"}:
+                continue
+            nm = re.match(r"([A-Za-z_]\w*)", m.group("rest"))
+            if not nm:
+                continue
+            priv_top.setdefault(nm.group(1), lineno)
+            body_end = len(lines)
+            for j in range(lineno + 1, len(lines) + 1):
+                if depth_before[j - 1] == 0:
+                    body_end = j - 1
+                    break
+            hidden_ranges.append((lineno, body_end))
+        if not priv_top:
+            continue
+        for lineno, line in enumerate(lines, 1):
+            if any(a <= lineno <= b for a, b in hidden_ranges):
+                continue
+            m = _MEMBER_DECL_ANY.match(line)
+            if not m:
+                continue
+            toks = set(_MOD_TOKEN.findall(m.group("mods")))
+            if {"private", "fileprivate", "private(set)", "fileprivate(set)"} & toks:
+                continue
+            if m.group("kind") not in {"func", "var", "let", "typealias", "init", "subscript"}:
+                continue
+            rest = m.group("rest")
+            for tname, tline in priv_top.items():
+                if re.search(r"(?<![A-Za-z0-9_])" + re.escape(tname) + r"(?![A-Za-z0-9_])", rest):
+                    errors.append(
+                        f"{rel}:{lineno}: 非 private 的 {m.group('kind')} 签名里使用了顶层 private 类型 '{tname}'"
+                        f"（声明在 {rel}:{tline}）。Swift 要求该成员至少与该类型同可见性：放宽类型为 internal，或把该成员收回 private/同文件使用"
+                    )
 
 
 def find_node(explicit: str | None) -> str | None:
@@ -376,6 +591,8 @@ def main() -> int:
     for path in swift_files:
         check_swift_file(path, root, errors)
     check_top_level_types(swift_files, root, errors)
+    check_private_members_cross_file(swift_files, root, errors)
+    check_private_type_exposure(swift_files, root, errors)
 
     node = find_node(args.node)
     check_js(node, root, errors, infos)

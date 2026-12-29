@@ -1,0 +1,290 @@
+import Foundation
+import Combine
+import SwiftUI
+import UIKit
+
+@MainActor
+extension ConversationStore {
+
+    // MARK: - 官方会话历史分页（session/follow snapshot + session/page 向更早翻页）
+
+    nonisolated static func eventSeq(_ event: JSONObject) -> Int? {
+        (event["seq"] as? NSNumber)?.intValue
+    }
+
+    /// 仅清理由持久化历史事件重放得到的消息/活动/工具/用量/文件改动状态；不动草稿、发送队列、投影统计与待审批。
+    internal func resetMessageDerivedStateForHistory() {
+        messages = []
+        liveAssistantId = nil
+        resetProcessEventState()
+        toolCalls = [:]
+        activityItems = []
+        activityIndexByCallId = [:]
+        reasoningIndex = nil
+        turnStartedAt = nil
+        turnEndedAt = nil
+        lastTurnFailed = false
+        turnUsage.removeAll()
+        lastAssistantByTurn.removeAll()
+        pendingFileCalls.removeAll()
+        turnFiles.removeAll()
+        turnPresentedFiles.removeAll()
+    }
+
+    /// 完整清理当前会话的历史缓存与在途翻页归属（切换/新建/清空时调用，下一次 snapshot 再填充）。
+    internal func resetHistoryState() {
+        historyGeneration &+= 1
+        historyLoadToken = nil
+        isLoadingOlderHistory = false
+        resetProcessEventState()
+        historyEvents = []
+        historyCursor = nil
+        hasMoreHistory = false
+        olderHistoryError = nil
+        historyMessageIDs.removeAll()
+        historySnapshotVersion &+= 1
+        turnPresentedFiles.removeAll()
+    }
+
+    private func resetProcessEventState() {
+        processGroupsByTurn = [:]
+        officialLiveOrderByStepID.removeAll()
+        officialLiveOrderByReplyID.removeAll()
+        officialLiveOrderCounter = 0
+        activeProcessTurn = nil
+        liveThinkStepIDsByBlockIndex.removeAll()
+        liveThinkRawByID.removeAll()
+        liveChunkToolCallIDByIndex.removeAll()
+        liveChunkActiveToolCallID = nil
+    }
+
+    /// live event 也进入原始历史，之后向前翻页重建时不会丢失已发生的消息、工具与 turn/end 用量/文件改动。
+    internal func appendLiveHistoryEvent(_ event: JSONObject) {
+        if let seq = Self.eventSeq(event),
+           let lastSeq = historyEvents.compactMap(Self.eventSeq).last,
+           seq <= lastSeq {
+            return
+        }
+        historyEvents.append(event)
+    }
+
+    /// 同一事件 seq 永远映射到同一消息 UUID；snapshot 初次分配后，翻页重建复用，保护 SwiftUI 滚动锚点。
+    internal func stableHistoryMessageID(for seq: Int) -> UUID {
+        if let existing = historyMessageIDs[seq] { return existing }
+        let id = UUID()
+        historyMessageIDs[seq] = id
+        return id
+    }
+
+    /// 用完整原始历史事件（已拉到的更早页 + 当前 snapshot + live events）重建消息、思考/工具活动、用量 footer 与文件改动。
+    /// 不调用 `resetSessionStats`：投影统计、todos、goal 来自官方 projections，不由事件重放重算；当前错误与待审批保持。
+    private func rebuildMessagesFromHistory() {
+        let savedErrorText = errorText
+        let savedPendingApproval = pendingApproval
+        resetMessageDerivedStateForHistory()
+        for event in historyEvents {
+            applyEvent(event, fromSnapshot: true)
+        }
+        errorText = savedErrorText
+        pendingApproval = savedPendingApproval
+    }
+
+    // MARK: - 统一过程块（本机历史/实时折出，按 turn 保留）
+
+    var activityDisplayBackend: ActivityDisplayBackend { .local }
+
+    var liveActivityGroup: ConversationActivityGroup? {
+        if let active = activeProcessTurn, let group = processGroupsByTurn[active], !group.isEmpty {
+            return group
+        }
+        if isSending || turnStartedAt != nil {
+            return ConversationActivityGroup(lifecycleState: lastTurnFailed ? "error" : (isSending ? "running" : "completed"),
+                                             stayOpen: isSending || lastTurnFailed,
+                                             turn: activeProcessTurn)
+        }
+        return nil
+    }
+
+    /// 完成/历史轮：优先只挂在 turn 的最后一条助手文字消息上（一次）；若该轮没有任何助手文字消息
+    /// （失败/仅工具调用），则挂到最后一条用户消息下，避免过程丢失。当前运行轮由实时 ActivityBlock 显示。
+    func activityGroup(for message: ChatMessage) -> ConversationActivityGroup? {
+        guard let turn = message.turn,
+              let group = processGroupsByTurn[turn],
+              !group.isEmpty else { return nil }
+        guard !(isSending && activeProcessTurn == turn) else { return nil }
+        if let lastAssistant = messages.last(where: { $0.role == .assistant && $0.turn == turn }) {
+            return lastAssistant.id == message.id ? group : nil
+        }
+        guard message.role == .user else { return nil }
+        let lastUser = messages.last(where: { $0.role == .user && $0.turn == turn })
+        return lastUser?.id == message.id ? group : nil
+    }
+
+
+    /// 向更早翻一页官方 `session/page`（冷读安全、消息对齐）；成功后按 seq 升序去重 prepend 并重建派生时间线。
+    /// 生成中 / 有在途繁忙发送时不翻页；新 snapshot、切换/新建会话或清空后旧请求结果按 generation 丢弃。
+    @discardableResult
+    func loadOlderHistory() async -> Bool {
+        guard !isSending, pendingBusySends.isEmpty, !busySendInFlight else { return false }
+        guard hasMoreHistory, !isLoadingOlderHistory else { return false }
+        guard let client, let sid = sessionId else {
+            olderHistoryError = "当前没有可加载历史的会话。"
+            return false
+        }
+        guard let cursor = historyCursor else {
+            olderHistoryError = "官方快照未提供历史游标（cursor），暂时无法加载更早的消息。"
+            return false
+        }
+        let seqs = historyEvents.compactMap(Self.eventSeq)
+        guard let beforeSeq = seqs.min() else {
+            olderHistoryError = "未找到可继续向前加载的历史位置（缺少事件 seq）。"
+            return false
+        }
+
+        let generation = historyGeneration
+        let token = UUID()
+        historyLoadToken = token
+        isLoadingOlderHistory = true
+        olderHistoryError = nil
+        defer {
+            if historyLoadToken == token {
+                historyLoadToken = nil
+                isLoadingOlderHistory = false
+            }
+        }
+
+        do {
+            let request: JSONObject = [
+                "address": ["kind": "session", "sessionId": sid],
+                "throughSeq": cursor,
+                "beforeSeq": beforeSeq,
+                "maxMessages": 500,
+                "turnWindow": ["minMessages": 50, "minTurns": 2],
+            ]
+            let reply = try await client.call("session/page", args: ["request": request]) as? JSONObject
+            guard !Task.isCancelled, generation == historyGeneration, sessionId == sid else { return false }
+            guard !isSending, pendingBusySends.isEmpty, !busySendInFlight else { return false }
+            guard let reply,
+                  let records = reply["records"] as? [JSONObject],
+                  let more = reply["hasMore"] as? Bool else {
+                olderHistoryError = "加载更早的消息失败：分页响应缺少 records 或 hasMore。"
+                return false
+            }
+            // 请求期间首次加载位置不应改变（正常只由本方法 prepend；若已变则此页不能安全拼接）。
+            guard historyEvents.compactMap(Self.eventSeq).min() == beforeSeq else { return false }
+
+            var existing = Set(historyEvents.compactMap(Self.eventSeq))
+            var added: [(seq: Int, event: JSONObject)] = []
+            for record in records {
+                guard let event = record["event"] as? JSONObject, let seq = Self.eventSeq(event) else { continue }
+                guard seq < beforeSeq, !existing.contains(seq) else { continue }
+                existing.insert(seq)
+                added.append((seq, event))
+            }
+            if added.isEmpty {
+                if !more {
+                    hasMoreHistory = false
+                    olderHistoryError = nil
+                } else {
+                    // 服务端称还有但未给出任何更早的新事件：停止自动循环并允许手动重试，不能反复请求同一页。
+                    olderHistoryError = "未获取到更早的历史消息，请稍后重试。"
+                }
+                return false
+            }
+            added.sort { $0.seq < $1.seq }
+            historyEvents.insert(contentsOf: added.map { $0.event }, at: 0)
+            hasMoreHistory = more
+            olderHistoryError = nil
+            rebuildMessagesFromHistory()
+            loadMissingAttachments(sessionID: sid)
+            return true
+        } catch is CancellationError {
+            return false
+        } catch {
+            guard !Task.isCancelled, generation == historyGeneration, sessionId == sid else { return false }
+            olderHistoryError = "加载更早的消息失败：\(error.localizedDescription)"
+            return false
+        }
+    }
+
+    /// 在当前已加载的可见消息中定位该轮第一条用户/助手消息（按 `turnOutline` 的 seq 区间上界与稳定 sourceSeq/UUID）。
+    private func loadedMessageID(forTurn entry: TurnOutlineEntry) -> UUID? {
+        let upper = turnOutline.compactMap { $0.seq > entry.seq ? $0.seq : nil }.min() ?? Int.max
+        var best: (seq: Int, id: UUID)?
+        for message in messages {
+            guard message.role == .user || message.role == .assistant,
+                  let seq = message.sourceSeq,
+                  seq >= entry.seq, seq < upper else { continue }
+            if message.role == .assistant,
+               message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
+            if let current = best, seq >= current.seq { continue }
+            best = (seq, message.id)
+        }
+        return best?.id
+    }
+
+    /// 轮次导航跳转（本机）：目标已加载则直接返回稳定 UUID；否则用官方 `session/page` 逐页向前翻，
+    /// 直到当前事件窗口覆盖目标轮或没有更早历史。不重置草稿/发送状态、不改发送/流状态；忙碌/失败时抛明确错误。
+    func jumpToTurn(_ entry: TurnOutlineEntry) async throws -> UUID {
+        try Task.checkCancellation()
+        guard let sid = sessionId else {
+            throw WebEngineError(message: "当前没有可跳转的会话。")
+        }
+        let startedGeneration = historyGeneration
+        while true {
+            try Task.checkCancellation()
+            guard sessionId == sid, historyGeneration == startedGeneration else {
+                throw WebEngineError(message: "会话已切换或历史已刷新，已取消轮次跳转。")
+            }
+            if let id = loadedMessageID(forTurn: entry) { return id }
+            let seqs = historyEvents.compactMap(Self.eventSeq)
+            guard let minSeq = seqs.min() else {
+                throw WebEngineError(message: "该轮没有可定位的消息")
+            }
+            if minSeq <= entry.seq {
+                throw WebEngineError(message: "该轮没有可定位的消息")
+            }
+            guard hasMoreHistory else {
+                throw WebEngineError(message: "该轮没有可定位的消息")
+            }
+            if isSending || !pendingBusySends.isEmpty || busySendInFlight {
+                throw WebEngineError(message: "正在生成回复，请稍后跳转轮次")
+            }
+            if isLoadingOlderHistory {
+                throw WebEngineError(message: "正在加载更早的消息，请稍后重试跳转。")
+            }
+
+            let beforeCount = historyEvents.count
+            let beforeMin = minSeq
+            let loaded = await loadOlderHistory()
+            try Task.checkCancellation()
+            guard sessionId == sid, historyGeneration == startedGeneration else {
+                throw WebEngineError(message: "会话已切换或历史已刷新，已取消轮次跳转。")
+            }
+            if let id = loadedMessageID(forTurn: entry) { return id }
+
+            let afterSeqs = historyEvents.compactMap(Self.eventSeq)
+            let afterMin = afterSeqs.min()
+            let progressed = afterSeqs.count != beforeCount || afterMin != beforeMin
+            if loaded && progressed { continue }
+            if !progressed {
+                if !hasMoreHistory {
+                    throw WebEngineError(message: "该轮没有可定位的消息")
+                }
+                if let error = olderHistoryError, !error.isEmpty {
+                    throw WebEngineError(message: error)
+                }
+                if isSending || !pendingBusySends.isEmpty || busySendInFlight {
+                    throw WebEngineError(message: "正在生成回复，请稍后跳转轮次")
+                }
+                if isLoadingOlderHistory {
+                    throw WebEngineError(message: "正在加载更早的消息，请稍后重试跳转。")
+                }
+                throw WebEngineError(message: "加载更早的历史消息没有进展，无法定位该轮。")
+            }
+            // 极端情况下事件窗口有变化但 loaded 未返回 true：继续下一轮重新定位/校验，有进展上限由历史本身约束。
+        }
+    }
+
+
+}
