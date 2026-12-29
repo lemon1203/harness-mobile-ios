@@ -6,7 +6,10 @@
 
 ## 当前状态（2026-12-30）
 
-- **最新版本：build 102（可维护性第四批：拆分 `RemoteConnectionsView.swift` + `check.py` 暴露规则加固，本次提交待推送）**。build 102 内容：
+- **最新版本：build 103（可维护性第五批：拆分 `AIHubDirectClient.swift`，本次提交待推送）**。build 103 内容：
+  - 纯结构拆分、零行为变化：`AIHubDirectClient.swift`（2,435 行）拆为 12 个文件、合计 2,486 行、最大 547 行：`AIHubDirectClient.swift` 32（主类：`baseURL`/`paired`/`session`/`clockOffsetMs` + 4 个 static 常量 + `init`）、`AIHubDirectModels.swift` 117（6 个顶层模型类型）、`AIHubDirectError.swift` 193、`+Pairing` 140、`+Request` 228、`+Read` 63、`+Write` 170、`+Directory` 190、`+Messaging` 326、`+TransportSupport` 343（含 `AIHubServerFailure`）、`+Stream` 137、`+FileTransfer` 547（产物元数据/文件传输错误/私有 wire 类型 + 文件下载 extension）。
+  - 可见性放宽 29 处全部 `private`→`internal`（20 个 static func、4 个 static let：apiBasePath/defaultTimeout/upperHex/probeSession、2 个实例 func：decryptEnvelope/currentTimestampMillis、2 个存储属性：session/clockOffsetMs、1 个顶层 struct `AIHubServerFailure`——因其被 internal 的 parseServerFailure/mapFailure 签名暴露且被 +Stream 跨文件调用）；`AIHubFileWire`/`AIHubPreparedFileRequest`/`AIHubRawFileSlice`/`AIHubFileRangeHeader` 仍 private 且与 FileTransfer extension 同文件；原类非 `@MainActor`、各 extension 不加标注；纯移动等价 2,486 行 0 丢失 0 多余 0 非可见性差异；独立审查 `reviewer-5` PASS 无 P0/P1/P2；`check.py` PASS（151 Swift）、`verify_pure_move` v2 PASS、两套 replay PASS、`git diff --check` 0（含新文件 EOF 空白检查）、敏感扫描 0；Windows 无 swiftc，未本地编译；CI #103/真机待验收。
+- **build 102（`2651c69`，已推送；CI #102 编译通过）**：可维护性第四批：`RemoteConnectionsView.swift` 3,322 行拆为 11 文件 3,354 行（最大 588）；可见性放宽 32 处；`reviewer-4` 首轮 1 个 P0（internal `enqueueRefresh` 签名暴露 private 嵌套枚举）→ 修复后复审 PASS；`check.py` 暴露规则加固（嵌套 private 类型 + 多行签名）。build 102 内容：
   - 纯结构拆分、零行为变化：`RemoteConnectionsView.swift`（3,322 行）拆为 11 个文件、合计 3,354 行、最大 588 行：`RemoteConnectionModels.swift` 416（10 个顶层模型类型：ConnectionProfile/RemoteConnectionStatus/RemoteSessionRow/RemoteWorkspaceGroup/RemoteWorkspaceItem/RemoteDirectoryRoot/RemoteDirectoryEntry/RemoteDirectoryListing/RemoteWriteKey/RemoteSessionActivePrompt）、`RemoteConnectionState.swift` 568（主类：存储属性/嵌套类型/核心）+ `+WriteActions` 588（统一远程写动作）+ `+Directory` 188（目录浏览/新建）、`ConnectionRegistry.swift` 175、`RemoteConnectionsView.swift` 127（视图 + 同文件 private RemoteProfileRow）、`AIHubPairingSheet.swift` 400、`AIHubQRScannerScreen.swift` 85、`RemoteConnectionDetailView.swift` 520、`RemoteSessionRowView.swift` 62、`RemoteNetworkLinesSheet.swift` 225。
   - 可见性放宽 32 处（11 处 `@Published private(set)`→`internal(set)`、10 个 `private func`→internal、3 个 `private var`→internal、1 个 `private let`→internal、4 个 `private struct`→internal：三个顶层视图 + 嵌套 `ForkRetryToken`；审查 P0 修复另放宽 3 个嵌套枚举 `RemoteRefreshMode`/`RemoteRefreshOutcome`/`RefreshValidity` 为 internal）；纯移动等价 3,354 行 0 丢失 0 多余；独立审查 `reviewer-4` 首轮 1 个 P0（internal `enqueueRefresh` 签名暴露 private 嵌套枚举）→ 修复后复审 PASS 无 P0/P1/P2；`check.py` 同步升级（private 类型暴露规则覆盖嵌套 private 类型 + 多行签名拼接），PASS（140 Swift）；`verify_pure_move` v2 PASS、两套 replay PASS、`git diff --check` 0（含新文件 EOF 空白检查）、敏感扫描 0；Windows 无 swiftc，未本地编译；CI #102/真机待验收。
 - **build 101（`7f2b5e3`，已推送；CI #101 编译通过）**：可维护性第三批：拆分 `ChatView.swift`（4,353 行 → 13 文件 4,427 行：主文件 356 + 5 个职责 extension + ChatTimelineSupport.swift + 6 个独立视图文件，最大 1,013 行）。build 101 内容：
@@ -130,7 +133,8 @@
 
 | build | 提交 | 内容 | 状态 |
 |---|---|---|---|
-| 102 | 本次提交 | 可维护性第四批：`RemoteConnectionsView.swift` 3,322 行纯移动拆为 11 文件 3,354 行（最大 588）：RemoteConnectionModels 416 / RemoteConnectionState 568 + WriteActions 588 + Directory 188 / ConnectionRegistry 175 / RemoteConnectionsView 127 / AIHubPairingSheet 400 / AIHubQRScannerScreen 85 / RemoteConnectionDetailView 520 / RemoteSessionRowView 62 / RemoteNetworkLinesSheet 225；零行为变化，32 处可见性放宽；`check.py` 暴露规则加固（嵌套 private 类型 + 多行签名） | 本次推送；check.py（140 Swift）/verify_pure_move v2/两套 replay/diff check（含 staged EOF）/敏感扫描通过；独立审查 reviewer-4 首轮 1 个 P0 → 修复后复审 PASS 无 P0/P1/P2；Windows 未编译；CI #102/真机待验收 |
+| 103 | 本次提交 | 可维护性第五批：`AIHubDirectClient.swift` 2,435 行纯移动拆为 12 文件 2,486 行（最大 547）：AIHubDirectClient 32 / AIHubDirectModels 117 / AIHubDirectError 193 / +Pairing 140 / +Request 228 / +Read 63 / +Write 170 / +Directory 190 / +Messaging 326 / +TransportSupport 343 / +Stream 137 / +FileTransfer 547；零行为变化，29 处 private→internal（含 AIHubServerFailure） | 本次推送；check.py（151 Swift）/verify_pure_move v2/两套 replay/diff check（含 staged EOF）/敏感扫描通过；独立审查 reviewer-5 PASS 无 P0/P1/P2；Windows 未编译；CI #103/真机待验收 |
+| 102 | `2651c69` | 可维护性第四批：`RemoteConnectionsView.swift` 3,322 行纯移动拆为 11 文件 3,354 行（最大 588）：RemoteConnectionModels 416 / RemoteConnectionState 568 + WriteActions 588 + Directory 188 / ConnectionRegistry 175 / RemoteConnectionsView 127 / AIHubPairingSheet 400 / AIHubQRScannerScreen 85 / RemoteConnectionDetailView 520 / RemoteSessionRowView 62 / RemoteNetworkLinesSheet 225；零行为变化，32 处可见性放宽；`check.py` 暴露规则加固（嵌套 private 类型 + 多行签名） | 已推送（2651c69）；check.py（140 Swift）/verify_pure_move v2/两套 replay/diff check（含 staged EOF）/敏感扫描通过；独立审查 reviewer-4 首轮 1 个 P0 → 修复后复审 PASS 无 P0/P1/P2；CI #102 编译通过（夜间轮询，2026-12-30 06:08 CST）；真机待验收 |
 | 101 | `7f2b5e3` | 可维护性第三批：`ChatView.swift` 4,353 行纯移动拆为主文件 356 行 + 5 个 `extension ChatView` 文件（126–1,013 行）+ `ChatTimelineSupport.swift` 448 行 + 6 个独立视图文件（113–432 行），共 13 文件 4,427 行均 <1,200；零行为变化，86 处 private→internal；`@State` 等存储属性留主类 | 已推送（7f2b5e3）；check.py（130 Swift）/verify_pure_move v2/两套 replay/diff check/敏感扫描通过；独立审查 reviewer-3 PASS 无 P0/P1/P2；CI #101 编译通过（夜间轮询，2026-12-30 05:35 CST）；真机待验收 |
 | 100 | `4320cd6` | 可维护性第二批：`ChatStore.swift` 5,335 行纯移动拆为主文件 166 行 + `ChatModels.swift` 531 行（39 个顶层模型）+ 13 个职责 extension（191–562 行），共 15 文件 5,472 行均 <1,200；零行为变化，128 处可见性放宽；`check.py` 升级（严格 import、任意修饰符顺序、跨文件 private 写入、顶层 private 类型暴露）+ 新增 `verify_pure_move.py` | 已推送（4320cd6）；check.py（118 Swift）/verify_pure_move v2/两套 replay/diff check/敏感扫描通过；独立审查 reviewer-2 首轮 3 组 P0 → 修复后复审 PASS；CI #100 编译通过（用户告知）；真机待验收 |
 | 99 | `9b17803` | 可维护性第一批：`RemoteConversationStore.swift` 5,881 行纯移动拆为主文件 284 行 + 8 个职责 extension（398–922 行）+ `RemoteChatView.swift` 706 行，共 10 文件 5,967 行均 <1,200；零行为变化，仅 197 处可见性放宽 | 已推送（9b17803）；check.py（104 Swift）/两套 replay/diff check/敏感扫描通过；独立审查 kimi-k3.2-flash PASS；CI #99 编译通过（用户告知）；真机用机正常、UI 问题清单待拆完后处理 |
@@ -193,7 +197,7 @@
 
 ```
 ├── project.yml                              XcodeGen 工程（iOS 26.0，SWIFT_VERSION 5.0，CURRENT_PROJECT_VERSION 以它为准）
-├── HarnessMobile/                           SwiftUI 前端（140 个 Swift 文件；build 67 新增 SessionDrawer，build 78 新增本地元数据/标签/任务通知/会话信息，build 79 新增媒体/本机连接诊断，build 82 新增 RemoteAddWorkspaceSheet，build 86 新增 RemotePermissionSupport，build 99 将 RemoteConversationStore 拆为主文件 + 8 个职责 extension + RemoteChatView.swift，build 100 将 ChatStore 拆为主文件 + ChatModels.swift + 13 个职责 extension，build 101 将 ChatView 拆为主文件 + 5 个职责 extension + ChatTimelineSupport.swift + 6 个独立视图文件，build 102 将 RemoteConnectionsView 拆为模型/状态/注册表/视图 11 个文件）
+├── HarnessMobile/                           SwiftUI 前端（151 个 Swift 文件；build 67 新增 SessionDrawer，build 78 新增本地元数据/标签/任务通知/会话信息，build 79 新增媒体/本机连接诊断，build 82 新增 RemoteAddWorkspaceSheet，build 86 新增 RemotePermissionSupport，build 99 将 RemoteConversationStore 拆为主文件 + 8 个职责 extension + RemoteChatView.swift，build 100 将 ChatStore 拆为主文件 + ChatModels.swift + 13 个职责 extension，build 101 将 ChatView 拆为主文件 + 5 个职责 extension + ChatTimelineSupport.swift + 6 个独立视图文件，build 102 将 RemoteConnectionsView 拆为模型/状态/注册表/视图 11 个文件，build 103 将 AIHubDirectClient 拆为模型/错误/主类 + 9 个职责 extension 共 12 个文件）
 │   ├── SessionDrawer/                       安静会话行/动作模型/缓存/overlay 组件；本机根页复用其行与动作，overlay 保留但当前不挂载
 │   ├── ContentView.swift                    四 Tab 真实根页：本机工作区/会话列表、远程档案管理、扩展、设置；本机工作区入口与动作完整保留
 │   ├── ChatView.swift                       build 101 起：统一泛型 ChatView<Store: ConversationStoreProtocol> 主文件（存储属性/body）+ 5 个职责 extension（+Timeline/+HistoryJump/+EmptyState/+Composer/+SlashCommands）+ ChatTimelineSupport.swift + GoalBarView/TodoPanelView/SessionStatsBar/MessageBubble/ApprovalSheet/QuestionSheet 独立视图文件
@@ -210,7 +214,7 @@
 │   ├── ChatHeaderPanels.swift / ModelPanelView.swift / CommandPaletteView.swift / StatsOverlayView.swift / ComposerAttachmentSheet.swift / HMPresetDisplay.swift / PermissionPickerView.swift
 │   ├── ImagePreviewView.swift / ImageAttachment.swift / RecentScreenshotCoordinator.swift / CameraPicker.swift / HMDocumentPicker.swift
 │   ├── AIHubCrypto.swift                    AI Hub v2 E2EE：HKDF、AES-256-GCM、AAD（down/sse/params）、canonical/HMAC、upBody
-│   ├── AIHubDirectClient.swift              AI Hub 直连：pair、v2 请求/响应/错误（含 400 加密错误解密）、只读会话/消息/connection-info、sendMessage/stopSession/getDelivery/sessionStream
+│   ├── AIHubDirectClient.swift（build 103 起 12 文件）  AI Hub 直连：AIHubDirectClient.swift（主类：baseURL/paired/session/clockOffsetMs + static 常量 + init）+ AIHubDirectModels.swift（6 个模型类型）+ AIHubDirectError.swift + AIHubDirectClient+{Pairing,Request,Read,Write,Directory,Messaging,TransportSupport,Stream,FileTransfer}.swift（配对/E2EE 请求/只读/写/目录/上传发送/传输辅助/SSE/文件下载）
 │   ├── AIHubSessionStream.swift             /session/stream SSE 逐帧客户端：URLSessionDataDelegate、data 帧 frameSeq、v2 解密、取消清理
 │   ├── AIHubGzip.swift                      纯 Foundation RFC1952 gzip/DEFLATE 解压（z:"g"；当前不协商压缩）
 │   ├── AIHubPairingInvite.swift / AIHubQRScannerView.swift  dshpair:// 解析（lan/direct/ipv6/cloudflare/relay 候选）、AVFoundation 扫码
@@ -272,7 +276,7 @@ Remove-Item "$repo\tools\dev_checks\__pycache__" -Recurse -Force -ErrorAction Si
 | Target / Scheme | HarnessMobile |
 | Bundle ID | com.lemon1203.harnessmobile |
 | URL Scheme | harnessmobile |
-| 版本 | MARKETING_VERSION `1.0.0`；CURRENT_PROJECT_VERSION 以 `project.yml` 为准（当前 build 102：可维护性第四批，拆分 RemoteConnectionsView + check.py 规则加固；CI/真机待验收） |
+| 版本 | MARKETING_VERSION `1.0.0`；CURRENT_PROJECT_VERSION 以 `project.yml` 为准（当前 build 103：可维护性第五批，拆分 AIHubDirectClient；CI/真机待验收） |
 
 ## 产品定位与固定分工（长期约束）
 
