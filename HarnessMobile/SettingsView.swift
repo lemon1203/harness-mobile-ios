@@ -52,17 +52,18 @@ struct SettingsView: View {
 
     /// 设置页顶部引擎状态卡：真实连接错误 + 重试按钮（仅本机引擎未就绪时可见），不重启 Node。
     private var engineStatusCard: some View {
-        HMSettingsStatusCard(
+        let retryAction: (() -> Void)? = chat.isReady ? nil : {
+            HMHaptics.tap()
+            if let launchURL = NodeHost.shared.launchURL {
+                chat.retryConfigure(launchURL: launchURL)
+            }
+        }
+        return HMSettingsStatusCard(
             isReady: chat.isReady,
             title: chat.isReady ? "引擎运行中" : (chatFailureText == nil ? "正在连接引擎" : "连接本机引擎失败"),
             detail: chat.isReady ? "本机 DSH 服务可用" : (chatFailureText ?? "等待本机引擎就绪"),
             actionTitle: chat.isReady ? nil : "重试连接",
-            action: chat.isReady ? nil : {
-                HMHaptics.tap()
-                if let launchURL = NodeHost.shared.launchURL {
-                    chat.retryConfigure(launchURL: launchURL)
-                }
-            },
+            action: retryAction,
             actionDisabled: NodeHost.shared.launchURL == nil,
             actionAccessibilityLabel: "重试连接本机引擎"
         )

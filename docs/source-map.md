@@ -248,8 +248,8 @@
 | `HarnessMobile/DevChecks/remote_terminal_replay.py` | 远程终端/失败映射回放检查 |
 | `HarnessMobile/DevChecks/timeline_window_replay.py` | 时间线有界窗口/跳转重试纯逻辑回放（7 项） |
 | `nodejs-project/main.mjs` | 内嵌 Node 引擎入口：runCli(`--profile web`) + patches 注册 + 旧 agent2api 清理 |
-| `nodejs-project/container-path-repair.mjs` | 启动前旧 iOS 容器路径自愈：workspace 保留/重映射/丢弃，旧容器 projcache 与 session 项目目录移入 quarantine（fail-soft、幂等） |
-| `nodejs-project/tests/container-path-repair.test.mjs` | 上述自愈的离线回归（8 用例；`node tests/container-path-repair.test.mjs` 直跑） |
+| `nodejs-project/container-path-repair.mjs` | 启动前旧 iOS 容器路径自愈：当前容器（含暂时不存在的目录）与非 Data 容器路径（App Group/外部目录）保留；仅旧容器 UUID 记录重映射/丢弃，旧容器 projcache 与 session 项目目录移入 quarantine（fail-soft、幂等） |
+| `nodejs-project/tests/container-path-repair.test.mjs` | 上述自愈的离线回归（10 用例；`node tests/container-path-repair.test.mjs` 直跑） |
 | `nodejs-project/package.json` | 内嵌引擎依赖（官方 DSH 0.3.0-rc.4、dsh-web-search-free、自研 patches 等） |
 | `nodejs-project/patches/web-ios.yml` | 官方 web profile overlay（chat 默认、tool-web、listener-recovery、session-delete、自研 bash/sandbox） |
 | `nodejs-project/patches/ensure-web-search-free-profile-patch.mjs` | 幂等写 profile 的 web-search-free 插件补丁 |

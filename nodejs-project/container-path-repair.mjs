@@ -6,14 +6,17 @@
 // those paths point outside the current sandbox, and creating/resuming a
 // session fails with EPERM while ensuring the old directory. This module runs
 // before the engine opens its storages:
-//   - workspace records inside the current container stay untouched;
-//   - stale records are remapped when the same relative directory exists in
-//     the current container and is not claimed by another workspace;
-//   - otherwise the stale registration is dropped (DSH keeps session logs and
-//     files on disk; this only clears the registry entry);
+//   - workspace records inside the current container (even when temporarily
+//     missing on disk) or outside any data container (App Group, external
+//     folders) stay, subject only to record sanitizing;
+//   - stale foreign-container records are remapped when the same relative
+//     directory exists in the current container and is not claimed by another
+//     workspace;
+//   - otherwise the stale foreign-container registration is dropped (DSH
+//     keeps session logs and files on disk; this only clears the entry);
 //   - projection-cache records and session project directories bound to a
-//     foreign container are moved into a quarantine folder under DSH_HOME so
-//     the engine never indexes or resumes them. Nothing is deleted.
+//     foreign data container are moved into a quarantine folder under DSH_HOME
+//     so the engine never indexes or resumes them. Nothing is deleted.
 // Every stage is fail-soft: a repair error must not block engine startup.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -203,12 +206,14 @@ function repairWorkspaceRegistry({ dshHome, containerRootPosix, containerKey, ba
   };
 
   // Pass 1: records that already live in the current container keep priority
-  // over stale records that would remap onto the same directory.
+  // over stale records that would remap onto the same directory. Keep them
+  // even when the directory is temporarily missing (unmounted / not yet
+  // materialized at boot).
   for (const [id, record] of entries) {
     if (!isPlainObject(record)) continue;
     const rawPath = record.path;
     if (typeof rawPath !== 'string' || rawPath.length === 0 || !path.isAbsolute(rawPath)) continue;
-    if (!isDirectory(rawPath) || !insideCurrentContainer(rawPath)) continue;
+    if (!insideCurrentContainer(rawPath)) continue;
     const key = pathKey(rawPath);
     if (claimed.has(key)) {
       noteDropped({ id, path: rawPath, reason: 'duplicate-path' });
@@ -221,7 +226,8 @@ function repairWorkspaceRegistry({ dshHome, containerRootPosix, containerKey, ba
     decided.add(id);
   }
 
-  // Pass 2: stale records — remap via the container root, or drop.
+  // Pass 2: remaining records — keep non-container paths as-is, remap foreign
+  // container roots via the current root, or drop unmappable stale roots.
   for (const [id, record] of entries) {
     if (decided.has(id)) continue;
     const rawPath = isPlainObject(record) && typeof record.path === 'string' ? record.path : null;
@@ -230,8 +236,17 @@ function repairWorkspaceRegistry({ dshHome, containerRootPosix, containerKey, ba
       continue;
     }
     const oldRoot = containerRootOf(rawPath);
-    if (oldRoot === null) {
-      noteDropped({ id, path: rawPath, reason: 'outside-current-container' });
+    if (oldRoot === null || pathKey(oldRoot) === containerCompare) {
+      const key = pathKey(rawPath);
+      if (claimed.has(key)) {
+        noteDropped({ id, path: rawPath, reason: 'duplicate-path' });
+        continue;
+      }
+      claimed.set(key, id);
+      const clean = sanitizeWorkspaceRecord(record, nowIso);
+      if (clean !== record) structuralChanged = true;
+      keep.set(id, clean);
+      decided.add(id);
       continue;
     }
     const remainder = toPosix(rawPath).slice(oldRoot.length);
@@ -368,7 +383,7 @@ function repairWorkspaceRegistry({ dshHome, containerRootPosix, containerKey, ba
   log(`container-repair: workspace registry repaired: kept=${keep.size} remapped=${remapped.length} dropped=${dropped.length}`);
 }
 
-function quarantineStaleProjectionCache({ dshHome, insideCurrentContainer, backupRoot, log, report }) {
+function quarantineStaleProjectionCache({ dshHome, isForeignContainerPath, backupRoot, log, report }) {
   const dir = path.join(dshHome, 'storages', 'session_projcache', 'sessions');
   let names;
   try {
@@ -387,7 +402,7 @@ function quarantineStaleProjectionCache({ dshHome, insideCurrentContainer, backu
     }
     const cwd = document?.record?.identity?.cwd;
     if (typeof cwd !== 'string' || cwd.length === 0) continue;
-    if (insideCurrentContainer(cwd)) continue;
+    if (!isForeignContainerPath(cwd)) continue;
     try {
       moveInto(full, path.join(backupRoot, 'session_projcache', name));
       report.projcacheQuarantined.push(name);
@@ -426,8 +441,8 @@ function quarantineStaleSessionDirs({ dshHome, currentUuid, backupRoot, log, rep
 /**
  * Repair persisted DSH state whose workspace/session paths belong to an older
  * app container. Idempotent; a no-op when everything already lives in the
- * current container. Never throws for I/O or parse failures — the failure is
- * reported on the returned object and logged.
+ * current container or outside data containers. Never throws for I/O or parse
+ * failures — the failure is reported on the returned object and logged.
  *
  * @param {{ dataRoot: string, dshHome: string, log?: (text: string) => void, now?: () => Date }} options
  * @returns {{
@@ -468,6 +483,10 @@ export function repairStaleContainerState({ dataRoot, dshHome, log = () => {}, n
       const key = makePathKey(candidate, IS_WINDOWS);
       return key === containerCompare || key.startsWith(containerCompare + '/');
     };
+    const isForeignContainerPath = (candidate) => {
+      const oldRoot = containerRootOf(candidate);
+      return oldRoot !== null && makePathKey(oldRoot, IS_WINDOWS) !== containerCompare;
+    };
 
     const stage = (label, run) => {
       try {
@@ -482,7 +501,7 @@ export function repairStaleContainerState({ dataRoot, dshHome, log = () => {}, n
       dshHome, containerRootPosix, containerKey, backupRoot, log, report, nowIso: timestamp,
     }));
     stage('projection cache', () => quarantineStaleProjectionCache({
-      dshHome, insideCurrentContainer, backupRoot, log, report,
+      dshHome, isForeignContainerPath, backupRoot, log, report,
     }));
     stage('session directories', () => quarantineStaleSessionDirs({
       dshHome, currentUuid, backupRoot, log, report,

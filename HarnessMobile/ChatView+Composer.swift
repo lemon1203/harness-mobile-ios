@@ -420,7 +420,7 @@ extension ChatView {
         let displayName = info?.name ?? store.currentPermissionDisplayName
         let glyphValue = hmPermissionChipGlyphValue(rawValue)
         let danger = glyphValue == "danger-full-access" || glyphValue == "auto"
-        Button {
+        return Button {
             HMHaptics.tap()
             if let openPermissionPanel = onOpenPermissionPanel {
                 openPermissionPanel()

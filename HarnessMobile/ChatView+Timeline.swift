@@ -124,11 +124,13 @@ extension ChatView {
             }
             ForEach(rows.indices, id: { rows[$0].id }) { index in
                 let message = rows[index]
+                let topGap: CGFloat = message.role == .user && rows.first?.id != message.id
+                    ? HMChatMetrics.turnGap - HMChatMetrics.flowGap : 0
+                let bottomGap: CGFloat = message.role == .user && message.id != rows.last?.id
+                    ? HMChatMetrics.turnGap - HMChatMetrics.flowGap : 0
                 timelineMessageItem(message, context: contexts[index], snapshot: snapshot)
-                    .padding(.top, message.role == .user && rows.first?.id != message.id
-                             ? HMChatMetrics.turnGap - HMChatMetrics.flowGap : 0)
-                    .padding(.bottom, message.role == .user && message.id != rows.last?.id
-                             ? HMChatMetrics.turnGap - HMChatMetrics.flowGap : 0)
+                    .padding(.top, topGap)
+                    .padding(.bottom, bottomGap)
             }
             if !reachTail {
                 ChatWindowMoreTrigger(

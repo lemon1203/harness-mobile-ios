@@ -65,6 +65,15 @@ extension ChatView {
         let presets = store.agentPresets
         let hasStandard = presets.contains { $0.id == "standard" }
         let hasChat = presets.contains { $0.id == "chat" }
+        let addWorkspaceAction: (() -> Void)? = (local || onOpenAddWorkspace != nil) ? {
+            if let onOpenAddWorkspace {
+                HMHaptics.tap()
+                onOpenAddWorkspace()
+            } else {
+                HMHaptics.tap()
+                showAddWorkspace = true
+            }
+        } : nil
         let config = NewSessionWelcomeConfig(
             presetLabel: (!isChatMode && !store.selectedPreset.isEmpty) ? currentPresetLabel : nil,
             presets: presets,
@@ -77,15 +86,7 @@ extension ChatView {
                 guard let ws = store.workspaces.first(where: { $0.id == workspaceID }) else { return }
                 Task { _ = await store.startNewSession(in: ws) }
             },
-            onAddWorkspace: local || onOpenAddWorkspace != nil ? {
-                if let onOpenAddWorkspace {
-                    HMHaptics.tap()
-                    onOpenAddWorkspace()
-                } else {
-                    HMHaptics.tap()
-                    showAddWorkspace = true
-                }
-            } : nil,
+            onAddWorkspace: addWorkspaceAction,
             addWorkspaceDisabled: store.isSending,
             showsAgentChatSegment: hasStandard && hasChat,
             isChatMode: isChatMode,

@@ -229,7 +229,7 @@ test('drops a stale workspace colliding with the current container workspace; fi
   assert.equal(fs.existsSync(path.join(report.backupDir, 'workspace.json')), true);
 });
 
-test('remaps a stale workspace to the same relative directory in the current container; drops unmappable/outside/current-missing records', (t) => {
+test('remaps a stale workspace to the same relative directory in the current container; keeps outside/current-missing paths and drops unmappable foreign records', (t) => {
   const root = makeRoot(t, 'remap');
   const current = containerLayout(root, CURRENT_UUID);
   const previous = containerLayout(root, OLD_UUID);
@@ -267,18 +267,142 @@ test('remaps a stale workspace to the same relative directory in the current con
   assert.equal(after.tables.workspaces['w-remap'].title, 'Keep me');
   assert.deepEqual(report.workspaces.remapped, [{ id: 'w-remap', from: oldKeepme, to: realpath(keepme) }]);
   assert.equal(Object.hasOwn(after.tables.workspaces, 'w-missing'), false);
-  assert.equal(Object.hasOwn(after.tables.workspaces, 'w-outside'), false);
-  assert.equal(Object.hasOwn(after.tables.workspaces, 'w-current-missing'), false);
+  assert.equal(after.tables.workspaces['w-outside'].path, outside);
+  assert.equal(after.tables.workspaces['w-current-missing'].path, path.join(current.appSupport, 'projects', 'never-created'));
   assert.equal(Object.hasOwn(after.tables.workspaces, 'w-current'), true);
-  assert.deepEqual(after.global.workspaceIds, ['w-remap', 'w-current']);
+  assert.deepEqual(after.global.workspaceIds, ['w-remap', 'w-outside', 'w-current-missing', 'w-current']);
   assert.equal(after.global.defaultWorkspaceId, 'w-remap');
   assertRegistryValid(after);
 
   const reasons = new Map(report.workspaces.dropped.map((entry) => [entry.id, entry.reason]));
-  assert.equal(reasons.get('w-missing'), 'stale-and-unmappable');
-  assert.equal(reasons.get('w-outside'), 'outside-current-container');
-  assert.equal(reasons.get('w-current-missing'), 'stale-and-unmappable');
+  assert.deepEqual(report.workspaces.dropped, [{ id: 'w-missing', path: path.join(previous.appSupport, 'projects', 'gone'), reason: 'stale-and-unmappable' }]);
   assert.equal(fs.existsSync(path.join(previous.appSupport, 'projects', 'keepme')), false);
+});
+
+test('keeps non-data-container workspaces (App Group / external dirs) and leaves their projcache untouched', (t) => {
+  const root = makeRoot(t, 'non-data');
+  const current = containerLayout(root, CURRENT_UUID);
+  mkdirp(current.workspace);
+  const appGroupWorkspace = path.join(root, 'Containers', 'Shared', 'AppGroup', 'group.com.example.harness', 'shared-project');
+  const externalWorkspace = path.join(root, 'external-volumes', 'picked-project');
+  mkdirp(appGroupWorkspace);
+  mkdirp(externalWorkspace);
+
+  const file = registryFile(current);
+  const original = workspaceDocument({
+    global: {
+      workspaceIds: ['w-appgroup', 'w-external'],
+      defaultWorkspaceId: 'w-appgroup',
+    },
+    workspaces: {
+      'w-appgroup': workspaceRecord(appGroupWorkspace, ['s-app', 's-app', 42], 'App Group'),
+      'w-external': workspaceRecord(externalWorkspace, ['s-ext'], 'External'),
+    },
+  });
+  writeJson(file, original);
+
+  const cacheDir = projcacheDir(current);
+  const appGroupCache = { version: 7, record: { identity: { cwd: appGroupWorkspace }, rows: {} } };
+  const externalCache = { version: 7, record: { identity: { cwd: externalWorkspace }, rows: {} } };
+  writeJson(path.join(cacheDir, 'appgroup.json'), appGroupCache);
+  writeJson(path.join(cacheDir, 'external.json'), externalCache);
+  const appGroupCacheBefore = fs.readFileSync(path.join(cacheDir, 'appgroup.json'), 'utf8');
+  const externalCacheBefore = fs.readFileSync(path.join(cacheDir, 'external.json'), 'utf8');
+
+  const report = repairStaleContainerState({
+    dataRoot: current.appSupport,
+    dshHome: current.dshHome,
+    now: () => STAMP,
+  });
+  assert.equal(report.changed, true, 'duplicate/invalid sessionIds still trigger sanitizing');
+  assert.equal(report.error, undefined);
+  assert.deepEqual(report.workspaces.remapped, []);
+  assert.deepEqual(report.workspaces.dropped, []);
+  assert.deepEqual([...report.workspaces.kept].sort(), ['w-appgroup', 'w-external']);
+  assert.deepEqual(report.projcacheQuarantined, []);
+
+  const after = readJson(file);
+  assert.equal(after.tables.workspaces['w-appgroup'].path, appGroupWorkspace);
+  assert.deepEqual(after.tables.workspaces['w-appgroup'].sessionIds, ['s-app']);
+  assert.equal(after.tables.workspaces['w-external'].path, externalWorkspace);
+  assert.deepEqual(after.global.workspaceIds, ['w-appgroup', 'w-external']);
+  assert.equal(after.global.defaultWorkspaceId, 'w-appgroup');
+  assertRegistryValid(after);
+
+  assert.equal(fs.readFileSync(path.join(cacheDir, 'appgroup.json'), 'utf8'), appGroupCacheBefore);
+  assert.equal(fs.readFileSync(path.join(cacheDir, 'external.json'), 'utf8'), externalCacheBefore);
+  assert.equal(fs.existsSync(path.join(quarantineRoot(current, STAMP_SLUG), 'session_projcache')), false);
+
+  const written = fs.readFileSync(file, 'utf8');
+  const second = repairStaleContainerState({
+    dataRoot: current.appSupport,
+    dshHome: current.dshHome,
+    now: () => STAMP,
+  });
+  assert.equal(second.changed, false);
+  assert.equal(second.backupDir, null);
+  assert.deepEqual(second.projcacheQuarantined, []);
+  assert.equal(fs.readFileSync(file, 'utf8'), written);
+});
+
+test('keeps a current-container workspace whose directory is temporarily missing while still dropping unmappable old-container paths', (t) => {
+  const root = makeRoot(t, 'current-missing');
+  const current = containerLayout(root, CURRENT_UUID);
+  const previous = containerLayout(root, OLD_UUID);
+  mkdirp(current.appSupport);
+  const missingRelative = path.join('Documents', 'projects', 'not-mounted-yet');
+  const missingCurrentPath = path.join(current.container, missingRelative);
+  const staleOldPath = path.join(previous.container, missingRelative);
+  assert.equal(fs.existsSync(missingCurrentPath), false);
+
+  const file = registryFile(current);
+  writeJson(file, workspaceDocument({
+    global: {
+      workspaceIds: ['w-current-missing', 'w-old-unmappable'],
+      defaultWorkspaceId: 'w-current-missing',
+    },
+    workspaces: {
+      'w-current-missing': workspaceRecord(missingCurrentPath, ['s-cur'], 'Not Mounted'),
+      'w-old-unmappable': workspaceRecord(staleOldPath, ['s-old'], 'Old Missing'),
+    },
+  }));
+  const cacheDir = projcacheDir(current);
+  writeJson(path.join(cacheDir, 'current-missing.json'), {
+    version: 7,
+    record: { identity: { cwd: missingCurrentPath }, rows: {} },
+  });
+
+  const report = repairStaleContainerState({
+    dataRoot: current.appSupport,
+    dshHome: current.dshHome,
+    now: () => STAMP,
+  });
+  assert.equal(report.changed, true);
+  assert.equal(report.error, undefined);
+  assert.deepEqual(report.workspaces.kept, ['w-current-missing']);
+  assert.deepEqual(report.workspaces.remapped, []);
+  assert.deepEqual(report.workspaces.dropped, [{ id: 'w-old-unmappable', path: staleOldPath, reason: 'stale-and-unmappable' }]);
+  assert.deepEqual(report.projcacheQuarantined, []);
+
+  const after = readJson(file);
+  assert.deepEqual(Object.keys(after.tables.workspaces), ['w-current-missing']);
+  assert.equal(after.tables.workspaces['w-current-missing'].path, missingCurrentPath);
+  assert.deepEqual(after.global.workspaceIds, ['w-current-missing']);
+  assert.equal(after.global.defaultWorkspaceId, 'w-current-missing');
+  assertRegistryValid(after);
+  assert.equal(fs.existsSync(missingCurrentPath), false, 'repair must not recreate a missing current workspace directory');
+  assert.ok(fs.existsSync(path.join(cacheDir, 'current-missing.json')));
+
+  const written = fs.readFileSync(file, 'utf8');
+  const second = repairStaleContainerState({
+    dataRoot: current.appSupport,
+    dshHome: current.dshHome,
+    now: () => STAMP,
+  });
+  assert.equal(second.changed, false);
+  assert.equal(second.backupDir, null);
+  assert.deepEqual(second.workspaces.dropped, []);
+  assert.equal(fs.readFileSync(file, 'utf8'), written);
 });
 
 test('quarantines stale projection caches and old-container session dirs while keeping current-container data', (t) => {
