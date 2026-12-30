@@ -446,19 +446,25 @@ internal final class ChatTimelineRenderSnapshot<Store: ConversationStoreProtocol
 
 /// 会话页顶部渐进模糊（对齐 OpenCode `SessionHeaderBackdrop` / `SessionHeaderAppBlur` / `SessionHeaderStyle`）：
 /// 通过 UIKit `UIVisualEffectView + CAFilter(type: "variableBlur") + 1px 灰度 ramp mask`，
-/// 从屏幕顶端到 safeTop + 40 保持全强度模糊，再 smoothstep 渐隐到 safeTop + 68；默认 washOpacity = 0，
-/// 不叠 canvas 实色块，暗色下不会出现 material 抬灰的色带。
+/// 自屏幕顶端柔和渐隐到 safeTop + 64；默认 washOpacity = 0，不叠 canvas 实色块，暗色下不会出现 material 抬灰的色带。
+/// **滚动揭示**：内容滚到 header 下方 0→24pt 时 radius 从 0→全强度（`revealed = clamp(scrolledUnderHeader/24,0,1)`），
+/// 静止在顶部时干净无模糊，滚动中平滑揭示；参数取 OpenCode tunables 默认的轻量渐隐（radius 4.5 / fadeStart −20 / fadeEnd 64），
+/// 整段 header 都在渐隐区而非 40pt 全强度实板，文字能透过顶栏被柔和模糊掉而不是被暗带截断。
 /// Reduce Transparency / Increase Contrast / variableBlur 不可用时回退到 canvas 渐变 wash（对齐 OpenCode）。
 /// 不拦截滚动与点击。
 struct HMChatHeaderBackdrop: View {
+    /// 滚动揭示单源：由聊天页内的 `HMChatScrollRevealBridge` 写入，只有本背板订阅（见 `HMChatHeaderReveal`）。
+    @ObservedObject var reveal: HMChatHeaderReveal
     @Environment(\.hmDrawerSafeTop) private var safeTop
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
-    /// OpenCode shipped `AppBlur` 默认：header=52 → fadeStart=40、fadeEnd=68、radius=8。
-    static let blurRadius: CGFloat = 8
-    static let blurFadeStart: CGFloat = 40
-    static let blurFadeEnd: CGFloat = 68
+    /// OpenCode tunables 默认（`HeaderBlurTunables`）：radius 4.5 / fadeStart −20 / fadeEnd 64 / fadeIn 24。
+    /// fadeStart/fadeEnd 相对安全区顶：−20 让渐隐从状态栏内开始、贯穿整个 header，避免全强度实板。
+    static let blurRadius: CGFloat = 4.5
+    static let blurFadeStart: CGFloat = -20
+    static let blurFadeEnd: CGFloat = 64
+    static let blurFadeIn: CGFloat = 24
 
     /// 无障碍与 variableBlur 不可用时的 wash 参数（capsule 下沿 = safeTop + 52）。
     static let capsuleBottom: CGFloat = 52
@@ -468,6 +474,11 @@ struct HMChatHeaderBackdrop: View {
     static let reducedTransparencyFadeEnd: CGFloat = 84
 
     private var blurEnabled: Bool { !reduceTransparency && HMVariableBlurView.isAvailable }
+    /// 滚动揭示比例 0…1（对齐 OpenCode `SessionHeaderAppBlur.revealed`）：radius 随揭示比例缩放，
+    /// 用 radius 而非 opacity 揭示——半透明 blur view 直接画会出错。
+    private var revealed: CGFloat {
+        Self.blurFadeIn > 0 ? min(max(reveal.scrolledUnderHeader / Self.blurFadeIn, 0), 1) : 1
+    }
     private var washOpacity: Double {
         if reduceTransparency || !HMVariableBlurView.isAvailable { return 1 }
         if colorSchemeContrast == .increased { return Self.increasedContrastWashOpacity }
@@ -515,7 +526,7 @@ struct HMChatHeaderBackdrop: View {
                     safeTop: safeTop,
                     fadeStart: Self.blurFadeStart,
                     fadeEnd: Self.blurFadeEnd,
-                    radius: Self.blurRadius
+                    radius: Self.blurRadius * revealed
                 )
                 .frame(height: blurBandHeight)
             }
@@ -538,6 +549,46 @@ struct HMChatHeaderBackdrop: View {
         // 宿主 safeAreaRegions = .container：内容原点在安全区下方，向上偏移 safeTop 覆盖状态栏。
         // 不能再叠加 .edgesIgnoringSafeArea(.top)，否则原点/覆盖区间会错位。
         .offset(y: -safeTop)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
+/// 底部 composer 列的背板（对齐 OpenCode 浮动 composer 的玻璃/渐变透明观感）：
+/// 自下而上全强度渐进模糊 → 顶缘渐隐，叠一层极淡 canvas 渐变保证可读；滚到输入栏下方的文本被柔和模糊而非黑底遮挡。
+/// 作为底部列 `.background` 自动随列高（提示条/多行输入/键盘）伸缩；`allowsHitTesting(false)` 不拦滚动/点击。
+/// Reduce Transparency / Increase Contrast / variableBlur 不可用时回退到更实的 canvas 渐变（系统材质自动降级）。
+struct HMComposerBackdrop: View {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+
+    static let blurRadius: CGFloat = 6
+
+    private var blurEnabled: Bool { !reduceTransparency && HMVariableBlurView.isAvailable }
+    /// 底部渐变不透明度：正常极淡（文本可透见），无障碍/不可用时按系统材质回退更实。
+    private var washOpacity: Double {
+        if reduceTransparency || !HMVariableBlurView.isAvailable { return 0.92 }
+        if colorSchemeContrast == .increased { return 0.6 }
+        return 0.18
+    }
+
+    var body: some View {
+        ZStack {
+            if blurEnabled {
+                HMComposerProgressiveBlurView(radius: Self.blurRadius)
+            }
+            // 顶部一小段保持全透明，让滚到输入栏上方的文字仍可见，再平滑渐隐进玻璃底色。
+            LinearGradient(
+                stops: [
+                    .init(color: HMColor.canvas.opacity(0), location: 0),
+                    .init(color: HMColor.canvas.opacity(0), location: 0.18),
+                    .init(color: HMColor.canvas.opacity(washOpacity * 0.45), location: 0.62),
+                    .init(color: HMColor.canvas.opacity(washOpacity), location: 1)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }

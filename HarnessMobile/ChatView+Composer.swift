@@ -40,7 +40,7 @@ extension ChatView {
         .padding(.horizontal, 14)
         .padding(.vertical, 11)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(HMColor.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .strokeBorder(HMColor.hairline, lineWidth: 0.8)
@@ -211,7 +211,7 @@ extension ChatView {
                     .foregroundStyle(HMColor.textPrimary)
                     .padding(.horizontal, 7)
                     .frame(height: 18)
-                    .background(HMColor.surface, in: Capsule())
+                    .background(.ultraThinMaterial, in: Capsule())
                     .overlay(Capsule().strokeBorder(HMColor.hairline, lineWidth: 0.7))
                     .padding(.leading, 4)
                     .allowsHitTesting(false)
@@ -256,7 +256,7 @@ extension ChatView {
                 }
                 .padding(.horizontal, 7)
                 .padding(.vertical, 5)
-                .background(HMColor.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .strokeBorder(HMColor.accent.opacity(0.35), lineWidth: 1)
@@ -413,20 +413,16 @@ extension ChatView {
         }
     }
 
-    /// 权限 chip（规范 3.1.2）：本机打开既有权限面板/危险二次确认；远程展示真实档位并跳会话信息权限行。
+    /// 权限 chip（规范 3.1.2）：本机/远程统一弹 `PermissionPickerSheet`（危险档位仍走二次确认）。
     private var permissionChip: some View {
         let info = permissionInfoProvider?()
-        let rawValue = info?.value ?? store.currentPermission
+        let rawValue = info != nil ? (info?.loaded == true ? (info?.value ?? "") : "read-only") : store.currentPermission
         let displayName = info?.name ?? store.currentPermissionDisplayName
         let glyphValue = hmPermissionChipGlyphValue(rawValue)
         let danger = glyphValue == "danger-full-access" || glyphValue == "auto"
         return Button {
             HMHaptics.tap()
-            if let openPermissionPanel = onOpenPermissionPanel {
-                openPermissionPanel()
-            } else {
-                onOpenSessionInfo?()
-            }
+            showPermissionPicker = true
         } label: {
             HStack(spacing: 4) {
                 HMPermissionGlyph(value: glyphValue, size: 18)
@@ -528,11 +524,7 @@ extension ChatView {
     private var permissionControl: some View {
         Button {
             HMHaptics.tap()
-            if let openPermissionPanel = onOpenPermissionPanel {
-                openPermissionPanel()
-            } else {
-                showPermissionPicker = true
-            }
+            showPermissionPicker = true
         } label: {
             HStack(spacing: 5) {
                 HMPermissionGlyph(value: store.currentPermission, size: 24)
@@ -559,7 +551,18 @@ extension ChatView {
         if option.value == "danger-full-access" || option.value == "auto" {
             pendingPermission = option
         } else {
-            Task { await store.setPermission(option.value) }
+            Task { await applyPermissionChange(option.value) }
+        }
+    }
+
+    /// 统一执行权限切换并给出可见失败提示：本机读 store.errorText，远程经 provider 读 remotePermissionErrorText。
+    @MainActor
+    internal func applyPermissionChange(_ value: String) async {
+        await store.setPermission(value)
+        let info = permissionInfoProvider?()
+        let message = info != nil ? info?.errorMessage : store.errorText
+        if let message, !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            onShowNotice?("切换权限失败：\(message)", .warning)
         }
     }
 
@@ -586,7 +589,7 @@ extension ChatView {
                 }
                 .padding(.horizontal, 11)
                 .padding(.vertical, 8)
-                .background(HMColor.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(HMColor.hairline, lineWidth: 0.8))
                 .accessibilityElement(children: .combine)
             }

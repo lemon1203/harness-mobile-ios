@@ -335,3 +335,85 @@ struct ChatScrollViewFinder: UIViewRepresentable {
         }
     }
 }
+
+/// 顶部渐进模糊的滚动揭示单源（对齐 OpenCode `SessionScrollEdgeBridge.scrolledUnderHeader`）：
+/// 只承载「内容已滚到 header 下方的距离」，上限钳制到揭示距离，滚过 24pt 后不再变化（阅读时静止）。
+/// 由 `HMChatScrollRevealBridge` 每帧轻量写入；只有 `HMChatHeaderBackdrop` 一个小子视图以
+/// `@ObservedObject` 订阅，宿主/聊天页 body 只传递引用、不读属性，因此不随滚动每帧重算
+/// （与抽屉 `HMDrawerMotionModel` 的「@State 持有 + 图层 @ObservedObject」隔离同款）。
+@MainActor
+final class HMChatHeaderReveal: ObservableObject {
+    @Published private(set) var scrolledUnderHeader: CGFloat = 0
+
+    /// 与 OpenCode 一致：钳制到 `max(revealDistance, 24)` 并取整，避免每帧浮点抖动触发重绘。
+    func scrolled(_ distance: CGFloat, revealDistance: CGFloat) {
+        let capped = min(max(distance, 0), max(revealDistance, 24)).rounded()
+        if capped != scrolledUnderHeader { scrolledUnderHeader = capped }
+    }
+}
+
+/// 挂在时间线内容内部，向上找到主 UIScrollView（复用 `ChatScrollViewFinder` 的查找模式），
+/// KVO `contentOffset` 计算「滚到 header 下方的距离」= offset.y + adjustedContentInset.top，
+/// 轻量写入 `HMChatHeaderReveal`。不新开 SwiftUI 每帧发布源：KVO 只写一个被小背板订阅的
+/// ObservableObject，且距离钳制后静止不再发布。切会话/ScrollView 重建时重新挂接。
+struct HMChatScrollRevealBridge: UIViewRepresentable {
+    let reveal: HMChatHeaderReveal?
+    var revealDistance: CGFloat = 24
+
+    func makeUIView(context: Context) -> Bridge {
+        let view = Bridge()
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        view.reveal = reveal
+        view.revealDistance = revealDistance
+        return view
+    }
+
+    func updateUIView(_ view: Bridge, context: Context) {
+        view.reveal = reveal
+        view.revealDistance = revealDistance
+        view.attach()
+    }
+
+    final class Bridge: UIView {
+        weak var reveal: HMChatHeaderReveal?
+        var revealDistance: CGFloat = 24
+        private weak var attached: UIScrollView?
+        private var observation: NSKeyValueObservation?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window != nil { attach() } else { detach() }
+        }
+
+        deinit { observation?.invalidate() }
+
+        func attach() {
+            var current: UIView? = superview
+            var target: UIScrollView?
+            while let view = current {
+                if let scroll = view as? UIScrollView { target = scroll; break }
+                current = view.superview
+            }
+            guard let scroll = target, attached !== scroll else { return }
+            detach()
+            attached = scroll
+            observation = scroll.observe(\.contentOffset, options: [.new]) { [weak self] scroll, _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    let distance = scroll.contentOffset.y + scroll.adjustedContentInset.top
+                    self.reveal?.scrolled(distance, revealDistance: self.revealDistance)
+                }
+            }
+            // 初始同步一次：打开/切会话已停在底部时立即揭示，停在顶部时保持干净。
+            let distance = scroll.contentOffset.y + scroll.adjustedContentInset.top
+            reveal?.scrolled(distance, revealDistance: revealDistance)
+        }
+
+        func detach() {
+            observation?.invalidate()
+            observation = nil
+            attached = nil
+        }
+    }
+}

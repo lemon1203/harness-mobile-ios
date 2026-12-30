@@ -30,6 +30,8 @@ struct RemoteChatView: View {
     @StateObject private var notice = HMChatNoticeController()
     @State private var remoteStateRevision = 0
     @State private var didAttemptInitialPermissionLoad = false
+    /// 顶部渐进模糊滚动揭示单源：同时传给 ChatView 内的滚动桥与顶部背板（只有背板订阅）。
+    @State private var headerReveal = HMChatHeaderReveal()
 
     private enum RemoteChatSheet: Identifiable, Equatable {
         case sessionInfo
@@ -98,14 +100,14 @@ struct RemoteChatView: View {
         ZStack(alignment: .top) {
             ChatView(store: store,
                      onOpenModelPanel: onOpenDrawer != nil ? openRemoteModelPanelFromComposer : nil,
-                     onOpenSessionInfo: { presentRemoteSheet(.sessionInfo, focus: .permission) },
-                     permissionInfoProvider: { Optional(self.remotePermissionChipInfo) },
+                     permissionInfoProvider: { Optional(self.remotePermissionPanelInfo) },
                      onShowNotice: { notice.show($0, tone: $1) },
                      topContentInset: 56,
                      jumpMessageID: $pendingJumpMessageID,
-                     externalPanelPresented: showModelPanel)
+                     externalPanelPresented: showModelPanel,
+                     headerReveal: headerReveal)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            HMChatHeaderBackdrop()
+            HMChatHeaderBackdrop(reveal: headerReveal)
             remoteRootHeader
             HMChatNoticeOverlay(notice: notice.notice, topInset: 58)
         }
@@ -173,7 +175,7 @@ struct RemoteChatView: View {
                      onOpenSessionInfo: { presentRemoteSheet(.sessionInfo) },
                      restrictedStatus: restrictedStatusText,
                      workspaceNameProvider: { remoteWorkspaceTitle },
-                     idleFallbackName: "远程会话") {
+                     idleFallbackName: "当前会话") {
             Section {
                 Button("会话信息", systemImage: "info.circle") { presentRemoteSheet(.sessionInfo) }
                 Button("轮次导航", systemImage: "list.bullet") { presentRemoteSheet(.turnNavigation) }
@@ -203,15 +205,20 @@ struct RemoteChatView: View {
         return nil
     }
 
-    /// 权限 chip 的真实显示数据：优先 `/permission` 返回档位，未加载时回退真实只读/可输入文案。
-    private var remotePermissionChipInfo: (value: String, name: String) {
+    /// 权限 chip / 选择 sheet 的真实数据：未加载时 value 为空串、loaded=false，不让「只读」回退伪装成已加载档位。
+    private var remotePermissionPanelInfo: HMPermissionPanelInfo {
         let value = store.remotePermissionValue
         let name = store.remotePermissionName
-        if !value.isEmpty, !name.isEmpty { return (value: value, name: name) }
-        return (value: "readonly", name: store.currentPermissionDisplayName)
+        return HMPermissionPanelInfo(
+            value: value,
+            name: name.isEmpty ? store.currentPermissionDisplayName : name,
+            options: store.remotePermissionOptions,
+            loaded: !value.isEmpty,
+            errorMessage: store.remotePermissionErrorText
+        )
     }
 
-    /// 空闲副行：优先真实工作区/项目名，取不到回退「远程会话」。
+    /// 空闲副行：只显示真实工作区/项目名，取不到回退「当前会话」（与本机一致）。
     private var remoteWorkspaceTitle: String? {
         let title = remoteSessionLocation.title.trimmingCharacters(in: .whitespacesAndNewlines)
         return title.isEmpty || title == "远程会话" ? nil : title

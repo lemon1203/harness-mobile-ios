@@ -10,18 +10,24 @@ struct PendingImageAttachment: Identifiable, Equatable {
     let name: String
 }
 
+/// composer 权限选择 sheet 的真实数据通道：本机 nil 走 store 默认；远程注入真实档位/选项与加载态。
+struct HMPermissionPanelInfo {
+    let value: String
+    let name: String
+    let options: [PermissionOption]
+    let loaded: Bool
+    let errorMessage: String?
+}
+
 struct ChatView<Store: ConversationStoreProtocol>: View {
     @ObservedObject var store: Store
-    /// 会话页由标题胶囊统一承接模式/权限浮层；为 nil 时（独立使用 ChatView）保留原底部 sheet 回退。
+    /// 会话页由标题胶囊统一承接模式浮层；为 nil 时（独立使用 ChatView）保留原底部 sheet 回退。
     var onOpenModePanel: (() -> Void)? = nil
-    var onOpenPermissionPanel: (() -> Void)? = nil
     var onOpenModelPanel: (() -> Void)? = nil
     /// 欢迎页工作区选择卡的「添加工作区」回调；nil 时本机回退 AddWorkspaceView sheet。
     var onOpenAddWorkspace: (() -> Void)? = nil
-    /// 只读/受限权限 chip 点击时打开会话信息（远程无真实权限档位时的诚实入口）。
-    var onOpenSessionInfo: (() -> Void)? = nil
-    /// 权限 chip 的真实显示数据（远程注入 remotePermissionName/Value；本机 nil 走 store 默认）。
-    var permissionInfoProvider: (() -> (value: String, name: String)?)? = nil
+    /// 权限 chip / 选择 sheet 的真实显示数据（远程注入真实档位/选项/加载态；本机 nil 走 store 默认）。
+    var permissionInfoProvider: (() -> HMPermissionPanelInfo?)? = nil
     /// 统一顶部 HMNotice 通道：composer 内联提示（语音/未接入入口）不再另起一套底部提示。
     var onShowNotice: ((String, HMNotice.Tone) -> Void)? = nil
     /// 顶部叠层 header 高度（约 56pt）；只加在滚动内容顶部，内容仍可滚到 header 后方，不把 header 放进 ScrollView。
@@ -30,6 +36,8 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
     var jumpMessageID: Binding<UUID?>? = nil
     /// 父视图弹出的模型面板打开期间保持 composer 展开，避免背后折叠。
     var externalPanelPresented: Bool = false
+    /// 顶部渐进模糊的滚动揭示单源（宿主创建并同时传给顶部背板）；nil 时不驱动揭示（独立使用 ChatView 的回退）。
+    var headerReveal: HMChatHeaderReveal? = nil
     @EnvironmentObject internal var settings: AppSettings
     @Environment(\.accessibilityReduceMotion) internal var reduceMotion
     @Environment(\.horizontalSizeClass) internal var horizontalSizeClass
@@ -48,6 +56,8 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
     @State internal var busyModeOverride: BusyEnterMode?
     /// 是否位于底部并跟随最新输出；由 ChatBottomFollow 的 25pt 距底阈值驱动，不再依赖手势探测。
     @State internal var followBottom = true
+    /// 底部浮动列实测高度：供「回到底部」按钮悬浮在 composer 列上方（消息区现在延伸到 composer 之下）。
+    @State internal var bottomColumnHeight: CGFloat = 0
     /// 远程显式翻页：下拉越过阈值、等待松手的状态。
     @State internal var remoteOlderPullArmed = false
     /// ScrollView 顶部在全局坐标中的位置，供顶部加载触发器判断距离。
@@ -162,47 +172,12 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
         ZStack(alignment: .bottom) {
             HMBackdrop()
 
-            VStack(spacing: 0) {
-                messagesArea
-
-                if let errorText = store.errorText, !errorText.isEmpty {
-                    errorBanner(errorText)
+            // 消息区占满整个聊天页高度并延伸到 composer 之下；底部列经 safeAreaInset 浮在滚动内容上，
+            // 滚动底部 inset 随底部列高度自适应（提示条/多行输入/键盘），末条消息仍能完整滚到 composer 上方。
+            messagesArea
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    bottomColumn
                 }
-                if let goal = store.goal {
-                    GoalBarView(goal: goal, onOpen: {
-                        HMHaptics.tap()
-                        showGoalSheet = true
-                    })
-                }
-                if !store.todos.isEmpty {
-                    TodoPanelView(todos: store.todos)
-                }
-                if let commandNotice {
-                    commandNoticeCard(commandNotice)
-                }
-                if showsSlashPanel {
-                    SlashCommandPanel(commands: filteredSlashCommands, query: slashQuery ?? "") { command in
-                        selectSlashCommand(command)
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.top, 6)
-                    .transition(.opacity.combined(with: .move(edge: .bottom)))
-                }
-                if !pendingForCurrentSession.isEmpty {
-                    pendingBusyStrip
-                }
-                composer
-                // 统计条回到 composer 正下方（用户确认的底部布局），点开明细弹层能力保留。
-                if showsSessionStatsBar {
-                    SessionStatsBar(stats: store.sessionStats, usageDetail: effectiveUsageDetail) { section in
-                        HMHaptics.tap()
-                        statsDetailSection = section
-                        showStatsDetail = true
-                    }
-                    .transition(.opacity)
-                }
-            }
-
         }
         // 只忽略 container 底部安全区，让输入栏/统计条贴近屏幕底部；键盘安全区仍由系统正常上推 composer。
         .ignoresSafeArea(.container, edges: .bottom)
@@ -243,13 +218,7 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
                 .environmentObject(settings)
         }
         .sheet(isPresented: $showPermissionPicker, onDismiss: { handlePendingPermissionChoice() }) {
-            PermissionPickerSheet(
-                subtitle: "当前会话的权限，切换后立即生效（当前：\(store.currentPermissionDisplayName)）",
-                options: store.permissionOptions,
-                selectedValue: store.currentPermission,
-                footerNote: "权限只影响当前会话；新会话默认权限在「设置 → 默认权限」中配置。选择完全访问或自动前会再次确认。",
-                onChoose: { option in pendingPermissionChoice = option }
-            )
+            permissionPickerSheet
             .environmentObject(settings)
         }
         .sheet(isPresented: $showAttachmentMenu) {
@@ -305,7 +274,7 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
                 Button("确认切换到「\(option.name)」") {
                     let value = option.value
                     pendingPermission = nil
-                    Task { await store.setPermission(value) }
+                    Task { await applyPermissionChange(value) }
                 }
                 Button("取消", role: .cancel) { pendingPermission = nil }
             }
@@ -328,6 +297,80 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
             }
         }
         .environmentObject(imagePreview)
+    }
+
+    /// 底部浮动列（顺序与原 VStack 完全一致）：错误横幅 → Goal → Todo → 命令提示 → slash 面板 → 待发条 → composer → 统计条。
+    /// 经 `safeAreaInset(edge:.bottom)` 浮在滚动内容上；背板为渐进模糊 + 极淡渐变玻璃，文本可透过输入栏被柔和看到。
+    /// 统计条仍在 composer 正下方；列高变化（提示条/多行/键盘）由 safeAreaInset 自动转为滚动底部 inset。
+    @ViewBuilder
+    private var bottomColumn: some View {
+        VStack(spacing: 0) {
+            if let errorText = store.errorText, !errorText.isEmpty {
+                errorBanner(errorText)
+            }
+            if let goal = store.goal {
+                GoalBarView(goal: goal, onOpen: {
+                    HMHaptics.tap()
+                    showGoalSheet = true
+                })
+            }
+            if !store.todos.isEmpty {
+                TodoPanelView(todos: store.todos)
+            }
+            if let commandNotice {
+                commandNoticeCard(commandNotice)
+            }
+            if showsSlashPanel {
+                SlashCommandPanel(commands: filteredSlashCommands, query: slashQuery ?? "") { command in
+                    selectSlashCommand(command)
+                }
+                .padding(.horizontal, 12)
+                .padding(.top, 6)
+                .transition(.opacity.combined(with: .move(edge: .bottom)))
+            }
+            if !pendingForCurrentSession.isEmpty {
+                pendingBusyStrip
+            }
+            composer
+            if showsSessionStatsBar {
+                SessionStatsBar(stats: store.sessionStats, usageDetail: effectiveUsageDetail) { section in
+                    HMHaptics.tap()
+                    statsDetailSection = section
+                    showStatsDetail = true
+                }
+                .transition(.opacity)
+            }
+        }
+        .background { HMComposerBackdrop() }
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+            let rounded = height.rounded()
+            if rounded != bottomColumnHeight { bottomColumnHeight = rounded }
+        }
+    }
+
+    /// 权限选择 sheet（图 4，本机/远程共用的唯一 composer 入口）：远程注入真实档位名/选中值，
+    /// 本机走 store 默认；危险档位仍由 `pendingPermissionChoice → confirmationDialog` 二次确认。
+    private var permissionPickerSheet: some View {
+        let info = permissionInfoProvider?()
+        let providerLoaded = info?.loaded == true
+        let effectiveSelected = providerLoaded ? (info?.value ?? "") : store.currentPermission
+        let options = info?.options ?? store.permissionOptions
+        let displayName = info?.name ?? store.currentPermissionDisplayName
+        return PermissionPickerSheet(
+            subtitle: "当前会话的权限，切换后立即生效（当前：\(displayName)）",
+            options: options,
+            selectedValue: effectiveSelected,
+            footerNote: "权限只影响当前会话；新会话默认权限在「设置 → 默认权限」中配置。选择完全访问或自动前会再次确认。",
+            onChoose: { option in
+                // 远程 provider 存在但档位未加载时不允许误切；已加载则按真实档位比较与切换。
+                if info != nil && !providerLoaded {
+                    onShowNotice?("远程权限档位尚未加载，请稍后再试；当前：\(displayName)", .warning)
+                    return
+                }
+                guard option.value != effectiveSelected else { return }
+                pendingPermissionChoice = option
+            }
+        )
     }
 
     /// 当前显示模式下确实有可展示的统计组（避免简洁模式只有总 token 时出现空白条；键盘隐藏时才参与底部布局）。

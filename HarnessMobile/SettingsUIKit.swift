@@ -1,19 +1,21 @@
 import SwiftUI
 
-/// 设置页统一返回按钮：图标在前 + 中文「返回」，首页与根目录直达页共用。
+/// 设置页统一返回按钮：44pt 圆形图标按钮（仅 chevron 图标，不显示文字）。
+/// 宿主位于原生 `.toolbar`（系统已提供玻璃 chrome），不再叠 `HMGlassChromeButton` 的 glassEffect，避免双层玻璃；
+/// `accessibilityLabel` 仍由调用方传入供 VoiceOver。
 struct HMSettingsBackButton: View {
     let action: () -> Void
     let accessibilityLabel: String
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 4) {
-                Image(systemName: "chevron.backward")
-                    .font(.system(size: 14, weight: .medium))
-                Text("返回")
-                    .font(.system(size: 15, weight: .regular))
-            }
+            Image(systemName: "chevron.backward")
+                .font(.system(size: 20, weight: .medium))
+                .frame(width: 20, height: 20)
+                .padding(12)
+                .contentShape(Circle())
         }
+        .buttonStyle(.plain)
         .accessibilityLabel(accessibilityLabel)
     }
 }

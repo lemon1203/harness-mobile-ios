@@ -287,18 +287,18 @@ struct HMRootHeaderView: View {
                     // 真实错误文本保留在 accessibilityLabel 与「重试」按钮的 hint 中，不再挤在行尾。
                     if chat.isReady {
                         Text("运行中")
-                            .font(.footnote)
+                            .font(.footnote.weight(.semibold))
                             .foregroundStyle(HMColor.success)
                             .lineLimit(1)
                     } else {
                         Text(failure == nil ? "启动中" : "异常")
-                            .font(.footnote)
+                            .font(.footnote.weight(.semibold))
                             .foregroundStyle(failure == nil ? HMColor.textTertiary : HMColor.danger)
                             .lineLimit(1)
                     }
                 }
                 .padding(.leading, 12)
-                .padding(.trailing, failure == nil ? 12 : 4)
+                .padding(.trailing, 4)
                 .frame(height: 44)
                 .contentShape(Rectangle())
             }
@@ -307,26 +307,37 @@ struct HMRootHeaderView: View {
             .accessibilityHint(failure ?? "")
             .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
 
-            if !chat.isReady {
-                Button {
-                    HMHaptics.tap()
-                    onRetryLocal()
-                } label: {
-                    Text("重试")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(HMColor.accent)
-                        .padding(.horizontal, 8)
-                        .frame(height: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("重试连接本机引擎")
-                .accessibilityHint(failure ?? "重新连接本机引擎，不重启 Node")
-            }
+            // 与远程行独立 44pt › 按钮等宽的尾部状态列：就绪时以透明占位保留宽度，
+            // 未就绪时把「重试」按钮放进该槽，使「运行中/启动中/异常」右缘与远程「10 ms」右缘对齐。
+            localSourceTrailing(failure)
         }
         .background(selected ? HMColor.surfaceMuted : Color.clear,
                     in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .padding(.horizontal, 10)
+    }
+
+    /// 本机数据源行的尾部状态列：宽度恒为 44pt（与远程 chevron 等宽），保证状态文字右缘两端对齐。
+    @ViewBuilder
+    private func localSourceTrailing(_ failure: String?) -> some View {
+        if chat.isReady {
+            // 就绪时不渲染可点击控件，仅用透明占位占用尾部槽，避免抢整行点选。
+            Color.clear
+                .frame(width: 44, height: 44)
+        } else {
+            Button {
+                HMHaptics.tap()
+                onRetryLocal()
+            } label: {
+                Text("重试")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(HMColor.accent)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("重试连接本机引擎")
+            .accessibilityHint(failure ?? "重新连接本机引擎，不重启 Node")
+        }
     }
 
     @ViewBuilder

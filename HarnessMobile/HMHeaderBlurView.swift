@@ -29,11 +29,10 @@ internal final class HMVariableBlurView: UIVisualEffectView {
     private static let radiusStep: CGFloat = 0.5
     private static let colorSpace = CGColorSpaceCreateDeviceRGB()
 
-    /// iOS 26 在主题/对比度变化时会把 tint 和默认 filters 放回来，需要重新隐藏并重挂。
-    private static let reassertsHiddenTint: Bool = {
-        if #available(iOS 27.0, *) { return false }
-        return true
-    }()
+    /// 本 App 在所有 OS 版本都用此 view 画顶部/底部渐进模糊（OpenCode 仅在 iOS<27 用它，iOS27 走系统边缘）。
+    /// effect 的 tint/vibrancy 在主题/对比度变化时会以硬边灰板形式回来，因此一律 outright 隐藏并在这些 trait 上重隐藏，
+    /// 不依赖「只置 alpha=0」——iOS26/27 都可能出现 tint 灰带。
+    private static let reassertsHiddenTint: Bool = true
 
     static let isAvailable: Bool = HMHeaderBlurPrivateAPI.isAvailable
 
@@ -192,5 +191,25 @@ internal struct HMHeaderProgressiveBlurView: UIViewRepresentable {
         guard fadeEnd > fadeStart, y < fadeEnd else { return 0 }
         let t = Double((y - fadeStart) / (fadeEnd - fadeStart))
         return 1 - t * t * (3 - 2 * t)
+    }
+}
+
+/// 底部 composer 列的渐进模糊桥（对齐 OpenCode 浮动 composer 下方的柔和边缘）：
+/// mask 自上而下 0→1（smoothstep），顶缘渐隐、底部全强度，让滚到输入栏下方的文本被柔和模糊而非黑底遮挡。
+/// 1px 灰度 ramp 按归一化比例采样，拉伸到任意高度都成立，因此 composer 列高度变化（提示条/多行/键盘）
+/// 无需重新采样或重算 SwiftUI——CAFilter 把 mask 拉伸到 layer bounds。
+internal struct HMComposerProgressiveBlurView: UIViewRepresentable {
+    let radius: CGFloat
+
+    func makeUIView(context: Context) -> HMVariableBlurView { HMVariableBlurView() }
+
+    func updateUIView(_ uiView: HMVariableBlurView, context: Context) {
+        let strengths = (0...32).map { index -> Double in
+            let u = Double(index) / 32
+            let s = min(max((u - 1.0 / 6.0) / (5.0 / 6.0), 0), 1)
+            return s * s * (3 - 2 * s)
+        }
+        // 顶部 1/6 保持 0 强度（不模糊），之后按位置 smoothstep 到全强度；避免整列文本被一律糊掉。
+        uiView.update(radius: radius, strengths: strengths)
     }
 }

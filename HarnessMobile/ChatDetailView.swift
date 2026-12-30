@@ -13,15 +13,14 @@ struct ChatDetailView: View {
     @State private var activeSheet: ChatDetailSheet?
     @State private var headerPanel: HMChatHeaderPanel?
     @State private var showModelSheet = false
-    @State private var pendingPermissionChoice: PermissionOption?
-    @State private var permissionActionToken = 0
-    @State private var pendingPermission: PermissionOption?
     @State private var pendingInfoFollowUp: LocalSessionInfoFollowUp?
     @State private var infoFollowUpToken = 0
     @StateObject private var notice = HMChatNoticeController()
     @State private var pendingJumpMessageID: UUID?
     @State private var localTurnJumpTask: Task<Void, Never>?
     @State private var turnJumpError: String?
+    /// 顶部渐进模糊滚动揭示单源：同时传给 ChatView 内的滚动桥与顶部背板（只有背板订阅）。
+    @State private var headerReveal = HMChatHeaderReveal()
 
     private enum ChatDetailSheet: Identifiable, Equatable {
         case workbench
@@ -48,15 +47,15 @@ struct ChatDetailView: View {
             ChatView(
                 store: chat,
                 onOpenModePanel: { openHeaderPanel(.mode) },
-                onOpenPermissionPanel: { openHeaderPanel(.permission) },
                 onOpenModelPanel: { showModelSheet = true },
                 onShowNotice: { notice.show($0, tone: $1) },
                 topContentInset: 56,
                 jumpMessageID: $pendingJumpMessageID,
-                externalPanelPresented: showModelSheet
+                externalPanelPresented: showModelSheet,
+                headerReveal: headerReveal
             )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            HMChatHeaderBackdrop()
+            HMChatHeaderBackdrop(reveal: headerReveal)
             chatHeader
             HMChatNoticeOverlay(notice: notice.notice, topInset: 58)
             if let panel = headerPanel {
@@ -104,18 +103,6 @@ struct ChatDetailView: View {
         } message: {
             Text(turnJumpError ?? "")
         }
-        .confirmationDialog("切换权限模式？", isPresented: Binding(get: { pendingPermission != nil }, set: { if !$0 { pendingPermission = nil } }), titleVisibility: .visible) {
-            if let option = pendingPermission {
-                Button("确认切换到「\(option.name)」") {
-                    let value = option.value
-                    pendingPermission = nil
-                    Task { await chat.setPermission(value) }
-                }
-                Button("取消", role: .cancel) { pendingPermission = nil }
-            }
-        } message: {
-            Text("更高权限可能允许模型修改工作区之外的文件或执行更多操作，请确认。")
-        }
     }
 
     // MARK: 标题胶囊锚定浮层（不参与页面 VStack 高度）
@@ -127,18 +114,6 @@ struct ChatDetailView: View {
             HMChatModePanel(store: chat) {
                 closeHeaderPanel()
             }
-        case .permission:
-            HMChatPermissionPanel(
-                options: chat.permissionOptions,
-                selectedValue: chat.currentPermission,
-                currentName: chat.currentPermissionDisplayName,
-                onSelect: { option in
-                    chooseHeaderPermission(option)
-                },
-                onClose: {
-                    closeHeaderPanel()
-                }
-            )
         }
     }
 
@@ -151,29 +126,6 @@ struct ChatDetailView: View {
     private func closeHeaderPanel() {
         withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
             headerPanel = nil
-        }
-    }
-
-    /// 权限浮层先收起，再把选项交给原 pendingPermissionChoice → handlePendingPermissionChoice 链路。
-    /// 稍作延迟让 confirmationDialog 在浮层退场后呈现；token 丢弃过期回调，避免连点重入。
-    private func chooseHeaderPermission(_ option: PermissionOption) {
-        pendingPermissionChoice = option
-        permissionActionToken &+= 1
-        let token = permissionActionToken
-        closeHeaderPanel()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
-            guard token == permissionActionToken else { return }
-            handlePendingPermissionChoice()
-        }
-    }
-
-    private func handlePendingPermissionChoice() {
-        guard let option = pendingPermissionChoice else { return }
-        pendingPermissionChoice = nil
-        if option.value == "danger-full-access" || option.value == "auto" {
-            pendingPermission = option
-        } else {
-            Task { await chat.setPermission(option.value) }
         }
     }
 
@@ -200,15 +152,12 @@ struct ChatDetailView: View {
         }
     }
 
+    /// 空闲副行只显示当前会话真实所属的工作区名；新会话/未归属/未命中一律回退「当前会话」。
     private var localWorkspaceName: String? {
-        if let id = chat.currentSessionID,
-           let matched = chat.workspaces.first(where: { $0.sessionIds.contains(id) })?.title,
-           !matched.isEmpty { return matched }
-        if let defaultID = chat.workspaceForNewSession,
-           let matched = chat.workspaces.first(where: { $0.id == defaultID })?.title,
-           !matched.isEmpty { return matched }
-        if let first = chat.workspaces.first?.title, !first.isEmpty { return first }
-        return nil
+        guard let id = chat.currentSessionID,
+              let matched = chat.workspaces.first(where: { $0.sessionIds.contains(id) })?.title,
+              !matched.isEmpty else { return nil }
+        return matched
     }
 
     private func copySessionID() {

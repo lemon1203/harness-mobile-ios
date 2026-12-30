@@ -673,6 +673,8 @@ struct RemoteNewSessionDraftView: View {
     @StateObject private var store: RemoteDraftConversationStore
     @StateObject private var notice = HMChatNoticeController()
     @State private var stateRevision = 0
+    /// 顶部渐进模糊滚动揭示单源：同时传给 ChatView 内的滚动桥与顶部背板（只有背板订阅）。
+    @State private var headerReveal = HMChatHeaderReveal()
 
     init(profile: ConnectionProfile,
          state: RemoteConnectionState,
@@ -723,9 +725,10 @@ struct RemoteNewSessionDraftView: View {
             ChatView(store: store,
                      onOpenAddWorkspace: onOpenAddWorkspace,
                      onShowNotice: { notice.show($0, tone: $1) },
-                     topContentInset: 56)
+                     topContentInset: 56,
+                     headerReveal: headerReveal)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            HMChatHeaderBackdrop()
+            HMChatHeaderBackdrop(reveal: headerReveal)
             draftHeader
             HMChatNoticeOverlay(notice: notice.notice, topInset: 58)
         }

@@ -158,32 +158,45 @@ struct PermissionPickerSheet: View {
             if !isSelected { onChoose(option) }
             dismiss()
         } label: {
-            VStack(alignment: .leading, spacing: 3) {
-                // 统一 22×22 图标盒 + 固定 leading 列：所有选项的图标、标题、说明对齐同一 x，图标与标题垂直居中。
-                HStack(alignment: .center, spacing: 10) {
-                    HMPermissionGlyph(value: option.value, size: 22)
-                        .frame(width: 22, height: 22)
+            // 固定三列网格：图标列（固定宽，glyph 居中）｜文字列（标题+说明左对齐）｜✓ 固定宽槽。
+            // 图标与 ✓ 均按整行垂直居中，说明与标题同列左对齐、不做魔法缩进，避免堆叠错位。
+            HStack(alignment: .center, spacing: 10) {
+                // 图标列：固定 28pt 宽，glyph 居中（不随 SF Symbol 固有宽度抖动）。
+                HMPermissionGlyph(value: option.value, size: 22)
+                    .frame(width: 28, height: 28, alignment: .center)
+
+                // 文字列：标题与说明左对齐，占满剩余宽度，把 ✓ 挤到行尾。
+                VStack(alignment: .leading, spacing: 2) {
                     Text(option.name)
-                        .font(.callout)
+                        .font(.callout.weight(.semibold))
                         .foregroundStyle(HMColor.textPrimary)
                         .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
-                        .layoutPriority(1)
-                    Spacer(minLength: 8)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if !hint.isEmpty {
+                        Text(hint)
+                            .font(.footnote)
+                            .foregroundStyle(HMColor.textSecondary)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .layoutPriority(1)
+
+                // ✓ 固定宽槽：未选中也占槽（opacity 0 占位），保证选中/未选行文字不被挤、右缘对齐。
+                Group {
                     if isSelected {
                         Image(systemName: "checkmark")
                             .font(.footnote.weight(.semibold))
                             .foregroundStyle(HMColor.accent)
                             .accessibilityHidden(true)
+                    } else {
+                        Color.clear
                     }
                 }
-                if !hint.isEmpty {
-                    Text(hint)
-                        .font(.footnote)
-                        .foregroundStyle(HMColor.textSecondary)
-                        .multilineTextAlignment(.leading)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.leading, 32)
-                }
+                .frame(width: 22, height: 22)
+                .opacity(isSelected ? 1 : 0)
             }
             .frame(maxWidth: .infinity, minHeight: HMSheetMetrics.rowMinHeight, alignment: .leading)
             .padding(.horizontal, HMSheetMetrics.rowHorizontalPadding)

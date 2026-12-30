@@ -51,7 +51,8 @@ extension ChatView {
                 if !followBottom && (!snapshot.messages.isEmpty || store.isSending || store.turnStartedAt != nil) {
                     backToBottomButton(proxy)
                         .padding(.trailing, 14)
-                        .padding(.bottom, 10)
+                        // 消息区现在延伸到 composer 之下：按钮按底部列实测高度上浮，始终悬浮在 composer 列上方。
+                        .padding(.bottom, bottomColumnHeight + 10)
                         .transition(.opacity.combined(with: .scale(scale: 0.9, anchor: .bottomTrailing)))
                 }
             },
@@ -254,8 +255,10 @@ extension ChatView {
             .frame(maxWidth: HMChatMetrics.readableWidth, alignment: .leading)
             .frame(maxWidth: .infinity)
             .onGeometryChange(for: ChatTimelineFill.self) { geometry in
+                // 消息区现在延伸到 composer 之下：可见区 = 滚动视图高 − 底部浮动列高，
+                // 与 minHeight 同基准，保持「短内容自动向上补窗」的原语义。
                 ChatTimelineFill(height: geometry.size.height,
-                                 room: geometry.bounds(of: .scrollView)?.height ?? 0)
+                                 room: max((geometry.bounds(of: .scrollView)?.height ?? 0) - bottomColumnHeight, 0))
             } action: { fill in
                 timeline.short = fill.room > 0 && fill.height < fill.room
                 guard timeline.short, start > 0 else { return }
@@ -265,7 +268,7 @@ extension ChatView {
                     timeline.hold(ChatTimelineWindow.back(from: start), in: ids, session: sessionKey)
                 }
             }
-            .frame(minHeight: max(viewport.size.height, 1), alignment: .top)
+            .frame(minHeight: max(viewport.size.height - bottomColumnHeight, 1), alignment: .top)
     }
 
     /// 外层背景与窗口事件：滚动边界 / 拖动收键盘 / 视口测量桥 + 首次绘出的窗口登记。
@@ -277,6 +280,7 @@ extension ChatView {
             .background(HMChatScrollBoundsBridge())
             .background(HMChatDragKeyboardDismissBridge())
             .background(ChatScrollViewFinder(viewport: timeline))
+            .background(HMChatScrollRevealBridge(reveal: headerReveal))
             .onChange(of: drawnKey, initial: true) { _, drawn in
                 guard drawn != nil else { return }
                 // 只在初始/切会话（窗口 session 尚未建立）时把已画行记入窗口；
@@ -837,7 +841,7 @@ extension ChatView {
             .foregroundStyle(HMColor.textPrimary)
             .padding(.horizontal, 10)
             .frame(height: 30)
-            .background(HMColor.surface, in: Capsule())
+            .background(.ultraThinMaterial, in: Capsule())
             .overlay(Capsule().strokeBorder(HMColor.hairline, lineWidth: 0.6))
             .shadow(color: HMColor.shadow, radius: 6, x: 0, y: 2)
             .contentShape(Capsule())
