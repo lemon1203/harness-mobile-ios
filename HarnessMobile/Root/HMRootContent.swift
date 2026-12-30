@@ -10,9 +10,12 @@ struct HMRootContentView: View {
     let source: HMRootSource
     @ObservedObject var search: HMRootSearchState
     @ObservedObject var metadata: SessionLocalMetadataStore
+    /// 当前活动的远程会话 id（由 ContentView 按 profile 匹配后传入），用于远程列表当前行高亮。
+    var activeRemoteSessionID: String? = nil
     let onSelectLocalSession: (String) -> Void
 
     let onOpenAddWorkspace: () -> Void
+    let onOpenRemoteNewSession: (String) -> Void
     let onOpenProviders: () -> Void
     let onOpenPairing: () -> Void
     let onOpenExtensions: () -> Void
@@ -133,7 +136,9 @@ struct HMRootContentView: View {
                                           metadataScope: SessionLocalScope.remote(profileID: profile.id),
                                           query: search.query,
                                           archivedFilter: archivedFilter,
+                                          activeRemoteSessionID: activeRemoteSessionID,
                                           onOpenRow: { row in onOpenRowRemote(profile, row) },
+                                          onOpenRemoteNewSession: { workspaceID in onOpenRemoteNewSession(workspaceID) },
                                           onOpenRepair: { onOpenRepair(profile.id) },
                                           onRetry: onRetryRemote,
                                           onRefresh: onRetryRemote)

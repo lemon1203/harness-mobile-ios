@@ -58,18 +58,25 @@ struct WebSearchSettingsView: View {
 
     var body: some View {
         SettingsDetailScaffold(title: "网页搜索与获取") {
-            VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: HMSettingsTokens.sectionSpacing) {
                 HMNotice(text: "仅影响手机本机 Agent；远程电脑使用电脑上的搜索配置。", tone: .info, icon: "iphone")
                 if let loadError { HMNotice(text: loadError, tone: .error) }
                 if loading { loadingSettingsRow }
-                HMSectionLabel(title: "网页搜索提供方")
-                providerOptionsSection(.search)
-                HMSectionLabel(title: "网页获取提供方")
-                providerOptionsSection(.fetch)
-                providerSaveSection
-                HMSectionLabel(title: "自建搜索配置（SearXNG + API 引擎）")
-                customConfigSection
-                testSection
+
+                HMSettingsGroup(header: "网页搜索提供方") {
+                    providerOptionsSection(.search)
+                }
+                HMSettingsGroup(header: "网页获取提供方") {
+                    providerOptionsSection(.fetch)
+                    HMSettingsDivider(inset: .control)
+                    providerSaveSection
+                }
+                HMSettingsGroup(header: "自建搜索配置（SearXNG + API 引擎）") {
+                    customConfigSection
+                }
+                HMSettingsGroup(header: "测试连接") {
+                    testSection
+                }
             }
         }
         .task { await load() }
@@ -107,9 +114,7 @@ struct WebSearchSettingsView: View {
     }
 
     private func sectionHeader(_ title: String) -> some View {
-        return Text(title)
-            .font(.system(size: 12.5, weight: .semibold))
-            .foregroundStyle(HMColor.textSecondary)
+        return HMSectionLabel(title: title)
     }
 
     private func providerOptionsSection(_ kind: ProviderKind) -> some View {
@@ -120,8 +125,9 @@ struct WebSearchSettingsView: View {
     }
 
     private func providerOptionsContent(_ options: [ProviderOption], selection: Binding<String?>) -> some View {
-        return VStack(spacing: 8) {
-            ForEach(options) { option in
+        return VStack(spacing: 0) {
+            ForEach(options.indices, id: \.self) { index in
+                let option = options[index]
                 providerOptionRow(option,
                                   selected: selection.wrappedValue == option.id,
                                   disabled: option.id == "web-search-free" && !settings.pluginAvailable) {
@@ -133,11 +139,17 @@ struct WebSearchSettingsView: View {
                         customError = "请先填写至少一个自建引擎的 Key 或 SearXNG 实例地址。"
                     }
                 }
+                if index < options.count - 1 {
+                    // 选项行文字起点为 46pt（14 内边距 + 22 图标列 + 10 间距），分隔线与之对齐。
+                    HMSettingsDivider(inset: .row)
+                }
             }
             if !settings.pluginAvailable {
                 Text("内置搜索插件未加载，自建选项暂不可用；请更新 App。")
-                    .font(.system(size: 11.5))
+                    .font(.system(size: 12, weight: .regular))
                     .foregroundStyle(HMColor.warning)
+                    .padding(.horizontal, HMSettingsTokens.horizontalPadding)
+                    .padding(.vertical, 8)
             }
         }
     }
@@ -147,25 +159,19 @@ struct WebSearchSettingsView: View {
                                    disabled: Bool,
                                    action: @escaping () -> Void) -> some View {
         return Button(action: action) {
-            HStack(spacing: 11) {
-                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(selected ? HMColor.accent : HMColor.textTertiary)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(option.title)
-                        .font(.system(size: 14.5, weight: .semibold))
-                        .foregroundStyle(disabled ? HMColor.textTertiary : HMColor.textPrimary)
-                        .lineLimit(1)
-                    Text(option.subtitle)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(HMColor.textSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(12)
-            .hmCard(radius: 14, fill: selected ? HMColor.accentSoft : HMColor.surface, shadow: false)
-            .contentShape(Rectangle())
+            HMSettingsOptionRow(
+                title: option.title,
+                detail: option.subtitle,
+                isSelected: selected,
+                customIcon: AnyView(
+                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(selected ? HMColor.accent : HMColor.textTertiary)
+                ),
+                detailWraps: true,
+                showsTrailingCheckmark: false
+            )
+            .opacity(disabled ? 0.45 : 1)
         }
         .buttonStyle(.plain)
         .disabled(disabled)
@@ -173,9 +179,13 @@ struct WebSearchSettingsView: View {
     }
 
     private var providerSaveSection: some View {
-        return VStack(alignment: .leading, spacing: 8) {
-            if let providerError { HMNotice(text: providerError, tone: .error) }
-            if providerSuccess { HMNotice(text: "搜索与抓取通道已保存，下次搜索生效。", tone: .success) }
+        return VStack(alignment: .leading, spacing: 10) {
+            if let providerError {
+                HMSettingsStatusNotice(text: providerError, tone: .error)
+            }
+            if providerSuccess {
+                HMSettingsStatusNotice(text: "搜索与抓取通道已保存，下次搜索生效。", tone: .success)
+            }
             Button { saveProviders() } label: {
                 HStack(spacing: 8) {
                     if savingProviders { ProgressView().controlSize(.small).tint(HMColor.brandOn) }
@@ -188,6 +198,8 @@ struct WebSearchSettingsView: View {
             .disabled(savingProviders || (!selectedSearchInitialized && !selectedFetchInitialized))
             .accessibilityLabel("保存搜索与抓取通道")
         }
+        .padding(.horizontal, HMSettingsTokens.horizontalPadding)
+        .padding(.vertical, 11)
     }
 
     private var customConfigSection: some View {
@@ -203,8 +215,8 @@ struct WebSearchSettingsView: View {
                 }
             }
             fetchToggleSection
-            if let customError { HMNotice(text: customError, tone: .error) }
-            if customSuccess { HMNotice(text: "自建搜索配置已保存，下次搜索生效。", tone: .success) }
+            if let customError { HMSettingsStatusNotice(text: customError, tone: .error) }
+            if customSuccess { HMSettingsStatusNotice(text: "自建搜索配置已保存，下次搜索生效。", tone: .success) }
             Button { saveCustomConfig() } label: {
                 HStack(spacing: 8) {
                     if savingCustom { ProgressView().controlSize(.small).tint(HMColor.brandOn) }
@@ -217,6 +229,8 @@ struct WebSearchSettingsView: View {
             .disabled(savingCustom || !settings.pluginAvailable)
             .accessibilityLabel("保存自建搜索配置")
         }
+        .padding(.horizontal, HMSettingsTokens.horizontalPadding)
+        .padding(.vertical, 11)
     }
 
     private var engineOrderSection: some View {
@@ -229,7 +243,7 @@ struct WebSearchSettingsView: View {
                 }
             }
             Text("从上到下依次尝试；未填写的引擎会被跳过，前面的失败或额度用尽时自动落到下一个可用引擎。")
-                .font(.system(size: 11.5))
+                .font(.system(size: 12, weight: .regular))
                 .foregroundStyle(HMColor.textTertiary)
                 .lineSpacing(2)
                 .fixedSize(horizontal: false, vertical: true)
@@ -268,8 +282,8 @@ struct WebSearchSettingsView: View {
             }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .hmCard(radius: 14, fill: HMColor.surface, shadow: false)
+        .padding(.vertical, 10)
+        .hmCard(radius: 14, fill: HMColor.field, shadow: false)
     }
 
     private func orderMoveButton(systemName: String, enabled: Bool, label: String, action: @escaping () -> Void) -> some View {
@@ -314,17 +328,19 @@ struct WebSearchSettingsView: View {
                 .lineLimit(3...8)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
-                .textFieldStyle(.roundedBorder)
+                .padding(10)
+                .background(HMColor.field, in: RoundedRectangle(cornerRadius: HMMetrics.radiusS, style: .continuous))
                 .disabled(savingCustom)
                 .accessibilityLabel("SearXNG 实例地址，一行一个")
             Text("按顺序尝试；SearXNG 需在 settings.yml 的 search.formats 启用 json（否则 403）。公网 HTTPS 域名排前，局域网 IP 可作备用；仅用于搜索，不负责 web_fetch。清空地址并保存即可移除。")
-                .font(.system(size: 11.5))
+                .font(.system(size: 12, weight: .regular))
                 .foregroundStyle(HMColor.textTertiary)
                 .lineSpacing(2)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(12)
-        .hmCard(radius: 14, fill: HMColor.surface, shadow: false)
+        // 内层卡用 surfaceMuted：与外部 surface 分组容器、内部 field 输入框形成可辨的三层层次。
+        .hmCard(radius: 14, fill: HMColor.surfaceMuted, shadow: false)
     }
 
     @ViewBuilder
@@ -338,22 +354,20 @@ struct WebSearchSettingsView: View {
             engineCardHeader(spec)
             Group {
                 if configured {
-                    SecureField("已保存（留空则保持不变）", text: keyBinding)
+                    HMSettingsSecureField(placeholder: "已保存（留空则保持不变）", text: keyBinding)
                 } else {
-                    SecureField(spec.keyPlaceholder, text: keyBinding)
+                    HMSettingsSecureField(placeholder: spec.keyPlaceholder, text: keyBinding)
                 }
             }
-            .font(.system(size: 14))
             .textInputAutocapitalization(.never)
             .autocorrectionDisabled()
             .textContentType(.password)
-            .textFieldStyle(.roundedBorder)
             .disabled(savingCustom)
             .accessibilityLabel("\(spec.title) API Key")
             HStack(spacing: 10) {
                 if configured {
                     Text("已保存（留空则保持不变）")
-                        .font(.system(size: 11.5, weight: .medium))
+                        .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(HMColor.success)
                 }
                 Spacer(minLength: 0)
@@ -371,13 +385,14 @@ struct WebSearchSettingsView: View {
                 }
             }
             Text(spec.helper)
-                .font(.system(size: 11.5))
+                .font(.system(size: 12, weight: .regular))
                 .foregroundStyle(HMColor.textTertiary)
                 .lineSpacing(2)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(12)
-        .hmCard(radius: 14, fill: HMColor.surface, shadow: false)
+        // 同上：卡片 surfaceMuted，HMSettingsSecureField 内部保持 field 底色，浅/深色下边界可辨。
+        .hmCard(radius: 14, fill: HMColor.surfaceMuted, shadow: false)
     }
 
     private func engineCardHeader(_ spec: WebSearchEngineSpecs.Spec) -> some View {
@@ -394,35 +409,33 @@ struct WebSearchSettingsView: View {
     private var clearingKey: Bool { engineToClear != nil }
 
     private var fetchToggleSection: some View {
-        return VStack(alignment: .leading, spacing: 4) {
-            Toggle("启用网页抓取（web_fetch）", isOn: $enableFetch)
-                .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(HMColor.textPrimary)
-                .disabled(savingCustom)
-            Text("关闭后 web_search 仍可用，web_fetch 会返回明确错误；TinyFish / Keenable / AnySearch 支持抓取，SearXNG 与 Baidu Qianfan 仅搜索。")
-                .font(.system(size: 11.5))
-                .foregroundStyle(HMColor.textTertiary)
-                .lineSpacing(2)
-                .fixedSize(horizontal: false, vertical: true)
-        }
+        return HMSettingsToggleRow(
+            title: "启用网页抓取（web_fetch）",
+            subtitle: "关闭后 web_search 仍可用，web_fetch 会返回明确错误；TinyFish / Keenable / AnySearch 支持抓取，SearXNG 与 Baidu Qianfan 仅搜索。",
+            isOn: $enableFetch
+        )
+        // HMSettingsToggleRow 自带 14pt 水平内边距；抵消 customConfigSection 外层 14pt，避免开关行缩进变成 28pt。
+        .padding(.horizontal, -HMSettingsTokens.horizontalPadding)
+        .disabled(savingCustom)
     }
 
     private var testSection: some View {
         return VStack(alignment: .leading, spacing: 8) {
-            HMSectionLabel(title: "测试连接")
             LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
                 ForEach(WebSearchEngineSpecs.all) { spec in
                     testButton(for: spec)
                 }
             }
             Text("每种测试都会做一次搜索，可能消耗额度或触发限额；TinyFish 测试每次消耗一次免费额度。AnySearch / Keenable / Baidu Qianfan 以服务商额度为准。测试不会自动保存配置。")
-                .font(.system(size: 11.5))
+                .font(.system(size: 12, weight: .regular))
                 .foregroundStyle(HMColor.textTertiary)
                 .lineSpacing(2)
                 .fixedSize(horizontal: false, vertical: true)
-            if let testError { HMNotice(text: testError, tone: .error) }
+            if let testError { HMSettingsStatusNotice(text: testError, tone: .error) }
             if let report = testReport { testReportView(report) }
         }
+        .padding(.horizontal, HMSettingsTokens.horizontalPadding)
+        .padding(.vertical, 11)
     }
 
     private func testButton(for spec: WebSearchEngineSpecs.Spec) -> some View {
@@ -456,7 +469,7 @@ struct WebSearchSettingsView: View {
     private func testReportView(_ report: ConversationStore.WebSearchKeyTestReport) -> some View {
         return VStack(alignment: .leading, spacing: 6) {
             Text(report.results.isEmpty ? "未返回测试明细" : "\(WebSearchEngineSpecs.title(for: report.engine)) 测试结果（\(report.results.count) 项）")
-                .font(.system(size: 12.5, weight: .semibold))
+                .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(HMColor.textPrimary)
             ForEach(report.results) { row in
                 testResultRow(row)
@@ -483,19 +496,19 @@ struct WebSearchSettingsView: View {
             }
             if let results = row.results {
                 Text("命中 \(results) 条结果")
-                    .font(.system(size: 11.5))
+                    .font(.system(size: 12, weight: .regular))
                     .foregroundStyle(HMColor.textSecondary)
             }
             if let error = row.error, !error.isEmpty {
                 Text(error)
-                    .font(.system(size: 11.5))
+                    .font(.system(size: 12, weight: .regular))
                     .foregroundStyle(HMColor.danger)
                     .lineSpacing(2)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .padding(10)
-        .hmCard(radius: 12, fill: HMColor.surface, shadow: false)
+        .padding(12)
+        .hmCard(radius: 12, fill: HMColor.field, shadow: false)
     }
 
     private var hasCustomConfig: Bool {

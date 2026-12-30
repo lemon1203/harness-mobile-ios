@@ -22,49 +22,70 @@ struct SettingsTeaRoomPage: View {
     @State private var saving = false
 
     var body: some View {
-        Form {
-            Section {
-                TextField("FileBrowser 地址", text: $urlText)
-                    .keyboardType(.URL)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .textContentType(.URL)
-                    .accessibilityLabel("茶话间地址")
-                TextField("用户名", text: $username)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .textContentType(.username)
-                    .accessibilityLabel("茶话间用户名")
-                SecureField(password.isEmpty ? "密码" : "密码（留空保留已存密码）", text: $password)
-                    .textContentType(.password)
-                    .accessibilityLabel("茶话间密码")
-                Toggle("启用茶话间", isOn: $isEnabled)
-                    .tint(HMColor.accent)
-            } header: {
-                Text("局域网 FileBrowser")
-            } footer: {
-                Text("仅授权此 URL 的 host 供本机 Agent 访问；保存后即时生效，无需重启 App。密码保存在本机 Keychain；启用时仅在 App 沙盒内写入权限 0600 的运行配置供后端读取，不写入 UserDefaults 或日志。")
-            }
+        SettingsDetailScaffold(title: "茶话间") {
+            VStack(alignment: .leading, spacing: HMSettingsTokens.sectionSpacing) {
+                HMSettingsGroup(
+                    header: "局域网 FileBrowser",
+                    footer: "仅授权此 URL 的 host 供本机 Agent 访问；保存后即时生效，无需重启 App。密码保存在本机 Keychain；启用时仅在 App 沙盒内写入权限 0600 的运行配置供后端读取，不写入 UserDefaults 或日志。"
+                ) {
+                    HMSettingControlBlock(title: "FileBrowser 地址") {
+                        HMSettingsTextField(placeholder: "FileBrowser 地址", text: $urlText)
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .textContentType(.URL)
+                            .accessibilityLabel("茶话间地址")
+                    }
+                    HMSettingsDivider(inset: .control)
+                    HMSettingControlBlock(title: "用户名") {
+                        HMSettingsTextField(placeholder: "用户名", text: $username)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .textContentType(.username)
+                            .accessibilityLabel("茶话间用户名")
+                    }
+                    HMSettingsDivider(inset: .control)
+                    HMSettingControlBlock(title: password.isEmpty ? "密码" : "密码（留空保留已存密码）") {
+                        HMSettingsSecureField(
+                            placeholder: password.isEmpty ? "密码" : "密码（留空保留已存密码）",
+                            text: $password
+                        )
+                        .textContentType(.password)
+                        .accessibilityLabel("茶话间密码")
+                    }
+                    HMSettingsDivider(inset: .control)
+                    HMSettingsToggleRow(title: "启用茶话间", isOn: $isEnabled)
+                }
 
-            Section {
-                VStack(spacing: 0) {
+                HMSettingsGroup {
                     Button {
                         save()
                     } label: {
-                        HStack {
-                            Spacer(minLength: 0)
-                            if saving { ProgressView().controlSize(.small) }
+                        HStack(spacing: 8) {
+                            if saving { ProgressView().controlSize(.small).tint(HMColor.brandOn) }
                             Text(saving ? "保存中…" : "保存")
-                            Spacer(minLength: 0)
                         }
+                        .frame(maxWidth: .infinity)
                         .contentShape(Rectangle())
                     }
-                    .frame(minHeight: 44)
+                    .buttonStyle(HMButtonStyle(kind: .primary, height: 46, fullWidth: true))
                     .disabled(saving)
                     .accessibilityLabel("保存茶话间设置")
+                    .padding(.horizontal, HMSettingsTokens.horizontalPadding)
+                    .padding(.vertical, 12)
+                }
 
-                    HMDivider()
+                if let notice {
+                    HMSettingsStatusNotice(
+                        text: notice,
+                        tone: noticeIsError ? .error : .success,
+                        icon: noticeIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill"
+                    )
+                }
 
+                HMSettingsDangerSection(
+                    footer: "停用只删除茶话间运行配置与网络策略这两个文件；Keychain 中的密码保留，方便再次启用。"
+                ) {
                     Button(role: .destructive) {
                         disableAndClear()
                     } label: {
@@ -76,37 +97,27 @@ struct SettingsTeaRoomPage: View {
                         .contentShape(Rectangle())
                     }
                     .frame(minHeight: 44)
+                    .foregroundStyle(HMColor.danger)
                     .disabled(saving)
                     .accessibilityLabel("停用并清除茶话间配置")
                 }
-                .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
-            } footer: {
-                Text("停用只删除茶话间运行配置与网络策略这两个文件；Keychain 中的密码保留，方便再次启用。")
-            }
 
-            Section {
-                Text("用法")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(HMColor.textPrimary)
-                Text("在聊天里让 Agent 执行 `tea-room status` / `tea-room list` / `tea-room read <path>` / `tea-room write <path> [--text ...]` / `tea-room append ...` 读写茶话间文件。")
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(HMColor.textSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            } header: {
-                Text("Agent 命令")
-            }
-
-            if let notice {
-                Section {
-                    Text(notice)
-                        .font(.system(size: 13))
-                        .foregroundStyle(noticeIsError ? HMColor.danger : HMColor.success)
-                        .fixedSize(horizontal: false, vertical: true)
+                HMSettingsGroup(header: "Agent 命令") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("用法")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(HMColor.textPrimary)
+                        Text("在聊天里让 Agent 执行 `tea-room status` / `tea-room list` / `tea-room read <path>` / `tea-room write <path> [--text ...]` / `tea-room append ...` 读写茶话间文件。")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(HMColor.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.horizontal, HMSettingsTokens.horizontalPadding)
+                    .padding(.vertical, 11)
                 }
             }
         }
-        .navigationTitle("茶话间")
-        .navigationBarTitleDisplayMode(.inline)
+        .scrollDismissesKeyboard(.interactively)
         .onAppear { load() }
     }
 

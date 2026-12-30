@@ -103,6 +103,10 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     /// 被动异步读取失败：只记诊断不长期挂卡片，避免与用户主动切换的真实错误混淆。
     @Published internal(set) var remotePermissionLoadErrorText: String?
     @Published internal(set) var remotePermissionBusy = false
+    /// 真实 Agent 预设目录（GET /agent-presets）与当前会话预设；旧宿主为空时诚实隐藏模式入口。
+    @Published internal(set) var remoteAgentPresets: [AgentPresetOption] = []
+    @Published internal(set) var remoteSelectedPreset: String = ""
+    @Published internal(set) var remoteAgentPresetError: String?
 
     // MARK: - 远程审批 / 提问卡（SSE 挂起；作答或结算后清空）
 

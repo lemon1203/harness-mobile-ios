@@ -44,7 +44,10 @@ internal struct HMRootRemoteWorkspaceList: View {
     let metadataScope: String
     let query: String
     let archivedFilter: HMRootArchivedFilter
+    let activeRemoteSessionID: String?
     let onOpenRow: (RemoteSessionRow) -> Void
+    /// 工作区 `+`：打开共享远程新建会话草稿欢迎页并预选该工作区（不立即在 PC 铸空白会话）。
+    let onOpenRemoteNewSession: (String) -> Void
     let onOpenRepair: () -> Void
     let onRetry: () -> Void
     let onRefresh: () -> Void
@@ -565,14 +568,11 @@ internal struct HMRootRemoteWorkspaceList: View {
                 .frame(width: 44, height: 44)
                 .allowsHitTesting(false)
                 .accessibilityLabel("正在处理工作区操作")
-        } else if dispatchAllowed {
+        } else {
+            // 只读/离线/无 dispatch 也允许打开共享欢迎页，由草稿页给出真实禁用原因，不静默隐藏入口。
             Button {
                 HMHaptics.tap()
-                Task {
-                    if let row = await state.createSession(workspaceID: group.id, profile: profile) {
-                        onOpenRow(row)
-                    }
-                }
+                onOpenRemoteNewSession(group.id)
             } label: {
                 Image(systemName: "plus")
                     .font(.system(size: 15, weight: .semibold))
@@ -581,10 +581,8 @@ internal struct HMRootRemoteWorkspaceList: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .disabled(remoteConnectionWriteBlocked)
-            .opacity(remoteConnectionWriteBlocked ? 0.45 : 1)
             .accessibilityLabel("在 \(group.title) 新建会话")
-            .accessibilityHint(remoteConnectionWriteBlocked ? "远程电脑当前离线或正在读取，暂时无法新建" : "在电脑端此工作区新建会话并打开")
+            .accessibilityHint("在此工作区开始新会话，首次发送后落地到电脑端")
         }
     }
 
@@ -601,7 +599,7 @@ internal struct HMRootRemoteWorkspaceList: View {
                                     status: status,
                                     updatedAt: row.updatedAt,
                                     pinned: !archived && row.pinned,
-                                    isCurrent: false,
+                                    isCurrent: archived ? false : (row.id == activeRemoteSessionID),
                                     preview: row.preview,
                                     hasContextMenu: true,
                                     canPin: !archived && filesWriteAllowed,

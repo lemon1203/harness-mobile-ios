@@ -2,7 +2,6 @@ import SwiftUI
 
 /// 聊天页标题胶囊锚定的浮层类型；`nil` 表示当前收起。
 enum HMChatHeaderPanel: Equatable {
-    case menu
     case mode
     case permission
 }

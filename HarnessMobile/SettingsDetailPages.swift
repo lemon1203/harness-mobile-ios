@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 设置二级页统一骨架：原生 inline 导航标题 + 系统返回/左滑返回 + inset grouped 内容。
+/// 设置二级页统一骨架：原生 inline 导航标题 + 系统返回/左滑返回 + 统一 HM 卡片分组内容。
 struct SettingsDetailScaffold<Content: View>: View {
     let title: String
     let scrolls: Bool
@@ -18,13 +18,14 @@ struct SettingsDetailScaffold<Content: View>: View {
                 ScrollView {
                     content
                         .padding(.horizontal, HMMetrics.pagePadding)
-                        .padding(.top, 14)
-                        .padding(.bottom, 32)
-                        .frame(maxWidth: 720, alignment: .leading)
+                        .padding(.top, HMSettingsTokens.topPadding)
+                        .padding(.bottom, HMSettingsTokens.bottomPadding)
+                        .frame(maxWidth: HMSettingsTokens.maxContentWidth, alignment: .leading)
                         .frame(maxWidth: .infinity)
                 }
             } else {
                 content
+                    .frame(maxWidth: HMSettingsTokens.maxContentWidth, alignment: .leading)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
@@ -54,7 +55,7 @@ struct SettingsAppearancePage: View {
 
     var body: some View {
         SettingsDetailScaffold(title: "外观") {
-            VStack(alignment: .leading, spacing: 22) {
+            VStack(alignment: .leading, spacing: HMSettingsTokens.sectionSpacing) {
                 themeGroup
             }
         }
@@ -70,38 +71,18 @@ struct SettingsAppearancePage: View {
                         settings.appearance = option
                     }
                 } label: {
-                    HStack(spacing: 10) {
-                        HMSettingGlyph(systemName: option.icon,
-                                       tint: settings.appearance == option ? HMColor.accent : HMColor.textSecondary)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(option.title)
-                                .font(.system(size: 15, weight: .regular))
-                                .foregroundStyle(HMColor.textPrimary)
-                            Text(option.detail)
-                                .font(.system(size: 11.5, weight: .regular))
-                                .foregroundStyle(HMColor.textTertiary)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.85)
-                        }
-                        Spacer(minLength: 8)
-                        if settings.appearance == option {
-                            Image(systemName: "checkmark")
-                                .font(.system(size: 12.5, weight: .bold))
-                                .foregroundStyle(HMColor.accent)
-                                .frame(width: 16, height: 16)
-                        } else {
-                            Color.clear.frame(width: 16, height: 16)
-                        }
-                    }
-                    .padding(.horizontal, 14)
-                    .frame(minHeight: 54)
-                    .contentShape(Rectangle())
+                    HMSettingsOptionRow(
+                        title: option.title,
+                        detail: option.detail,
+                        icon: option.icon,
+                        isSelected: settings.appearance == option
+                    )
                 }
                 .buttonStyle(HMScaleButtonStyle(pressedScale: 0.995))
                 .accessibilityLabel("\(option.title)，\(option.detail)")
                 .accessibilityAddTraits(settings.appearance == option ? [.isSelected] : [])
                 if option != AppAppearance.allCases.last {
-                    HMDivider(leadingInset: 46)
+                    HMSettingsDivider()
                 }
             }
         }
@@ -117,7 +98,7 @@ struct SettingsReadingPage: View {
 
     var body: some View {
         SettingsDetailScaffold(title: "阅读与字号") {
-            VStack(alignment: .leading, spacing: 22) {
+            VStack(alignment: .leading, spacing: HMSettingsTokens.sectionSpacing) {
                 HMSettingsGroup(header: "会话字号", footer: "影响消息正文、行内代码、代码块、过程详情与输入框；不改变设置页和列表字号。") {
                     HMSettingControlBlock(title: "正文字号") {
                         HMSegmentedPicker(
@@ -156,7 +137,7 @@ struct SettingsConversationDisplayPage: View {
 
     var body: some View {
         SettingsDetailScaffold(title: "会话显示") {
-            VStack(alignment: .leading, spacing: 22) {
+            VStack(alignment: .leading, spacing: HMSettingsTokens.sectionSpacing) {
                 scopeGroup
                 if settings.activityDisplayScope == .unified {
                     unifiedActivityGroup
@@ -237,18 +218,14 @@ struct SettingsConversationDisplayPage: View {
                                mode: Binding<OfficialWorkStepsMode>,
                                folded: Binding<OfficialFoldedReplies>) -> some View {
         return HMSettingsGroup(header: header, footer: footer) {
-            HMSettingControlBlock(title: "显示工作过程", subtitle: show.wrappedValue
-                                  ? "显示并可展开工作步骤；关闭后只保留最终回复，标题仍显示官方完成/失败/停止状态。"
-                                  : "已关闭：只保留最终回复与状态，不显示思考、工具或重试过程。") {
-                HStack {
-                    Spacer(minLength: 0)
-                    Toggle("", isOn: show)
-                        .labelsHidden()
-                        .tint(HMColor.textPrimary)
-                        .accessibilityLabel("显示工作过程")
-                }
-            }
-            HMDivider(leadingInset: 14)
+            HMSettingsToggleRow(
+                title: "显示工作过程",
+                subtitle: show.wrappedValue
+                    ? "显示并可展开工作步骤；关闭后只保留最终回复，标题仍显示官方完成/失败/停止状态。"
+                    : "已关闭：只保留最终回复与状态，不显示思考、工具或重试过程。",
+                isOn: show
+            )
+            HMSettingsDivider(inset: .control)
             HMSettingControlBlock(title: "工作步骤展示", subtitle: modeDescription(mode.wrappedValue)) {
                 HMSegmentedPicker(
                     options: OfficialWorkStepsMode.allCases,
@@ -258,7 +235,7 @@ struct SettingsConversationDisplayPage: View {
                 .opacity(show.wrappedValue ? 1 : 0.4)
                 .disabled(!show.wrappedValue)
             }
-            HMDivider(leadingInset: 14)
+            HMSettingsDivider(inset: .control)
             HMSettingControlBlock(
                 title: "收起后显示的回复",
                 subtitle: foldedDescription(folded.wrappedValue)
@@ -354,7 +331,7 @@ struct SettingsSendingPage: View {
 
     var body: some View {
         SettingsDetailScaffold(title: "发送行为") {
-            VStack(alignment: .leading, spacing: 22) {
+            VStack(alignment: .leading, spacing: HMSettingsTokens.sectionSpacing) {
                 HMSettingsGroup(
                     header: "生成中发送",
                     footer: "保存时写入官方 ui-conversation.busyEnter，并回读 settings/describe 确认；失败保留旧值。发送时作为 session/prompt 的 mode 字段。"
@@ -369,39 +346,34 @@ struct SettingsSendingPage: View {
                         .disabled(chat.busyEnterSaving)
                         .opacity(chat.busyEnterSaving ? 0.55 : 1)
                     }
-                    HMDivider(leadingInset: 14)
-                    statusRow
-                    if let message = busyError ?? chat.busyEnterError {
-                        HMDivider(leadingInset: 14)
-                        HMNotice(text: message, tone: .error, icon: "exclamationmark.triangle.fill")
-                            .padding(11)
-                    }
-                    if let busyNotice {
-                        HMDivider(leadingInset: 14)
-                        HStack(alignment: .top, spacing: 8) {
-                            Image(systemName: "checkmark.circle.fill")
-                                .font(.system(size: 12.5, weight: .semibold))
-                                .foregroundStyle(HMColor.success)
-                                .padding(.top, 1)
-                            Text(busyNotice)
-                                .font(.system(size: 12.5, weight: .regular))
-                                .foregroundStyle(HMColor.textPrimary)
-                                .fixedSize(horizontal: false, vertical: true)
-                            Spacer(minLength: 0)
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 11)
-                    }
+                    HMSettingsDivider(inset: .control)
+                    statusArea
                 }
 
                 HMSettingsGroup(header: "两种方式的区别", footer: "生成中且草稿非空时，输入栏会并排显示本次模式胶囊、发送按钮与停止按钮。默认跟随这里的设置；点胶囊可临时改为相反模式，仅对本次发送生效。") {
                     modeExplainRow(mode: .queue)
-                    HMDivider(leadingInset: 46)
+                    HMSettingsDivider()
                     modeExplainRow(mode: .steer)
                 }
             }
         }
         .task { await chat.refreshBusyEnterSetting() }
+    }
+
+    /// 单槽位状态反馈：错误优先于成功，无终态反馈时显示当前生效行（含保存中进度）。
+    @ViewBuilder
+    private var statusArea: some View {
+        if let message = busyError ?? chat.busyEnterError {
+            HMSettingsStatusNotice(text: message, tone: .error, icon: "exclamationmark.triangle.fill")
+                .padding(.horizontal, 11)
+                .padding(.vertical, 6)
+        } else if let busyNotice {
+            HMSettingsStatusNotice(text: busyNotice, tone: .success, icon: "checkmark.circle.fill")
+                .padding(.horizontal, 11)
+                .padding(.vertical, 6)
+        } else {
+            statusRow
+        }
     }
 
     private var statusRow: some View {
@@ -428,7 +400,7 @@ struct SettingsSendingPage: View {
             HMSettingGlyph(systemName: mode.icon, tint: mode == .steer ? HMColor.accent : HMColor.textSecondary)
             VStack(alignment: .leading, spacing: 2) {
                 Text(mode.title)
-                    .font(.system(size: 14.5, weight: .medium))
+                    .font(.system(size: 15, weight: .medium))
                     .foregroundStyle(HMColor.textPrimary)
                 Text(mode.detail)
                     .font(.system(size: 12, weight: .regular))
@@ -438,7 +410,7 @@ struct SettingsSendingPage: View {
             }
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, HMSettingsTokens.horizontalPadding)
         .padding(.vertical, 11)
     }
 
@@ -482,7 +454,7 @@ struct SettingsPermissionPage: View {
 
     var body: some View {
         SettingsDetailScaffold(title: "默认权限") {
-            VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: HMSettingsTokens.sectionSpacing) {
                 statusArea
 
                 HMSettingsGroup(
@@ -491,7 +463,7 @@ struct SettingsPermissionPage: View {
                 ) {
                     ForEach(defaultPermissionOptionsList.indices, id: \.self) { index in
                         optionRow(defaultPermissionOptionsList[index])
-                        if index < defaultPermissionOptionsList.count - 1 { HMDivider(leadingInset: 55) }
+                        if index < defaultPermissionOptionsList.count - 1 { HMSettingsDivider() }
                     }
                 }
             }
@@ -522,9 +494,9 @@ struct SettingsPermissionPage: View {
             }
             .padding(.horizontal, 4)
         } else if let permissionError {
-            HMNotice(text: permissionError, tone: .error, icon: "exclamationmark.triangle.fill")
+            HMSettingsStatusNotice(text: permissionError, tone: .error, icon: "exclamationmark.triangle.fill")
         } else if let permissionNotice {
-            HMNotice(text: permissionNotice, tone: .success, icon: "checkmark.circle.fill")
+            HMSettingsStatusNotice(text: permissionNotice, tone: .success, icon: "checkmark.circle.fill")
         }
     }
 
@@ -535,39 +507,13 @@ struct SettingsPermissionPage: View {
         Button {
             chooseDefaultPermission(option)
         } label: {
-            HStack(alignment: .top, spacing: 11) {
-                HMPermissionGlyph(value: option.value, size: 30)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(option.name)
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(HMColor.textPrimary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if !hint.isEmpty {
-                        Text(hint)
-                            .font(.system(size: 12, weight: .regular))
-                            .foregroundStyle(HMColor.textSecondary)
-                            .lineSpacing(2)
-                            .multilineTextAlignment(.leading)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                Spacer(minLength: 6)
-                Group {
-                    if isSelected {
-                        Image(systemName: "checkmark")
-                            .font(.system(size: 13, weight: .bold))
-                            .foregroundStyle(HMColor.accent)
-                    } else {
-                        Color.clear
-                    }
-                }
-                .frame(width: 18, height: 18)
-                .padding(.top, 1)
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 11)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
+            HMSettingsOptionRow(
+                title: option.name,
+                detail: hint,
+                isSelected: isSelected,
+                customIcon: AnyView(HMPermissionGlyph(value: option.value, size: 30)),
+                detailWraps: true
+            )
         }
         .buttonStyle(HMScaleButtonStyle(pressedScale: 0.995))
         .disabled(savingDefaultPermission)
@@ -618,7 +564,7 @@ struct SettingsImageAttachmentsPage: View {
 
     var body: some View {
         SettingsDetailScaffold(title: "图片与附件") {
-            VStack(alignment: .leading, spacing: 22) {
+            VStack(alignment: .leading, spacing: HMSettingsTokens.sectionSpacing) {
                 HMSettingsGroup(
                     header: "发送图片质量",
                     footer: "图片在发送前于本机压缩，均不超过官方单图预算（≤2000px、≤720KiB），不提供原图直传。预览、分享与保存使用同一份已压缩数据。"
@@ -633,7 +579,7 @@ struct SettingsImageAttachmentsPage: View {
                 }
                 HMSettingsGroup(header: "规格对照") {
                     specRow(title: "标准", value: "最长边 1600px · 约 ≤420KB")
-                    HMDivider(leadingInset: 14)
+                    HMSettingsDivider(inset: .control)
                     specRow(title: "高质量", value: "最长边 2000px · 约 ≤720KB")
                 }
             }
@@ -641,19 +587,7 @@ struct SettingsImageAttachmentsPage: View {
     }
 
     private func specRow(title: String, value: String) -> some View {
-        return HStack(spacing: 10) {
-            Text(title)
-                .font(.system(size: 14.5, weight: .regular))
-                .foregroundStyle(HMColor.textPrimary)
-            Spacer(minLength: 8)
-            Text(value)
-                .font(.system(size: 12.5, weight: .regular).monospacedDigit())
-                .foregroundStyle(HMColor.textSecondary)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-        }
-        .padding(.horizontal, 14)
-        .frame(minHeight: 48)
+        return HMSettingsInfoRow(title: title, value: value, monospacedValue: true)
     }
 }
 
@@ -685,7 +619,7 @@ struct SettingsDiagnosticsPage: View {
 
     var body: some View {
         SettingsDetailScaffold(title: "诊断与关于") {
-            VStack(alignment: .leading, spacing: 22) {
+            VStack(alignment: .leading, spacing: HMSettingsTokens.sectionSpacing) {
                 HMSettingsGroup(
                     header: "诊断",
                     footer: "日志包含 node-host 状态与最近 64KB 的 engine.log（已脱敏 token），可能含工作区路径与提示词片段，请只发给可信的人。"
@@ -717,20 +651,10 @@ struct SettingsDiagnosticsPage: View {
                     .accessibilityLabel("复制运行日志")
 
                     if let notice {
-                        HMDivider(leadingInset: 14)
-                        HStack(alignment: .top, spacing: 8) {
-                            Image(systemName: "checkmark.circle.fill")
-                                .font(.system(size: 12.5, weight: .semibold))
-                                .foregroundStyle(HMColor.success)
-                                .padding(.top, 1)
-                            Text(notice)
-                                .font(.system(size: 12.5, weight: .regular))
-                                .foregroundStyle(HMColor.textPrimary)
-                                .fixedSize(horizontal: false, vertical: true)
-                            Spacer(minLength: 0)
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 11)
+                        HMSettingsDivider(inset: .control)
+                        HMSettingsStatusNotice(text: notice, tone: .success, icon: "checkmark.circle.fill")
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
                     }
                 }
 
@@ -739,9 +663,9 @@ struct SettingsDiagnosticsPage: View {
                     footer: "API Key 保存在本机钥匙串；模型与能力配置写入官方 llm-pi-ai 设置并刷新 models/catalog。"
                 ) {
                     infoRow(title: "引擎", value: "官方 DSH Web · 127.0.0.1")
-                    HMDivider(leadingInset: 14)
+                    HMSettingsDivider(inset: .control)
                     infoRow(title: "运行位置", value: "本机 iPhone")
-                    HMDivider(leadingInset: 14)
+                    HMSettingsDivider(inset: .control)
                     infoRow(title: "版本", value: versionText)
                 }
             }
@@ -749,20 +673,6 @@ struct SettingsDiagnosticsPage: View {
     }
 
     private func infoRow(title: String, value: String) -> some View {
-        return HStack(spacing: 10) {
-            Text(title)
-                .font(.system(size: 14.5, weight: .regular))
-                .foregroundStyle(HMColor.textPrimary)
-            Spacer(minLength: 10)
-            Text(value)
-                .font(.system(size: 12.5, weight: .regular))
-                .foregroundStyle(HMColor.textSecondary)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-                .multilineTextAlignment(.trailing)
-        }
-        .padding(.horizontal, 14)
-        .frame(minHeight: 48)
-        .accessibilityElement(children: .combine)
+        return HMSettingsInfoRow(title: title, value: value)
     }
 }

@@ -24,10 +24,12 @@ extension ChatView {
                 .foregroundStyle(HMColor.textSecondary)
                 .padding(.top, 1)
             VStack(alignment: .leading, spacing: 2) {
-                Text("只读历史 · 来自电脑端会话")
+                Text(store.showsNewSessionWelcome ? "当前无法新建会话" : "只读历史 · 来自电脑端会话")
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(HMColor.textPrimary)
-                Text("不支持在此发送、审批或编辑；电脑端继续对话后，这里会自动更新。")
+                Text(store.showsNewSessionWelcome
+                     ? (store.welcomeDisabledReason ?? "连接恢复或获得写入权限后即可开始新会话。")
+                     : "不支持在此发送、审批或编辑；电脑端继续对话后，这里会自动更新。")
                     .font(.system(size: 11.5))
                     .foregroundStyle(HMColor.textSecondary)
                     .lineSpacing(2)
@@ -113,7 +115,18 @@ extension ChatView {
                     )
                     HStack(spacing: 2) {
                         attachButton
-                        modelChip
+                        // 折叠态不渲染新 chips：44pt 单排仅 + / 占位文字 / mic / send，绝不盖住或拦截输入。
+                        if composerActive {
+                            agentChip
+                        }
+                        if !store.hidesModelChip {
+                            modelChip
+                        }
+                        if composerActive {
+                            if !store.hidesPermissionChip {
+                                permissionChip
+                            }
+                        }
                         Spacer(minLength: 0)
                     }
                     HStack(spacing: 2) {
@@ -364,6 +377,87 @@ extension ChatView {
         return "远程附件与命令入口待接入"
     }
 
+    /// Agent/模式 chip（规范 3.1.2）：仅 host 实际返回 presets 时显示，远程未接入时隐藏，不放假按钮。
+    /// 只有聊天预设（无可切换的非 chat 预设）时同样隐藏，避免点开后退回硬编码「标准模式」的假入口。
+    @ViewBuilder
+    private var agentChip: some View {
+        if !store.hidesAgentChip,
+           store.agentPresets.contains(where: { $0.id != "chat" && $0.broken == nil }) {
+            Button {
+                HMHaptics.tap()
+                if let openModePanel = onOpenModePanel {
+                    openModePanel()
+                } else {
+                    showModeSheet = true
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 10, weight: .semibold))
+                    // 窄屏降级为图标，保证 modelChip/mic/send 不被挤压。
+                    if horizontalSizeClass != .compact {
+                        Text(HMPresetDisplay.name(for: store.selectedPreset,
+                                                  officialName: store.agentPresets.first(where: { $0.id == store.selectedPreset })?.name))
+                            .font(.system(size: 11.5, weight: .medium))
+                            .lineLimit(1)
+                    }
+                }
+                .foregroundStyle(HMColor.textSecondary)
+                .frame(height: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(HMScaleButtonStyle())
+            .disabled(store.isSending || !store.isReady)
+            .opacity(store.isSending || !store.isReady ? 0.55 : 1)
+            .accessibilityLabel("切换 Agent 模式")
+        }
+    }
+
+    /// 权限 chip（规范 3.1.2）：本机打开既有权限面板/危险二次确认；远程展示真实档位并跳会话信息权限行。
+    private var permissionChip: some View {
+        let info = permissionInfoProvider?()
+        let rawValue = info?.value ?? store.currentPermission
+        let displayName = info?.name ?? store.currentPermissionDisplayName
+        let glyphValue = hmPermissionChipGlyphValue(rawValue)
+        let danger = glyphValue == "danger-full-access" || glyphValue == "auto"
+        Button {
+            HMHaptics.tap()
+            if let openPermissionPanel = onOpenPermissionPanel {
+                openPermissionPanel()
+            } else {
+                onOpenSessionInfo?()
+            }
+        } label: {
+            HStack(spacing: 4) {
+                HMPermissionGlyph(value: glyphValue, size: 18)
+                if horizontalSizeClass != .compact {
+                    Text(displayName)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .lineLimit(1)
+                }
+            }
+            .foregroundStyle(danger ? HMColor.warning : HMColor.textSecondary)
+            .frame(height: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(HMScaleButtonStyle())
+        .disabled(store.isSending || !store.isReady)
+        .opacity(store.isSending || !store.isReady ? 0.55 : 1)
+        .accessibilityLabel("Agent 权限：\(displayName)，轻点查看或切换")
+    }
+
+    /// 把远端/旧版权限值映射到 HMPermissionStyle 已知档位，避免 readonly 落到未知 ellipsis 图标。
+    private func hmPermissionChipGlyphValue(_ value: String) -> String {
+        switch value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "read-only", "readonly": return "read-only"
+        case "workspace-write": return "workspace-write"
+        case "danger-full-access": return "danger-full-access"
+        case "auto": return "auto"
+        case "custom": return "custom"
+        default: return "custom"
+        }
+    }
+
     private var modelChip: some View {
         Button {
             HMHaptics.tap()
@@ -428,13 +522,7 @@ extension ChatView {
     }
 
     private func showComposerPlaceholder(_ text: String) {
-        composerPlaceholderNotice = text
-        composerPlaceholderToken &+= 1
-        let token = composerPlaceholderToken
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3.2) {
-            guard token == composerPlaceholderToken else { return }
-            composerPlaceholderNotice = nil
-        }
+        onShowNotice?(text, .info)
     }
 
     private var permissionControl: some View {
@@ -551,7 +639,7 @@ extension ChatView {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("停止生成")
+        .accessibilityLabel(Text(verbatim: store.showsNewSessionWelcome ? "取消首次发送（保留草稿）" : "停止生成"))
     }
 
     private func sendCircle(enabled: Bool) -> some View {

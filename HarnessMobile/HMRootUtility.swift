@@ -54,11 +54,13 @@ struct RootProvidersPage: View {
             SettingsModelProvidersPage(chat: chat)
                 .toolbar {
                     ToolbarItem(placement: .topBarLeading) {
-                        Button("返回", systemImage: "chevron.backward") {
-                            HMHaptics.tap()
-                            if let dismissScreen { dismissScreen() } else { dismiss() }
-                        }
-                        .accessibilityLabel("关闭模型与供应商")
+                        HMSettingsBackButton(
+                            action: {
+                                HMHaptics.tap()
+                                if let dismissScreen { dismissScreen() } else { dismiss() }
+                            },
+                            accessibilityLabel: "关闭模型与供应商"
+                        )
                     }
                 }
                 .hmEnableInteractivePop()

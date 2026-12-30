@@ -250,9 +250,11 @@ extension RemoteConversationStore {
     var permissionOptions: [PermissionOption] { [] }
     var currentPermission: String { "readonly" }
     var currentPermissionDisplayName: String { capabilities.canSend ? "可输入" : "只读" }
+    /// 既有远程会话无法真实读取/切换当前会话的 Agent 档：不把 roster 当当前档暴露给 composer，避免假 preset。
     var agentPresets: [AgentPresetOption] { [] }
     var agentPresetError: String? { nil }
-    var selectedPreset: String { "chat" }
+    var selectedPreset: String { "" }
+    var hidesAgentChip: Bool { true }
     var slashCommands: [SlashCommandOption] { [] }
     var sessions: [SessionRow] { [] }
     var workspaces: [WorkspaceRow] { [] }
@@ -265,7 +267,38 @@ extension RemoteConversationStore {
     }
 
     func refreshAgentPresets() async {
-        // 远程不加载本机模式目录。
+        // GET /api/mobile/v1/agent-presets（VIEW）；旧宿主/无目录返回合法空列表，不伪造预设。
+        do {
+            let client = try makeClient()
+            let reply = try await client.agentPresets()
+            guard (reply["ok"] as? Bool) != false else { throw AIHubDirectError.invalidResponse }
+            let raw = reply["presets"] as? [JSONObject] ?? []
+            let parsed: [AgentPresetOption] = raw.compactMap { item in
+                guard let id = (item["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !id.isEmpty else { return nil }
+                let name = (item["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let description = (item["description"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                return AgentPresetOption(id: id,
+                                         name: name ?? "",
+                                         description: description?.isEmpty == true ? nil : description,
+                                         isDefault: (item["isDefault"] as? Bool) ?? false,
+                                         broken: Self.parsePresetBroken(item["broken"]))
+            }
+            remoteAgentPresets = parsed
+            if remoteSelectedPreset.isEmpty || !parsed.contains(where: { $0.id == remoteSelectedPreset && $0.broken == nil }) {
+                remoteSelectedPreset = parsed.first(where: { $0.isDefault && $0.broken == nil })?.id
+                    ?? parsed.first(where: { $0.broken == nil })?.id ?? ""
+            }
+            remoteAgentPresetError = parsed.isEmpty ? "当前电脑未返回可用预设（旧宿主或预设目录为空）" : nil
+        } catch is CancellationError {
+            return
+        } catch {
+            if Task.isCancelled { return }
+            // 与草稿 store 一致：拉取失败清空旧 roster，只暴露真实错误，不保留可能过期的预设。
+            remoteAgentPresets = []
+            remoteSelectedPreset = ""
+            remoteAgentPresetError = "读取远程 Agent 预设失败：\(error.localizedDescription)"
+        }
     }
 
     func refreshSlashCommands() async {
@@ -273,7 +306,16 @@ extension RemoteConversationStore {
     }
 
     func switchPreset(_ preset: String) async {
-        // 远程不切换本机模式。
+        // 移动端没有既有会话切换预设端点；composer 已隐藏假 chip，此处仅留安全空实现。
+    }
+
+    internal static func parsePresetBroken(_ raw: Any?) -> String? {
+        if let text = raw as? String {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        if let flag = raw as? Bool { return flag ? "预设组合异常" : nil }
+        return nil
     }
 
     /// 切换远程会话当前模型（POST session/select-model，input 权限）；成功后更新当前选择，失败保留原选择并暴露真实错误。

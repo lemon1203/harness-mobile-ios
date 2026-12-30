@@ -254,9 +254,19 @@ extension RemoteConversationStore {
                                        client: AIHubDirectClient,
                                        sessionID sid: String,
                                        restoreImages: [PendingImageAttachment]) async throws -> [AIHubOutboundImage] {
+        try await Self.prepareDraftOutboundImages(images, client: client, sessionID: sid, restoreImages: restoreImages,
+                                                  inlineLimit: Self.inlineImageByteLimit)
+    }
+
+    /// 与既有会话发送共用的图片准备逻辑，供远程新建草稿首次发送复用。
+    internal static func prepareDraftOutboundImages(_ images: [Data],
+                                                    client: AIHubDirectClient,
+                                                    sessionID sid: String,
+                                                    restoreImages: [PendingImageAttachment],
+                                                    inlineLimit: Int) async throws -> [AIHubOutboundImage] {
         guard !images.isEmpty else { return [] }
         let totalBytes = images.reduce(0) { $0 + $1.count }
-        if totalBytes <= Self.inlineImageByteLimit {
+        if totalBytes <= inlineLimit {
             return images.map { AIHubOutboundImage(mediaType: "image/jpeg", name: nil, source: .inline($0)) }
         }
         var result: [AIHubOutboundImage] = []
@@ -275,6 +285,13 @@ extension RemoteConversationStore {
     private func prepareOutboundFiles(_ files: [PendingFileAttachment],
                                       client: AIHubDirectClient,
                                       sessionID sid: String) async throws -> [AIHubUploadedFile] {
+        try await Self.prepareDraftOutboundFiles(files, client: client, sessionID: sid)
+    }
+
+    /// 与既有会话发送共用的文件准备逻辑，供远程新建草稿首次发送复用。
+    internal static func prepareDraftOutboundFiles(_ files: [PendingFileAttachment],
+                                                   client: AIHubDirectClient,
+                                                   sessionID sid: String) async throws -> [AIHubUploadedFile] {
         guard !files.isEmpty else { return [] }
         var result: [AIHubUploadedFile] = []
         result.reserveCapacity(files.count)
@@ -299,23 +316,28 @@ extension RemoteConversationStore {
 
     /// 插件约定：收件箱落盘文件的绝对路径写成 `@路径`（含空白时 `@"路径"`）随消息正文发给宿主。
     private func composedRemotePromptText(_ base: String, files: [AIHubUploadedFile]) -> String {
+        Self.composedDraftPromptText(base, files: files)
+    }
+
+    /// 与既有会话发送共用的 `@路径` 正文拼装，供远程新建草稿首次发送复用。
+    internal static func composedDraftPromptText(_ base: String, files: [AIHubUploadedFile]) -> String {
         guard !files.isEmpty else { return base }
         let header = "已上传文件（电脑端收件箱，可用文件工具读取）："
         let lines = files.map { file -> String in
-            let mention = remoteFileMention(path: file.path)
-            return "- \(mention) （\(file.name)，\(Self.fileSizeText(file.bytes))）"
+            let mention = Self.remoteFileMention(path: file.path)
+            return "- \(mention) （\(file.name)，\(Self.draftFileSizeText(file.bytes))）"
         }
         let note = header + "\n" + lines.joined(separator: "\n")
         let trimmed = base.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? note : trimmed + "\n\n" + note
     }
 
-    private func remoteFileMention(path: String) -> String {
+    private static func remoteFileMention(path: String) -> String {
         let needsQuote = path.rangeOfCharacter(from: .whitespacesAndNewlines) != nil
         return needsQuote ? "@\"\(path)\"" : "@\(path)"
     }
 
-    private static func fileSizeText(_ bytes: Int) -> String {
+    private static func draftFileSizeText(_ bytes: Int) -> String {
         if bytes < 1024 { return "\(bytes) B" }
         if bytes < 1024 * 1024 { return String(format: "%.1f KB", Double(bytes) / 1024.0) }
         return String(format: "%.1f MB", Double(bytes) / (1024.0 * 1024.0))
@@ -329,6 +351,11 @@ extension RemoteConversationStore {
     }
 
     internal func cleanupStagedFiles(_ files: [PendingFileAttachment]) {
+        Self.cleanupDraftStagedFiles(files)
+    }
+
+    /// 与既有会话发送共用的暂存副本清理，供远程新建草稿成功后复用。
+    internal static func cleanupDraftStagedFiles(_ files: [PendingFileAttachment]) {
         for file in files {
             guard let url = file.localFileURL else { continue }
             try? FileManager.default.removeItem(at: url)

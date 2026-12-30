@@ -21,6 +21,22 @@ protocol ConversationStoreProtocol: ObservableObject {
     var errorText: String? { get }
     /// 是否允许本机专属的聊天能力（例如工作台入口）；远程只读后端可为 false。
     var capabilities: AgentCapabilities { get }
+    /// 新建会话草稿页（本机/远程）显示同一张共享欢迎页；既有远程会话保持原空态。
+    var showsNewSessionWelcome: Bool { get }
+    /// 草稿页诚实禁用原因（只读/离线/零工作区/旧宿主）；nil 表示可正常新建。
+    var welcomeDisabledReason: String? { get }
+    /// 草稿页模式/工作区/建议任务控件是否禁用（发送中或连接受限）。
+    var welcomeControlsDisabled: Bool { get }
+    /// 草稿尚未落地会话、无法读取/选择模型时隐藏模型胶囊，不放假「选择模型」入口。
+    var hidesModelChip: Bool { get }
+    /// 新建会话草稿尚未落地 sessionID 时允许 composer 发送（首次发送才创建会话）。
+    var canSendWithoutSessionID: Bool { get }
+    /// 草稿已发起首次创建（session/new 已发出或已返回）：锁定工作区/预设选择，避免与已创建会话不匹配。
+    var welcomeSelectionLocked: Bool { get }
+    /// 既有远程会话无法真实读取/切换 Agent 预设时隐藏 composer 的模式胶囊，不放假当前档。
+    var hidesAgentChip: Bool { get }
+    /// 草稿无权限切换入口时隐藏 composer 的权限胶囊，不放假按钮。
+    var hidesPermissionChip: Bool { get }
 
     // MARK: - 轮次 / 审批 / 活动过程（只读）
 
@@ -153,6 +169,14 @@ extension ConversationStoreProtocol {
     var isRespondingQuestion: Bool { false }
     var questionErrorText: String? { nil }
     func respondQuestion(_ answers: [UserQuestionAnswerItem]) { }
+    var showsNewSessionWelcome: Bool { false }
+    var welcomeDisabledReason: String? { nil }
+    var welcomeControlsDisabled: Bool { false }
+    var hidesModelChip: Bool { false }
+    var canSendWithoutSessionID: Bool { false }
+    var welcomeSelectionLocked: Bool { false }
+    var hidesAgentChip: Bool { false }
+    var hidesPermissionChip: Bool { false }
 }
 
 /// 本机 DSH 实现显式遵循统一聊天界面协议（零行为改动；原有 `ConversationStore` 成员全部保留）。

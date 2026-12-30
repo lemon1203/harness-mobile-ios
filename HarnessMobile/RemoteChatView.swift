@@ -18,23 +18,18 @@ struct RemoteChatView: View {
     var onOpenDrawer: (() -> Void)? = nil
     @EnvironmentObject private var taskNotifications: TaskNotificationCoordinator
     @EnvironmentObject private var taskNotificationPreferences: TaskNotificationPreferences
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var activeHeaderMenu: RemoteHeaderMenu?
+    @Environment(\.dismiss) private var dismiss
     @State private var activeSheet: RemoteChatSheet?
+    @State private var infoSheetFocus: HMSessionInfoFocus? = nil
     @State private var pendingInfoFollowUp: RemoteInfoFollowUp?
     @State private var infoFollowUpToken = 0
     @State private var pendingJumpMessageID: UUID?
     @State private var turnJumpTask: Task<Void, Never>?
     @State private var turnJumpError: String?
     @State private var showModelPanel = false
-    @State private var composerPlaceholderNotice: String?
-    @State private var composerPlaceholderToken = 0
+    @StateObject private var notice = HMChatNoticeController()
     @State private var remoteStateRevision = 0
     @State private var didAttemptInitialPermissionLoad = false
-
-    private enum RemoteHeaderMenu: Equatable {
-        case more
-    }
 
     private enum RemoteChatSheet: Identifiable, Equatable {
         case sessionInfo
@@ -103,53 +98,21 @@ struct RemoteChatView: View {
         ZStack(alignment: .top) {
             ChatView(store: store,
                      onOpenModelPanel: onOpenDrawer != nil ? openRemoteModelPanelFromComposer : nil,
-                     topContentInset: onOpenDrawer != nil ? 56 : 0,
+                     onOpenSessionInfo: { presentRemoteSheet(.sessionInfo, focus: .permission) },
+                     permissionInfoProvider: { Optional(self.remotePermissionChipInfo) },
+                     onShowNotice: { notice.show($0, tone: $1) },
+                     topContentInset: 56,
                      jumpMessageID: $pendingJumpMessageID,
                      externalPanelPresented: showModelPanel)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            if onOpenDrawer != nil {
-                HMChatHeaderBackdrop()
-                remoteRootHeader
-            }
-            if let composerPlaceholderNotice {
-                HMNotice(text: composerPlaceholderNotice, tone: .info, icon: "info.circle.fill")
-                    .padding(.horizontal, 16)
-                    .padding(.top, onOpenDrawer != nil ? 62 : 8)
-                    .allowsHitTesting(false)
-                    .transition(.opacity.combined(with: .move(edge: .top)))
-                    .zIndex(9)
-            }
-            if let activeHeaderMenu {
-                Color.black.opacity(0.07)
-                    .contentShape(Rectangle())
-                    .onTapGesture { closeRemoteMenu() }
-                    .transition(.opacity)
-                    .zIndex(10)
-                VStack(spacing: 0) {
-                    remoteMenuCard(activeHeaderMenu)
-                }
-                .frame(maxWidth: .infinity,
-                       alignment: .trailing)
-                .padding(.horizontal, 10)
-                .padding(.top, onOpenDrawer != nil ? 62 : 6)
-                .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
-                .zIndex(11)
-            }
+            HMChatHeaderBackdrop()
+            remoteRootHeader
+            HMChatNoticeOverlay(notice: notice.notice, topInset: 58)
         }
         .navigationTitle(store.currentTitle)
         .navigationBarTitleDisplayMode(.inline)
-        .navigationBarBackButtonHidden(onOpenDrawer != nil)
-        .toolbar {
-            if onOpenDrawer == nil {
-                ToolbarItem(placement: .principal) {
-                    sessionCapsule
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    moreActionsButton
-                }
-            }
-        }
-        .toolbar(onOpenDrawer != nil ? .hidden : .visible, for: .navigationBar)
+        .navigationBarBackButtonHidden(true)
+        .toolbar(.hidden, for: .navigationBar)
         .sheet(item: $activeSheet, onDismiss: { handleRemoteSheetDismiss() }) { sheet in
             remoteSheetContent(sheet)
         }
@@ -186,12 +149,11 @@ struct RemoteChatView: View {
             remoteStateRevision &+= 1
         }
         .onDisappear {
-            activeHeaderMenu = nil
             showModelPanel = false
             pendingInfoFollowUp = nil
             infoFollowUpToken &+= 1
-            composerPlaceholderNotice = nil
-            composerPlaceholderToken &+= 1
+            notice.clear()
+            infoSheetFocus = nil
             activeSheet = nil
             turnJumpTask?.cancel()
             turnJumpTask = nil
@@ -203,139 +165,65 @@ struct RemoteChatView: View {
         }
     }
 
-    /// 根壳自定义 header：与本机 ChatDetailView.chatHeader / 抽屉胶囊同一水平线（safeTop+30）。
+    /// 统一三列 header（规范 3.1 / 3.1.1），与本机 ChatDetailView.chatHeader 同构。
     private var remoteRootHeader: some View {
-        HStack(alignment: .center, spacing: 8) {
-            HMGlassChromeButton(systemName: "line.3.horizontal", label: "打开会话抽屉") {
-                HMHaptics.snap()
-                onOpenDrawer?()
+        HMChatHeader(store: store,
+                     onOpenDrawer: onOpenDrawer,
+                     onDismiss: { dismiss() },
+                     onOpenSessionInfo: { presentRemoteSheet(.sessionInfo) },
+                     restrictedStatus: restrictedStatusText,
+                     workspaceNameProvider: { remoteWorkspaceTitle },
+                     idleFallbackName: "远程会话") {
+            Section {
+                Button("会话信息", systemImage: "info.circle") { presentRemoteSheet(.sessionInfo) }
+                Button("轮次导航", systemImage: "list.bullet") { presentRemoteSheet(.turnNavigation) }
             }
-            sessionCapsule
-                .frame(maxWidth: 300)
-                .frame(maxWidth: .infinity, alignment: .center)
-            HMGlassChromeButton(systemName: "ellipsis", label: "更多远程操作") {
-                HMHaptics.tap()
-                toggleRemoteMenu(.more)
+            Section {
+                Button("复制会话 ID", systemImage: "square.on.square") { copyRemoteSessionID() }
             }
-            .accessibilityHint("轻点打开刷新等远程会话操作")
-        }
-        .padding(.horizontal, 12)
-        .padding(.top, 8)
-        .padding(.bottom, 4)
-    }
-
-    /// 会话胶囊：只显示标题与状态；点击打开统一会话信息 Sheet（远程只读）。
-    private var sessionCapsule: some View {
-        Button {
-            HMHaptics.tap()
-            closeRemoteMenu()
-            presentRemoteSheet(.sessionInfo)
-        } label: {
-            capsuleLabel(showsChevron: false)
-        }
-        .buttonStyle(.plain)
-        .frame(maxWidth: 300)
-        .accessibilityLabel("\(store.currentTitle.isEmpty ? "远程会话" : store.currentTitle)，\(remoteStatusText)，轻点打开会话信息")
-        .accessibilityHint("查看会话状态、模型、文件与本地提醒操作")
-    }
-
-    /// 第二行状态：生成中只显示「正在生成」；空闲时为「模式 · 模型」，当前会话选择优先、未加载目录时回退历史真实模型。
-    private var remoteStatusText: String {
-        if store.isSending { return "正在生成" }
-        let preset = store.headerPresetDisplayName
-        let model = store.headerModelDisplayName
-        switch (preset, model) {
-        case let (preset?, model?):
-            return "\(preset) · \(model)"
-        case let (preset?, nil):
-            return preset
-        case let (nil, model?):
-            return model
-        default:
-            return "远程会话"
-        }
-    }
-
-    private func capsuleLabel(showsChevron: Bool) -> some View {
-        return VStack(spacing: 1) {
-            HStack(spacing: 4) {
-                Text(store.currentTitle.isEmpty ? "远程会话" : store.currentTitle)
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(HMColor.textPrimary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                if showsChevron {
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(HMColor.textTertiary)
-                }
-            }
-            Text(remoteStatusText)
-                .font(.system(size: 11, weight: .regular))
-                .foregroundStyle(HMColor.textSecondary)
-                .lineLimit(1)
-        }
-        .padding(.horizontal, 12)
-        .frame(height: 44)
-        .modifier(HMGlassCapsuleModifier())
-        .contentShape(Capsule())
-    }
-
-    private var moreActionsButton: some View {
-        Button {
-            HMHaptics.tap()
-            toggleRemoteMenu(.more)
-        } label: {
-            Image(systemName: "ellipsis")
-                .font(.system(size: 16, weight: .semibold))
-        }
-        .accessibilityLabel("更多远程操作")
-        .accessibilityHint("轻点打开刷新等远程会话操作")
-    }
-
-    @ViewBuilder
-    private func remoteMenuCard(_ menu: RemoteHeaderMenu) -> some View {
-        switch menu {
-        case .more:
-            HMChatMenuCard(width: 220) {
-                HMChatMenuRow(icon: "list.bullet",
-                              title: "轮次导航",
-                              hint: "搜索并跳转到指定轮次") {
-                    HMHaptics.tap()
-                    closeRemoteMenu()
-                    presentRemoteSheet(.turnNavigation)
-                }
-                HMDivider(leadingInset: 14)
-                HMChatMenuRow(icon: "arrow.clockwise",
-                              title: "刷新到最新",
-                              hint: "重新拉取远程会话的最新内容，保留已加载的更早历史") {
-                    HMHaptics.tap()
-                    closeRemoteMenu()
+            Section {
+                Button("刷新到最新", systemImage: "arrow.clockwise") {
                     Task { await store.refreshRemote() }
                 }
-                HMDivider(leadingInset: 14)
-                HMChatMenuRow(icon: "doc.on.doc",
-                              title: "复制远程诊断",
-                              hint: "仅事件类型、序号、时序与运行态摘要，不含正文、路径或密钥") {
-                    HMHaptics.tap()
+                Button("复制远程诊断", systemImage: "terminal") {
                     UIPasteboard.general.string = store.diagnosticLogText
-                    closeRemoteMenu()
-                    UIAccessibility.post(notification: .announcement, argument: "已复制远程诊断日志")
+                    notice.show("已复制远程诊断日志", tone: .success)
                 }
             }
         }
     }
 
-    private func toggleRemoteMenu(_ menu: RemoteHeaderMenu) {
-        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
-            activeHeaderMenu = activeHeaderMenu == menu ? nil : menu
-        }
+    /// 连接/权限受限真实状态（规范 3.1.1 第三优先级）。
+    private var restrictedStatusText: String? {
+        guard let state = liveRemoteState else { return "已离线" }
+        if state.needsRepair { return "需重新配对" }
+        if state.isLoading || state.status == .connecting { return "重连中…" }
+        if state.status != .online { return state.status == .offline ? "已离线" : "未连接" }
+        if !store.capabilities.canSend { return "只读历史" }
+        return nil
     }
 
-    private func closeRemoteMenu() {
-        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
-            activeHeaderMenu = nil
+    /// 权限 chip 的真实显示数据：优先 `/permission` 返回档位，未加载时回退真实只读/可输入文案。
+    private var remotePermissionChipInfo: (value: String, name: String) {
+        let value = store.remotePermissionValue
+        let name = store.remotePermissionName
+        if !value.isEmpty, !name.isEmpty { return (value: value, name: name) }
+        return (value: "readonly", name: store.currentPermissionDisplayName)
+    }
+
+    /// 空闲副行：优先真实工作区/项目名，取不到回退「远程会话」。
+    private var remoteWorkspaceTitle: String? {
+        let title = remoteSessionLocation.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return title.isEmpty || title == "远程会话" ? nil : title
+    }
+
+    private func copyRemoteSessionID() {
+        guard !store.sessionID.isEmpty else {
+            notice.show("当前会话尚未保存，暂无会话 ID", tone: .warning)
+            return
         }
+        UIPasteboard.general.string = store.sessionID
+        notice.show("已复制会话 ID", tone: .success)
     }
 
     // MARK: 会话信息 Sheet（标题胶囊点击；本地偏好/远程真实动作）
@@ -344,7 +232,9 @@ struct RemoteChatView: View {
     private func remoteSheetContent(_ sheet: RemoteChatSheet) -> some View {
         switch sheet {
         case .sessionInfo:
-            HMSessionInfoSheet(model: remoteSessionInfoModel, actions: remoteSessionInfoActions)
+            HMSessionInfoSheet(model: remoteSessionInfoModel,
+                               actions: remoteSessionInfoActions,
+                               focus: infoSheetFocus)
         case .turnNavigation:
             TurnNavigationSheet(source: .remote(turnLoader)) { entry, nextSeq in
                 beginRemoteTurnJump(entry, nextSeq: nextSeq)
@@ -352,9 +242,10 @@ struct RemoteChatView: View {
         }
     }
 
-    private func presentRemoteSheet(_ sheet: RemoteChatSheet) {
+    private func presentRemoteSheet(_ sheet: RemoteChatSheet, focus: HMSessionInfoFocus? = nil) {
         infoFollowUpToken &+= 1
         pendingInfoFollowUp = nil
+        infoSheetFocus = focus
         activeSheet = sheet
         // 用户打开会话信息卡时按需重试一次（options 已加载则不再发命令）。
         if case .sessionInfo = sheet { loadRemotePermissionIfNeeded() }
@@ -391,13 +282,7 @@ struct RemoteChatView: View {
     }
 
     private func informComposerPlaceholder(_ text: String) {
-        composerPlaceholderNotice = text
-        composerPlaceholderToken &+= 1
-        let token = composerPlaceholderToken
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3.2) {
-            guard token == composerPlaceholderToken else { return }
-            composerPlaceholderNotice = nil
-        }
+        notice.show(text, tone: .warning)
     }
 
     private var liveRemoteState: RemoteConnectionState? {

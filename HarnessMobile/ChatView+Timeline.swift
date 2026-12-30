@@ -673,7 +673,6 @@ extension ChatView {
         let animation = reduceMotion ? nil : HMKeyboardAnimation.animation(from: note)
         withTransaction(Transaction(animation: animation)) {
             isKeyboardVisible = visible
-            composerPlaceholderNotice = nil
         }
     }
 

@@ -13,6 +13,10 @@ private struct ProviderEditorRoute: Identifiable {
 }
 
 struct ProvidersView: View {
+    /// `.insetGrouped` 的分组容器自带系统水平边距；行内再留 4pt，自绘卡片外缘即距屏约 16–20pt。
+    /// 若在此叠 `HMMetrics.pagePadding`(16)，卡片会被推到距屏约 32pt 并让 swipeActions 出现宽缝。
+    private static let listRowHorizontalInset: CGFloat = 4
+
     @ObservedObject var chat: ConversationStore
     var embedded: Bool = false
     @State private var providers: [ProviderConfigDraft] = []
@@ -79,11 +83,11 @@ struct ProvidersView: View {
         List {
             Section {
                 officialDeepSeekCard
-                    .listRowInsets(EdgeInsets(top: 6, leading: 4, bottom: 6, trailing: 4))
+                    .listRowInsets(EdgeInsets(top: 6, leading: Self.listRowHorizontalInset, bottom: 6, trailing: Self.listRowHorizontalInset))
                     .listRowBackground(Color.clear)
             } footer: {
                 Text("DeepSeek 官方是 DSH 内置提供商，不可删除；在卡片内管理官方 API Key。")
-                    .font(.system(size: 11.5))
+                    .font(.system(size: 12, weight: .regular))
                     .foregroundStyle(HMColor.textTertiary)
             }
 
@@ -103,7 +107,7 @@ struct ProvidersView: View {
                     .accessibilityLabel("添加模型供应商")
                 }
                 .padding(.vertical, 2)
-                .listRowInsets(EdgeInsets(top: 4, leading: 4, bottom: 4, trailing: 4))
+                .listRowInsets(EdgeInsets(top: 4, leading: Self.listRowHorizontalInset, bottom: 4, trailing: Self.listRowHorizontalInset))
                 .listRowBackground(Color.clear)
 
                 if loading && providers.isEmpty {
@@ -115,12 +119,14 @@ struct ProvidersView: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.vertical, 12)
+                    .listRowInsets(EdgeInsets(top: 0, leading: Self.listRowHorizontalInset, bottom: 0, trailing: Self.listRowHorizontalInset))
                     .listRowBackground(Color.clear)
                 } else if providers.isEmpty {
                     Text("其余供应商可点＋手动添加")
                         .font(.system(size: 12.5, weight: .medium))
                         .foregroundStyle(HMColor.textSecondary)
                         .padding(.vertical, 4)
+                        .listRowInsets(EdgeInsets(top: 0, leading: Self.listRowHorizontalInset, bottom: 0, trailing: Self.listRowHorizontalInset))
                         .listRowBackground(Color.clear)
                 } else {
                     ForEach(providers) { provider in
@@ -139,7 +145,7 @@ struct ProvidersView: View {
                 }
             } footer: {
                 Text("点开手动添加的供应商可编辑名称 / 地址 / Key，并管理模型列表；保存后会刷新聊天页的模型目录。滑动自定义供应商可删除配置并清理本机 Key；官方 DeepSeek 在卡片内管理。")
-                    .font(.system(size: 11.5))
+                    .font(.system(size: 12, weight: .regular))
                     .foregroundStyle(HMColor.textTertiary)
                     .lineSpacing(2)
             }
@@ -180,7 +186,7 @@ struct ProvidersView: View {
             .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         }
         .buttonStyle(HMScaleButtonStyle())
-        .listRowInsets(EdgeInsets(top: 4, leading: 4, bottom: 4, trailing: 4))
+        .listRowInsets(EdgeInsets(top: 4, leading: Self.listRowHorizontalInset, bottom: 4, trailing: Self.listRowHorizontalInset))
         .listRowBackground(Color.clear)
         .accessibilityLabel("\(provider.displayName)，\(provider.models.count) 个模型，点击编辑")
     }

@@ -18,8 +18,7 @@ struct ChatDetailView: View {
     @State private var pendingPermission: PermissionOption?
     @State private var pendingInfoFollowUp: LocalSessionInfoFollowUp?
     @State private var infoFollowUpToken = 0
-    @State private var infoNotice: String?
-    @State private var infoNoticeToken = 0
+    @StateObject private var notice = HMChatNoticeController()
     @State private var pendingJumpMessageID: UUID?
     @State private var localTurnJumpTask: Task<Void, Never>?
     @State private var turnJumpError: String?
@@ -42,27 +41,6 @@ struct ChatDetailView: View {
         case model
     }
 
-    private var presetTitle: String {
-        HMPresetDisplay.name(for: chat.selectedPreset,
-                             officialName: chat.agentPresets.first(where: { $0.id == chat.selectedPreset })?.name)
-    }
-
-    private var identitySymbol: String {
-        switch chat.selectedPreset {
-        case "standard": return "sparkles"
-        case "chat": return "bubble.left.fill"
-        default: return "square.stack"
-        }
-    }
-
-    private var statusText: String {
-        if chat.isSending {
-            return chat.pendingApproval != nil ? "等待你的批准" : "正在生成"
-        }
-        if let model = chat.selectedModel { return "\(presetTitle) · \(model.name)" }
-        return presetTitle
-    }
-
     var body: some View {
         let _ = taskNotificationPreferences.masterEnabled
         ZStack(alignment: .top) {
@@ -72,6 +50,7 @@ struct ChatDetailView: View {
                 onOpenModePanel: { openHeaderPanel(.mode) },
                 onOpenPermissionPanel: { openHeaderPanel(.permission) },
                 onOpenModelPanel: { showModelSheet = true },
+                onShowNotice: { notice.show($0, tone: $1) },
                 topContentInset: 56,
                 jumpMessageID: $pendingJumpMessageID,
                 externalPanelPresented: showModelSheet
@@ -79,14 +58,7 @@ struct ChatDetailView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             HMChatHeaderBackdrop()
             chatHeader
-            if let infoNotice {
-                HMNotice(text: infoNotice, tone: .success, icon: "checkmark.circle.fill")
-                    .padding(.horizontal, 16)
-                    .padding(.top, 58)
-                    .allowsHitTesting(false)
-                    .transition(.opacity.combined(with: .move(edge: .top)))
-                    .zIndex(9)
-            }
+            HMChatNoticeOverlay(notice: notice.notice, topInset: 58)
             if let panel = headerPanel {
                 Color.black.opacity(0.07)
                     .ignoresSafeArea()
@@ -113,7 +85,7 @@ struct ChatDetailView: View {
             pendingInfoFollowUp = nil
             infoFollowUpToken &+= 1
             activeSheet = nil
-            infoNotice = nil
+            notice.clear()
             localTurnJumpTask?.cancel()
             localTurnJumpTask = nil
             pendingJumpMessageID = nil
@@ -151,8 +123,6 @@ struct ChatDetailView: View {
     @ViewBuilder
     private func headerPanelView(_ panel: HMChatHeaderPanel) -> some View {
         switch panel {
-        case .menu:
-            headerMenuCard
         case .mode:
             HMChatModePanel(store: chat) {
                 closeHeaderPanel()
@@ -184,14 +154,6 @@ struct ChatDetailView: View {
         }
     }
 
-    private func toggleHeaderMenu() {
-        if headerPanel == .menu {
-            closeHeaderPanel()
-        } else {
-            openHeaderPanel(.menu)
-        }
-    }
-
     /// 权限浮层先收起，再把选项交给原 pendingPermissionChoice → handlePendingPermissionChoice 链路。
     /// 稍作延迟让 confirmationDialog 在浮层退场后呈现；token 丢弃过期回调，避免连点重入。
     private func chooseHeaderPermission(_ option: PermissionOption) {
@@ -215,89 +177,47 @@ struct ChatDetailView: View {
         }
     }
 
-    /// 三列对称：左圆形返回 / 中真正居中玻璃胶囊 / 右圆形工作台；点胶囊弹单层玻璃操作卡片。
+    /// 统一三列 header（规范 3.1 / 3.1.1 / 3.1.3），右上为系统原生 Menu，不另画卡片。
     private var chatHeader: some View {
-        HStack(alignment: .center, spacing: 8) {
-            HMGlassChromeButton(systemName: "line.3.horizontal",
-                                label: onOpenDrawer != nil ? "打开会话抽屉" : "返回侧边栏") {
-                if let onOpenDrawer {
-                    HMHaptics.snap()
-                    onOpenDrawer()
-                } else {
-                    HMHaptics.tap()
-                    dismiss()
-                }
+        HMChatHeader(store: chat,
+                     onOpenDrawer: onOpenDrawer,
+                     onDismiss: { dismiss() },
+                     onOpenSessionInfo: { presentSheet(.sessionInfo) },
+                     workspaceNameProvider: { localWorkspaceName },
+                     idleFallbackName: "当前会话") {
+            Section {
+                Button("会话信息", systemImage: "info.circle") { presentSheet(.sessionInfo) }
+                Button("轮次导航", systemImage: "list.bullet") { presentSheet(.turnNavigation) }
             }
-
-            Button {
-                HMHaptics.tap()
-                presentSheet(.sessionInfo)
-            } label: {
-                VStack(spacing: 1) {
-                    HStack(spacing: 4) {
-                        Text(chat.currentTitle)
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(HMColor.textPrimary)
-                            .lineLimit(1)
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(HMColor.textTertiary)
-                    }
-                    Text(statusText)
-                        .font(.system(size: 11, weight: .regular))
-                        .foregroundStyle(HMColor.textSecondary)
-                        .lineLimit(1)
-                }
-                .padding(.horizontal, 12)
-                .frame(height: 44)
-                .modifier(HMGlassCapsuleModifier())
-                .contentShape(Capsule())
+            Section {
+                Button("复制会话 ID", systemImage: "square.on.square") { copySessionID() }
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("\(chat.currentTitle)，\(statusText)，轻点打开会话信息")
-            .accessibilityHint("查看状态、模型、文件与会话操作")
-            .frame(maxWidth: 300)
-            .frame(maxWidth: .infinity, alignment: .center)
-
             if chat.isReady && chat.capabilities.canOpenWorkbench {
-                HMGlassChromeButton(systemName: "rectangle.3.group", label: "控制台/工作台") {
-                    HMHaptics.tap()
-                    presentSheet(.workbench)
+                Section {
+                    Button("工作台", systemImage: "rectangle.3.group") { presentSheet(.workbench) }
                 }
-            } else {
-                Color.clear
-                    .frame(width: 44, height: 44)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.top, 8)
-        .padding(.bottom, 4)
-        .frame(maxWidth: 900)
-        .frame(maxWidth: .infinity)
     }
 
-    private var headerMenuCard: some View {
-        HMChatMenuCard {
-            HMChatMenuRow(icon: "cpu", title: "选择模型", value: chat.selectedModel?.name ?? "选择模型") {
-                showModelSheet = true
-            }
-            if chat.selectedPreset != "chat" {
-                HMDivider(leadingInset: 14)
-                HMChatMenuRow(icon: "checkmark.shield", title: "Agent 权限", value: chat.currentPermissionDisplayName) {
-                    openHeaderPanel(.permission)
-                }
-            }
-            HMDivider(leadingInset: 14)
-            HMChatMenuRow(icon: "list.bullet",
-                          title: "轮次导航",
-                          hint: "搜索并跳转到指定轮次") {
-                HMHaptics.tap()
-                closeHeaderPanel()
-                presentSheet(.turnNavigation)
-            }
+    private var localWorkspaceName: String? {
+        if let id = chat.currentSessionID,
+           let matched = chat.workspaces.first(where: { $0.sessionIds.contains(id) })?.title,
+           !matched.isEmpty { return matched }
+        if let defaultID = chat.workspaceForNewSession,
+           let matched = chat.workspaces.first(where: { $0.id == defaultID })?.title,
+           !matched.isEmpty { return matched }
+        if let first = chat.workspaces.first?.title, !first.isEmpty { return first }
+        return nil
+    }
+
+    private func copySessionID() {
+        guard let id = chat.currentSessionID, !id.isEmpty else {
+            notice.show("当前会话尚未保存，暂无会话 ID", tone: .warning)
+            return
         }
+        UIPasteboard.general.string = id
+        notice.show("已复制会话 ID", tone: .success)
     }
 
     // MARK: 会话信息 Sheet（标题胶囊点击）
@@ -335,18 +255,6 @@ struct ChatDetailView: View {
                 guard token == infoFollowUpToken else { return }
                 showModelSheet = true
             }
-        }
-    }
-
-    private func showInfoNotice(_ text: String) {
-        infoNoticeToken &+= 1
-        let token = infoNoticeToken
-        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
-            infoNotice = text
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
-            guard token == infoNoticeToken else { return }
-            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) { infoNotice = nil }
         }
     }
 
@@ -476,7 +384,7 @@ struct ChatDetailView: View {
                     return .failure(message.isEmpty ? "分叉已创建，但切换新会话失败" : message)
                 }
                 onSelectSession?(child)
-                showInfoNotice("已分叉并打开新会话")
+                notice.show("已分叉并打开新会话", tone: .success)
                 return .success(notice: nil, dismiss: true)
             }
             actions.setMuted = { muted in
@@ -494,7 +402,7 @@ struct ChatDetailView: View {
                 do {
                     let outcome = try await chat.moveSessionToTrash(id: sessionID)
                     let resolvedTitle = outcome.title ?? fallbackTitle
-                    showInfoNotice("已将「\(resolvedTitle)」移入回收站（可恢复）。")
+                    notice.show("已将「\(resolvedTitle)」移入回收站（可恢复）。", tone: .success)
                     return .success(notice: nil, dismiss: true)
                 } catch {
                     return .failure(error.localizedDescription)

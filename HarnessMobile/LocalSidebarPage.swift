@@ -73,6 +73,8 @@ struct LocalSidebarPage: View {
     @State private var pendingWorkspacePrompt: LocalWorkspacePrompt?
     @State private var workspacePromptToken = 0
     @State private var workspacePromptText = ""
+    /// 工作区 `+` 新建会话在途集合：防重复点击，行尾显示转圈（对齐远程 isWritePending）。
+    @State private var creatingSessionWorkspaceIDs: Set<String> = []
     @State private var collapsedWorkspaceIDs: Set<String> = Set(
         UserDefaults.standard.stringArray(forKey: "harness-mobile.sidebar.collapsed-workspaces.v1") ?? []
     )
@@ -274,6 +276,7 @@ struct LocalSidebarPage: View {
         let rows = sessions(in: workspace)
         let collapsed = isWorkspaceCollapsed(workspace.id)
         let isPinned = isWorkspacePinned(workspace.id)
+        let creatingSession = creatingSessionWorkspaceIDs.contains(workspace.id)
         VStack(alignment: .leading, spacing: 6) {
             HMSidebarWorkspaceHeader(
                 title: workspace.title,
@@ -286,19 +289,38 @@ struct LocalSidebarPage: View {
             ) {
                 Button {
                     HMHaptics.tap()
-                    Task {
-                        _ = await chat.startNewSession(in: workspace)
-                        if let id = chat.currentSessionID { onOpenChat(id) }
+                    guard !creatingSession else { return }
+                    creatingSessionWorkspaceIDs.insert(workspace.id)
+                    Task { @MainActor in
+                        defer { creatingSessionWorkspaceIDs.remove(workspace.id) }
+                        let ok = await chat.startNewSession(in: workspace)
+                        if ok, let id = chat.currentSessionID, !id.isEmpty {
+                            onOpenChat(id)
+                        } else {
+                            let message = chat.errorText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                            showDeleteNotice(message.isEmpty ? "新建会话失败，请稍后重试" : message, isError: true)
+                        }
                     }
                 } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(HMColor.textSecondary)
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
+                    if creatingSession {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(HMColor.textSecondary)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                            .accessibilityHidden(true)
+                    } else {
+                        Image(systemName: "plus")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(HMColor.textSecondary)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
                 }
                 .buttonStyle(.plain)
+                .disabled(creatingSession)
                 .accessibilityLabel("在 \(workspace.title) 新建会话")
+                .accessibilityHint(Text(creatingSession ? "正在新建会话" : "在 \(workspace.title) 新建会话并打开"))
             }
             .contextMenu {
                 Button {

@@ -16,6 +16,14 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
     var onOpenModePanel: (() -> Void)? = nil
     var onOpenPermissionPanel: (() -> Void)? = nil
     var onOpenModelPanel: (() -> Void)? = nil
+    /// 欢迎页工作区选择卡的「添加工作区」回调；nil 时本机回退 AddWorkspaceView sheet。
+    var onOpenAddWorkspace: (() -> Void)? = nil
+    /// 只读/受限权限 chip 点击时打开会话信息（远程无真实权限档位时的诚实入口）。
+    var onOpenSessionInfo: (() -> Void)? = nil
+    /// 权限 chip 的真实显示数据（远程注入 remotePermissionName/Value；本机 nil 走 store 默认）。
+    var permissionInfoProvider: (() -> (value: String, name: String)?)? = nil
+    /// 统一顶部 HMNotice 通道：composer 内联提示（语音/未接入入口）不再另起一套底部提示。
+    var onShowNotice: ((String, HMNotice.Tone) -> Void)? = nil
     /// 顶部叠层 header 高度（约 56pt）；只加在滚动内容顶部，内容仍可滚到 header 后方，不把 header 放进 ScrollView。
     var topContentInset: CGFloat = 0
     /// 轮次导航等外部跳转请求：目标消息稳定 UUID；本地窗口/滚动完成后清回 nil。
@@ -24,6 +32,7 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
     var externalPanelPresented: Bool = false
     @EnvironmentObject internal var settings: AppSettings
     @Environment(\.accessibilityReduceMotion) internal var reduceMotion
+    @Environment(\.horizontalSizeClass) internal var horizontalSizeClass
     @Environment(\.scenePhase) internal var scenePhase
     @StateObject internal var imagePreview = ChatImagePreviewCoordinator()
     @StateObject internal var screenshotCoordinator = RecentScreenshotCoordinator()
@@ -57,15 +66,12 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
     @State internal var isRunningCommand = false
     @State private var showPresetPicker = false
     @State internal var showModeSheet = false
-    @State internal var showWorkspaceCard = false
     @State internal var showAddWorkspace = false
     @State private var showGoalSheet = false
     @State private var showStatsDetail = false
     @State private var statsDetailSection: StatsDetailSection = .session
     @State internal var showPermissionPicker = false
     @State internal var pendingPermissionChoice: PermissionOption?
-    @State internal var composerPlaceholderNotice: String?
-    @State internal var composerPlaceholderToken = 0
     /// 软键盘可见期间统计条从底部 VStack 移除，不随键盘顶起；输入栏仍由系统键盘安全区正常上推。
     @State internal var isKeyboardVisible = false
     @FocusState internal var composerFocused: Bool
@@ -95,15 +101,21 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
 
     internal var canSend: Bool {
         store.capabilities.canSend
-            && hasDraftContent && store.currentSessionID != nil && !store.isSending && !isRunningCommand && store.isReady
+            && hasDraftContent && hasSessionBinding && !store.isSending && !isRunningCommand && store.isReady
             && (store.selectedModel != nil || !store.capabilities.canSelectModel)
+            && store.welcomeDisabledReason == nil
     }
 
     internal var canSendBusy: Bool {
         store.capabilities.canSend && store.capabilities.supportsBusySend
-            && hasDraftContent && store.currentSessionID != nil && store.isSending && !isRunningCommand && store.isReady
+            && hasDraftContent && hasSessionBinding && store.isSending && !isRunningCommand && store.isReady
             && (store.selectedModel != nil || !store.capabilities.canSelectModel)
             && !store.busySendInFlight
+    }
+
+    /// 远程新建草稿首次发送时还没有 sessionID，用能力位豁免该 guard；本机/既有远程保持原语义。
+    private var hasSessionBinding: Bool {
+        store.currentSessionID != nil || store.canSendWithoutSessionID
     }
 
     internal var effectiveBusyMode: BusyEnterMode {
@@ -179,13 +191,6 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
                 if !pendingForCurrentSession.isEmpty {
                     pendingBusyStrip
                 }
-            if let composerPlaceholderNotice {
-                HMNotice(text: composerPlaceholderNotice, tone: .info, icon: "info.circle.fill")
-                    .padding(.horizontal, 12)
-                    .padding(.top, 2)
-                    .padding(.bottom, 4)
-                    .transition(.opacity.combined(with: .move(edge: .bottom)))
-            }
                 composer
                 // 统计条回到 composer 正下方（用户确认的底部布局），点开明细弹层能力保留。
                 if showsSessionStatsBar {
@@ -281,19 +286,6 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
             HMPresetModeSheet(store: store)
         }
         .sheet(isPresented: $showAddWorkspace) { AddWorkspaceView(chat: store) }
-        .overlay(alignment: .top) {
-            if showWorkspaceCard {
-                ZStack(alignment: .top) {
-                    Color.clear
-                        .contentShape(Rectangle())
-                        .ignoresSafeArea()
-                        .onTapGesture { showWorkspaceCard = false }
-                    workspaceCard
-                        .padding(.top, 12)
-                        .transition(.opacity)
-                }
-            }
-        }
         .photosPicker(isPresented: $showPhotoPicker,
                       selection: Binding(get: { photoItems }, set: { items in
                           photoItems = items

@@ -100,9 +100,14 @@ struct HMSheetGlassBackground: View {
 
 /// 本机/远程共用的会话信息 Sheet（标题胶囊点击）：自适应内容高度的原生玻璃卡片（OpenCode SessionSheetView 口径）。
 /// 默认 detent 贴合内容高度（初始 420 占位，内容变化自动跟随）；可上拉 `.large`，内容超高在卡片内滚动；无顶部标题/X/状态文字/只读长说明。
+enum HMSessionInfoFocus: Equatable {
+    case permission
+}
+
 struct HMSessionInfoSheet: View {
     let model: HMSessionInfoModel
     let actions: HMSessionInfoActions
+    var focus: HMSessionInfoFocus? = nil
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -159,6 +164,7 @@ struct HMSessionInfoSheet: View {
     }
 
     var body: some View {
+        ScrollViewReader { proxy in
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 hero
@@ -194,6 +200,7 @@ struct HMSessionInfoSheet: View {
                     .sheet(isPresented: $showPermissionPicker, onDismiss: handlePermissionPickerDismiss) {
                         permissionPickerSheet
                     }
+                    .id("hm-permission-row")
 
                 detailsCard
                 mediaCard
@@ -213,6 +220,13 @@ struct HMSessionInfoSheet: View {
         .scrollBounceBehavior(.basedOnSize)
         .scrollIndicators(.hidden)
         .scrollContentBackground(.hidden)
+        .onAppear {
+            if focus == .permission {
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
+                    proxy.scrollTo("hm-permission-row", anchor: .top)
+                }
+            }
+        }
         // 走原生 sheet 表面（同 ComposerAttachmentSheet：不设 presentationBackground(.clear)、不叠自绘 glassEffect 容器），
         // 避免真机上“原生玻璃 + 自绘玻璃容器”两层背景叠加；仅保留系统拖拽指示与自适应 detent。
         .overlay(alignment: .bottom) {
@@ -237,6 +251,7 @@ struct HMSessionInfoSheet: View {
             SessionMediaSheet(media: model.media,
                               remoteInfoLoader: actions.remoteArtifactInfoLoader,
                               remoteDownloader: actions.remoteArtifactDownloader)
+        }
         }
     }
 

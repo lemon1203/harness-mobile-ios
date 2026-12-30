@@ -3,6 +3,13 @@ import UIKit
 import Combine
 
 struct ContentView: View {
+    private struct RemoteNewSessionDraftRequest: Equatable {
+        let profileID: UUID
+        let workspaceID: String
+        /// 每次打开草稿页生成：用于视图身份（重建 store）与回调时校验请求仍是最新。
+        let generation: UUID
+    }
+
     @StateObject private var node = NodeHost.shared
     @StateObject private var chat = ConversationStore()
     @StateObject private var registry = ConnectionRegistry()
@@ -13,6 +20,8 @@ struct ContentView: View {
     @State private var drawerPresented = false
     @State private var activeChat: HMActiveChat?
     @State private var activeRemoteRow: RemoteSessionRow?
+    /// 远程新建会话草稿展示态：打开共享欢迎页，首次发送成功再转真实 remoteChat。
+    @State private var remoteDraftRequest: RemoteNewSessionDraftRequest?
     @State private var addWorkspacePresentation: HMRootAddWorkspacePresentation?
     @State private var linesProfileID: UUID?
     @State private var utilitySheet: HMRootUtilitySheet?
@@ -32,6 +41,15 @@ struct ContentView: View {
             return true
         }
         return false
+    }
+
+    /// 当前抽屉应高亮的远程会话：仅当活动会话与所选远程档案一致时返回其 sessionID，
+    /// 本机聊天或选择了别的远程电脑时不返回，避免把同名 id 误高亮。
+    private var activeRemoteSessionID: String? {
+        guard case .remote(let profileID, let sessionID) = activeChat,
+              case .remote(let selectedProfileID) = selectedSource,
+              selectedProfileID == profileID else { return nil }
+        return sessionID
     }
 
     private func handleScenePhaseChange(_ phase: ScenePhase) {
@@ -54,7 +72,9 @@ struct ContentView: View {
               !drawerPresented,
               utilitySheet == nil,
               addWorkspacePresentation == nil,
-              linesProfileID == nil else { return nil }
+              linesProfileID == nil,
+              // 草稿页铺在原会话之上：原会话并不可见，不抑制它的通知。
+              remoteDraftRequest == nil else { return nil }
         switch activeChat {
         case .local(let sessionID):
             guard chat.currentSessionID == sessionID else { return nil }
@@ -208,6 +228,7 @@ struct ContentView: View {
     }
 
     private func handleSelectedSourceChange(_ source: HMRootSource) {
+        remoteDraftRequest = nil
         HMRootSourcePersistence.save(source)
         guard case .remote(let id) = source,
               let profile = registry.profiles.first(where: { $0.id == id }) else { return }
@@ -215,6 +236,9 @@ struct ContentView: View {
     }
 
     private func handleProfileIDsChange(_ ids: [UUID]) {
+        if let draft = remoteDraftRequest, !ids.contains(draft.profileID) {
+            remoteDraftRequest = nil
+        }
         if case .remote(let id) = selectedSource, !ids.contains(id) {
             selectedSource = .local
         }
@@ -247,10 +271,14 @@ struct ContentView: View {
                                           registry: registry,
                                           source: selectedSource,
                                           search: rootSearch,
-                                          metadata: metadata,
-                                          onSelectLocalSession: { selectLocalSession($0) },
-                                          onOpenAddWorkspace: { openAddWorkspaceForSelectedSource() },
-                                          onOpenProviders: { utilitySheet = .providers },
+                                           metadata: metadata,
+                                           activeRemoteSessionID: activeRemoteSessionID,
+                                           onSelectLocalSession: { selectLocalSession($0) },
+                                           onOpenAddWorkspace: { openAddWorkspaceForSelectedSource() },
+                                           onOpenRemoteNewSession: { workspaceID in
+                                               openRemoteNewSession(workspaceID: workspaceID)
+                                           },
+                                           onOpenProviders: { utilitySheet = .providers },
                                           onOpenPairing: { utilitySheet = .pairing },
                                           onOpenExtensions: { utilitySheet = .extensions },
                                           onOpenSettings: { utilitySheet = .settings },
@@ -348,7 +376,24 @@ struct ContentView: View {
 
     @ViewBuilder
     private var baseSessionPage: some View {
-        if case .some(.remote(let profileID, let sessionID)) = activeChat {
+        if let draft = remoteDraftRequest,
+           let profile = registry.profiles.first(where: { $0.id == draft.profileID }) {
+            RemoteNewSessionDraftView(profile: profile,
+                                      state: registry.state(for: profile.id),
+                                      drafts: remoteDrafts,
+                                      initialWorkspaceID: draft.workspaceID,
+                                      onOpenDrawer: { drawerPresented = true },
+                                      onCreated: { row in
+                                          // 仅当草稿请求仍是最新（未切源/切工作区/打开其它会话）才导航，避免强行拉走用户。
+                                          guard remoteDraftRequest?.generation == draft.generation else { return }
+                                          remoteDraftRequest = nil
+                                          selectRemoteSession(profile: profile, row: row)
+                                      },
+                                      onOpenAddWorkspace: {
+                                          addWorkspacePresentation = .remote(profileID: profile.id)
+                                      })
+                .id("\(profile.id.uuidString)|\(draft.workspaceID)|\(draft.generation.uuidString)")
+        } else if case .some(.remote(let profileID, let sessionID)) = activeChat {
             if let profile = registry.profiles.first(where: { $0.id == profileID }),
                let row = activeRemoteRow, row.id == sessionID {
                 NavigationStack {
@@ -664,6 +709,7 @@ struct ContentView: View {
 
     private func selectLocalSession(_ id: String) {
         guard !id.isEmpty else { return }
+        remoteDraftRequest = nil
         didAttemptRestore = true
         let navToken = beginLocalNavigation()
         cancelScheduledDrawerClose()
@@ -695,6 +741,7 @@ struct ContentView: View {
     }
 
     private func selectRemoteSession(profile: ConnectionProfile, row: RemoteSessionRow) {
+        remoteDraftRequest = nil
         didAttemptRestore = true
         cancelScheduledDrawerClose()
         let target = HMActiveChat.remote(profileID: profile.id, sessionID: row.id)
@@ -705,5 +752,17 @@ struct ContentView: View {
         Task { @MainActor in
             await closeDrawerAfterMountedPage(expected: target)
         }
+    }
+
+    /// 远程根页工作区 `+`：展示共享欢迎页并预选该工作区，草稿阶段不在电脑端铸空白会话。
+    @MainActor
+    private func openRemoteNewSession(workspaceID: String) {
+        guard case .remote(let profileID) = selectedSource,
+              registry.profiles.contains(where: { $0.id == profileID }) else { return }
+        HMHaptics.select()
+        remoteDraftRequest = RemoteNewSessionDraftRequest(profileID: profileID,
+                                                          workspaceID: workspaceID,
+                                                          generation: UUID())
+        drawerPresented = false
     }
 }

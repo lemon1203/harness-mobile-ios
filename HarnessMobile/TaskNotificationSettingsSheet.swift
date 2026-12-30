@@ -35,9 +35,9 @@ struct TaskNotificationSettingsSheet: View {
 
                     HMSettingsGroup(header: "提醒类型", footer: footerText) {
                         toggleRow(.completion)
-                        HMDivider(leadingInset: 14)
+                        HMSettingsDivider(inset: .control)
                         toggleRow(.failure)
-                        HMDivider(leadingInset: 14)
+                        HMSettingsDivider(inset: .control)
                         toggleRow(.attention)
                     }
 
@@ -114,31 +114,17 @@ struct TaskNotificationSettingsSheet: View {
     }
 
     private func toggleRow(_ category: TaskNotificationCategory) -> some View {
-        return HStack(alignment: .center, spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(category.title)
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(HMColor.textPrimary)
-                Text(category.detail)
-                    .font(.system(size: 12, weight: .regular))
-                    .foregroundStyle(HMColor.textTertiary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer(minLength: 8)
-            Toggle("", isOn: Binding(
+        return HMSettingsToggleRow(
+            title: category.title,
+            subtitle: category.detail,
+            isOn: Binding(
                 get: { values[category] },
                 set: { newValue in
                     HMHaptics.select()
                     values[category] = newValue
                 }
-            ))
-            .labelsHidden()
-            .tint(HMColor.accent)
-            .accessibilityLabel(category.title)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 11)
-        .frame(minHeight: 56)
+            )
+        )
     }
 
     private var restoreButton: some View {

@@ -546,7 +546,9 @@ extension RemoteConnectionState {
     /// 成功返回真实 sessionId 构造的新行（不写入 sessions 假列表），随后由 finishSuccessfulWrite 做 fresh=1 三读；
     /// 响应缺少 sessionId 时保留“结果不确定”语义：给明确失败提示并返回 nil。
     @discardableResult
-    func createSession(workspaceID: String, profile: ConnectionProfile) async -> RemoteSessionRow? {
+    func createSession(workspaceID: String,
+                       profile: ConnectionProfile,
+                       agentPreset: String? = nil) async -> RemoteSessionRow? {
         let key = RemoteWriteKey.workspace(workspaceID)
         guard prepareWrite(key: key) else { return nil }
         defer { endWrite(key) }
@@ -554,7 +556,7 @@ extension RemoteConnectionState {
         let generation = sessionGeneration
         let workspaceTitle = workspaceItems.first(where: { $0.id == workspaceID })?.title ?? "工作区"
         do {
-            let reply = try await client.newSession(workspaceId: workspaceID)
+            let reply = try await client.newSession(workspaceId: workspaceID, agentPreset: agentPreset)
             guard sessionGeneration == generation, !Task.isCancelled else { return nil }
             guard let rawSessionID = reply["sessionId"] as? String else {
                 archivedActionSuccess = nil

@@ -41,9 +41,9 @@ struct ExtensionsView: View {
                                     .font(.system(size: 11, weight: .bold))
                                     .foregroundStyle(HMColor.textTertiary)
                             }
-                            .padding(13)
-                            .hmCard(radius: 18, fill: HMColor.surface, shadow: false)
-                            .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                            .padding(HMSettingsTokens.horizontalPadding)
+                            .hmCard(radius: HMMetrics.radiusL, fill: HMColor.surface, shadow: false)
+                            .contentShape(RoundedRectangle(cornerRadius: HMMetrics.radiusL, style: .continuous))
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("网页搜索与获取，\(summaryText)")
@@ -64,8 +64,7 @@ struct ExtensionsView: View {
             .navigationBarTitleDisplayMode(.large)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("返回", systemImage: "chevron.backward") { closeUtility() }
-                        .accessibilityLabel("返回")
+                    HMSettingsBackButton(action: closeUtility, accessibilityLabel: "返回")
                 }
             }
             .hmEnableInteractivePop()

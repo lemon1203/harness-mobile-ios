@@ -27,14 +27,21 @@ extension AIHubDirectClient {
                               requestId: requestId)
     }
 
-    /// POST `/api/mobile/v1/session/new`（dispatch）`{workspaceId}`；只传 workspaceId（不传 isolate/cwd/agentPreset）。
+    /// POST `/api/mobile/v1/session/new`（dispatch）`{workspaceId, agentPreset?}`；
+    /// `agentPreset` 非空时随创建一起定档（插件 `lib/mobile/session-new.js:148-152` 支持），不传 isolate/cwd。
     /// 非幂等写，支持 `X-Dsh-Request-Id` 幂等（成功缓存 5 分钟）；成功响应 `{ok,sessionId,cwd?,...}`。
-    func newSession(workspaceId: String, requestId: String = UUID().uuidString) async throws -> JSONObject {
+    func newSession(workspaceId: String,
+                    agentPreset: String? = nil,
+                    requestId: String = UUID().uuidString) async throws -> JSONObject {
         let trimmedWorkspaceID = workspaceId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedWorkspaceID.isEmpty else { throw AIHubDirectError.invalidRequest("缺少 workspaceId。") }
+        var body: JSONObject = ["workspaceId": trimmedWorkspaceID]
+        if let preset = agentPreset?.trimmingCharacters(in: .whitespacesAndNewlines), !preset.isEmpty {
+            body["agentPreset"] = preset
+        }
         return try await send(method: "POST",
                               path: "session/new",
-                              jsonBody: ["workspaceId": trimmedWorkspaceID],
+                              jsonBody: body,
                               requestId: requestId)
     }
 

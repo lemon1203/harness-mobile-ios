@@ -1,5 +1,21 @@
 import SwiftUI
 
+/// 设置页共享布局 token（供 `SettingsComponents` / `SettingsUIKit` / 各设置页使用）。
+/// 全部基于 `HMMetrics`，不新增颜色或圆角。
+internal enum HMSettingsTokens {
+    static let horizontalPadding: CGFloat = 14
+    static let glyphWidth: CGFloat = 22
+    static let glyphSpacing: CGFloat = 10
+    /// 列表行分隔线左侧缩进 = 行内边距 + 图标列 + 间距 = 46pt。
+    static let rowDividerInset: CGFloat = horizontalPadding + glyphWidth + glyphSpacing
+    /// 控件块内部左侧缩进 = 行内边距 = 14pt。
+    static let controlDividerInset: CGFloat = horizontalPadding
+    static let sectionSpacing: CGFloat = 20
+    static let topPadding: CGFloat = 14
+    static let bottomPadding: CGFloat = 28
+    static let maxContentWidth: CGFloat = 720
+}
+
 /// Fish 风格小号单色符号（22pt 列宽，灰阶）。
 struct HMSettingGlyph: View {
     let systemName: String
