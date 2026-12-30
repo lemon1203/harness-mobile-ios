@@ -8,8 +8,12 @@ final class ConversationStore: ObservableObject {
     var backendKind: BackendKind { backend.kind }
     var capabilities: AgentCapabilities { backend.capabilities }
 
-    @Published internal(set) var messages: [ChatMessage] = []
-    @Published internal(set) var isSending = false
+    @Published internal(set) var messages: [ChatMessage] = [] {
+        didSet { liveFlowRevision &+= 1 }
+    }
+    @Published internal(set) var isSending = false {
+        didSet { liveFlowRevision &+= 1 }
+    }
     @Published internal(set) var errorText: String?
     @Published internal(set) var hasOfficialDeepSeekKey: Bool
     /// 官方 `settings/describe` → `llm-pi-ai` schema 解析出的推理档位枚举；schema 不可得时为完整 canonical 兜底。
@@ -37,12 +41,25 @@ final class ConversationStore: ObservableObject {
     @Published internal(set) var selectedPreset = "chat"
     @Published internal(set) var activityItems: [ActivityItem] = []
     /// 按 wire turn 汇总的过程步骤组（历史重建/实时增量共用；旧 `activityItems` 仅保留兼容，不再直接显示）。
-    @Published internal(set) var processGroupsByTurn: [Int: ConversationActivityGroup] = [:]
-    internal var officialFlowCache: [Int: OfficialTurnFlow] = [:]
-    internal var officialFlowCacheKey = ""
-    @Published internal(set) var turnStartedAt: Date?
-    @Published internal(set) var turnEndedAt: Date?
-    @Published internal(set) var lastTurnFailed = false
+    @Published internal(set) var processGroupsByTurn: [Int: ConversationActivityGroup] = [:] {
+        didSet { liveFlowRevision &+= 1 }
+    }
+    /// 历史轮 flow 缓存条目：flow 可为 nil（该 turn 无过程证据），revision 对应该 turn 的事件证据版本。
+    internal struct OfficialFlowCacheEntry {
+        let flow: OfficialTurnFlow?
+        let revision: Int
+    }
+    /// 按 turn 缓存历史 flow；仅当该 turn 的事件证据版本变化时重建（P0-4：不再被全局事件数清空整表）。
+    internal var officialFlowCache: [Int: OfficialFlowCacheEntry] = [:]
+    @Published internal(set) var turnStartedAt: Date? {
+        didSet { liveFlowRevision &+= 1 }
+    }
+    @Published internal(set) var turnEndedAt: Date? {
+        didSet { liveFlowRevision &+= 1 }
+    }
+    @Published internal(set) var lastTurnFailed = false {
+        didSet { liveFlowRevision &+= 1 }
+    }
     @Published internal(set) var permissionOptions: [PermissionOption] = []
     @Published internal(set) var currentPermission = "workspace-write"
     /// 新会话默认权限（官方 settings 命名空间 `permission` 的 `defaultPreset`，对之后新建的会话生效）。
@@ -78,16 +95,49 @@ final class ConversationStore: ObservableObject {
     internal var statsRefreshTask: Task<Void, Never>?
     internal var isReconnecting = false
     internal var eventsClientId: String?
-    internal var liveAssistantId: UUID?
-    internal var activeProcessTurn: Int?
+    internal var liveAssistantId: UUID? {
+        didSet { liveFlowRevision &+= 1 }
+    }
+    internal var activeProcessTurn: Int? {
+        didSet { liveFlowRevision &+= 1 }
+    }
     internal var liveThinkStepIDsByBlockIndex: [Int: String] = [:]
     internal var liveThinkRawByID: [String: String] = [:]
     internal var liveChunkToolCallIDByIndex: [Int: String] = [:]
     internal var liveChunkActiveToolCallID: String?
     /// 本机实时：只给尚未取得 seq 的流式步骤/正文记录到达顺序；落定后一律以原始事件 seq 为准。
-    internal var officialLiveOrderByStepID: [String: Int] = [:]
-    internal var officialLiveOrderByReplyID: [String: Int] = [:]
+    internal var officialLiveOrderByStepID: [String: Int] = [:] {
+        didSet { liveFlowRevision &+= 1 }
+    }
+    internal var officialLiveOrderByReplyID: [String: Int] = [:] {
+        didSet { liveFlowRevision &+= 1 }
+    }
     internal var officialLiveOrderCounter = 0
+    /// 本机流式 text/reasoning delta 的 75ms 合并缓冲（P0-1，与远程 appendStreamingTextDelta 同构）：
+    /// applyStream 只追加缓冲；定时器/落定/切会话等边界一次性写入 messages，避免逐 token 全树重算。
+    internal var pendingLocalStreamText = ""
+    /// 缓冲归属的助手消息 id；nil 表示 flush 时新建气泡。捕获于缓冲首字，防止跨轮/跨会话串写。
+    internal var pendingLocalStreamTarget: UUID?
+    internal var pendingLocalStreamTurn: Int?
+    /// 推理 delta 缓冲：相邻同 blockIndex 合并为一条，flush 时按到达顺序回放（行为等价）。
+    internal var pendingLocalReasoningDeltas: [(text: String, blockIndex: Int)] = []
+    internal var localStreamFlushTask: Task<Void, Never>?
+    /// live flow 记忆化版本（P0-3c）：任何 live 依赖变更经 didSet 递增；同版本内只求值一次。
+    internal var liveFlowRevision = 0
+    internal var officialLiveFlowMemo: (revision: Int, flow: OfficialTurnFlow?)?
+    /// 历史事件按有效 turn（显式 data.turn ?? 运行中 turn/start）分桶（P0-3/P0-4）：
+    /// build 只扫本 turn 桶；写入处增量维护，snapshot/prepend 全量重建。
+    internal var historyEventsByTurn: [Int: [JSONObject]] = [:]
+    /// llm/retry、llm/retry-started、step/start、step/end 小表（到达序）：live retry chains 只扫它。
+    internal var historyRetryStepEvents: [JSONObject] = [] {
+        didSet { liveFlowRevision &+= 1 }
+    }
+    /// 每个 turn 的事件证据版本：桶内容变化即递增，只失效受影响 turn 的 flow 缓存。
+    internal var historyFlowTurnRevision: [Int: Int] = [:]
+    /// 分桶用的运行中 turn（最近一个带 turn 号的 turn/start）；与 build 的 currentTurn 语义一致。
+    internal var historyBucketCurrentTurn: Int?
+    /// 最近一个带 seq 的已追加事件 seq（O(1) 去重，等价于 historyEvents.compactMap(eventSeq).last）。
+    internal var historyLastAppendedSeq: Int?
     internal var toolCalls: [String: (name: String, detail: String)] = [:]
     internal var activityIndexByCallId: [String: Int] = [:]
     internal var reasoningIndex: Int?

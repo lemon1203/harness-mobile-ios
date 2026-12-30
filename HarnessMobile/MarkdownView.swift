@@ -171,6 +171,75 @@ enum HMMarkdownInline {
     }
 }
 
+final class HMMarkdownBlockCacheBox {
+    let blocks: [HMMarkdownBlock]
+
+    init(blocks: [HMMarkdownBlock]) {
+        self.blocks = blocks
+    }
+}
+
+/// Markdown 块解析缓存：`HMMarkdownParser.parse` 的输出只由源文本决定（纯函数），
+/// 用源文本作 key 即可保证命中结果与直接 parse 完全一致。
+/// NSCache 自带线程安全并在收到内存警告时自动逐出；另限制条数与源字节总成本。
+final class HMMarkdownBlockCache: @unchecked Sendable {
+    static let shared = HMMarkdownBlockCache()
+
+    private let cache = NSCache<NSString, HMMarkdownBlockCacheBox>()
+
+    private init() {
+        cache.countLimit = 512
+        cache.totalCostLimit = 128 * 1024
+    }
+
+    func blocks(for text: String) -> [HMMarkdownBlock] {
+        let key = text as NSString
+        if let hit = cache.object(forKey: key) {
+            return hit.blocks
+        }
+        let parsed = HMMarkdownParser.parse(text)
+        cache.setObject(HMMarkdownBlockCacheBox(blocks: parsed), forKey: key, cost: text.utf8.count)
+        return parsed
+    }
+}
+
+final class HMMarkdownInlineCacheBox {
+    let attributed: AttributedString
+
+    init(attributed: AttributedString) {
+        self.attributed = attributed
+    }
+}
+
+/// 块级行内 Markdown 渲染缓存：键 = 传入解析器的完整字符串 + 字号 bitPattern + 色调标签。
+/// 缓存已应用字号与前景色的最终 `AttributedString`（值类型，读出后只做拼接不再改它），
+/// 前景色为 `HMColor` 动态令牌（渲染时按 trait 解析），浅/深色切换与现算结果一致。
+/// NSCache 线程安全、内存警告自动逐出，并限制条数与近似源字节总成本。
+final class HMMarkdownInlineCache: @unchecked Sendable {
+    static let shared = HMMarkdownInlineCache()
+
+    private let cache = NSCache<NSString, HMMarkdownInlineCacheBox>()
+
+    private init() {
+        cache.countLimit = 1024
+        cache.totalCostLimit = 256 * 1024
+    }
+
+    func attributed(source: String, fontSize: CGFloat, toneTag: Int, tone: Color) -> AttributedString {
+        let key = "\(toneTag)|\(Double(fontSize).bitPattern)|\(source)" as NSString
+        if let hit = cache.object(forKey: key) {
+            return hit.attributed
+        }
+        var slice = HMMarkdownInline.attributed(source, fontSize: fontSize)
+        let ranges = slice.runs.map(\.range)
+        for range in ranges {
+            slice[range].foregroundColor = tone
+        }
+        cache.setObject(HMMarkdownInlineCacheBox(attributed: slice), forKey: key, cost: source.utf8.count + 64)
+        return slice
+    }
+}
+
 // MARK: - 渲染视图
 
 struct HMMarkdownText: View {
@@ -185,7 +254,7 @@ struct HMMarkdownText: View {
     init(text: String, isStreaming: Bool = false) {
         self.text = text
         self.isStreaming = isStreaming
-        _blocks = State(initialValue: HMMarkdownParser.parse(text))
+        _blocks = State(initialValue: HMMarkdownBlockCache.shared.blocks(for: text))
     }
 
     private var bodySize: CGFloat { HMChatMetrics.scaled(HMChatMetrics.bodySize, by: settings.chatFontScale) }
@@ -233,7 +302,7 @@ struct HMMarkdownText: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .textSelection(.enabled)
         .onChange(of: text) { newValue in
-            blocks = HMMarkdownParser.parse(newValue)
+            blocks = HMMarkdownBlockCache.shared.blocks(for: newValue)
         }
     }
 
@@ -247,38 +316,33 @@ struct HMMarkdownText: View {
                 separator.font = HMChatMetrics.bodyFont(scale: settings.chatFontScale)
                 result.append(separator)
             }
-            var slice: AttributedString
-            var tone: Color
             switch block {
             case .paragraph(let content):
-                slice = HMMarkdownInline.attributed(content, fontSize: bodySize)
-                tone = bodyTone
+                result.append(HMMarkdownInlineCache.shared.attributed(
+                    source: content, fontSize: bodySize, toneTag: 0, tone: bodyTone))
             case .heading(let level, let content):
-                slice = HMMarkdownInline.attributed(content, fontSize: headingSize(level))
-                tone = HMColor.textPrimary
+                result.append(HMMarkdownInlineCache.shared.attributed(
+                    source: content, fontSize: headingSize(level), toneTag: 1, tone: HMColor.textPrimary))
             case .bullet(let content):
-                slice = HMMarkdownInline.attributed("•  \(content)", fontSize: bodySize)
-                tone = bodyTone
+                result.append(HMMarkdownInlineCache.shared.attributed(
+                    source: "•  \(content)", fontSize: bodySize, toneTag: 0, tone: bodyTone))
             case .ordered(let marker, let content):
-                slice = HMMarkdownInline.attributed("\(marker)  \(content)", fontSize: bodySize)
-                tone = bodyTone
+                result.append(HMMarkdownInlineCache.shared.attributed(
+                    source: "\(marker)  \(content)", fontSize: bodySize, toneTag: 0, tone: bodyTone))
             case .quote(let content):
-                slice = HMMarkdownInline.attributed("│ \(content)", fontSize: bodySize)
-                tone = HMColor.textSecondary
+                result.append(HMMarkdownInlineCache.shared.attributed(
+                    source: "│ \(content)", fontSize: bodySize, toneTag: 2, tone: HMColor.textSecondary))
             case .rule:
-                slice = AttributedString("────────────────")
+                var slice = AttributedString("────────────────")
                 slice.font = HMChatMetrics.bodyFont(scale: settings.chatFontScale)
-                tone = HMColor.textTertiary
+                let ranges = slice.runs.map(\.range)
+                for range in ranges {
+                    slice[range].foregroundColor = HMColor.textTertiary
+                }
+                result.append(slice)
             case .code:
                 continue
             }
-            // 按块类型把色调应用到同一个 AttributedString（正文、列表、标题、引用）；
-            // 遍历前先取 range，避免在修改 runs 时迭代。
-            let ranges = slice.runs.map(\.range)
-            for range in ranges {
-                slice[range].foregroundColor = tone
-            }
-            result.append(slice)
         }
         return result
     }

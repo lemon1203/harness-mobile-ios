@@ -21,3 +21,7 @@ HANDOFF-archive.md
 vendor/
 _ref/
 nodejs-project/node_modules/
+
+# Local untracked ESM WIP (never commit)
+nodejs-project/tests/node-esm.test.mjs
+build60-file-share-test.md

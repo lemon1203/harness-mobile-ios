@@ -351,6 +351,8 @@ extension ConversationStore {
             isLoadingOlderHistory = false
             olderHistoryError = nil
             historyEvents = snapshotEvents
+            // 权威快照：全量重建按 turn 分桶/retry 小表并整表失效 flow 缓存（切会话/重连不回显旧缓存）。
+            rebuildHistoryEventIndexes()
             let snapshotCursor = (frame["cursor"] as? NSNumber)?.intValue
             historyCursor = snapshotCursor ?? snapshotEvents.compactMap(Self.eventSeq).max()
             hasMoreHistory = (frame["hasMore"] as? Bool) ?? false

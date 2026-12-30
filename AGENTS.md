@@ -1,0 +1,46 @@
+# AGENTS.md
+
+## 项目一句话
+自用 iOS App（iOS 26+、SwiftUI、XcodeGen）：本机内嵌 Node 跑官方 DSH web profile，或通过 AI Hub（E2EE v2）直连远程电脑 DSH；SwiftUI 前端在 `HarnessMobile/`，内嵌 Node 引擎与 iOS 补丁在 `nodejs-project/`。
+
+## 唯一状态事实源
+- 本地 `HANDOFF.md`（gitignored，永不提交）是唯一当前状态事实源：新会话**先读 §0**，再按需要读 §1–§3；build 号、CI 结果、任务进度、模型路由以它为准，不要写进本文件或凭记忆假设。
+- 公开变更历史看 `README.md`；`docs/ui-baseline.md`、`docs/aihub-direct-architecture.md` 是历史稿，非当前事实。
+
+## 本地门禁命令（仓库根目录执行）
+```powershell
+$py   = 'C:\Users\Administrator\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe'
+$node = 'C:\Users\Administrator\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\node\bin\node.exe'
+& $py -B tools/dev_checks/check.py --root . --node $node   # 静态审查（Swift/JS/JSON/YAML）；静态 PASS ≠ 编译通过
+& $py -B HarnessMobile/DevChecks/official_process_replay.py
+& $py -B HarnessMobile/DevChecks/remote_terminal_replay.py
+& $py -B HarnessMobile/DevChecks/timeline_window_replay.py
+Push-Location nodejs-project; & $node tests/container-path-repair.test.mjs; Pop-Location  # 必须直跑
+```
+- Node 测试不要默认 `node --test`（Windows 沙箱 isolation spawn 会 EPERM），直接 `node <file>` 运行。
+- 跑完清理临时自检脚本与 `__pycache__`；Windows 无 `swiftc`/Xcode，Swift 真编译靠 CI 与独立审查。
+
+## 命名与文件约定
+- `Type.swift` 放主类型；同类型 extension 按职责拆为 `Type+Area.swift`（如 `ChatStore+DraftSend.swift`）；拆出的独立视图/表单一律 `XxxView.swift`；共享 UI 类型用 `HM` 前缀。
+- **不新增 >1,200 行文件**（目标 <1,200 硬上限）；巨型 `@ViewBuilder` 必须拆成小 `@ViewBuilder` 子函数或普通函数，避免编译器类型检查超时与 opaque `some View` 多语句漏 `return`。
+- 新增/改名/拆分/删除文件时，同一批同步 `docs/source-map.md` 与 `README.md` 目录段。
+
+## UI 冻结规范
+- 冻结规范：`docs/ui-unification-audit.md` **v1.3**。聊天页/根页/设置页结构、控件位置顺序、文案模板、样式以规范为准。
+- 本机/远程差异只能由 `AgentCapabilities` / 权限位 / 连接态门控；禁止按 `isRemote` 随手分叉，禁止假按钮/假数据；新功能走规范槽位 + 能力位并同步升规范版本（v1.x）。
+
+## 测试目标
+- `HarnessMobileTests` 为 **unhosted** `bundle.unit-test`：被测纯逻辑 Swift 直接编入测试 bundle，不依赖 app target、不链 NodeMobile、不启动 app/NodeHost，**不打包进 app**。
+- 计划、用例与「14 个被测源文件闭包」清单见 `docs/xctest-plan.md`；新增被测文件须同步 `project.yml` 的 `HarnessMobileTests.sources` 与该文档。CI 独立 `test` job 跑 `xcodebuild test -scheme HarnessMobileTests`。
+
+## WIP 永不提交清单（4 项）
+1. `nodejs-project/patches/plugins/ios-runtime/node-cli.mjs` — **已跟踪文件的本地修改**
+2. `nodejs-project/patches/plugins/ios-runtime/node-worker-harness.mjs` — **已跟踪文件的本地修改**
+3. `nodejs-project/tests/node-esm.test.mjs` — 未跟踪（已在 `.gitignore`）
+4. `build60-file-share-test.md` — 未跟踪（已在 `.gitignore`）
+- 前两个已被 git 跟踪，`.gitignore` 对它们无效：只在本地保留修改，**不要**暂存、提交或 `checkout` 还原，也不要对 git index 做任何操作（如 `update-index --assume-unchanged`）。
+
+## 提交 / 推送纪律与参考目录
+- 提交与推送须 **lead 明确授权**（只有用户明确说「推送/发布」才 commit+push，一次授权一次）；实现席位默认禁 `git add/commit/push`。
+- 获准提交时用**白名单暂存**（`git add -- <明确文件>`），不 `git add .`；绝不提交 `HANDOFF.md`、`HANDOFF-archive.md` 与上述 4 项 WIP。
+- `_ref/` 为本地参考工程（gitignored），**只读勿改**。

@@ -568,29 +568,31 @@ extension RemoteConversationStore {
         guard !text.isEmpty, officialLiveEnsure(turn: turn, at: time) else { return }
         officialLiveMarkPendingIfNeeded()
         let id = (messageID ?? streamingDraftMessageID ?? UUID()).uuidString
-        if var entries = officialLiveTimeline?.entries {
-            // 正文开始输出时，此前仍在流式的推理已结束（官方 ReasoningRow 的 running 只属于当前块）。
-            var changed = false
-            for index in entries.indices {
-                if case .reasoning(var step) = entries[index],
+        // 正文开始输出时，此前仍在流式的推理已结束（官方 ReasoningRow 的 running 只属于当前块）。
+        // P2-7：经可选链直接原地修改存储属性的 entries，避免 `if var entries` 局部别名导致
+        // 每 delta 两次 CoW 全拷贝；值语义与发布口径不变（officialLiveTimeline 无 didSet，
+        // 发布仍由 activityRevision/liveReasoningRevision 驱动）。
+        if let indices = officialLiveTimeline?.entries.indices {
+            for index in indices {
+                if let entry = officialLiveTimeline?.entries[index],
+                   case .reasoning(var step) = entry,
                    step.live || OfficialToolPresentation.phase(step.state) == .running {
                     step.live = false
                     step.state = "ok"
-                    entries[index] = .reasoning(step)
-                    changed = true
+                    officialLiveTimeline?.entries[index] = .reasoning(step)
                 }
             }
-            if changed { officialLiveTimeline?.entries = entries }
         }
-        if var entries = officialLiveTimeline?.entries,
-           let entryIndex = entries.firstIndex(where: {
-               if case .reply(let reply) = $0 { return reply.messageID == id }
-               return false
-           }), case .reply(var reply) = entries[entryIndex] {
+        let replyIndex = officialLiveTimeline?.entries.firstIndex(where: {
+            if case .reply(let reply) = $0 { return reply.messageID == id }
+            return false
+        })
+        if let replyIndex,
+           let entry = officialLiveTimeline?.entries[replyIndex],
+           case .reply(var reply) = entry {
             reply = OfficialReplyRecord(id: reply.id, messageID: id,
                                         text: reply.text + text, isFinal: false)
-            entries[entryIndex] = .reply(reply)
-            officialLiveTimeline?.entries = entries
+            officialLiveTimeline?.entries[replyIndex] = .reply(reply)
         } else {
             officialLiveTimeline?.entries.append(.reply(OfficialReplyRecord(
                 id: id, messageID: id, text: text, isFinal: false)))

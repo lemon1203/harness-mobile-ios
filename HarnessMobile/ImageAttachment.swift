@@ -55,11 +55,15 @@ enum ImageAttachmentPreparer {
 }
 
 /// 附件缩略图缓存：用 ImageIO 直接降采样到展示尺寸，避免输入栏/消息网格同时解码 20 张全尺寸 JPEG。
-private let hmThumbnailCache = NSCache<NSNumber, UIImage>()
+private let hmThumbnailCache = NSCache<NSString, UIImage>()
 
 enum HMAttachmentThumbnail {
-    static func image(for data: Data, maxPixelSize: Int = 220) -> UIImage? {
-        let key = NSNumber(value: data.hashValue)
+    /// `cacheKey` 传入稳定附件 id 时避免每次对整张图片数据做 O(n) `hashValue`；
+    /// 键内附带 O(1) 的字节数与首尾采样哈希，防止同 id 对应数据被替换后误命中旧图。
+    /// 不传 `cacheKey` 时保留原有 `data.hashValue` 回退键；缓存容量/逐出（NSCache 内存警告自动逐出）
+    /// 以及键不含 maxPixelSize 的既有命中语义保持不变。
+    static func image(for data: Data, maxPixelSize: Int = 220, cacheKey: String? = nil) -> UIImage? {
+        let key = cacheKeyString(for: data, cacheKey: cacheKey)
         if let cached = hmThumbnailCache.object(forKey: key) { return cached }
         return autoreleasepool {
             guard let source = CGImageSourceCreateWithData(data as CFData, nil),
@@ -73,5 +77,19 @@ enum HMAttachmentThumbnail {
             hmThumbnailCache.setObject(image, forKey: key)
             return image
         }
+    }
+
+    private static func cacheKeyString(for data: Data, cacheKey: String?) -> NSString {
+        if let cacheKey, !cacheKey.isEmpty {
+            return "id:\(cacheKey)|\(data.count)|\(sampledSignature(data))" as NSString
+        }
+        return "hash:\(data.hashValue)" as NSString
+    }
+
+    private static func sampledSignature(_ data: Data) -> UInt64 {
+        var hash: UInt64 = 14695981039346656037
+        for byte in data.prefix(16) { hash = (hash ^ UInt64(byte)) &* 1099511628211 }
+        for byte in data.suffix(16) { hash = (hash ^ UInt64(byte)) &* 1099511628211 }
+        return hash
     }
 }

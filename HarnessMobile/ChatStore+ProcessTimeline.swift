@@ -31,7 +31,10 @@ extension ConversationStore {
     }
 
     private func buildOfficialFlowFromHistory(turn targetTurn: Int) -> OfficialTurnFlow? {
-        let events = historyEvents.sorted {
+        // P0-4：只扫本 turn 的事件桶（写入处按有效 turn 增量维护）。稳定排序与过滤可交换：
+        // 桶内按 seq 稳定排序 == 全量稳定排序后过滤本 turn，逐事件语义与原实现一致；
+        // 桶内 currentTurn 只会是 targetTurn（无 turn 事件必跟随本桶内的 turn/start），与原全量扫描等价。
+        let events = (historyEventsByTurn[targetTurn] ?? []).sorted {
             (Self.eventSeq($0) ?? Int.max) < (Self.eventSeq($1) ?? Int.max)
         }
         var timeline = OfficialTurnTimeline(turn: targetTurn, startedAt: nil, endedAt: nil,
@@ -320,18 +323,19 @@ extension ConversationStore {
     }
 
     func officialTurnFlow(forTurn turn: Int) -> OfficialTurnFlow? {
-        let key = "\(sessionId ?? "")|\(historyEvents.count)|\(historyEvents.last.flatMap(Self.eventSeq) ?? -1)|\(processGroupsByTurn.count)"
-        if officialFlowCacheKey != key {
-            officialFlowCache.removeAll()
-            officialFlowCacheKey = key
-        }
         if isSending && (activeProcessTurn == nil || activeProcessTurn == turn),
            let live = officialLiveTurnFlow {
             return live
         }
-        if let cached = officialFlowCache[turn] { return cached }
-        guard let flow = buildOfficialFlowFromHistory(turn: turn) else { return nil }
-        officialFlowCache[turn] = flow
+        // P0-4：按 turn 的事件证据版本失效；其他 turn 的工具/推理事件不再清空本 turn 缓存。
+        // 会话切换/快照/prepend/回滚经 resetHistoryState/rebuildHistoryEventIndexes 整表失效。
+        // nil 结果也缓存（该 turn 无过程证据），避免每次求值重复全量扫描。
+        let revision = historyFlowTurnRevision[turn, default: 0]
+        if let cached = officialFlowCache[turn], cached.revision == revision {
+            return cached.flow
+        }
+        let flow = buildOfficialFlowFromHistory(turn: turn)
+        officialFlowCache[turn] = OfficialFlowCacheEntry(flow: flow, revision: revision)
         return flow
     }
 
@@ -377,9 +381,17 @@ extension ConversationStore {
     }
 
     private func officialLiveRetryChains(turn: Int) -> [(seq: Int, chain: OfficialRetryChain)] {
-        let events = historyEvents.sorted {
-            (Self.eventSeq($0) ?? Int.max) < (Self.eventSeq($1) ?? Int.max)
-        }
+        // P0-3a：只扫 retry/step 小表（通常 0~几条）。先过滤后稳定排序 == 原全量稳定排序后过滤，
+        // 同 seq/无 seq 事件的相对顺序不变；turn 过滤口径（显式 data.turn，nil 视为通用）与原实现一致。
+        let events = historyRetryStepEvents
+            .filter { event in
+                let data = event["data"] as? JSONObject ?? [:]
+                let eventTurn = (data["turn"] as? NSNumber)?.intValue
+                return eventTurn == nil || eventTurn == turn
+            }
+            .sorted {
+                (Self.eventSeq($0) ?? Int.max) < (Self.eventSeq($1) ?? Int.max)
+            }
         var byID: [String: (seq: Int, chain: OfficialRetryChain)] = [:]
         var order: [String] = []
         for event in events {
@@ -444,6 +456,19 @@ extension ConversationStore {
 
     /// 本机实时展示：现有 live reducer 保留内容/终态；尚未取得 seq 的步骤/正文按到达顺序排序。
     var officialLiveTurnFlow: OfficialTurnFlow? {
+        // P0-3c：同版本内只计算一次（officialTurnFlow 的 live 分支与 snapshot.liveFlow 共享同一实例）。
+        // 全部输入（messages/groups/顺序表/retry 小表/发送与轮次状态/live id/activeProcessTurn）
+        // 变更都经 didSet 递增 liveFlowRevision，不会读到陈旧数据。
+        let revision = liveFlowRevision
+        if let memo = officialLiveFlowMemo, memo.revision == revision {
+            return memo.flow
+        }
+        let flow = computeOfficialLiveTurnFlow()
+        officialLiveFlowMemo = (revision: revision, flow: flow)
+        return flow
+    }
+
+    private func computeOfficialLiveTurnFlow() -> OfficialTurnFlow? {
         guard isSending || turnStartedAt != nil else { return nil }
         let turn = activeProcessTurn ?? processGroupsByTurn.keys.max()
         var timeline = OfficialTurnTimeline(turn: turn, startedAt: turnStartedAt, endedAt: turnEndedAt,

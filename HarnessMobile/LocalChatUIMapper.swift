@@ -14,7 +14,7 @@ enum LocalChatUIMapper {
                               width: attachment.width,
                               height: attachment.height,
                               bytes: attachment.bytes,
-                              uiImage: attachment.data.flatMap { HMAttachmentThumbnail.image(for: $0, maxPixelSize: 640) },
+                              uiImage: attachment.data.flatMap { HMAttachmentThumbnail.image(for: $0, maxPixelSize: 640, cacheKey: attachment.id) },
                               unavailable: attachment.failed,
                               placeholderText: attachment.failed ? "图片不可用" : (attachment.isLoading ? "图片加载中…" : nil),
                               localLoading: attachment.isLoading)

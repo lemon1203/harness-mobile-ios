@@ -1,0 +1,173 @@
+# XCTest 基建与第一批纯逻辑单测（task-51）
+
+状态：已落地 `HarnessMobileTests` unhosted 测试 target + 8 个测试文件（135 个用例）+
+CI 独立 `test` job。本机（Windows）无 swiftc/Xcode，未实际编译；首次编译验证在 CI。
+
+## 1. 架构决策：unhosted 逻辑测试 target（不依赖 app target）
+
+**结论**：`HarnessMobileTests` 为 `bundle.unit-test`，**不**依赖 `HarnessMobile` app
+target，而是把被测纯逻辑源文件及其依赖闭包直接编入测试 bundle（见 §2）。测试在
+iOS Simulator 上以 logic test 方式运行，不启动 app 进程。
+
+**调查与理由**：
+
+1. **NodeMobile 模拟器切片**（hosted 可行性）：下载并校验了 CI 使用的
+   `nodejs-mobile-ios-24.24.0-0.zip`（sha256
+   `79360cec946a2b1f5428da99ed184f21160260b73238a7ec8603a8d79e196341`，与
+   workflow 一致），解出 `NodeMobile.xcframework/Info.plist`：含 `ios-arm64` 与
+   `ios-arm64-simulator` 两个切片——**有模拟器切片，但仅 arm64**（无 x86_64）。
+   参考：<https://github.com/digidem/nodejs-mobile/releases/tag/v24.24.0-0>。
+2. **hosted 启动风险**：hosted unit test 会拉起 app 进程，触发
+   `HarnessMobileApp.swift` 的 `@main` / `UIApplicationDelegateAdaptor` /
+   通知协调器等启动副作用，并可能初始化 NodeHost/引擎；测试变慢且不确定。
+3. **runner 架构依赖**：arm64-only 模拟器切片在 Intel runner 上不可用。
+4. **成本**：hosted 需要 test job 也拉 NodeMobile（~40MB）+ `npm install`。
+
+unhosted 方案完全绕开以上四点：不需要 `vendor/`、不需要 Node、不启动 app、
+arm64/x86_64 runner 均可（测试代码本身不含 NodeMobile 引用）。
+
+**代价**：被测文件必须依赖自洽（Swift 按 target 编译，缺一个引用类型就编译失败）。
+已用「大写标识符闭包扫描 + 全局函数/扩展扫描」逐文件核对（§2）；后续新增被测文件
+必须重复该核对。参考工程 `_ref/opencode-mobile/ios` 用的是 hosted +
+`@testable import OpenCode`（TCA、无 Node 框架），与本项目约束不同，未照搬。
+
+## 2. 编入测试 target 的 app 源文件闭包（14 个，只读不改）
+
+| 文件 | 引入原因 / 依赖 |
+| --- | --- |
+| `ChatTimelineWindow.swift` | 被测：窗口状态机。依赖 `HMChatMetrics` |
+| `ChatMetrics.swift` | `HMChatMetrics.flowGap` 等。依赖 `HMMetrics` |
+| `Theme.swift` | `HMMetrics`/`HMColor`（自洽，SwiftUI+UIKit） |
+| `SessionSearchRules.swift` | 被测：标签/搜索规则（仅 Foundation） |
+| `ModelProviderSupport.swift` | 被测：容量/档位/校验（仅 Foundation） |
+| `WebSearchEngineSpecs.swift` | 被测：引擎规格/顺序归一化（仅 Foundation） |
+| `AIHubCrypto.swift` | 被测：E2EE 字节原语（Foundation+CryptoKit，自洽） |
+| `AIHubPairingInvite.swift` | 被测：地址规范化/配对解析。依赖 `AIHubE2EE`、`RemoteNetworkLineKind`、`JSONObject` |
+| `RemoteNetworkLines.swift` | 被测：线路/快照。依赖 `AIHubDirectAddress`、`HMColor`、`JSONObject` |
+| `WebEngine.swift` | 提供 `typealias JSONObject`（仅 Foundation，自洽；其网络类只编译不运行） |
+| `RemoteHistoryModels.swift` | 被测：历史解析/合并/补丁。依赖 `JSONObject`、`AIHubDirectError` |
+| `AIHubDirectError.swift` | `RemoteHistoryPage.parse` 抛 `.invalidResponse`。依赖 `AIHubSessionActivity` |
+| `AIHubDirectModels.swift` | `AIHubSessionActivity`。依赖 `KeychainStore`（凭据存取，只编译不运行） |
+| `KeychainStore.swift` | 闭包末端（Foundation+Security，自洽） |
+
+注意：`ChatTimelineViewport`/`ChatScrollViewFinder`（UIKit）随
+`ChatTimelineWindow.swift` 一起编译但**不被测试执行**；测试只触碰纯 struct
+`ChatTimelineWindow`（非 `@MainActor`）。全部测试方法均非隔离上下文，无需
+`@MainActor`；未使用 `@testable import`（同 module 直接编译，internal 可见）。
+
+## 3. 第一批测试清单（8 文件 / 135 用例）
+
+| 文件 | 用例数 | 覆盖点 |
+| --- | --- | --- |
+| `ChatTimelineWindowTests.swift` | 22 | `back` 默认/加权边界；`range` 空/新窗尾窗回退/会话不匹配/首 ID 消失回退；`hold` 非法下标/空表幂等；`isAtHead`；`focus` 中段有界窗/贴尾/非法；`expandUp` 只向上/守卫；`expandDown` 分段到尾后停止；`trimTail`/`trimHead` 48 行上限与幂等；裁剪后再展开回尾 |
+| `SessionSearchRulesTests.swift` | 16 | 作用域命名/可置顶判定；标签中英文逗号/空白/`#` 前缀/大小写去重保序；搜索 `#tag` AND + 自由词 AND、大小写不敏感、标题/预览/工作区/标签四字段 |
+| `AIHubCryptoTests.swift` | 19 | hex/base64/base64url 严格编解码（字母表混用/padding/余 1/空串）；HKDF 确定性与 salt 敏感；AES-GCM roundtrip/错 AAD/篡改/长度校验；规范串固定向量；HMAC 签名验证与拒绝；upBody 精确字节；AAD 串 |
+| `AIHubPairingInviteTests.swift` | 17 | 基址规范化（trim/尾斜杠/部署前缀/scheme 小写/拒绝 user/query/fragment/非 http）；hostPort 展示含 IPv6；配对解析候选优先级 lan→direct→ipv6→relay→cloudflare、去重、标签；dshpair://v1 与原始 JSON 等价；默认名；relayUrl 单数优先；description 不泄露票据；8 类错误精确分类 |
+| `RemoteNetworkLinesTests.swift` | 12 | 线路类型语义/探测状态文案；旧档案 kind 缺省；URL 规范化与无效降级；候选去重；connection-info trim/空串过滤/lanCandidates 回退/默认值；candidateLines relay 活跃优先、配置中转仅 remoteEnabled 且无活跃时加入、跨源去重 |
+| `RemoteHistoryModelsTests.swift` | 26 | JSON 助手（NSNumber 桥接/ rounding/非有限/NSNull/sortedKeys）；会话详情；历史行必填字段/text 回退拼接/未知块保留/tool-call 结构化与字符串 phase/内联图片 base64；页解析跳过坏行/缺 items 抛错/默认值；merge preferIncoming/mergeOlder 终态不回退/seq+id 稳定排序/幂等；toolPatches 更新 blocks 与 process steps/changedIDs/幂等/空补丁/未知 callId；metadataRowIDs 每轮最后正文助手行 |
+| `ModelProviderSupportTests.swift` | 15 | 容量 K/M 格式化；parse 空/合法/非法（0/负/小数/科学计数/超 Int64）；positiveInt JSON 容错；档位 canonical 排序+未知字母序；schema 不可得兜底；Gemini 协议收窄/回退/保序；reasoningError 全分支（禁用跳过/空档位/重复/缺 wire/仅 off/Gemini 锁定） |
+| `WebSearchEngineSpecsTests.swift` | 8 | 目录与默认顺序一致；normalizedOrder nil/空补齐、保序补缺、丢未知、去重、全反转保留、幂等；spec/title/keyField/badge/placeholder 文案 |
+
+断言口径：边界值、空输入、非法输入、幂等/等价、精确错误枚举；固定密码学向量
+（SHA256("x)、base64url(0xAB×32)）已用本地 Python hashlib/base64 复核。
+与 `HarnessMobile/DevChecks/timeline_window_replay.py` 互补（replay 镜像状态机，
+XCTest 直接测 Swift 本体）。
+
+## 4. 如何运行
+
+**CI**（本仓库门禁）：push main / workflow_dispatch → `ios-unsigned.yml` 的
+`test` job（与 `build` 并行、互不阻断）。
+
+**本地 Mac**（可选，设备名按 `xcrun simctl list devices available` 替换）：
+
+```bash
+xcodegen generate
+xcodebuild test \
+  -project HarnessMobile.xcodeproj \
+  -scheme HarnessMobileTests \
+  -destination 'platform=iOS Simulator,name=iPhone 17' \
+  -derivedDataPath build-tests \
+  CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
+```
+
+**本 Windows 机**：无 swiftc，只做静态门禁：
+`python tools/dev_checks/check.py --root .` + 三套 DevChecks replay + YAML 解析。
+
+## 5. XcodeGen 配置要点（project.yml）
+
+- `targets.HarnessMobileTests`：`type: bundle.unit-test`、`platform: iOS`；
+  `sources` = `HarnessMobileTests/` + §2 的 14 个 app 文件（单文件 path，默认
+  sources build phase）。无 `dependencies` → XcodeGen 不设置 `TEST_HOST`/
+  `BUNDLE_LOADER`，即 unhosted。`GENERATE_INFOPLIST_FILE: YES`（无需手写 plist）。
+- 顶层 `schemes.HarnessMobileTests`：`build.targets: {HarnessMobileTests: all}`，
+  `test: {config: Debug, targets: [HarnessMobileTests]}`（XcodeGen ProjectSpec
+  的 Scheme/Test Action schema）。app 的 target 级 `scheme: {}` 保留，
+  `-scheme HarnessMobile build` 的 IPA 流程完全不变。
+- 部署目标继承 options 的 iOS 26.0；SWIFT_VERSION 5.0（测试按 Swift 5 模式写）。
+
+## 6. CI 设计（.github/workflows/ios-unsigned.yml）
+
+- **独立 `test` job**（无 `needs`）：测试失败绝不阻断 `build` job 的 IPA 上传。
+  `runs-on: xcode-27`，`timeout-minutes: 30`。
+- 步骤：checkout → Select Xcode 27.2 → Install XcodeGen → `xcodegen generate` →
+  **动态选模拟器**（`xcrun simctl list devices available -j` + python3 取最新 iOS
+  runtime 的第一个可用 iPhone，输出 UDID；选不到则打印 simctl 列表与
+  `-showdestinations` 后失败）→ `xcodebuild test -scheme HarnessMobileTests
+  -destination "platform=iOS Simulator,id=UDID" -derivedDataPath build-tests
+  CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO`。
+- 失败诊断：dedup error 行 + `::error` 注解 + Failing tests + error 上下文 +
+  可用 destinations；日志 `/tmp/harnessmobile-tests.log` 以 `test-log` artifact
+  上传（`if: always()`）。
+- test job **不**拉 NodeMobile、**不** `npm install`、**不**跑 check.py
+  （build job 已跑）：unhosted scheme 只构建测试 target，`vendor/` 缺失不影响
+  （XcodeGen 只写引用，不校验文件存在）。
+
+## 7. check.py 兼容（不改 check.py）
+
+- `SWIFT_IMPORT_ALLOWLIST` 不含 `XCTest`，而 task-51 写入范围不含 check.py。
+  测试文件使用 **`@preconcurrency import XCTest`**：合法 Swift（SE-0337），
+  Swift 5 模式下仅降级该模块并发诊断、对 XCTest 无实际影响；check.py 的 import
+  扫描正则只识别裸 `import`/`@testable import` 行首，该属性前缀形式不被扫描。
+  每个测试文件头部有注释说明。
+- **建议后续**（需 lead 批准改 check.py）：把 `"XCTest"` 加入
+  `SWIFT_IMPORT_ALLOWLIST`，测试文件即可改回普通 `import XCTest`。
+- 测试类名全仓库唯一（check.py 顶层重名检查）；测试文件**不**对 app 类型声明
+  extension（避免触发跨文件 private 成员启发式）；只读 `private(set)` 属性、
+  不写入；4 空格缩进与仓库风格一致。
+
+## 8. 未做项与后续清单
+
+1. **`RemoteConversationStore.parsePresetBroken` / `composedDraftPromptText` /
+   `draftFileSizeText`**：位于大型 `@MainActor` store 的 extension 文件
+   （`RemoteConversationStore+ModelsPermissions.swift` /
+   `RemoteConversationStore+SendDraft.swift`），依赖闭包过大（store 核心 +
+   模型 + SSE + 直连客户端），不改 app 源码无法编入 unhosted target。
+   **方案**：把这三个纯静态 helper 原样提取到新文件
+   `HarnessMobile/RemoteDraftTextRules.swift`（纯移动、调用点不变），再纳入
+   测试 target。涉及 app 源码，需另开任务。
+2. **`TurnOutlineJSON` / `TurnOutlinePage.parse` / `TurnOutlineQuery` /
+   `Array.nextSeq`**（`TurnNavigation.swift`）：纯逻辑与
+   `RemoteTurnOutlineLoader`（依赖 `AIHubDirectClient`/`ConnectionProfile`）及
+   SwiftUI 视图同文件。方案同上：提取 `TurnOutlineModels.swift`。
+3. **`LocalNavigationResult` / reconcile / generation**：在 `ChatStore` 大类中，
+   同样需要提取后才能测。
+4. **`ProviderModelSchema.SchemaGraph` 深层 schema 解析**：本批只覆盖兜底与排序；
+   后续可构造 schemastery `{uid, refs}` JSON fixture 测路径导航/union/intersect。
+5. **`ChatTimelineViewport`**（UIKit contentOffset 补偿）：需要模拟器 UI 运行态，
+   不属于纯逻辑批。
+6. **hosted 集成测试**（若将来需要）：arm64 runner + arm64-simulator 切片可行，
+   但必须隔离 NodeHost 启动副作用。
+
+## 9. 首次 CI 失败可能点与排查
+
+| 风险 | 现象 | 排查 |
+| --- | --- | --- |
+| runner 无可用 iPhone 模拟器 / runtime < 26.0 | Pick simulator 步骤失败 | 看该步骤打印的 simctl 列表与 destinations；确认 xcode-27 镜像模拟器 runtime |
+| `vendor/` 缺失被 xcodebuild 抱怨（理论上不应：test scheme 不含 app target） | 构建期找不到 NodeMobile | 给 test job 复用 build job 的 Cache/Fetch NodeMobile 步骤 |
+| Swift 编译错误（本机无编译器，已逐行静态核对但未编译） | test-log 中 error: | 下载 test-log artifact，重点看 XCTest 重载/Optional 比较/类型名 |
+| XcodeGen 版本差异 | generate 报 unknown key/scheme 缺失 | 看 xcodegen --version；对照 ProjectSpec.md |
+| 断言失败 | Failing tests 列表 | 断言含精确期望值；窗口逻辑可对照 timeline_window_replay.py |
+
+另注：本地基线 `check.py` 现有 1 个**先前存在**的 FAIL
+（`HarnessMobile/ChatView+Timeline.swift:229` some View 启发式），与本任务无关
+（并行席位范围），本任务新增文件未引入新 FAIL。

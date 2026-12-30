@@ -8,22 +8,29 @@ extension ConversationStore {
 
     internal func applyStream(_ frame: JSONObject) {
         let type = frame["type"] as? String ?? ""
-        if type == "start" { liveAssistantId = nil; return }
+        if type == "start" {
+            // 新一条助手流开始：先把上一条的缓冲落定，再清 live id，避免把旧缓冲写进新气泡。
+            flushLocalStreamBuffers()
+            liveAssistantId = nil
+            return
+        }
         guard type == "chunk" else { return }
         let chunk = frame["chunk"] as? JSONObject ?? [:]
         let chunkType = chunk["type"] as? String ?? ""
         if chunkType == "reasoning-delta" {
             if let delta = chunk["text"] as? String, !delta.isEmpty {
-                appendReasoning(delta)
                 let blockIndex = ConversationActivitySupport.intValue(chunk["index"])
                     ?? ConversationActivitySupport.intValue(chunk["blockIndex"])
                     ?? 0
-                ingestLiveReasoningDelta(delta, blockIndex: blockIndex)
-                recordOfficialLiveReasoningOrder(blockIndex: blockIndex)
+                // 正文先于推理落定（保持到达序），推理本身进 75ms 缓冲。
+                flushLocalStreamText()
+                appendLocalReasoningDelta(delta, blockIndex: blockIndex)
             }
             return
         }
         if chunkType == "tool-call-delta" {
+            // 工具 delta 保持即时：先落定缓冲，保证 reply/reasoning 的到达顺序与落定语义不变。
+            flushLocalStreamBuffers()
             finishLocalStreamingReasoning()
             ingestLiveToolCallDelta(chunk)
             recordOfficialLiveToolOrder(chunk: chunk)
@@ -31,16 +38,100 @@ extension ConversationStore {
         }
         guard chunkType == "text-delta", let delta = chunk["text"] as? String, !delta.isEmpty else { return }
         let turn = ConversationActivitySupport.intValue(frame["turn"]) ?? activeProcessTurn
+        // 推理必须先于正文落定：否则 finish 之后回放推理会把已 ok 的思考步复活为 running。
+        flushLocalReasoningDeltas()
         finishLocalStreamingReasoning()
-        if let live = liveAssistantId, let index = messages.firstIndex(where: { $0.id == live }) {
-            messages[index].text += delta
-            if messages[index].turn == nil { messages[index].turn = turn }
-        } else {
-            let message = ChatMessage(role: .assistant, text: delta, turn: turn)
-            liveAssistantId = message.id
-            messages.append(message)
+        if pendingLocalStreamText.isEmpty {
+            pendingLocalStreamTarget = liveAssistantId
+            pendingLocalStreamTurn = turn
         }
-        if let live = liveAssistantId { recordOfficialLiveReplyOrder(live) }
+        pendingLocalStreamText += delta
+        scheduleLocalStreamFlush()
+    }
+
+    // MARK: - 本机流式 75ms 合并（P0-1；对照远程 appendStreamingTextDelta/flushStreamingTextDelta）
+
+    /// 追加推理 delta 缓冲；相邻同 blockIndex 合并（ingest 按全量 raw 重算，合并与逐条回放终态一致）。
+    internal func appendLocalReasoningDelta(_ delta: String, blockIndex: Int) {
+        if let last = pendingLocalReasoningDeltas.last, last.blockIndex == blockIndex {
+            pendingLocalReasoningDeltas[pendingLocalReasoningDeltas.count - 1].text += delta
+        } else {
+            pendingLocalReasoningDeltas.append((text: delta, blockIndex: blockIndex))
+        }
+        scheduleLocalStreamFlush()
+    }
+
+    /// 75ms trailing 定时：已有定时器不重排（固定批窗，连续 delta 不会无限推迟 flush）。
+    internal func scheduleLocalStreamFlush() {
+        guard localStreamFlushTask == nil else { return }
+        localStreamFlushTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(75))
+            guard !Task.isCancelled else { return }
+            self?.flushLocalStreamBuffers()
+        }
+    }
+
+    /// 一次性落定推理与正文缓冲（定时器/落定事件/流边界调用）。
+    internal func flushLocalStreamBuffers() {
+        localStreamFlushTask?.cancel()
+        localStreamFlushTask = nil
+        flushLocalReasoningDeltas()
+        flushLocalStreamText()
+    }
+
+    /// 按到达顺序回放推理缓冲：appendReasoning → ingestLiveReasoningDelta → 记录顺序，与逐 delta 语义一致。
+    internal func flushLocalReasoningDeltas() {
+        guard !pendingLocalReasoningDeltas.isEmpty else { return }
+        localStreamFlushTask?.cancel()
+        localStreamFlushTask = nil
+        let deltas = pendingLocalReasoningDeltas
+        pendingLocalReasoningDeltas.removeAll()
+        for item in deltas {
+            appendReasoning(item.text)
+            ingestLiveReasoningDelta(item.text, blockIndex: item.blockIndex)
+            recordOfficialLiveReasoningOrder(blockIndex: item.blockIndex)
+        }
+    }
+
+    /// 一次性把正文缓冲写进目标助手消息；目标已不存在（落定替换/会话清理）则丢弃，绝不串会话。
+    internal func flushLocalStreamText() {
+        guard !pendingLocalStreamText.isEmpty else { return }
+        localStreamFlushTask?.cancel()
+        localStreamFlushTask = nil
+        let text = pendingLocalStreamText
+        let turn = pendingLocalStreamTurn
+        let target = pendingLocalStreamTarget
+        pendingLocalStreamText = ""
+        pendingLocalStreamTurn = nil
+        pendingLocalStreamTarget = nil
+        if let target, let index = messages.firstIndex(where: { $0.id == target }) {
+            messages[index].text += text
+            if messages[index].turn == nil { messages[index].turn = turn }
+            recordOfficialLiveReplyOrder(target)
+            return
+        }
+        if let live = liveAssistantId, let index = messages.firstIndex(where: { $0.id == live }) {
+            messages[index].text += text
+            if messages[index].turn == nil { messages[index].turn = turn }
+            recordOfficialLiveReplyOrder(live)
+            return
+        }
+        // 仅当缓冲开始时就没有 live 气泡（首字未落定）才新建；target 丢失说明已被权威落定/清理取代。
+        guard target == nil, liveAssistantId == nil else { return }
+        let message = ChatMessage(role: .assistant, text: text, turn: turn)
+        liveAssistantId = message.id
+        messages.append(message)
+        recordOfficialLiveReplyOrder(message.id)
+    }
+
+    /// 会话切换/新建/回滚/快照重建：取消定时器并丢弃缓冲（messages 即将清空，flush 反而会串会话）。
+    internal func discardLocalStreamBuffers() {
+        localStreamFlushTask?.cancel()
+        localStreamFlushTask = nil
+        pendingLocalStreamText = ""
+        pendingLocalStreamTarget = nil
+        pendingLocalStreamTurn = nil
+        pendingLocalReasoningDeltas.removeAll()
     }
 
     private func finishLocalStreamingReasoning() {
@@ -59,6 +150,9 @@ extension ConversationStore {
     }
 
     internal func applyEvent(_ event: JSONObject, fromSnapshot: Bool) {
+        // 任何权威事件（assistant/message 落定、turn/start、turn/end、user/message 回显等）处理前
+        // 先落定缓冲：保证不丢字、footer/落定替换看到完整正文、用户气泡顺序不漂移。
+        flushLocalStreamBuffers()
         let type = event["type"] as? String ?? ""
         let data = event["data"] as? JSONObject ?? [:]
         switch type {

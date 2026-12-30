@@ -14,6 +14,8 @@ extension ConversationStore {
 
     /// 仅清理由持久化历史事件重放得到的消息/活动/工具/用量/文件改动状态；不动草稿、发送队列、投影统计与待审批。
     internal func resetMessageDerivedStateForHistory() {
+        // 重建/快照会清空 messages 与 live id：丢弃未落定的流式缓冲，避免把旧缓冲写进重建后的新数组。
+        discardLocalStreamBuffers()
         messages = []
         liveAssistantId = nil
         resetProcessEventState()
@@ -33,11 +35,18 @@ extension ConversationStore {
 
     /// 完整清理当前会话的历史缓存与在途翻页归属（切换/新建/清空时调用，下一次 snapshot 再填充）。
     internal func resetHistoryState() {
+        discardLocalStreamBuffers()
         historyGeneration &+= 1
         historyLoadToken = nil
         isLoadingOlderHistory = false
         resetProcessEventState()
         historyEvents = []
+        historyEventsByTurn.removeAll()
+        historyRetryStepEvents.removeAll()
+        historyFlowTurnRevision.removeAll()
+        historyBucketCurrentTurn = nil
+        historyLastAppendedSeq = nil
+        officialFlowCache.removeAll()
         historyCursor = nil
         hasMoreHistory = false
         olderHistoryError = nil
@@ -61,11 +70,41 @@ extension ConversationStore {
     /// live event 也进入原始历史，之后向前翻页重建时不会丢失已发生的消息、工具与 turn/end 用量/文件改动。
     internal func appendLiveHistoryEvent(_ event: JSONObject) {
         if let seq = Self.eventSeq(event),
-           let lastSeq = historyEvents.compactMap(Self.eventSeq).last,
+           let lastSeq = historyLastAppendedSeq,
            seq <= lastSeq {
             return
         }
         historyEvents.append(event)
+        indexLiveHistoryEvent(event)
+    }
+
+    /// 增量维护按 turn 分桶与 retry/step 小表（P0-3/P0-4）：有效 turn = 显式 data.turn ?? 运行中 turn/start，
+    /// 与 buildOfficialFlowFromHistory 的 currentTurn 语义逐事件一致；只递增受影响 turn 的证据版本。
+    internal func indexLiveHistoryEvent(_ event: JSONObject) {
+        let type = event["type"] as? String ?? ""
+        let data = event["data"] as? JSONObject ?? [:]
+        let eventTurn = (data["turn"] as? NSNumber)?.intValue
+        if type == "turn/start", let eventTurn { historyBucketCurrentTurn = eventTurn }
+        if let effectiveTurn = eventTurn ?? historyBucketCurrentTurn {
+            historyEventsByTurn[effectiveTurn, default: []].append(event)
+            historyFlowTurnRevision[effectiveTurn, default: 0] &+= 1
+        }
+        if type == "llm/retry" || type == "llm/retry-started" || type == "step/start" || type == "step/end" {
+            historyRetryStepEvents.append(event)
+        }
+        if let seq = Self.eventSeq(event) { historyLastAppendedSeq = seq }
+    }
+
+    /// snapshot/prepend 等全局变化：按当前 historyEvents 全量重建分桶/小表/版本，并整表失效 flow 缓存。
+    /// prepend 可能改变窗口头部无 turn 事件的有效归属，必须从头重算（与 build 的全量扫描语义一致）。
+    internal func rebuildHistoryEventIndexes() {
+        historyEventsByTurn.removeAll(keepingCapacity: true)
+        historyRetryStepEvents.removeAll(keepingCapacity: true)
+        historyFlowTurnRevision.removeAll(keepingCapacity: true)
+        historyBucketCurrentTurn = nil
+        historyLastAppendedSeq = nil
+        officialFlowCache.removeAll()
+        for event in historyEvents { indexLiveHistoryEvent(event) }
     }
 
     /// 同一事件 seq 永远映射到同一消息 UUID；snapshot 初次分配后，翻页重建复用，保护 SwiftUI 滚动锚点。
@@ -193,6 +232,8 @@ extension ConversationStore {
             }
             added.sort { $0.seq < $1.seq }
             historyEvents.insert(contentsOf: added.map { $0.event }, at: 0)
+            // 更早页拼入后全量重建分桶并整表失效缓存（头部无 turn 事件的归属可能改变）。
+            rebuildHistoryEventIndexes()
             hasMoreHistory = more
             olderHistoryError = nil
             rebuildMessagesFromHistory()

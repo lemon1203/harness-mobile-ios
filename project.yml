@@ -9,7 +9,7 @@ options:
 settings:
   base:
     MARKETING_VERSION: "1.0.0"
-    CURRENT_PROJECT_VERSION: "110"
+    CURRENT_PROJECT_VERSION: "111"
     SWIFT_VERSION: "5.0"
 
 targets:
@@ -24,6 +24,7 @@ targets:
       - path: nodejs-project
         type: folder
         buildPhase: resources
+        excludes: ["tests/**", "tests"]
     dependencies:
       # Node 24 for iOS, fetched on CI from digidem/nodejs-mobile v24.24.0-0.
       - framework: vendor/nodejs-mobile/ios/NodeMobile.xcframework
@@ -70,3 +71,45 @@ targets:
         NSPhotoLibraryUsageDescription: "用于读取最新截屏缩略图供你点击添加到聊天，仅在本机处理，不会自动上传。"
         NSCameraUsageDescription: "用于拍摄照片并作为消息图片附件发送，以及扫描电脑上的 AI Hub 配对二维码。"
         NSLocalNetworkUsageDescription: "用于连接你配置的局域网 AI Hub 远程电脑，完成加密配对并只读查看会话；也用于本机茶话间文件服务。只访问你填写的地址。"
+
+  # Unhosted pure-logic unit tests (task-51). The tested app source files are
+  # compiled directly into the test bundle: no dependency on the app target,
+  # no NodeMobile.xcframework, no app launch (NodeHost/engine never initializes).
+  # Keep this list in sync with docs/xctest-plan.md when adding tested files.
+  HarnessMobileTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: HarnessMobileTests
+      - path: HarnessMobile/ChatTimelineWindow.swift
+      - path: HarnessMobile/ChatMetrics.swift
+      - path: HarnessMobile/Theme.swift
+      - path: HarnessMobile/SessionSearchRules.swift
+      - path: HarnessMobile/ModelProviderSupport.swift
+      - path: HarnessMobile/WebSearchEngineSpecs.swift
+      - path: HarnessMobile/AIHubCrypto.swift
+      - path: HarnessMobile/AIHubPairingInvite.swift
+      - path: HarnessMobile/RemoteNetworkLines.swift
+      - path: HarnessMobile/WebEngine.swift
+      - path: HarnessMobile/RemoteHistoryModels.swift
+      - path: HarnessMobile/AIHubDirectError.swift
+      - path: HarnessMobile/AIHubDirectModels.swift
+      - path: HarnessMobile/KeychainStore.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.lemon1203.harnessmobile.tests
+        GENERATE_INFOPLIST_FILE: "YES"
+        SWIFT_EMIT_LOC_STRINGS: "NO"
+
+# Explicit test scheme so `xcodebuild test -scheme HarnessMobileTests` works on
+# CI. The app keeps its own target-level `scheme: {}` (HarnessMobile), so the
+# existing `-scheme HarnessMobile build` IPA flow is unchanged.
+schemes:
+  HarnessMobileTests:
+    build:
+      targets:
+        HarnessMobileTests: all
+    test:
+      config: Debug
+      targets:
+        - HarnessMobileTests
