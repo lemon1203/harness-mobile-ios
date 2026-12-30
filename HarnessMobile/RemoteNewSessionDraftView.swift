@@ -27,6 +27,7 @@ final class RemoteDraftConversationStore: ObservableObject, ConversationStorePro
     @Published private(set) var createdSessionID: String?
 
     /// 同一草稿 key 的首次创建状态（仅内存）：视图销毁重建后仍复用固定 requestId / 已创建会话，避免重复建会话。
+    /// TTL 与插件 `idempotency.js` 的 `WRITE_IDEMPOTENCY_TTL_MS`（5 分钟）对齐：超过后宿主已遗忘该 requestId，复用也无意义。
     private struct PendingCreation: Equatable {
         var requestID: String
         var workspaceID: String
@@ -35,7 +36,7 @@ final class RemoteDraftConversationStore: ObservableObject, ConversationStorePro
         var updatedAt: Date
     }
     private static var pendingCreations: [String: PendingCreation] = [:]
-    private static let pendingCreationTTL: TimeInterval = 600
+    private static let pendingCreationTTL: TimeInterval = 300
 
     /// 首次发送内容对应的固定 clientMessageId（同内容重试复用，幂等）。
     private struct PendingFirstSend: Equatable {
@@ -120,9 +121,10 @@ final class RemoteDraftConversationStore: ObservableObject, ConversationStorePro
         return granted.contains("dispatch") && granted.contains("input")
     }
 
-    /// 首次发送门控：`session/new` 需 dispatch，`session/send` 需 input；带图片/文件时上传还需 transfer。
+    /// 首次发送门控：`session/new` 需 dispatch，`session/send` 需 input；仅当本次发送会走 `/upload/*`（任意文件、超过内联上限的大图）时才需 transfer，
+    /// 纯内联小图随 `session/send` 的 data 直传，只需 input（与插件 0.5.233 口径一致）。
     /// 所有原因均来自真实状态/权限位，不放假可用态。
-    private func firstSendDisabledReason(hasAttachments: Bool) -> String? {
+    private func firstSendDisabledReason(needsUpload: Bool) -> String? {
         if state.needsRepair || state.status == .unpaired { return "凭据已失效，请重新配对" }
         if state.isLoading || state.status == .connecting { return "正在连接远程电脑，请稍候…" }
         if state.status == .offline { return "远程电脑当前离线，无法新建会话" }
@@ -136,8 +138,8 @@ final class RemoteDraftConversationStore: ObservableObject, ConversationStorePro
         if !granted.contains("input") {
             return "当前电脑未授予输入权限（input），无法发送消息"
         }
-        if hasAttachments, !granted.contains("transfer") {
-            return "当前电脑未授予文件传输权限（transfer），无法发送图片或文件"
+        if needsUpload, !granted.contains("transfer") {
+            return "当前电脑未授予文件传输权限（transfer），无法上传文件或超过内联上限的大图"
         }
         // 已发起创建（requestId 已固定/会话已返回）：重试只需网络与权限，不再受预设/工作区目录刷新影响。
         if welcomeSelectionLocked { return nil }
@@ -153,8 +155,17 @@ final class RemoteDraftConversationStore: ObservableObject, ConversationStorePro
         return nil
     }
 
-    /// 欢迎页/只读栏共用：不带附件时的首个禁用原因（附件相关的 transfer 校验在真实发送时再做）。
-    var welcomeDisabledReason: String? { firstSendDisabledReason(hasAttachments: false) }
+    /// 与 `RemoteConversationStore.prepareDraftOutboundImages` / `prepareDraftOutboundFiles` 同一口径：
+    /// 任意文件附件都走收件箱上传；图片总字节（内联上限取同一常量）超过上限时逐张走 `/upload/*`；两者都需 transfer。
+    /// 纯内联小图不走上传，不需要 transfer。
+    static func firstSendRequiresTransfer(images: [Data], files: [PendingFileAttachment]) -> Bool {
+        if !files.isEmpty { return true }
+        let totalBytes = images.reduce(0) { $0 + $1.count }
+        return totalBytes > RemoteConversationStore.inlineImageByteLimit
+    }
+
+    /// 欢迎页/只读栏共用：不带附件时的首个禁用原因（附件相关的 transfer 校验在真实发送时按草稿附件判定）。
+    var welcomeDisabledReason: String? { firstSendDisabledReason(needsUpload: false) }
 
     var welcomeControlsDisabled: Bool { isSending || welcomeDisabledReason != nil }
 
@@ -367,8 +378,8 @@ final class RemoteDraftConversationStore: ObservableObject, ConversationStorePro
         guard !trimmed.isEmpty || !images.isEmpty || !draftImageSnapshot.isEmpty || !draftFileSnapshot.isEmpty else {
             return
         }
-        let hasAttachments = !images.isEmpty || !draftImageSnapshot.isEmpty || !draftFileSnapshot.isEmpty
-        if let reason = firstSendDisabledReason(hasAttachments: hasAttachments) {
+        let needsUpload = Self.firstSendRequiresTransfer(images: images, files: draftFileSnapshot)
+        if let reason = firstSendDisabledReason(needsUpload: needsUpload) {
             errorText = reason
             return
         }

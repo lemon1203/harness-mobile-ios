@@ -542,49 +542,4 @@ extension RemoteConnectionState {
         }
     }
 
-    /// 在指定远程工作区新建空白会话（dispatch）。pending 期间工作区 `+` 可显示转圈并防重复。
-    /// 成功返回真实 sessionId 构造的新行（不写入 sessions 假列表），随后由 finishSuccessfulWrite 做 fresh=1 三读；
-    /// 响应缺少 sessionId 时保留“结果不确定”语义：给明确失败提示并返回 nil。
-    @discardableResult
-    func createSession(workspaceID: String,
-                       profile: ConnectionProfile,
-                       agentPreset: String? = nil) async -> RemoteSessionRow? {
-        let key = RemoteWriteKey.workspace(workspaceID)
-        guard prepareWrite(key: key) else { return nil }
-        defer { endWrite(key) }
-        guard let client = writeClientOrReportUnavailable() else { return nil }
-        let generation = sessionGeneration
-        let workspaceTitle = workspaceItems.first(where: { $0.id == workspaceID })?.title ?? "工作区"
-        do {
-            let reply = try await client.newSession(workspaceId: workspaceID, agentPreset: agentPreset)
-            guard sessionGeneration == generation, !Task.isCancelled else { return nil }
-            guard let rawSessionID = reply["sessionId"] as? String else {
-                archivedActionSuccess = nil
-                archivedActionError = "电脑端已返回新建结果，但缺少新会话 ID。请刷新列表确认会话是否已创建，再决定是否重试。"
-                return nil
-            }
-            let sessionID = rawSessionID.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !sessionID.isEmpty else {
-                archivedActionSuccess = nil
-                archivedActionError = "电脑端已返回新建结果，但缺少新会话 ID。请刷新列表确认会话是否已创建，再决定是否重试。"
-                return nil
-            }
-            let row = RemoteSessionRow(id: sessionID,
-                                       title: "新会话",
-                                       running: false,
-                                       updatedAt: nil,
-                                       preview: nil,
-                                       pinned: false,
-                                       pendingInteraction: nil)
-            await finishSuccessfulWrite(profile: profile,
-                                        generation: generation,
-                                        successText: nil)
-            return row
-        } catch {
-            guard sessionGeneration == generation, !Task.isCancelled else { return nil }
-            handleWriteFailure(error)
-            return nil
-        }
-    }
-
 }

@@ -80,116 +80,211 @@ extension ChatView {
         // 同一次求值里每个可见行只计算一次官方过程 context，并据此选出唯一的尾部运行状态。
         let contexts = rows.map { officialContext(for: $0, snapshot: snapshot) }
         let runningStatus = reachTail ? officialRunningStatus(in: contexts) : nil
-        return VStack(alignment: .leading, spacing: HMChatMetrics.flowGap) {
-            if rows.isEmpty && !store.isSending {
-                emptyState
-            }
-            if store.usesExplicitOlderHistoryLoading {
-                if start == 0 {
-                    ChatRemoteOlderHistoryBar(store: store,
-                                              pullArmed: remoteOlderPullArmed,
-                                              onLoad: { beginRemoteOlderLoad() })
-                } else {
-                    ChatLoadOlderTrigger(
-                        timelineTop: timelineTop,
-                        settled: true,
-                        taskKey: [sessionKey, firstDrawnID, ids.first],
-                        isLoading: false,
-                        errorMessage: nil,
-                        hiddenCount: start,
-                        load: { await loadOlderPart(start: start, ids: ids) },
-                        lead: 1
-                    )
-                }
-            } else if start > 0 {
+        // 结构性拆分：VStack 内容按「前导触发器 / 行列表 / 尾部」三块交给独立的小 builder，
+        // 外层修饰链拆成两个泛型函数，避免单个巨型 @ViewBuilder 让类型检查超时（CI #109 exit 65）。
+        let stack = timelineRowsStack(snapshot: snapshot,
+                                      range: range,
+                                      rows: rows,
+                                      contexts: contexts,
+                                      runningStatus: runningStatus)
+        let framed = timelineRowsFrame(stack, viewport: viewport, start: start, ids: ids)
+        return timelineRowsBackgrounds(framed, start: start, ids: ids, drawnKey: drawnKey)
+    }
+
+    /// 时间线 VStack 本体：三块内容按原顺序排列，间距/对齐与原实现一致。
+    @ViewBuilder
+    private func timelineRowsStack(snapshot: ChatTimelineRenderSnapshot<Store>,
+                                   range: Range<Int>,
+                                   rows: [ChatMessage],
+                                   contexts: [OfficialMessageContext?],
+                                   runningStatus: OfficialRunningStatusState?) -> some View {
+        let start = range.lowerBound
+        let end = range.upperBound
+        let ids = snapshot.ids
+        let firstDrawnID: String? = ids.indices.contains(start) ? ids[start] : nil
+        let lastDrawnID: String? = ids.indices.contains(end - 1) ? ids[end - 1] : nil
+        let reachTail = end >= ids.count
+        VStack(alignment: .leading, spacing: HMChatMetrics.flowGap) {
+            timelineLeadingContent(rows: rows, start: start, firstDrawnID: firstDrawnID, ids: ids)
+            timelineRowsList(rows: rows, contexts: contexts, snapshot: snapshot)
+            timelineTrailingContent(snapshot: snapshot,
+                                    firstDrawnID: firstDrawnID,
+                                    lastDrawnID: lastDrawnID,
+                                    ids: ids,
+                                    reachTail: reachTail,
+                                    runningStatus: runningStatus)
+        }
+    }
+
+    /// 前导块：空态 + 三种「加载更早」触发器（远程显式加载 / 窗口上方隐藏行 / 本机分页），条件与参数与原实现一致。
+    @ViewBuilder
+    private func timelineLeadingContent(rows: [ChatMessage],
+                                        start: Int,
+                                        firstDrawnID: String?,
+                                        ids: [String]) -> some View {
+        if rows.isEmpty && !store.isSending {
+            emptyState
+        }
+        if store.usesExplicitOlderHistoryLoading {
+            if start == 0 {
+                ChatRemoteOlderHistoryBar(store: store,
+                                          pullArmed: remoteOlderPullArmed,
+                                          onLoad: { beginRemoteOlderLoad() })
+            } else {
                 ChatLoadOlderTrigger(
                     timelineTop: timelineTop,
-                    settled: timeline.settled,
+                    settled: true,
                     taskKey: [sessionKey, firstDrawnID, ids.first],
                     isLoading: false,
                     errorMessage: nil,
                     hiddenCount: start,
-                    load: { await loadOlderPart(start: start, ids: ids) }
-                )
-            } else if store.hasMoreHistory {
-                ChatLoadOlderTrigger(
-                    timelineTop: timelineTop,
-                    settled: timeline.settled,
-                    taskKey: [sessionKey, ids.first, ids.first],
-                    isLoading: store.isLoadingOlderHistory,
-                    errorMessage: store.olderHistoryError,
-                    hiddenCount: 0,
-                    load: { await loadOlderPage() }
+                    load: { await loadOlderPart(start: start, ids: ids) },
+                    lead: 1
                 )
             }
-            ForEach(rows.indices, id: { rows[$0].id }) { index in
-                let message = rows[index]
-                let topGap: CGFloat = message.role == .user && rows.first?.id != message.id
-                    ? HMChatMetrics.turnGap - HMChatMetrics.flowGap : 0
-                let bottomGap: CGFloat = message.role == .user && message.id != rows.last?.id
-                    ? HMChatMetrics.turnGap - HMChatMetrics.flowGap : 0
-                timelineMessageItem(message, context: contexts[index], snapshot: snapshot)
-                    .padding(.top, topGap)
-                    .padding(.bottom, bottomGap)
-            }
-            if !reachTail {
-                ChatWindowMoreTrigger(
-                    timelineTop: timelineTop,
-                    taskKey: [sessionKey, firstDrawnID, lastDrawnID, ids.last],
-                    load: { await loadNewerPart(in: ids) }
-                )
-            }
-            if reachTail,
-               store.showsLiveActivityBlock,
-               store.turnStartedAt != nil,
-               snapshot.messages.last?.role != .assistant,
-               snapshot.messages.last.flatMap { store.activityGroup(for: $0) } == nil,
-               store.liveActivityGroup != nil {
-                ActivityBlock(store: store, backend: store.activityDisplayBackend)
-                     .id("activity-live")
-            }
-            // 运行状态作为时间线尾部的独立兄弟行（对齐 fish-pocket RunningIndicator）：
-            // 流式正文增高只推动它上面的内容，这一行稳定贴底、不随每行重排/重置 shimmer。
-            // 仅在窗口到达已加载尾部时渲染，跳转/中段窗口不会出现虚假的运行行，也不改变窗口范围。
-            if let runningStatus {
-                OfficialRunningStatusView(startedAt: runningStatus.startedAt)
-                    .id("hm-official-running-status")
-            }
-            Color.clear
-                .frame(height: 1)
-                .modifier(ChatLegacyBottomFollow(atBottom: $followBottom))
-                .id(chatBottomAnchorID)
-                .accessibilityHidden(true)
+        } else if start > 0 {
+            ChatLoadOlderTrigger(
+                timelineTop: timelineTop,
+                settled: timeline.settled,
+                taskKey: [sessionKey, firstDrawnID, ids.first],
+                isLoading: false,
+                errorMessage: nil,
+                hiddenCount: start,
+                load: { await loadOlderPart(start: start, ids: ids) }
+            )
+        } else if store.hasMoreHistory {
+            ChatLoadOlderTrigger(
+                timelineTop: timelineTop,
+                settled: timeline.settled,
+                taskKey: [sessionKey, ids.first, ids.first],
+                isLoading: store.isLoadingOlderHistory,
+                errorMessage: store.olderHistoryError,
+                hiddenCount: 0,
+                load: { await loadOlderPage() }
+            )
         }
-        .padding(.horizontal, HMChatMetrics.contentGutter)
-        .padding(.top, 12 + topContentInset)
-        .padding(.bottom, 2)
-        .frame(maxWidth: HMChatMetrics.readableWidth, alignment: .leading)
-        .frame(maxWidth: .infinity)
-        .onGeometryChange(for: ChatTimelineFill.self) { geometry in
-            ChatTimelineFill(height: geometry.size.height,
-                             room: geometry.bounds(of: .scrollView)?.height ?? 0)
-        } action: { fill in
-            timeline.short = fill.room > 0 && fill.height < fill.room
-            guard timeline.short, start > 0 else { return }
-            if store.usesExplicitOlderHistoryLoading || !timeline.window.followsTail {
-                expandOlderWindow(to: ChatTimelineWindow.back(from: start), in: ids)
-            } else {
-                timeline.hold(ChatTimelineWindow.back(from: start), in: ids, session: sessionKey)
-            }
+    }
+
+    /// 行列表：首/末行 id 每次求值只取一次，逐行交给 `timelineRowView`。
+    @ViewBuilder
+    private func timelineRowsList(rows: [ChatMessage],
+                                  contexts: [OfficialMessageContext?],
+                                  snapshot: ChatTimelineRenderSnapshot<Store>) -> some View {
+        let firstRowID: UUID? = rows.first?.id
+        let lastRowID: UUID? = rows.last?.id
+        // ForEach(_:id:content:) 的 id 形参是 KeyPath，不能用闭包；用 enumerated 保留 offset 下标，
+        // 行身份仍为消息 UUID（\.element.id），不用 \.self（index 身份会在窗口平移时改变行状态）。
+        ForEach(Array(rows.enumerated()), id: \.element.id) { pair in
+            timelineRowView(message: pair.element,
+                            context: contexts[pair.offset],
+                            snapshot: snapshot,
+                            firstID: firstRowID,
+                            lastID: lastRowID)
         }
-        .frame(minHeight: max(viewport.size.height, 1), alignment: .top)
-        .background(HMChatScrollBoundsBridge())
-        .background(HMChatDragKeyboardDismissBridge())
-        .background(ChatScrollViewFinder(viewport: timeline))
-        .onChange(of: drawnKey, initial: true) { _, drawn in
-            guard drawn != nil else { return }
-            // 只在初始/切会话（窗口 session 尚未建立）时把已画行记入窗口；
-            // 跳转/展开/裁剪后的窗口由 focus/expand/trim 维护，hold 会把 48 行压回 16 行尾窗且无补偿，不能在这里重复调用。
-            if timeline.window.session != sessionKey {
-                timeline.hold(start, in: ids, session: sessionKey)
-            }
+    }
+
+    /// 尾部块：窗口向下展开触发器 / 实时活动块 / 唯一运行状态行 / 底部哨兵，顺序与修饰符与原实现一致。
+    @ViewBuilder
+    private func timelineTrailingContent(snapshot: ChatTimelineRenderSnapshot<Store>,
+                                         firstDrawnID: String?,
+                                         lastDrawnID: String?,
+                                         ids: [String],
+                                         reachTail: Bool,
+                                         runningStatus: OfficialRunningStatusState?) -> some View {
+        if !reachTail {
+            ChatWindowMoreTrigger(
+                timelineTop: timelineTop,
+                taskKey: [sessionKey, firstDrawnID, lastDrawnID, ids.last],
+                load: { await loadNewerPart(in: ids) }
+            )
         }
+        if reachTail,
+           store.showsLiveActivityBlock,
+           store.turnStartedAt != nil,
+           snapshot.messages.last?.role != .assistant,
+           snapshot.messages.last.flatMap { store.activityGroup(for: $0) } == nil,
+           store.liveActivityGroup != nil {
+            ActivityBlock(store: store, backend: store.activityDisplayBackend)
+                 .id("activity-live")
+        }
+        // 运行状态作为时间线尾部的独立兄弟行（对齐 fish-pocket RunningIndicator）：
+        // 流式正文增高只推动它上面的内容，这一行稳定贴底、不随每行重排/重置 shimmer。
+        // 仅在窗口到达已加载尾部时渲染，跳转/中段窗口不会出现虚假的运行行，也不改变窗口范围。
+        if let runningStatus {
+            OfficialRunningStatusView(startedAt: runningStatus.startedAt)
+                .id("hm-official-running-status")
+        }
+        Color.clear
+            .frame(height: 1)
+            .modifier(ChatLegacyBottomFollow(atBottom: $followBottom))
+            .id(chatBottomAnchorID)
+            .accessibilityHidden(true)
+    }
+
+    /// 行间距：user 行不在窗口首/末位置时，上/下各补 `turnGap - flowGap`（VStack 自带 flowGap，合成 turnGap）。
+    /// `firstID`/`lastID` 为 nil（窗口为空）时与任意 id 都不相等，和原来 `rows.first?.id != message.id` 的语义一致。
+    private func timelineRowGaps(for message: ChatMessage, firstID: UUID?, lastID: UUID?) -> (top: CGFloat, bottom: CGFloat) {
+        let gap: CGFloat = HMChatMetrics.turnGap - HMChatMetrics.flowGap
+        guard message.role == .user else { return (top: 0, bottom: 0) }
+        return (top: firstID != message.id ? gap : 0, bottom: lastID != message.id ? gap : 0)
+    }
+
+    /// 单行：只做间距计算 + 两次 padding，不含条件分支，便于类型检查。
+    @ViewBuilder
+    private func timelineRowView(message: ChatMessage,
+                                 context: OfficialMessageContext?,
+                                 snapshot: ChatTimelineRenderSnapshot<Store>,
+                                 firstID: UUID?,
+                                 lastID: UUID?) -> some View {
+        let gaps = timelineRowGaps(for: message, firstID: firstID, lastID: lastID)
+        return timelineMessageItem(message, context: context, snapshot: snapshot)
+            .padding(.top, gaps.top)
+            .padding(.bottom, gaps.bottom)
+    }
+
+    /// 外层尺寸修饰：内容边距 / 可读宽度 / 高度测量（短内容自动向上补窗）/ 最小高度撑满视口。
+    private func timelineRowsFrame<Base: View>(_ base: Base,
+                                               viewport: GeometryProxy,
+                                               start: Int,
+                                               ids: [String]) -> some View {
+        return base
+            .padding(.horizontal, HMChatMetrics.contentGutter)
+            .padding(.top, 12 + topContentInset)
+            .padding(.bottom, 2)
+            .frame(maxWidth: HMChatMetrics.readableWidth, alignment: .leading)
+            .frame(maxWidth: .infinity)
+            .onGeometryChange(for: ChatTimelineFill.self) { geometry in
+                ChatTimelineFill(height: geometry.size.height,
+                                 room: geometry.bounds(of: .scrollView)?.height ?? 0)
+            } action: { fill in
+                timeline.short = fill.room > 0 && fill.height < fill.room
+                guard timeline.short, start > 0 else { return }
+                if store.usesExplicitOlderHistoryLoading || !timeline.window.followsTail {
+                    expandOlderWindow(to: ChatTimelineWindow.back(from: start), in: ids)
+                } else {
+                    timeline.hold(ChatTimelineWindow.back(from: start), in: ids, session: sessionKey)
+                }
+            }
+            .frame(minHeight: max(viewport.size.height, 1), alignment: .top)
+    }
+
+    /// 外层背景与窗口事件：滚动边界 / 拖动收键盘 / 视口测量桥 + 首次绘出的窗口登记。
+    private func timelineRowsBackgrounds<Base: View>(_ base: Base,
+                                                     start: Int,
+                                                     ids: [String],
+                                                     drawnKey: [String]?) -> some View {
+        return base
+            .background(HMChatScrollBoundsBridge())
+            .background(HMChatDragKeyboardDismissBridge())
+            .background(ChatScrollViewFinder(viewport: timeline))
+            .onChange(of: drawnKey, initial: true) { _, drawn in
+                guard drawn != nil else { return }
+                // 只在初始/切会话（窗口 session 尚未建立）时把已画行记入窗口；
+                // 跳转/展开/裁剪后的窗口由 focus/expand/trim 维护，hold 会把 48 行压回 16 行尾窗且无补偿，不能在这里重复调用。
+                if timeline.window.session != sessionKey {
+                    timeline.hold(start, in: ids, session: sessionKey)
+                }
+            }
     }
 
     /// 远程非尾部窗口向下展开一段；展开后若上沿超出上限，隔帧再从上方裁剪（避免两端补偿互相抵消）。

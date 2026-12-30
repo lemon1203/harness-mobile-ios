@@ -283,7 +283,8 @@ struct WebSearchSettingsView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
-        .hmCard(radius: 14, fill: HMColor.field, shadow: false)
+        // 与 searxngCard/apiKeyCard 一致：外层 surface 分组容器上用 surfaceMuted，浅/深色下边界可辨。
+        .hmCard(radius: 14, fill: HMColor.surfaceMuted, shadow: false)
     }
 
     private func orderMoveButton(systemName: String, enabled: Bool, label: String, action: @escaping () -> Void) -> some View {
@@ -315,7 +316,8 @@ struct WebSearchSettingsView: View {
             .foregroundStyle(supportsFetch ? HMColor.accent : HMColor.textSecondary)
             .padding(.horizontal, 7)
             .frame(height: 20)
-            .background((supportsFetch ? HMColor.accentSoft : HMColor.surfaceMuted), in: Capsule())
+            // 「仅搜索」用 canvas：所在内层卡/优先级行均为 surfaceMuted，避免徽标底色与卡底色同色不可辨。
+            .background((supportsFetch ? HMColor.accentSoft : HMColor.canvas), in: Capsule())
     }
 
     private func searxngCard(_ spec: WebSearchEngineSpecs.Spec) -> some View {
@@ -508,7 +510,8 @@ struct WebSearchSettingsView: View {
             }
         }
         .padding(12)
-        .hmCard(radius: 12, fill: HMColor.field, shadow: false)
+        // 外层测试分组容器为 surface，内层结果行改 surfaceMuted 与同文件其它内层卡保持同一层次。
+        .hmCard(radius: 12, fill: HMColor.surfaceMuted, shadow: false)
     }
 
     private var hasCustomConfig: Bool {

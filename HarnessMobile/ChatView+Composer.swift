@@ -403,7 +403,7 @@ extension ChatView {
                     }
                 }
                 .foregroundStyle(HMColor.textSecondary)
-                .frame(height: 44)
+                .frame(minWidth: horizontalSizeClass == .compact ? 44 : nil, minHeight: 44)
                 .contentShape(Rectangle())
             }
             .buttonStyle(HMScaleButtonStyle())
@@ -437,7 +437,7 @@ extension ChatView {
                 }
             }
             .foregroundStyle(danger ? HMColor.warning : HMColor.textSecondary)
-            .frame(height: 44)
+            .frame(minWidth: horizontalSizeClass == .compact ? 44 : nil, minHeight: 44)
             .contentShape(Rectangle())
         }
         .buttonStyle(HMScaleButtonStyle())
