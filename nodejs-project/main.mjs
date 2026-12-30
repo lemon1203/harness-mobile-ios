@@ -14,6 +14,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isAttachmentLocalModuleURL, patchAttachmentLocalSource } from './patches/attachment-local-ios.mjs';
 import { installSafeIntlSegmenter, shouldInstallSafeIntlSegmenter } from './patches/intl-segmenter-ios.mjs';
 import { ensureWebSearchFreeProfilePatch } from './patches/ensure-web-search-free-profile-patch.mjs';
+import { repairStaleContainerState } from './container-path-repair.mjs';
 
 const scriptDirectory = path.dirname(fileURLToPath(import.meta.url));
 const data = process.env.HARNESS_MOBILE_DATA;
@@ -304,6 +305,21 @@ process.stderr.write = function patchedStderr(chunk, encoding, callback) {
 // ---- boot official dsh web profile ----------------------------------------
 
 async function main() {
+  // A reinstall / re-sign gives the app a new data-container UUID, while DSH
+  // still has the old container's absolute paths persisted (workspace.json,
+  // projection caches, session project directories). Repair that before the
+  // engine opens its storages; otherwise session/create tries to mkdir the
+  // stale path and fails with EPERM. Best-effort: never block startup.
+  try {
+    const repair = repairStaleContainerState({ dataRoot: dirs.root, dshHome: dirs.dshHome, log });
+    if (repair.skipped) log(`container-repair: skipped (${repair.reason || 'not applicable'})`);
+    else if (repair.error) log(`container-repair: completed with errors: ${repair.error}`);
+    else if (repair.changed) {
+      log(`container-repair: applied; workspaces kept=${repair.workspaces.kept.length} remapped=${repair.workspaces.remapped.length} dropped=${repair.workspaces.dropped.length} projcache=${repair.projcacheQuarantined.length} sessionDirs=${repair.sessionDirsQuarantined.length}`);
+    } else log('container-repair: nothing to repair');
+  } catch (error) {
+    log('container-repair: failed, continuing startup: ' + (error?.stack || error));
+  }
   const modulesRoot = process.env.HARNESS_MOBILE_ENGINE_ROOT || path.join(scriptDirectory, 'node_modules');
   const dshBin = path.join(modulesRoot, '@deepseek-ai', 'dsh', 'lib', 'bin.js');
   if (!fs.existsSync(dshBin)) throw new Error(`DSH entry not found: ${dshBin}`);

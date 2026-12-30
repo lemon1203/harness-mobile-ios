@@ -287,7 +287,7 @@ struct LocalSidebarPage: View {
                 Button {
                     HMHaptics.tap()
                     Task {
-                        await chat.startNewSession(in: workspace)
+                        _ = await chat.startNewSession(in: workspace)
                         if let id = chat.currentSessionID { onOpenChat(id) }
                     }
                 } label: {

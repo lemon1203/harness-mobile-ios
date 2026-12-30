@@ -10,7 +10,7 @@ struct ContentView: View {
     @StateObject private var rootSearch = HMRootSearchState()
     @StateObject private var metadata = SessionLocalMetadataStore()
     @State private var selectedSource: HMRootSource = .local
-    @State private var drawerPresented = true
+    @State private var drawerPresented = false
     @State private var activeChat: HMActiveChat?
     @State private var activeRemoteRow: RemoteSessionRow?
     @State private var addWorkspacePresentation: HMRootAddWorkspacePresentation?
@@ -18,6 +18,10 @@ struct ContentView: View {
     @State private var utilitySheet: HMRootUtilitySheet?
     @State private var didAttemptRestore = false
     @State private var localRestoreInFlight = false
+    @State private var remoteRestoreInFlight = false
+    @State private var localNavigationInFlight = false
+    @State private var localNavigationToken = 0
+    @State private var localDraftInFlight = false
     @State private var drawerCloseToken = 0
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -85,24 +89,27 @@ struct ContentView: View {
     @MainActor
     private func openLocalNotificationDestination(_ sessionID: String) {
         didAttemptRestore = true
+        let navToken = beginLocalNavigation()
         cancelScheduledDrawerClose()
         selectedSource = .local
         Task { @MainActor in
             if !chat.isReady {
                 for _ in 0..<50 {
                     try? await Task.sleep(for: .milliseconds(100))
-                    if Task.isCancelled { return }
+                    if Task.isCancelled { endLocalNavigation(navToken); return }
                     if chat.isReady { break }
                 }
             }
             guard chat.isReady else {
-                drawerPresented = true
+                HMRootLastChatStore.save(nil)
+                showLocalDraft(navigationToken: navToken)
                 return
             }
             await chat.loadSessions()
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled else { endLocalNavigation(navToken); return }
             guard chat.sessions.contains(where: { $0.id == sessionID && !chat.archivedSessionIDs.contains($0.id) }) else {
-                drawerPresented = true
+                HMRootLastChatStore.save(nil)
+                showLocalDraft(navigationToken: navToken)
                 return
             }
             selectLocalSession(sessionID)
@@ -112,22 +119,26 @@ struct ContentView: View {
     @MainActor
     private func openRemoteNotificationDestination(profileID: UUID, sessionID: String) {
         didAttemptRestore = true
+        let navToken = beginLocalNavigation()
         cancelScheduledDrawerClose()
         guard let profile = registry.profiles.first(where: { $0.id == profileID }) else {
             selectedSource = .local
-            drawerPresented = true
+            HMRootLastChatStore.save(nil)
+            showLocalDraft(navigationToken: navToken)
             return
         }
         selectedSource = .remote(profileID: profileID)
         let state = registry.state(for: profileID)
         Task { @MainActor in
             await ensureLoaded(profile: profile)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled else { endLocalNavigation(navToken); return }
             guard state.status == .online, !state.needsRepair,
                   let row = state.sessions.first(where: { $0.id == sessionID }) else {
-                drawerPresented = true
+                if state.status == .online, !state.needsRepair { HMRootLastChatStore.save(nil) }
+                showLocalDraft(navigationToken: navToken)
                 return
             }
+            endLocalNavigation(navToken)
             selectRemoteSession(profile: profile, row: row)
         }
     }
@@ -211,7 +222,7 @@ struct ContentView: View {
             activeChat = nil
             activeRemoteRow = nil
             HMRootLastChatStore.save(nil)
-            drawerPresented = true
+            showLocalDraft()
         }
         if case .some(.remote(let profileID)) = addWorkspacePresentation, !ids.contains(profileID) {
             addWorkspacePresentation = nil
@@ -271,6 +282,7 @@ struct ContentView: View {
             if ready {
                 if !handlePendingNotificationTapIfNeeded() {
                     prepareRestoreIfNeeded()
+                    ensureLocalDraftSession()
                 }
             }
         }
@@ -286,6 +298,13 @@ struct ContentView: View {
         }
         .onChange(of: chat.sessions) { _, _ in
             if !didAttemptRestore { prepareRestoreIfNeeded() }
+            ensureLocalDraftSession()
+        }
+        .onChange(of: chat.selectedModel) { _, _ in
+            ensureLocalDraftSession()
+        }
+        .onChange(of: chat.localNavigationCommitVersion) { _, _ in
+            reconcileLocalNavigationCommit()
         }
         .onChange(of: chat.isSending) { oldValue, newValue in
             handleLocalSendingChange(from: oldValue, to: newValue)
@@ -329,64 +348,125 @@ struct ContentView: View {
 
     @ViewBuilder
     private var baseSessionPage: some View {
-        if let activeChat {
-            switch activeChat {
-            case .local:
-                ChatDetailView(chat: chat,
-                               onOpenDrawer: { drawerPresented = true },
-                               onSelectSession: { selectLocalSession($0) })
-            case .remote(let profileID, let sessionID):
-                if let profile = registry.profiles.first(where: { $0.id == profileID }),
-                   let row = activeRemoteRow, row.id == sessionID {
-                    NavigationStack {
-                        RemoteChatView(profile: profile,
-                                       session: row,
-                                       drafts: remoteDrafts,
-                                       onOpenDrawer: { drawerPresented = true },
-                                       workspaceIDProvider: {
-                                           remoteWorkspaceID(profileID: profile.id, sessionID: row.id)
-                                       },
-                                       remoteStateProvider: {
-                                           registry.state(for: profile.id)
-                                       },
-                                       workspaceLocationProvider: {
-                                           remoteWorkspaceLocation(profileID: profile.id, sessionID: row.id)
-                                       },
-                                       modelInputAllowedProvider: {
-                                           registry.state(for: profile.id).permissionGranted("input") != false
-                                       },
-                                       onOpenRemoteSession: { child in
-                                           selectRemoteSession(profile: profile, row: child)
-                                       })
-                            .id("\(profile.id.uuidString)|\(sessionID)")
-                    }
-                } else {
-                    neutralBase
+        if case .some(.remote(let profileID, let sessionID)) = activeChat {
+            if let profile = registry.profiles.first(where: { $0.id == profileID }),
+               let row = activeRemoteRow, row.id == sessionID {
+                NavigationStack {
+                    RemoteChatView(profile: profile,
+                                   session: row,
+                                   drafts: remoteDrafts,
+                                   onOpenDrawer: { drawerPresented = true },
+                                   workspaceIDProvider: {
+                                       remoteWorkspaceID(profileID: profile.id, sessionID: row.id)
+                                   },
+                                   remoteStateProvider: {
+                                       registry.state(for: profile.id)
+                                   },
+                                   workspaceLocationProvider: {
+                                       remoteWorkspaceLocation(profileID: profile.id, sessionID: row.id)
+                                   },
+                                   modelInputAllowedProvider: {
+                                       registry.state(for: profile.id).permissionGranted("input") != false
+                                   },
+                                   onOpenRemoteSession: { child in
+                                       selectRemoteSession(profile: profile, row: child)
+                                   })
+                        .id("\(profile.id.uuidString)|\(sessionID)")
                 }
+            } else {
+                localDraftPage
             }
         } else {
-            neutralBase
+            localDraftPage
         }
     }
 
-    private var neutralBase: some View {
-        ZStack(alignment: .topLeading) {
-            HMBackdrop()
-            Button {
-                HMHaptics.snap()
-                drawerPresented = true
-            } label: {
-                Image(systemName: "line.3.horizontal")
-                    .font(.system(size: 16, weight: .medium))
-                    .foregroundStyle(HMColor.textPrimary)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .modifier(HMGlassCapsuleModifier())
-            .buttonStyle(.plain)
-            .padding(.top, 8)
-            .padding(.leading, 12)
-            .accessibilityLabel("打开会话抽屉")
+    /// 新建会话草稿页（本地空态欢迎页）：与会话页同一实体，抽屉关闭时即首屏。
+    private var localDraftPage: some View {
+        ChatDetailView(chat: chat,
+                       onOpenDrawer: { drawerPresented = true },
+                       onSelectSession: { selectLocalSession($0) })
+    }
+
+    /// 首屏/恢复失败统一落到本地新建会话草稿页，恢复期间抽屉始终关闭，绝不先露根页。
+    @MainActor
+    private func showLocalDraft(persistDraft: Bool = true, navigationToken: Int? = nil) {
+        if let navigationToken {
+            // 旧导航已不是最新归属：安静退出，不覆盖新导航的 flag/状态。
+            guard navigationToken == localNavigationToken else { return }
+            endLocalNavigation(navigationToken)
+        } else {
+            localNavigationToken += 1
+            localNavigationInFlight = false
+        }
+        if !localDraftInFlight { cancelScheduledDrawerClose() }
+        activeChat = nil
+        activeRemoteRow = nil
+        drawerPresented = false
+        // token 已递增，单调的在途恢复标记，避免阻塞草稿会话补建。
+        localRestoreInFlight = false
+        remoteRestoreInFlight = false
+        ensureLocalDraftSession(forceFresh: chat.sessionId != nil, persistDraft: persistDraft)
+    }
+
+    /// 开启带归属 token 的本地导航阻断；只有最新 token 能清零，避免旧任务提前放闸。
+    @MainActor
+    private func beginLocalNavigation() -> Int {
+        localNavigationToken += 1
+        localNavigationInFlight = true
+        return localNavigationToken
+    }
+
+    @MainActor
+    private func endLocalNavigation(_ token: Int) {
+        guard token == localNavigationToken else { return }
+        localNavigationInFlight = false
+    }
+
+    /// 欢迎页/侧栏直接调用 store.startNewSession 完成后同步 activeChat 与 last-chat。
+    @MainActor
+    private func reconcileLocalNavigationCommit() {
+        guard !localNavigationInFlight, !localDraftInFlight,
+              !localRestoreInFlight, !remoteRestoreInFlight,
+              chat.isReady, let id = chat.currentSessionID,
+              chat.activeFollowSessionID == id else { return }
+        if case .local(let current) = activeChat {
+            if current == id { return }
+        } else if activeChat != nil {
+            return  // 远程会话不受本机直接导航影响
+        }
+        let target = HMActiveChat.local(sessionID: id)
+        activeChat = target
+        HMRootLastChatStore.save(target)
+    }
+
+    /// 草稿页需要真实 sessionId 才能发送；引擎就绪且有模型时创建/复用空白会话并写 last-chat。
+    /// forceFresh：本地 store 仍停留在旧会话时强制切到空白，避免复用旧历史。
+    @MainActor
+    private func ensureLocalDraftSession(forceFresh: Bool = false, persistDraft: Bool = true) {
+        guard didAttemptRestore, activeChat == nil, chat.isReady,
+              !localDraftInFlight, !localRestoreInFlight, !remoteRestoreInFlight,
+              !localNavigationInFlight else { return }
+        if !forceFresh, chat.sessionId != nil { return }
+        let previousSessionID = chat.currentSessionID
+        let previousWasBlank = chat.messages.isEmpty
+        let previousGeneration = chat.localNavigationGeneration
+        localDraftInFlight = true
+        let token = drawerCloseToken
+        Task { @MainActor in
+            defer { localDraftInFlight = false }
+            let succeeded = await chat.startNewSession()
+            guard !Task.isCancelled, token == drawerCloseToken, didAttemptRestore,
+                  activeChat == nil, !localRestoreInFlight, !remoteRestoreInFlight,
+                  !localNavigationInFlight,
+                  succeeded,
+                  chat.localNavigationGeneration <= previousGeneration + 1,
+                  let id = chat.currentSessionID,
+                  chat.activeFollowSessionID == id,
+                  id != previousSessionID || (previousWasBlank && chat.messages.isEmpty) else { return }
+            let target = HMActiveChat.local(sessionID: id)
+            activeChat = target
+            if persistDraft { HMRootLastChatStore.save(target) }
         }
     }
 
@@ -399,7 +479,8 @@ struct ContentView: View {
         }
         guard let record = HMRootLastChatStore.load() else {
             didAttemptRestore = true
-            drawerPresented = true
+            HMRootLastChatStore.save(nil)
+            showLocalDraft()
             return
         }
         switch record {
@@ -413,11 +494,16 @@ struct ContentView: View {
         case .remote(let profileID, let sessionID):
             didAttemptRestore = true
             guard let profile = registry.profiles.first(where: { $0.id == profileID }) else {
-                drawerPresented = true
+                HMRootLastChatStore.save(nil)
+                showLocalDraft()
                 return
             }
             selectedSource = .remote(profileID: profileID)
-            Task { await restoreRemote(profile: profile, sessionID: sessionID) }
+            remoteRestoreInFlight = true
+            Task { @MainActor in
+                defer { remoteRestoreInFlight = false }
+                await restoreRemote(profile: profile, sessionID: sessionID)
+            }
         }
     }
 
@@ -426,42 +512,63 @@ struct ContentView: View {
         guard !didAttemptRestore else { return }
         guard chat.isReady else { return }
         cancelScheduledDrawerClose()
-        await chat.loadSessions()
-        guard !Task.isCancelled,
-              chat.sessions.contains(where: { $0.id == sessionID && !chat.archivedSessionIDs.contains($0.id) }) else {
+        let token = drawerCloseToken
+        let loaded = await chat.reloadSessionsForDrawer()
+        // 被通知/手动选择抢占时安静退出，不写 last-chat、不动 activeChat。
+        guard !Task.isCancelled, token == drawerCloseToken, !didAttemptRestore else { return }
+        guard loaded else {
+            // session/list 瞬时失败：保留 last-chat 记录，草稿页仅作占位，下次冷启动再恢复。
+            didAttemptRestore = true
+            showLocalDraft(persistDraft: false)
+            return
+        }
+        guard chat.sessions.contains(where: { $0.id == sessionID && !chat.archivedSessionIDs.contains($0.id) }) else {
             didAttemptRestore = true
             HMRootLastChatStore.save(nil)
-            drawerPresented = true
+            showLocalDraft()
             return
         }
-        await chat.switchSession(sessionID)
-        guard !Task.isCancelled, chat.currentSessionID == sessionID else {
+        let result = await chat.switchSession(sessionID)
+        guard !Task.isCancelled, token == drawerCloseToken, !didAttemptRestore else { return }
+        switch result {
+        case .completed:
+            guard chat.currentSessionID == sessionID, chat.activeFollowSessionID == sessionID else {
+                didAttemptRestore = true
+                HMRootLastChatStore.save(nil)
+                showLocalDraft()
+                return
+            }
             didAttemptRestore = true
-            drawerPresented = true
+            let target = HMActiveChat.local(sessionID: sessionID)
+            activeChat = target
+            selectedSource = .local
+            HMRootLastChatStore.save(target)
+        case .superseded:
+            // 被更新的本地导航抢占：安静退出，不写 last-chat、不弹抽屉。
+            return
+        case .failed:
+            didAttemptRestore = true
+            HMRootLastChatStore.save(nil)
+            showLocalDraft()
             return
         }
-        didAttemptRestore = true
-        let target = HMActiveChat.local(sessionID: sessionID)
-        activeChat = target
-        selectedSource = .local
-        HMRootLastChatStore.save(target)
-        // 恢复/通知回跳与手动选会话一致：先挂载新页完成首帧，再关闭抽屉弹簧。
-        await closeDrawerAfterMountedPage(expected: target)
     }
 
     @MainActor
     private func restoreRemote(profile: ConnectionProfile, sessionID: String) async {
         cancelScheduledDrawerClose()
+        let token = drawerCloseToken
         await ensureLoaded(profile: profile)
         let state = registry.state(for: profile.id)
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, token == drawerCloseToken else { return }
         if state.status == .online, !state.needsRepair,
            !state.sessions.contains(where: { $0.id == sessionID }) {
             HMRootLastChatStore.save(nil)
         }
-        guard !Task.isCancelled, state.status == .online, !state.needsRepair,
+        guard !Task.isCancelled, token == drawerCloseToken,
+              state.status == .online, !state.needsRepair,
               let row = state.sessions.first(where: { $0.id == sessionID }) else {
-            drawerPresented = true
+            showLocalDraft()
             return
         }
         let target = HMActiveChat.remote(profileID: profile.id, sessionID: sessionID)
@@ -469,7 +576,6 @@ struct ContentView: View {
         activeChat = target
         selectedSource = .remote(profileID: profile.id)
         HMRootLastChatStore.save(target)
-        await closeDrawerAfterMountedPage(expected: target)
     }
 
     /// 单一等待入口：若已有 load 在途则等待结束，避免 guard !isLoading 静默丢弃导致误判离线。
@@ -559,18 +665,32 @@ struct ContentView: View {
     private func selectLocalSession(_ id: String) {
         guard !id.isEmpty else { return }
         didAttemptRestore = true
+        let navToken = beginLocalNavigation()
         cancelScheduledDrawerClose()
         Task { @MainActor in
-            await chat.switchSession(id)
+            defer { endLocalNavigation(navToken) }
+            let result = await chat.switchSession(id)
             guard !Task.isCancelled, chat.currentSessionID == id else {
-                drawerPresented = true
+                // 取消或被更新导航取代：安静退出，不弹抽屉。
                 return
             }
-            let target = HMActiveChat.local(sessionID: id)
-            activeChat = target
-            selectedSource = .local
-            HMRootLastChatStore.save(target)
-            await closeDrawerAfterMountedPage(expected: target)
+            switch result {
+            case .completed:
+                guard chat.activeFollowSessionID == id else {
+                    drawerPresented = true
+                    return
+                }
+                let target = HMActiveChat.local(sessionID: id)
+                activeChat = target
+                selectedSource = .local
+                HMRootLastChatStore.save(target)
+                await closeDrawerAfterMountedPage(expected: target)
+            case .superseded:
+                // 被更新的导航抢占：安静退出，不弹抽屉。
+                return
+            case .failed:
+                drawerPresented = true
+            }
         }
     }
 

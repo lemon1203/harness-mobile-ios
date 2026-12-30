@@ -136,7 +136,8 @@ protocol ConversationStoreProtocol: ObservableObject {
 
     // MARK: - 会话入口与目标命令
 
-    func startNewSession(in workspace: WorkspaceRow?) async
+    @discardableResult
+    func startNewSession(in workspace: WorkspaceRow?) async -> Bool
     /// ChatView 内「新建工作区」sheet（AddWorkspaceView）需要；本机走官方 workspace/create + rename。
     func createWorkspace(title: String) async throws -> WorkspaceRow
     func pauseGoal() async throws

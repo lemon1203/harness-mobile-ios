@@ -91,6 +91,8 @@ final class ConversationStore: ObservableObject {
     internal var toolCalls: [String: (name: String, detail: String)] = [:]
     internal var activityIndexByCallId: [String: Int] = [:]
     internal var reasoningIndex: Int?
+    /// 当前有效 follow 指向的会话 id；为空表示该次导航尚未提交或已回滚。
+    internal var activeFollowSessionID: String?
     internal var turnUsage: [Int: TurnUsageTotals] = [:]
     internal var lastAssistantByTurn: [Int: UUID] = [:]
     /// 当前快照窗口 + 已向更早翻页得到的完整原始事件（按 seq 升序）；只用于重建消息/活动等派生状态。
@@ -100,6 +102,16 @@ final class ConversationStore: ObservableObject {
     /// 翻页版本：snapshot / 切换会话 / 新建 / 清空时递增；在途分页结果版本不符直接丢弃。
     internal var historyGeneration = 0
     internal var historyLoadToken: UUID?
+    /// 本地会话导航代次：startNewSession / switchSession 开始即递增，迟到的在途写入据此放弃。
+    internal var localNavigationGeneration = 0
+    /// 本地导航完整提交版本：每次 startNewSession / switchSession 成功递增，供 ContentView 同步 activeChat。
+    @Published internal(set) var localNavigationCommitVersion = 0
+    /// 本地会话导航显式结果：completed=完整成功；superseded=被更新导航取代；failed=真实失败/早退。
+    enum LocalNavigationResult {
+        case completed
+        case superseded
+        case failed
+    }
     /// 会话内 event seq → ChatMessage UUID；重建时复用，保证滚动锚点、复制状态不漂移。
     internal var historyMessageIDs: [Int: UUID] = [:]
     internal var pendingFileCalls: [String: PendingFileCall] = [:]
@@ -151,6 +163,30 @@ final class ConversationStore: ObservableObject {
     init() { hasOfficialDeepSeekKey = ConversationStore.storedOfficialDeepSeekKeyExists() }
 
     var currentSessionID: String? { sessionId }
+    /// 递增本地导航代次并返回新值；保证并发的会话打开/新建按最后意图生效。
+    @discardableResult
+    internal func nextLocalNavigationGeneration() -> Int {
+        localNavigationGeneration += 1
+        return localNavigationGeneration
+    }
+    /// 本地导航完整成功提交：递增提交版本，供视图层与 activeChat/last-chat 对齐。
+    internal func markLocalNavigationCommitted(sessionID: String) {
+        activeFollowSessionID = sessionID
+        localNavigationCommitVersion += 1
+    }
+    /// 被取代或失败的半初始化导航回滚：清 sessionId 墓碑，递增代次以允许同 id 重试。
+    internal func rollbackLocalNavigation() {
+        followTask?.cancel()
+        activeFollowSessionID = nil
+        resetHistoryState()
+        sessionId = nil
+        messages = []
+        toolCalls = [:]
+        liveAssistantId = nil
+        pendingApproval = nil
+        currentTitle = "新会话"
+        localNavigationGeneration += 1
+    }
     var workspaceForNewSession: String? { defaultWorkspaceId ?? workspaces.first?.id }
     var officialDeepSeekModels: [ModelChoice] {
         models.filter { $0.provider == OfficialDeepSeekProvider.id }

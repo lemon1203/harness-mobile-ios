@@ -20,18 +20,33 @@ private struct HMRunningRing: View {
     }
 }
 
-/// 唯一抽屉的安静单行：44pt 热区、18pt 状态指示槽、Dynamic Type / VoiceOver 完整。
-/// 空闲行只显示标题；running 显示旋转开口环，attention 显示橙点，归档行灰显无指示。
+/// 唯一抽屉的安静单行：44pt 热区、标题前 14pt 前导状态槽（与文件夹图标列对齐）、Dynamic Type / VoiceOver 完整。
+/// 空闲行只显示标题；running 在标题前显示旋转开口环，attention/unread 在行尾显示圆点，归档行灰显无指示。
 struct HMDrawerRowView: View {
     let row: HMDrawerRow
     let onSelect: () -> Void
     let onAction: (HMDrawerAction, HMDrawerRow) -> Void
     /// 标题左缘：默认 12pt；工作区/未分组/归档组内行传 34pt（12 + 14 图标 + 8 gap），与文件夹名左对齐。
+    /// 前导状态槽固定占用 14pt + 8pt 间距；无文件夹图标的行（12pt）也预留同样槽位，避免 running 切换时标题跳动。
     var titleLeadingInset: CGFloat = 12
     /// 行尾附加操作槽宽：仅远程行传 44（覆盖在行尾的 Menu/ProgressView），让选择按钮右侧内容与状态指示左让。
     var trailingAccessoryWidth: CGFloat = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorSchemeContrast) private var contrast
+
+    /// 文件夹图标列：行内 leading 12、宽 14（中心 x=19）；18pt 运行环居中于该列下方。
+    /// 使用静态常量，避免影响 SwiftUI 结构体的合成 memberwise init。
+    private enum Layout {
+        static let leadingStatusSlotInset: CGFloat = 12
+        static let leadingStatusSlotWidth: CGFloat = 14
+        static let leadingStatusSpacing: CGFloat = 8
+    }
+
+    /// 内容左缘：34pt 行落在 12pt 图标列；12pt 无图标行同样缩进到 12pt，标题统一从 34pt 起。
+    private var contentLeadingInset: CGFloat {
+        max(Layout.leadingStatusSlotInset,
+            titleLeadingInset - Layout.leadingStatusSlotWidth - Layout.leadingStatusSpacing)
+    }
 
     /// 空闲行 86% primary；Increase Contrast 时 100%。
     private var quietPrimaryOpacity: Double {
@@ -76,17 +91,23 @@ struct HMDrawerRowView: View {
     }
 
     @ViewBuilder
-    private var indicator: some View {
+    private var leadingRunningIndicator: some View {
+        if !row.isArchived, row.status == .running {
+            HMRunningRing(reduceMotion: reduceMotion)
+                .accessibilityHidden(true)
+        }
+    }
+
+    @ViewBuilder
+    private var trailingIndicator: some View {
         if !row.isArchived {
             switch row.status {
-            case .running:
-                HMRunningRing(reduceMotion: reduceMotion)
             case .attention, .unread:
                 Circle()
                     .fill(statusColor)
                     .frame(width: 7, height: 7)
                     .accessibilityHidden(true)
-            case .none:
+            case .running, .none:
                 EmptyView()
             }
         }
@@ -95,16 +116,18 @@ struct HMDrawerRowView: View {
     @ViewBuilder
     private var buttonBody: some View {
         Button(action: onSelect) {
-            HStack(spacing: 8) {
+            HStack(spacing: Layout.leadingStatusSpacing) {
+                leadingRunningIndicator
+                    .frame(width: Layout.leadingStatusSlotWidth, height: 18)
                 Text(row.title)
                     .font(.body.weight(titleWeight))
                     .foregroundStyle(titleColor)
                     .lineLimit(1)
                 Spacer(minLength: 6)
-                indicator
+                trailingIndicator
                     .frame(width: 18, height: 18)
             }
-            .padding(.leading, titleLeadingInset)
+            .padding(.leading, contentLeadingInset)
             .padding(.trailing, 12 + trailingAccessoryWidth)
             .frame(height: 44)
             .background(row.isArchived ? Color.clear

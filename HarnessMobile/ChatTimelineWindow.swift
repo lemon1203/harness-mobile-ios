@@ -75,7 +75,8 @@ struct ChatTimelineWindow: Equatable {
         followsTail = true
     }
 
-    /// 轮次跳转：只铺开目标附近一段（目标在上沿，下面放一段），上下滑动再逐段展开。
+    /// 轮次跳转（本机与远程共用）：只铺开目标附近一段（目标在上沿，下面放一段），
+    /// 上下滑动再逐段展开；本机不再用 `hold` 把目标到尾部的整段已加载历史一次铺开。
     mutating func focus(on index: Int, in ids: [String], session: String) {
         guard ids.indices.contains(index) else { return }
         self.session = session
@@ -142,6 +143,8 @@ final class ChatTimelineViewport: ObservableObject {
     weak var scrollView: UIScrollView?
     private var sizeWatch: NSKeyValueObservation?
     private var openedAt: TimeInterval = 0
+    /// 锚点 inset 补偿序号：只让最近一次 scrollTo 的补偿生效，避免重试时累计扣减。
+    var jumpAnchorToken = 0
 
     /// 首次布局是否已稳定（参考 Fish Pocket 的 0.6s；避免打开时底部锚点尚未生效就预取）。
     var settled: Bool {
@@ -154,6 +157,12 @@ final class ChatTimelineViewport: ObservableObject {
         let inset = scroll.adjustedContentInset
         let distance = scroll.contentSize.height + inset.bottom - (scroll.contentOffset.y + scroll.bounds.height)
         return distance <= 25
+    }
+
+    /// 内容明显长于一屏时，当前是否仍停在底部（用于判断跳转 scrollTo 是否落空）。
+    var stuckAtBottom: Bool {
+        guard let scroll = scrollView, scroll.contentSize.height > scroll.bounds.height + 50 else { return false }
+        return atEnd
     }
 
     func hold(_ index: Int, in ids: [String], session: String) {

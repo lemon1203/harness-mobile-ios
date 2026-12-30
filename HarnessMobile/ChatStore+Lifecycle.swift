@@ -281,7 +281,8 @@ extension ConversationStore {
         }
     }
 
-    internal func openFollow(_ mux: WebEngineStreamMux, sessionId: String) async throws {
+    /// 期望代次非空时，在 mux.open 返回后、创建消费 Task 前校验：代次已变则丢弃 stream，不污染 messages。
+    internal func openFollow(_ mux: WebEngineStreamMux, sessionId: String, expectedGeneration: Int? = nil) async throws {
         let request: JSONObject = [
             "address": ["kind": "session", "sessionId": sessionId],
             "assistantStream": true,
@@ -289,6 +290,9 @@ extension ConversationStore {
             "turnWindow": ["minMessages": 50, "minTurns": 2],
         ]
         let stream = try await mux.open("session/follow", ["request": request])
+        if let expectedGeneration, localNavigationGeneration != expectedGeneration { return }
+        followTask?.cancel()
+        activeFollowSessionID = sessionId
         followTask = Task { [weak self] in
             do {
                 for try await frame in stream {

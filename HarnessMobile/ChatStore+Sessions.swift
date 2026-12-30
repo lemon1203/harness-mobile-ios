@@ -19,6 +19,18 @@ extension ConversationStore {
         return value
     }
 
+    /// 本地工作区路径守卫：只接受当前 App 数据根（Application Support/harness-mobile）内的路径。
+    /// 重装/换签名后容器 UUID 会变，旧容器路径须拒绝，避免 session/create 传旧 cwd 触发 EPERM。
+    nonisolated static func isPathInCurrentAppData(_ path: String) -> Bool {
+        let root = ConversationStore.normalizedSessionPath(
+            FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent("harness-mobile", isDirectory: true).path
+        )
+        let candidate = ConversationStore.normalizedSessionPath(path)
+        guard !root.isEmpty, !candidate.isEmpty else { return false }
+        return candidate == root || candidate.hasPrefix(root + "/")
+    }
+
     /// 重新读取工作区视图（官方 workspace/create 对同一路径幂等，返回最新 sessionIds）并合并进 workspaces。
     /// 用于在复用空白 / 清理前拿到准确的官方 workspace.sessionIds（session/list 项本身不带 workspaceId）。
     internal func refreshWorkspaceView(_ client: ChatTransport, path: String) async -> WorkspaceRow? {
@@ -89,8 +101,16 @@ extension ConversationStore {
             guard !cwd.isEmpty else { return nil }
             return workspaces.first(where: { ConversationStore.normalizedSessionPath($0.path) == cwd })
         }()
-        let defaultWorkspace = workspaces.first(where: { $0.id == defaultWorkspaceId }) ?? workspaces.first
-        var targetWorkspace = requestedWorkspace ?? currentBlankWorkspace ?? defaultWorkspace
+        let isLocalTransport = client.defaultWorkspacePath != nil
+        // 本地引擎只接受当前容器路径；远程 transport 无本地默认路径，语义不变。
+        func usableWorkspace(_ row: WorkspaceRow?) -> WorkspaceRow? {
+            guard let row else { return nil }
+            if !isLocalTransport { return row }
+            return ConversationStore.isPathInCurrentAppData(row.path) ? row : nil
+        }
+        let defaultWorkspace = usableWorkspace(workspaces.first(where: { $0.id == defaultWorkspaceId }))
+            ?? workspaces.compactMap { usableWorkspace($0) }.first
+        var targetWorkspace = usableWorkspace(requestedWorkspace) ?? usableWorkspace(currentBlankWorkspace) ?? defaultWorkspace
         if let target = targetWorkspace, !target.path.isEmpty,
            let refreshed = await refreshWorkspaceView(client, path: target.path) {
             targetWorkspace = refreshed
@@ -138,6 +158,7 @@ extension ConversationStore {
         didRunBlankCleanup = true
         guard var workspace = workspaces.first(where: { $0.id == defaultWorkspaceId })
             ?? workspaces.first(where: { $0.id == workspaceForNewSession }) else { return }
+        if client.defaultWorkspacePath != nil && !ConversationStore.isPathInCurrentAppData(workspace.path) { return }
         if !workspace.path.isEmpty, let refreshed = await refreshWorkspaceView(client, path: workspace.path) {
             workspace = refreshed
         }
@@ -225,11 +246,13 @@ extension ConversationStore {
         }
     }
 
-    func startNewSession(in workspace: WorkspaceRow? = nil) async {
-        guard let client, let mux, let choice = selectedModel, !isSending else { return }
+    /// 创建/复用空白会话并完整打开 follow 后返回 true；早退、被取代或失败返回 false。
+    @discardableResult
+    func startNewSession(in workspace: WorkspaceRow? = nil) async -> Bool {
+        guard let client, let mux, let choice = selectedModel, !isSending else { return false }
+        let generation = nextLocalNavigationGeneration()
         errorText = nil
         do {
-            followTask?.cancel()
             let workdir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
                 .appendingPathComponent("harness-mobile/workspace", isDirectory: true).path
             // 显式指定工作区时以它为目标；否则由 helper 优先复用当前空白会话（含切预设场景），
@@ -238,10 +261,15 @@ extension ConversationStore {
                                                           requestedWorkspace: workspace,
                                                           workdir: workdir,
                                                           agentPreset: selectedPreset)
+            // 期间若有更新的 switchSession / startNewSession，放弃本次迟到写入与 follow。
+            guard localNavigationGeneration == generation else { return false }
             if let workspace {
                 // 显式选择工作区后同步 defaultWorkspaceId，让空态胶囊标题与 ✓ 立即更新。
                 defaultWorkspaceId = workspace.id
             }
+            // 提交点：代次仍为本次才写共享状态并切换 follow。
+            followTask?.cancel()
+            activeFollowSessionID = nil
             resetHistoryState()
             sessionId = sid; messages = []; toolCalls = [:]; liveAssistantId = nil; pendingApproval = nil; currentTitle = "新会话"
             pendingBusySends.removeAll()
@@ -249,17 +277,31 @@ extension ConversationStore {
             resetSessionStats()
             slashCommands = []
             try await applyModel(choice, effort: selectedEffort)
-            try await openFollow(mux, sessionId: sid)
+            guard localNavigationGeneration == generation else { return false }
+            try await openFollow(mux, sessionId: sid, expectedGeneration: generation)
+            guard localNavigationGeneration == generation else { return false }
+            markLocalNavigationCommitted(sessionID: sid)
             isReady = true
             await loadSessions()
             await refreshSlashCommands()
-        } catch { errorText = error.localizedDescription }
+            return true
+        } catch {
+            // 提交后失败：清掉半初始化 sessionId，避免墓碑并允许同 id 重试。
+            if localNavigationGeneration == generation { rollbackLocalNavigation() }
+            errorText = error.localizedDescription
+            return false
+        }
     }
 
-    func switchSession(_ id: String) async {
-        guard let client, let mux, id != sessionId, !isSending else { return }
+    /// 打开已有会话；已完成返回 .completed，被更新导航取代返回 .superseded，早退或失败返回 .failed。
+    @discardableResult
+    func switchSession(_ id: String) async -> LocalNavigationResult {
+        guard let client, let mux, !isSending else { return .failed }
+        if sessionId == id, activeFollowSessionID == id { return .completed }
+        let generation = nextLocalNavigationGeneration()
         errorText = nil
         followTask?.cancel()
+        activeFollowSessionID = nil
         resetHistoryState()
         sessionId = id; messages = []; toolCalls = [:]; liveAssistantId = nil; pendingApproval = nil
         pendingBusySends.removeAll()
@@ -269,10 +311,18 @@ extension ConversationStore {
         currentTitle = sessions.first(where: { $0.id == id })?.title ?? "新会话"
         do {
             if let choice = selectedModel { try await applyModel(choice, effort: selectedEffort) }
-            try await openFollow(mux, sessionId: id)
+            guard localNavigationGeneration == generation else { return .superseded }
+            try await openFollow(mux, sessionId: id, expectedGeneration: generation)
+            guard localNavigationGeneration == generation else { return .superseded }
+            markLocalNavigationCommitted(sessionID: id)
             isReady = true
             await refreshSlashCommands()
-        } catch { errorText = error.localizedDescription }
+            return .completed
+        } catch {
+            if localNavigationGeneration == generation { rollbackLocalNavigation() }
+            errorText = error.localizedDescription
+            return .failed
+        }
     }
 
     // MARK: - 官方会话管理（rename / fork / archive / pin / search）

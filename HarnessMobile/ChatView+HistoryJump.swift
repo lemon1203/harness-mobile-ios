@@ -58,7 +58,7 @@ extension ChatView {
     }
 
     @MainActor
-    private func applyRemoteAnchorScroll(_ anchorID: UUID, proxy: ScrollViewProxy) {
+    private func applyRemoteAnchorScroll(_ anchorID: UUID, proxy: ScrollViewProxy, token: Int) {
         guard topContentInset > 0 else {
             var transaction = Transaction(animation: nil)
             transaction.disablesAnimations = true
@@ -77,10 +77,11 @@ extension ChatView {
         // 底层 contentOffset 由 SwiftUI 在 transaction 提交阶段写入，因此下一拍再上移 topContentInset，
         // 让目标行顶部落在 header 下方约 12pt，且每次 scrollTo 只扣减一次，避免累计偏移。
         let viewport = timeline
+        viewport.jumpAnchorToken = token
         Task { @MainActor [weak viewport] in
-            guard let scroll = viewport?.scrollView else { return }
+            guard let viewport, viewport.jumpAnchorToken == token, let scroll = viewport.scrollView else { return }
             scroll.contentOffset.y = max(-scroll.adjustedContentInset.top,
-                                         scroll.contentOffset.y - inset)
+                                          scroll.contentOffset.y - inset)
         }
     }
 
@@ -95,8 +96,9 @@ extension ChatView {
         }
     }
 
-    /// 只在主线程执行：本机先把窗口展开到目标行；远程直接聚焦到目标附近的有界窗口，
-    /// 不把全部已加载历史铺出来。等 SwiftUI 提交目标窗口后无动画一次性滚到目标。
+    /// 只在主线程执行：本机与远程统一聚焦到目标附近的有界窗口，不把全部已加载历史铺出来。
+    /// 等 SwiftUI 提交目标窗口并强制 UIKit 布局后无动画锚定；若目标未布局导致 scrollTo 落空，
+    /// 在 isJumpScrolling 保护下有限重试，直到目标离开底部或重试用尽。
     @MainActor
     private func performJumpScroll(to target: UUID,
                                    proxy: ScrollViewProxy,
@@ -133,18 +135,23 @@ extension ChatView {
         }
         guard let targetIndex, latest.ids.indices.contains(targetIndex) else { return }
 
-        if store.usesExplicitOlderHistoryLoading {
-            // 远程：聚焦目标附近一段（目标在上沿，后续下滚再逐段展开），而不是铺开全部已加载历史。
-            timeline.focus(on: targetIndex, in: latest.ids, session: sessionKey)
-        } else {
-            timeline.hold(targetIndex, in: latest.ids, session: sessionKey)
-        }
+        // 本机若用 hold(targetIndex) 会把 target..<ids.count 全部铺开（followsTail=true），
+        // 长会话跳第 1 轮时一次性物化整段已加载历史，32ms 内布局未稳导致 scrollTo 落空或被拉回底部。
+        // 统一用 focus 的有界窗口后，本机与远程走同一条已验证的跳转滚动链路。
+        let hasRowsBelow = targetIndex + ChatTimelineWindow.part < latest.ids.count
+        timeline.focus(on: targetIndex, in: latest.ids, session: sessionKey)
 
-        // 等 SwiftUI 提交目标窗口的首轮布局，一次性锚定；不再做多轮高度采样或重复 scrollTo。
-        await Task.yield()
-        do { try await Task.sleep(for: .milliseconds(32)) } catch { return }
-        guard !Task.isCancelled, jumpScrollToken == token else { return }
-        applyRemoteAnchorScroll(target, proxy: proxy)
+        // 等 SwiftUI 提交目标窗口的首轮布局并强制 UIKit 完成布局，再一次性锚定；
+        // 目标行/图片撑高导致第一次 scrollTo 静默失败时，有限重试（仍受 isJumpScrolling 保护）。
+        for attempt in 0..<3 {
+            await Task.yield()
+            timeline.scrollView?.layoutIfNeeded()
+            do { try await Task.sleep(for: .milliseconds(attempt == 0 ? 32 : 60)) } catch { return }
+            guard !Task.isCancelled, jumpScrollToken == token else { return }
+            applyRemoteAnchorScroll(target, proxy: proxy, token: token)
+            timeline.scrollView?.layoutIfNeeded()
+            guard hasRowsBelow, timeline.stuckAtBottom else { return }
+        }
     }
 
 

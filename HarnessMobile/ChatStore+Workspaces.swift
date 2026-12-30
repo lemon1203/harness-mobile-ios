@@ -116,7 +116,7 @@ extension ConversationStore {
     func switchPreset(_ preset: String) async {
         guard preset != selectedPreset, messages.isEmpty, !isSending else { return }
         selectedPreset = preset
-        if isReady { await startNewSession() }
+        if isReady { _ = await startNewSession() }
     }
 
     // MARK: - 工作台（官方 workspaceFiles / session projections）

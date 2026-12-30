@@ -180,6 +180,68 @@ internal struct ChatTimelineFollow: View {
     }
 }
 
+/// 用户手指一开始拖动时间线就收起键盘（对齐 OpenCode `scrollViewWillBeginDragging` → `dismissKeyboard()`）：
+/// SwiftUI 的 `.scrollDismissesKeyboard(.interactively)` 只在朝键盘方向拖时才交互收起，
+/// 上滑翻看更早消息不会收。这里挂在聊天 ScrollView 内容内部，向上找到主 UIScrollView，
+/// 只在其 `panGestureRecognizer` 进入 `.began`（真实用户拖动，任何方向）时 resignFirstResponder；
+/// 程序化 `scrollTo`/内容增长/键盘动画不触发 pan，composer 内部 text view 的滚动与选择也不经过该 pan。
+internal struct HMChatDragKeyboardDismissBridge: UIViewRepresentable {
+    func makeUIView(context: Context) -> Bridge { Bridge() }
+
+    func updateUIView(_ uiView: Bridge, context: Context) {
+        uiView.attach()
+    }
+
+    final class Bridge: UIView {
+        private weak var attachedScrollView: UIScrollView?
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            isUserInteractionEnabled = false
+            backgroundColor = .clear
+        }
+
+        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+        deinit { detach() }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window != nil {
+                attach()
+            } else {
+                detach()
+            }
+        }
+
+        func attach() {
+            var current: UIView? = superview
+            var target: UIScrollView?
+            while let view = current {
+                if let scrollView = view as? UIScrollView { target = scrollView; break }
+                current = view.superview
+            }
+            guard let scroll = target, attachedScrollView !== scroll else { return }
+            detach()
+            attachedScrollView = scroll
+            scroll.panGestureRecognizer.addTarget(self, action: #selector(handlePan(_:)))
+        }
+
+        func detach() {
+            guard let scroll = attachedScrollView else { return }
+            scroll.panGestureRecognizer.removeTarget(self, action: #selector(handlePan(_:)))
+            attachedScrollView = nil
+        }
+
+        @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {
+            guard gesture.state == .began,
+                  gesture === attachedScrollView?.panGestureRecognizer else { return }
+            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),
+                                            to: nil, from: nil, for: nil)
+        }
+    }
+}
+
 /// 距顶部约 `lead` 屏时，等布局稳定再确认 near，然后按段或按页补更早历史。
 internal struct ChatLoadOlderTrigger: View {
     let timelineTop: CGFloat
@@ -382,33 +444,47 @@ internal final class ChatTimelineRenderSnapshot<Store: ConversationStoreProtocol
     }
 }
 
-/// 会话页顶部遮罩（参考 OpenCode `SessionHeaderBackdrop` / `SessionHeaderStyle.Appearance`）：
-/// 顶部（含状态栏/灵动岛）到胶囊下沿保持 `HMColor.canvas` 纯色，从胶囊下方开始用 smoothstep
-/// 多段平滑渐隐到透明，与 `HMBackdrop()` 无缝融合。不使用 material——暗色下 material 会把
-/// 黑色 canvas 抬成灰带；纯色 wash 亮/暗/Reduce Transparency/Increase Contrast 都不会变灰。
+/// 会话页顶部渐进模糊（对齐 OpenCode `SessionHeaderBackdrop` / `SessionHeaderAppBlur` / `SessionHeaderStyle`）：
+/// 通过 UIKit `UIVisualEffectView + CAFilter(type: "variableBlur") + 1px 灰度 ramp mask`，
+/// 从屏幕顶端到 safeTop + 40 保持全强度模糊，再 smoothstep 渐隐到 safeTop + 68；默认 washOpacity = 0，
+/// 不叠 canvas 实色块，暗色下不会出现 material 抬灰的色带。
+/// Reduce Transparency / Increase Contrast / variableBlur 不可用时回退到 canvas 渐变 wash（对齐 OpenCode）。
 /// 不拦截滚动与点击。
 struct HMChatHeaderBackdrop: View {
     @Environment(\.hmDrawerSafeTop) private var safeTop
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
-    /// 胶囊位于 safeTop + 8、高 44 → 下沿 safeTop + 52；渐隐从胶囊下方（+52）开始。
+    /// OpenCode shipped `AppBlur` 默认：header=52 → fadeStart=40、fadeEnd=68、radius=8。
+    static let blurRadius: CGFloat = 8
+    static let blurFadeStart: CGFloat = 40
+    static let blurFadeEnd: CGFloat = 68
+
+    /// 无障碍与 variableBlur 不可用时的 wash 参数（capsule 下沿 = safeTop + 52）。
     static let capsuleBottom: CGFloat = 52
     static let fadeEnd: CGFloat = 92
+    static let increasedContrastWashOpacity: Double = 0.92
     static let increasedContrastFadeEnd: CGFloat = 104
     static let reducedTransparencyFadeEnd: CGFloat = 84
 
-    private var bandHeight: CGFloat { max(safeTop + resolvedFadeEnd, 1) }
-    private var resolvedFadeEnd: CGFloat {
+    private var blurEnabled: Bool { !reduceTransparency && HMVariableBlurView.isAvailable }
+    private var washOpacity: Double {
+        if reduceTransparency || !HMVariableBlurView.isAvailable { return 1 }
+        if colorSchemeContrast == .increased { return Self.increasedContrastWashOpacity }
+        return 0
+    }
+    private var washFadeStart: CGFloat { Self.capsuleBottom }
+    private var washFadeEnd: CGFloat {
         if reduceTransparency { return Self.reducedTransparencyFadeEnd }
         if colorSchemeContrast == .increased { return Self.increasedContrastFadeEnd }
         return Self.fadeEnd
     }
 
+    private var blurBandHeight: CGFloat { max(safeTop + max(Self.blurFadeStart, Self.blurFadeEnd), 1) }
+    private var washBandHeight: CGFloat { max(safeTop + washFadeEnd, 1) }
+
     /// 1 到 fadeStart，smoothstep 到 fadeEnd（与 OpenCode `Appearance.strength` 一致）。
-    private func strength(at y: CGFloat) -> Double {
-        let fadeStart = Self.capsuleBottom
-        let fadeEnd = resolvedFadeEnd
+    private func strength(at y: CGFloat, fadeStart: CGFloat, fadeEnd: CGFloat) -> Double {
         guard y > fadeStart else { return 1 }
         guard fadeEnd > fadeStart, y < fadeEnd else { return 0 }
         let t = Double((y - fadeStart) / (fadeEnd - fadeStart))
@@ -416,33 +492,53 @@ struct HMChatHeaderBackdrop: View {
     }
 
     /// 与 OpenCode `Appearance.stops` 相同的采样方式：顶部到 fadeEnd 之间取 9 段（含起点）。
-    private var gradientStops: [Gradient.Stop] {
-        let fadeEnd = resolvedFadeEnd
+    private func gradientStops(opacity: Double, fadeStart: CGFloat, fadeEnd: CGFloat) -> [Gradient.Stop] {
         let height = max(safeTop + fadeEnd, 1)
-        let solidEnd = safeTop + min(max(Self.capsuleBottom, -safeTop), fadeEnd)
+        let solidEnd = safeTop + min(max(fadeStart, -safeTop), fadeEnd)
         var stops: [Gradient.Stop] = [.init(color: HMColor.canvas, location: 0)]
         for index in 0...8 {
             let y = solidEnd + (height - solidEnd) * CGFloat(index) / 8
             stops.append(.init(
-                color: HMColor.canvas.opacity(strength(at: y - safeTop)),
+                color: HMColor.canvas.opacity(
+                    opacity * strength(at: y - safeTop, fadeStart: fadeStart, fadeEnd: fadeEnd)
+                ),
                 location: min(max(y / height, 0), 1)
             ))
         }
         return stops
     }
 
-    private var washGradient: LinearGradient {
-        LinearGradient(stops: gradientStops, startPoint: .top, endPoint: .bottom)
-    }
-
     var body: some View {
-        Rectangle()
-            .fill(washGradient)
-            .frame(height: bandHeight)
+        ZStack(alignment: .top) {
+            if blurEnabled {
+                HMHeaderProgressiveBlurView(
+                    safeTop: safeTop,
+                    fadeStart: Self.blurFadeStart,
+                    fadeEnd: Self.blurFadeEnd,
+                    radius: Self.blurRadius
+                )
+                .frame(height: blurBandHeight)
+            }
+            if washOpacity > 0 {
+                Rectangle()
+                    .fill(
+                        LinearGradient(
+                            stops: gradientStops(
+                                opacity: washOpacity,
+                                fadeStart: washFadeStart,
+                                fadeEnd: washFadeEnd
+                            ),
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                    .frame(height: washBandHeight)
+            }
+        }
         // 宿主 safeAreaRegions = .container：内容原点在安全区下方，向上偏移 safeTop 覆盖状态栏。
         // 不能再叠加 .edgesIgnoringSafeArea(.top)，否则原点/覆盖区间会错位。
-            .offset(y: -safeTop)
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
+        .offset(y: -safeTop)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 }

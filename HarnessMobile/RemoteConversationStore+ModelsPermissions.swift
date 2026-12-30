@@ -372,8 +372,10 @@ extension RemoteConversationStore {
         return "无法\(action)智能体团队协作：\(error.localizedDescription)"
     }
 
-    func startNewSession(in workspace: WorkspaceRow?) async {
+    @discardableResult
+    func startNewSession(in workspace: WorkspaceRow?) async -> Bool {
         // 远程不新建会话。
+        return false
     }
 
     func createWorkspace(title: String) async throws -> WorkspaceRow {

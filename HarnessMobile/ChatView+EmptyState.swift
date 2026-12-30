@@ -223,7 +223,7 @@ extension ChatView {
                         guard !store.isSending else { return }
                         HMHaptics.select()
                         showWorkspaceCard = false
-                        Task { await store.startNewSession(in: ws) }
+                        Task { _ = await store.startNewSession(in: ws) }
                     } label: {
                         HStack(spacing: 10) {
                             Text(ws.title)

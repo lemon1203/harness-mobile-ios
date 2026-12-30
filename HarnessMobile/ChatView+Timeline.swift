@@ -40,11 +40,13 @@ extension ChatView {
             .id(sessionKey)
             .modifier(ChatTimelineAnchor(isEmpty: snapshot.messages.isEmpty && !store.isSending))
             .modifier(ChatBottomFollow(atBottom: $followBottom) { animated in
-                guard !isJumpScrolling else { return }
+                guard followBottom, !isJumpScrolling else { return }
                 scrollToBottom(proxy, animated: animated)
             })
             .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { timelineTop = $0 }
-            .scrollDismissesKeyboard(.interactively)
+            // 用户手指一开始拖动时间线（任何方向，尤其上滑翻更早消息）即自动收起键盘，
+            // 由 HMChatDragKeyboardDismissBridge 监听主 UIScrollView pan 的 .began；
+            // 不再用 .scrollDismissesKeyboard(.interactively)（它只在朝键盘方向拖时才收）。
             .overlay(alignment: .bottomTrailing) {
                 if !followBottom && (!snapshot.messages.isEmpty || store.isSending || store.turnStartedAt != nil) {
                     backToBottomButton(proxy)
@@ -75,6 +77,9 @@ extension ChatView {
         let lastDrawnID: String? = ids.indices.contains(end - 1) ? ids[end - 1] : nil
         let drawnKey: [String]? = rows.isEmpty ? nil : [sessionKey, firstDrawnID ?? "", lastDrawnID ?? ""]
         let reachTail = end >= ids.count
+        // 同一次求值里每个可见行只计算一次官方过程 context，并据此选出唯一的尾部运行状态。
+        let contexts = rows.map { officialContext(for: $0, snapshot: snapshot) }
+        let runningStatus = reachTail ? officialRunningStatus(in: contexts) : nil
         return VStack(alignment: .leading, spacing: HMChatMetrics.flowGap) {
             if rows.isEmpty && !store.isSending {
                 emptyState
@@ -117,8 +122,9 @@ extension ChatView {
                     load: { await loadOlderPage() }
                 )
             }
-            ForEach(rows) { message in
-                timelineMessageItem(message, snapshot: snapshot)
+            ForEach(rows.indices, id: { rows[$0].id }) { index in
+                let message = rows[index]
+                timelineMessageItem(message, context: contexts[index], snapshot: snapshot)
                     .padding(.top, message.role == .user && rows.first?.id != message.id
                              ? HMChatMetrics.turnGap - HMChatMetrics.flowGap : 0)
                     .padding(.bottom, message.role == .user && message.id != rows.last?.id
@@ -138,7 +144,14 @@ extension ChatView {
                snapshot.messages.last.flatMap { store.activityGroup(for: $0) } == nil,
                store.liveActivityGroup != nil {
                 ActivityBlock(store: store, backend: store.activityDisplayBackend)
-                    .id("activity-live")
+                     .id("activity-live")
+            }
+            // 运行状态作为时间线尾部的独立兄弟行（对齐 fish-pocket RunningIndicator）：
+            // 流式正文增高只推动它上面的内容，这一行稳定贴底、不随每行重排/重置 shimmer。
+            // 仅在窗口到达已加载尾部时渲染，跳转/中段窗口不会出现虚假的运行行，也不改变窗口范围。
+            if let runningStatus {
+                OfficialRunningStatusView(startedAt: runningStatus.startedAt)
+                    .id("hm-official-running-status")
             }
             Color.clear
                 .frame(height: 1)
@@ -157,14 +170,15 @@ extension ChatView {
         } action: { fill in
             timeline.short = fill.room > 0 && fill.height < fill.room
             guard timeline.short, start > 0 else { return }
-            if store.usesExplicitOlderHistoryLoading {
-                remoteExpandOlder(to: ChatTimelineWindow.back(from: start), in: ids)
+            if store.usesExplicitOlderHistoryLoading || !timeline.window.followsTail {
+                expandOlderWindow(to: ChatTimelineWindow.back(from: start), in: ids)
             } else {
                 timeline.hold(ChatTimelineWindow.back(from: start), in: ids, session: sessionKey)
             }
         }
         .frame(minHeight: max(viewport.size.height, 1), alignment: .top)
         .background(HMChatScrollBoundsBridge())
+        .background(HMChatDragKeyboardDismissBridge())
         .background(ChatScrollViewFinder(viewport: timeline))
         .onChange(of: drawnKey, initial: true) { _, drawn in
             guard drawn != nil else { return }
@@ -195,9 +209,9 @@ extension ChatView {
     }
 
     /// 远程向上展开一段（只揭示已加载的更早消息）：先做一次上方增长补偿，隔帧再从下沿裁剪，
-    /// 避免同一次高度变化里混合两端导致补偿偏移。
+    /// 避免同一次高度变化里混合两端导致补偿偏移；本机跳转后的有界窗口也复用这一路径。
     @MainActor
-    private func remoteExpandOlder(to index: Int, in ids: [String]) {
+    private func expandOlderWindow(to index: Int, in ids: [String]) {
         guard timeline.window.session == sessionKey else { return }
         timeline.expandUp(to: index, in: ids, session: sessionKey, force: true)
         Task { @MainActor in
@@ -211,7 +225,7 @@ extension ChatView {
         }
     }
 
-    /// 向上展开一段（远程：只揭示已加载的更早消息；本机：沿用原尾窗展开）。
+    /// 向上展开一段（远程/本机跳转后的有界窗口：逐段展开并裁剪下沿；本机普通尾窗：保持 tail 展开）。
     @MainActor
     private func loadOlderPart(start: Int, ids: [String]) async {
         guard !Task.isCancelled, ids.indices.contains(start) else { return }
@@ -219,7 +233,10 @@ extension ChatView {
         guard timeline.window.session == sessionKey,
               timeline.window.first == ids[start] else { return }
         if store.usesExplicitOlderHistoryLoading {
-            remoteExpandOlder(to: above, in: ids)
+            expandOlderWindow(to: above, in: ids)
+        } else if !timeline.window.followsTail {
+            // 本机轮次跳转后的有界窗口：同样逐段向上展开并裁剪下沿，不再退回无界尾窗。
+            expandOlderWindow(to: above, in: ids)
         } else {
             timeline.addAbove { timeline.hold(above, in: ids, session: sessionKey) }
         }
@@ -227,8 +244,9 @@ extension ChatView {
 
     @ViewBuilder
     private func timelineMessageItem(_ message: ChatMessage,
+                                     context: OfficialMessageContext?,
                                      snapshot: ChatTimelineRenderSnapshot<Store>) -> some View {
-        officialTimelineMessageItem(message, snapshot: snapshot)
+        officialTimelineMessageItem(message, context: context, snapshot: snapshot)
     }
 
     private struct OfficialMessageContext {
@@ -363,43 +381,55 @@ extension ChatView {
         return nil
     }
 
+    /// 尾部唯一运行状态的启动时间；nil 表示当前没有运行中的 turn。
+    private struct OfficialRunningStatusState {
+        let startedAt: Date?
+    }
+
+    /// 从尾向前取第一个仍标记 `showRunningStatus` 的可见行（常规只有当前运行 turn 一行），
+    /// 保证同一时刻最多渲染一个运行状态；复用已算好的 context，不额外扫描全量消息。
+    private func officialRunningStatus(in contexts: [OfficialMessageContext?]) -> OfficialRunningStatusState? {
+        for context in contexts.reversed() {
+            guard let context, context.showRunningStatus else { continue }
+            return OfficialRunningStatusState(startedAt: context.flow.timeline.startedAt ?? store.turnStartedAt)
+        }
+        return nil
+    }
+
     @ViewBuilder
     private func officialTimelineMessageItem(_ message: ChatMessage,
+                                             context: OfficialMessageContext?,
                                              snapshot: ChatTimelineRenderSnapshot<Store>) -> some View {
-        if let context = officialContext(for: message, snapshot: snapshot) {
-            if !context.showCore && !context.showHeader && !context.showPrefix
-                && !context.showSuffix && !context.showRunningStatus {
+        if let context {
+            if !context.showCore && !context.showHeader && !context.showPrefix && !context.showSuffix {
                 EmptyView()
             } else {
-            VStack(alignment: .leading, spacing: HMChatMetrics.clustered) {
-                if context.isUserAnchor {
-                    if context.showCore { legacyTimelineMessageItem(message, suppressLegacyActivity: true, snapshot: snapshot) }
-                    if context.showHeader, let header = context.header {
-                        OfficialTurnHeaderView(state: header,
-                                               choice: officialChoiceBinding(for: context.turn))
-                    }
-                    officialFlowSection(context, message: message)
-                } else {
-                    if context.showHeader, let header = context.header {
-                        OfficialTurnHeaderView(state: header,
-                                               choice: officialChoiceBinding(for: context.turn))
-                    }
-                    officialFlowSection(context, message: message)
-                    if context.showCore {
-                        legacyTimelineMessageItem(message, suppressLegacyActivity: true, snapshot: snapshot)
-                    }
-                    if context.showSuffix {
-                        OfficialFlowItemsView(items: context.suffixItems,
-                                              timeline: context.flow.timeline,
-                                              backend: store.activityDisplayBackend) { step, turn in
-                            Task { await store.loadActivityStepDetail(step, turn: turn) }
+                VStack(alignment: .leading, spacing: HMChatMetrics.clustered) {
+                    if context.isUserAnchor {
+                        if context.showCore { legacyTimelineMessageItem(message, suppressLegacyActivity: true, snapshot: snapshot) }
+                        if context.showHeader, let header = context.header {
+                            OfficialTurnHeaderView(state: header,
+                                                   choice: officialChoiceBinding(for: context.turn))
+                        }
+                        officialFlowSection(context)
+                    } else {
+                        if context.showHeader, let header = context.header {
+                            OfficialTurnHeaderView(state: header,
+                                                   choice: officialChoiceBinding(for: context.turn))
+                        }
+                        officialFlowSection(context)
+                        if context.showCore {
+                            legacyTimelineMessageItem(message, suppressLegacyActivity: true, snapshot: snapshot)
+                        }
+                        if context.showSuffix {
+                            OfficialFlowItemsView(items: context.suffixItems,
+                                                  timeline: context.flow.timeline,
+                                                  backend: store.activityDisplayBackend) { step, turn in
+                                    Task { await store.loadActivityStepDetail(step, turn: turn) }
+                            }
                         }
                     }
-                    if context.showRunningStatus {
-                        OfficialRunningStatusView(startedAt: context.flow.timeline.startedAt ?? store.turnStartedAt)
-                    }
                 }
-            }
             }
         } else {
             let officialExists: Bool = {
@@ -411,7 +441,7 @@ extension ChatView {
     }
 
     @ViewBuilder
-    private func officialFlowSection(_ context: OfficialMessageContext, message: ChatMessage) -> some View {
+    private func officialFlowSection(_ context: OfficialMessageContext) -> some View {
         if context.showPrefix {
             OfficialFlowItemsView(items: context.prefixItems,
                                   timeline: context.flow.timeline,
@@ -424,12 +454,9 @@ extension ChatView {
                                   onLoadOlder: context.showOlderControl
                                     ? { loadOfficialOlderSteps(turn: context.turn, flow: context.flow) }
                                     : nil,
-                                  onLoadDetail: { step, turn in
-                                      Task { await store.loadActivityStepDetail(step, turn: turn) }
-                                  })
-        }
-        if context.isUserAnchor && context.showRunningStatus {
-            OfficialRunningStatusView(startedAt: context.flow.timeline.startedAt ?? store.turnStartedAt)
+                                   onLoadDetail: { step, turn in
+                                       Task { await store.loadActivityStepDetail(step, turn: turn) }
+                                   })
         }
     }
 
@@ -668,7 +695,7 @@ extension ChatView {
 
     @MainActor
     private func loadOlderPage() async {
-        guard !Task.isCancelled, !store.isSending, store.pendingBusySends.isEmpty,
+        guard !Task.isCancelled, !isJumpScrolling, !store.isSending, store.pendingBusySends.isEmpty,
               store.hasMoreHistory, !store.isLoadingOlderHistory else { return }
         _ = await store.loadOlderHistory()
     }
@@ -744,10 +771,9 @@ extension ChatView {
         }
     }
 
-    /// 远程长会话里如果窗口聚焦在历史中段（不贴尾），贴底/跟随最新输出前先切回尾部尾窗，
+    /// 长会话里如果窗口聚焦在历史中段（不贴尾），贴底/跟随最新输出前先切回尾部尾窗，
     /// 否则底部哨兵只是窗口下沿，滚到的是已画行而不是真正的最新消息。
     private func ensureTailWindow() {
-        guard store.usesExplicitOlderHistoryLoading else { return }
         guard timeline.window.session == sessionKey, !timeline.window.followsTail else { return }
         guard !store.messages.isEmpty else { return }
         let ids = store.messages.map(\.id.uuidString)
