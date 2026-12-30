@@ -204,11 +204,11 @@ final class AIHubCryptoTests: XCTestCase {
     }
 
     func testAADStrings() {
-        XCTAssertEqual(AIHubE2EE.pairAAD("i"), "pair|v2|i")
-        XCTAssertEqual(AIHubE2EE.upAAD("GET", "/p"), "v2|up|GET|/p")
-        XCTAssertEqual(AIHubE2EE.downAAD("POST", "/p", 5, "n"), "v2|down|POST|/p|5|n")
-        XCTAssertEqual(AIHubE2EE.sseAAD("/p", 5, "n", 2), "v2|down|sse|/p|5|n|2")
-        XCTAssertEqual(AIHubE2EE.fileAAD("/p", "n", 2), "v2|down|file|/p|n|2")
-        XCTAssertEqual(AIHubE2EE.paramsAAD(5, "n"), "v2|params|5|n")
+        XCTAssertEqual(AIHubE2EE.pairAAD(instanceId: "i"), "pair|v2|i")
+        XCTAssertEqual(AIHubE2EE.upAAD(method: "GET", path: "/p"), "v2|up|GET|/p")
+        XCTAssertEqual(AIHubE2EE.downAAD(method: "POST", path: "/p", ts: 5, nonce: "n"), "v2|down|POST|/p|5|n")
+        XCTAssertEqual(AIHubE2EE.sseAAD(path: "/p", ts: 5, nonce: "n", seq: 2), "v2|down|sse|/p|5|n|2")
+        XCTAssertEqual(AIHubE2EE.fileAAD(path: "/p", nonce: "n", seq: 2), "v2|down|file|/p|n|2")
+        XCTAssertEqual(AIHubE2EE.paramsAAD(ts: 5, nonce: "n"), "v2|params|5|n")
     }
 }
