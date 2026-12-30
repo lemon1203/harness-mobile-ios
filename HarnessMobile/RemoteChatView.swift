@@ -265,10 +265,6 @@ struct RemoteChatView: View {
         }
     }
 
-    private func closeRemoteModelPanel() {
-        showModelPanel = false
-    }
-
     private func openRemoteModelPanelFromComposer() {
         guard liveRemoteState?.status == .online, liveRemoteState?.needsRepair != true else {
             informComposerPlaceholder("当前未连接电脑，无法查看或切换远程模型。")

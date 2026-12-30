@@ -3,13 +3,6 @@ import ImageIO
 import UIKit
 
 enum ImageAttachmentPreparer {
-    // 2000² = 4,000,000 pixels, within the official 4,194,304-pixel
-    // normalization budget. 720 KiB leaves headroom below the default pi-ai
-    // per-image request target (768 KiB).
-    static let thumbnailMaxPixelSize = 2000
-    static let targetByteCount = 720 * 1024
-    private static let compressionQualities: [CGFloat] = [0.82, 0.72, 0.62, 0.52, 0.42]
-
     /// 按设置的图片档位预处理为 JPEG。默认 `.high` 与之前完全一致（2000px / ≤720KiB）；
     /// `.standard` 使用 1600px / ≤420KiB 的阶梯。两档都留在官方 4MP 与单图预算以内，不发“原图直传”。
     static func jpeg(from data: Data, quality: ImageSendQuality = .high) -> Data? {

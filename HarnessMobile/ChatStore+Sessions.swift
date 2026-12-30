@@ -150,68 +150,6 @@ extension ConversationStore {
         return sid
     }
 
-    /// 启动加载后的 best-effort 清理：只归档本 App 默认工作区内多余的历史 blank。
-    /// 保留一个：优先当前 blank，否则 updatedAt 最新的；绝不归档非 blank / 运行中 / 其他工作区 / 当前会话。
-    /// 读取或归档失败都静默跳过（不阻塞启动、不写 errorText），只有成功的会话才计入 archivedSessionIDs。
-    private func cleanupDuplicateBlankSessions() async {
-        guard !didRunBlankCleanup, let client else { return }
-        didRunBlankCleanup = true
-        guard var workspace = workspaces.first(where: { $0.id == defaultWorkspaceId })
-            ?? workspaces.first(where: { $0.id == workspaceForNewSession }) else { return }
-        if client.defaultWorkspacePath != nil && !ConversationStore.isPathInCurrentAppData(workspace.path) { return }
-        if !workspace.path.isEmpty, let refreshed = await refreshWorkspaceView(client, path: workspace.path) {
-            workspace = refreshed
-        }
-        guard let freshRows = await fetchFreshSessionRows(client) else { return }
-        let archivedBefore = archivedSessionIDs
-        let blanks = freshRows.filter { row in
-            row.blank && !row.running && !archivedBefore.contains(row.id)
-                && !excludedBlankSessionIDs.contains(row.id)
-                && sessionBelongsToWorkspace(row, workspace: workspace)
-        }
-        guard blanks.count > 1 else { return }
-        let keeper: SessionRow
-        if let current = blanks.first(where: { $0.id == sessionId }) {
-            keeper = current
-        } else {
-            keeper = blanks.max(by: { $0.updatedAt < $1.updatedAt }) ?? blanks[0]
-        }
-        let targets = blanks.filter { $0.id != keeper.id }
-        var archivedNow = archivedBefore
-        var archivedIDs: [String] = []
-        for row in targets {
-            // 任何时刻都不归档当前会话（清理等待期间用户可能已切到某个旧 blank）。
-            if row.id == sessionId { continue }
-            do {
-                let value = try await client.call("workspace/archiveSession", args: ["request": ["sessionId": row.id]]) as? JSONObject
-                if let archived = value?["archivedSessionIds"] as? [String] {
-                    archivedNow = Set(archived)
-                } else {
-                    archivedNow.insert(row.id)
-                }
-                archivedIDs.append(row.id)
-            } catch {
-                // best-effort：单条归档失败忽略，不影响其余与聊天。
-                continue
-            }
-        }
-        guard !archivedIDs.isEmpty else { return }
-        archivedSessionIDs = archivedNow
-        for archivedID in archivedIDs { clearDraft(for: archivedID) }
-        let removed = Set(archivedIDs)
-        sessions.removeAll { removed.contains($0.id) }
-    }
-
-    func configuredProviders() async -> [String] {
-        guard let client, let described = try? await client.call("settings/describe") as? JSONObject else { return [] }
-        for ns in described["namespaces"] as? [JSONObject] ?? [] where ns["ns"] as? String == "llm-pi-ai" {
-            if let value = ns["value"] as? JSONObject, let providers = value["providers"] as? JSONObject {
-                return providers.keys.sorted()
-            }
-        }
-        return []
-    }
-
     func loadSessions() async {
         _ = await reloadSessionsForDrawer()
     }

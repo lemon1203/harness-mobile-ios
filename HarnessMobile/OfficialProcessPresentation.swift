@@ -39,10 +39,6 @@ enum OfficialWorkStepsMode: String, CaseIterable, Identifiable, Hashable {
         }
     }
 
-    var showsSettledReasoningPreview: Bool { self != .compact }
-    var showsLiveDetail: Bool { self == .standard || self == .detailed }
-    var showsRunningBody: Bool { self == .detailed || self == .verbose }
-    var alwaysFlat: Bool { self == .verbose }
 }
 
 enum OfficialFoldedReplies: String, CaseIterable, Identifiable, Hashable {
@@ -178,8 +174,6 @@ enum OfficialCopy {
     static let retryStarted = "已重试模型请求"
     static let retryScheduled = "等待重试模型请求"
     static let retryCancelled = "模型请求重试已取消"
-    static let retryDelay = "重试延迟："
-    static let retryFailure = "失败原因："
     static let deepDiving = "深度求索中"
     static let worked = "已完成"
     static let stoppedLabel = "已停止"
@@ -459,41 +453,6 @@ struct OfficialRetryViewState: Equatable {
     let degradationNote: String?
 }
 
-enum OfficialReasoningPreview {
-    static func firstLine(_ text: String) -> String {
-        let line = text.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
-        return line.replacingOccurrences(of: "**", with: "")
-    }
-
-    static func latestCompletedParagraphFirstLine(_ text: String) -> String {
-        var summary = ""
-        let separator = try? NSRegularExpression(pattern: "\\r?\\n(?:[\\t ]*\\r?\\n)+")
-        let ns = text as NSString
-        let matches = separator?.matches(in: text, range: NSRange(location: 0, length: ns.length)) ?? []
-        var ranges: [NSRange] = []
-        var paragraphStart = 0
-        for match in matches {
-            ranges.append(NSRange(location: paragraphStart, length: match.range.location - paragraphStart))
-            paragraphStart = match.range.location + match.range.length
-        }
-        ranges.append(NSRange(location: paragraphStart, length: ns.length - paragraphStart))
-        for range in ranges {
-            let paragraph = ns.substring(with: range) as NSString
-            let newline = paragraph.range(of: "\n")
-            if newline.location != NSNotFound {
-                let candidate = paragraph.substring(to: newline.location)
-                    .trimmingCharacters(in: .whitespaces)
-                if !candidate.isEmpty { summary = candidate }
-            }
-        }
-        return summary.replacingOccurrences(of: "**", with: "")
-    }
-
-    static func make(text: String, live: Bool) -> String {
-        live ? latestCompletedParagraphFirstLine(text) : firstLine(text)
-    }
-}
-
 struct OfficialTurnHeaderState: Equatable {
     let title: String
     let canCollapse: Bool
@@ -751,11 +710,6 @@ struct OfficialProcessGroup: Equatable, Identifiable {
                                       runningDetail: runningDetail,
                                       preparing: preparing)
     }
-}
-
-struct OfficialTurnNoticeGroup: Equatable, Identifiable {
-    let id: String
-    let notices: [OfficialTurnNotice]
 }
 
 enum OfficialFlowItem: Equatable, Identifiable {

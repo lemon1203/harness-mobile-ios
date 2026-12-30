@@ -53,10 +53,6 @@ enum KeychainStore {
         try save(value, account: teaRoomAccount)
     }
 
-    static func deleteTeaRoomPassword() {
-        SecItemDelete(query(for: teaRoomAccount) as CFDictionary)
-    }
-
     private static func providerAccount(for ref: String) -> String {
         "provider-key.\(ref)"
     }

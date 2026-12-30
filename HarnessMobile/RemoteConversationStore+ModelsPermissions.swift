@@ -8,16 +8,6 @@ extension RemoteConversationStore {
 
     // MARK: - 远程模型目录 / 切换（仅会话级，不修改电脑默认）
 
-    /// 轻量显式触发：仅在门控允许时发一次裸 `/permission`，不随每次 refresh 重复发送命令。
-    func startRemotePermissionLoad() {
-        let sid = sessionID
-        guard !sid.isEmpty else { return }
-        permissionTask?.cancel()
-        permissionTask = Task { @MainActor [weak self] in
-            await self?.loadRemotePermission(sessionID: sid)
-        }
-    }
-
     /// 主动读取当前会话权限（使用 makeClient() 调用 RemotePermissionSupport.load）；门控不满足时直接返回。
     func loadRemotePermission() async {
         await loadRemotePermission(sessionID: sessionID)

@@ -75,14 +75,6 @@ final class RemoteChatDraftStore: ObservableObject {
         if focusKey == key { focusKey = nil }
     }
 
-    /// 发送失败恢复草稿：只在当前草稿为空时回填，不覆盖用户新输入。
-    func restoreTextIfEmpty(_ text: String, for key: String) {
-        guard !text.isEmpty else { return }
-        let existing = drafts[key]?.text ?? ""
-        guard existing.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        setText(text, for: key)
-    }
-
     /// 发送失败/取消一次性回填文字、图片与文件：仅当当前草稿完全为空时写入，无内容不写。
     func restoreIfEmpty(text: String,
                         images: [PendingImageAttachment],

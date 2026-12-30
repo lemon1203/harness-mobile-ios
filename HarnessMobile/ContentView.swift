@@ -235,7 +235,11 @@ struct ContentView: View {
         Task { await loadAndProbe(profile: profile) }
     }
 
-    private func handleProfileIDsChange(_ ids: [UUID]) {
+    private func handleProfileIDsChange(_ oldIDs: [UUID], _ ids: [UUID]) {
+        // 删除远程电脑档案时清掉该档案下所有会话草稿（RemoteChatDraftStore 仅内存、按 profile 隔离）。
+        for removedID in oldIDs where !ids.contains(removedID) {
+            remoteDrafts.removeProfileDrafts(removedID)
+        }
         if let draft = remoteDraftRequest, !ids.contains(draft.profileID) {
             remoteDraftRequest = nil
         }
@@ -354,8 +358,8 @@ struct ContentView: View {
         .onChange(of: selectedSource) { _, source in
             handleSelectedSourceChange(source)
         }
-        .onChange(of: registry.profiles.map(\.id)) { _, ids in
-            handleProfileIDsChange(ids)
+        .onChange(of: registry.profiles.map(\.id)) { oldIDs, ids in
+            handleProfileIDsChange(oldIDs, ids)
         }
         .sheet(item: $addWorkspacePresentation) { presentation in
             addWorkspaceSheetContent(presentation)

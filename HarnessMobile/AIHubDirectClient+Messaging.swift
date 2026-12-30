@@ -269,27 +269,6 @@ extension AIHubDirectClient {
                                                        ("clientMessageId", trimmedClientID)]))
     }
 
-    /// 公开探活 `GET /api/mobile/v1/health`（无鉴权、无 E2EE）。
-    func health() async throws -> JSONObject {
-        let normalizedBase = try Self.normalizedBaseURL(baseURL)
-        let path = Self.apiBasePath + "health"
-        guard let url = URL(string: normalizedBase.absoluteString + path) else {
-            throw AIHubDirectError.invalidBaseURL
-        }
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: Self.defaultTimeout)
-        request.httpMethod = "GET"
-        let (data, response) = try await Self.perform(request, session: session)
-        let retryAfter = Self.retryAfterSeconds(response.value(forHTTPHeaderField: "Retry-After"))
-        guard response.statusCode == 200 else {
-            throw Self.mapFailure(Self.parseServerFailure(data: data, statusCode: response.statusCode, retryAfter: retryAfter))
-        }
-        guard let raw = Self.jsonObject(data) else { throw AIHubDirectError.invalidResponse }
-        if Self.isFailurePayload(raw) {
-            throw Self.mapFailure(Self.parseServerFailure(raw: raw, statusCode: 200, retryAfter: retryAfter))
-        }
-        return raw
-    }
-
     /// 对任意候选地址做公开 `/health` 延迟探测；带 instanceId 时附 X-Dsh-Instance 供自建中转路由。
     static func probeHealth(baseURL: URL,
                             instanceId: String? = nil,

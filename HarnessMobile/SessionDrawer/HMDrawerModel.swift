@@ -21,9 +21,6 @@ enum HMDrawerStatus: String, Codable, CaseIterable, Equatable {
         candidates.max { $0.priority < $1.priority } ?? .none
     }
 
-    /// 易变状态只在 openCode last-known 2 分钟窗口内可信；过期回落 .none。
-    var isTransient: Bool { self != .none }
-
     var accessibilityValue: String {
         switch self {
         case .attention: return "等待你的操作"
@@ -32,16 +29,6 @@ enum HMDrawerStatus: String, Codable, CaseIterable, Equatable {
         case .none: return ""
         }
     }
-}
-
-/// 缓存首帧只存轻量值：不含正文、preview、路径、凭据、搜索词。
-struct HMDrawerSnapshotEntry: Codable, Equatable {
-    let id: String
-    let title: String
-    let updatedAt: Double?
-    let status: HMDrawerStatus
-    let pinned: Bool
-    let capturedAt: Date
 }
 
 struct HMDrawerRow: Equatable, Identifiable {
@@ -61,8 +48,6 @@ struct HMDrawerRow: Equatable, Identifiable {
     let canTrash: Bool
     let canPermanentDelete: Bool
     let deleteDisabled: Bool
-    /// 缓存首帧的旧行：未与权威列表对账前不可打开，也不可执行写动作。
-    var isCachedOnly: Bool = false
     /// 归档行：灰显、无状态指示、不可打开，长按仅可取消归档。
     var isArchived: Bool = false
     var canUnarchive: Bool = false
@@ -72,10 +57,6 @@ struct HMDrawerRow: Equatable, Identifiable {
     var isRemote: Bool = false
     /// 远程行：离线/需重新配对/读取中或该会话写动作 pending 时禁用写项（标签/复制/刷新不受影响）。
     var remoteWritesDisabled: Bool = false
-
-    var snapshotEntry: HMDrawerSnapshotEntry {
-        HMDrawerSnapshotEntry(id: id, title: title, updatedAt: updatedAt, status: status, pinned: pinned, capturedAt: Date())
-    }
 
     var accessibilityValue: String {
         var parts: [String] = []

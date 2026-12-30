@@ -71,7 +71,6 @@ struct HMDrawerRowView: View {
 
     private var titleColor: Color {
         if row.isArchived { return HMColor.textTertiary }
-        if row.isCachedOnly { return HMColor.textSecondary }
         if row.isCurrent || row.status != .none { return HMColor.textPrimary }
         return HMColor.textPrimary.opacity(quietPrimaryOpacity)
     }
@@ -86,7 +85,6 @@ struct HMDrawerRowView: View {
         if row.isArchived {
             return row.hasContextMenu ? "已归档，取消归档后可查看，长按打开操作菜单" : "已归档，取消归档后可查看"
         }
-        if row.isCachedOnly { return "轻点刷新会话列表" }
         return row.hasContextMenu ? "轻点打开会话，长按打开操作菜单" : "轻点打开会话"
     }
 
@@ -134,7 +132,6 @@ struct HMDrawerRowView: View {
                         : (row.isCurrent ? HMColor.surfaceMuted : Color.clear),
                         in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .opacity(row.isCachedOnly ? 0.72 : 1)
         }
         .buttonStyle(.plain)
         .accessibilityElement(children: .ignore)
@@ -175,23 +172,23 @@ struct HMDrawerRowView: View {
     }
 
     var body: some View {
-        if row.hasContextMenu && !row.isCachedOnly && row.isRemote {
+        if row.hasContextMenu && row.isRemote {
             buttonBody
                 .contextMenu { hmDrawerMenuItems(for: row, perform: onAction) }
                 .accessibilityActions { remoteAccessibilityActions }
-        } else if row.hasContextMenu && !row.isCachedOnly && row.isArchived {
+        } else if row.hasContextMenu && row.isArchived {
             buttonBody
                 .contextMenu { hmDrawerMenuItems(for: row, perform: onAction) }
                 .accessibilityAction(named: Text("任务提醒")) { onAction(.alerts, row) }
                 .accessibilityAction(named: Text("取消归档")) { onAction(.unarchive, row) }
                 .accessibilityAction(named: Text("复制会话 ID")) { onAction(.copyID, row) }
-        } else if row.hasContextMenu && !row.isCachedOnly && row.isRemoteReadOnly {
+        } else if row.hasContextMenu && row.isRemoteReadOnly {
             buttonBody
                 .contextMenu { hmDrawerMenuItems(for: row, perform: onAction) }
                 .accessibilityAction(named: Text("任务提醒")) { onAction(.alerts, row) }
                 .accessibilityAction(named: Text("复制会话 ID")) { onAction(.copyID, row) }
                 .accessibilityAction(named: Text("刷新远程会话")) { onAction(.refresh, row) }
-        } else if row.hasContextMenu && !row.isCachedOnly {
+        } else if row.hasContextMenu {
             buttonBody
                 .contextMenu { hmDrawerMenuItems(for: row, perform: onAction) }
                 .accessibilityAction(named: Text("任务提醒")) { onAction(.alerts, row) }

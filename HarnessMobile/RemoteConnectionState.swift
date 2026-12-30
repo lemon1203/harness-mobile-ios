@@ -167,25 +167,6 @@ final class RemoteConnectionState: ObservableObject {
         status = .disconnected
     }
 
-    /// 离开详情页时释放客户端引用；无持久连接，但保留上次 `.online` 与列表作为“上次在线”展示，下次进入重新读取。
-    func disconnect() {
-        loadToken = UUID()
-        sessionGeneration = UUID()
-        refreshTail = nil
-        client = nil
-        isLoading = false
-        pendingWriteKeys = []
-        sessionActivePrompt = nil
-        isRestoringSessionID = nil
-        archivedActionError = nil
-        archivedActionSuccess = nil
-        currentLineProbe = .idle
-        isAutoSelecting = false
-        autoSelectionNotice = nil
-        autoSelectGeneration = UUID()
-        if status == .connecting { status = .disconnected }
-    }
-
     /// 当前线路延迟展示（只读探测，不影响 E2EE 状态）；失败仅更新探测状态，不覆盖会话错误。
     func probeCurrentLine(profile: ConnectionProfile) async {
         guard let url = profile.resolvedBaseURL else {
@@ -305,19 +286,6 @@ final class RemoteConnectionState: ObservableObject {
             return "HTTP \(status)"
         default:
             return "探测失败"
-        }
-    }
-
-    /// 连接成功后拉取电脑最新地址快照并替换候选；失败静默保留旧候选，不阻塞会话加载。
-    func refreshConnectionInfo(profile: ConnectionProfile, registry: ConnectionRegistry) async -> ConnectionProfile {
-        guard status == .online, let client else { return profile }
-        do {
-            let reply = try await client.getConnectionInfo()
-            guard !Task.isCancelled else { return profile }
-            let info = RemoteConnectionInfo.parse(reply)
-            return registry.replaceCandidateLines(profileID: profile.id, lines: info.candidateLines()) ?? profile
-        } catch {
-            return profile
         }
     }
 

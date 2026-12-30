@@ -31,10 +31,8 @@ enum HMColor {
     static let accentDeep = textSecondary
     static let accentSoft = control
     static let accentSurface = surfaceMuted
-    static let accentGlow = Color.clear
 
     // 用户气泡 / 搜索框 / 选中行（纯浅灰，无渐变）
-    static let bubbleStart = surfaceMuted
     static let bubbleEnd = surfaceMuted
     static let brand = ink
     static let brandOn = onInk
@@ -48,11 +46,6 @@ enum HMColor {
     static let hairline = dynamic(light: 0xE3E3E6, dark: 0x2E2E32)
     static let stroke = hairline
     static let shadow = Color.black.opacity(0.02)
-    static let panelShadow = Color.black.opacity(0.06)
-
-    static let composerTint = field
-    static let composerStroke = hairline
-    static let solidStroke = hairline
 
     private static func dynamic(light: UInt32, dark: UInt32, lightAlpha: CGFloat = 1, darkAlpha: CGFloat = 1) -> Color {
         Color(uiColor: UIColor { traits in
@@ -74,36 +67,10 @@ private extension UIColor {
 }
 
 enum HMMetrics {
-    static let radiusXS: CGFloat = 6
     static let radiusS: CGFloat = 10
-    static let radiusM: CGFloat = 22
     static let radiusL: CGFloat = 22
-    static let radiusXL: CGFloat = 28
-    static let radiusComposer: CGFloat = 28
     static let pagePadding: CGFloat = 16
     static let readableWidth: CGFloat = 760
-}
-
-enum HMSpacing {
-    static let xs: CGFloat = 4
-    static let sm: CGFloat = 8
-    static let md: CGFloat = 12
-    static let lg: CGFloat = 16
-    static let xl: CGFloat = 22
-}
-
-enum HMFont {
-    static let hero = Font.system(size: 30, weight: .bold)
-    static let pageTitle = Font.system(size: 28, weight: .bold)
-    static let section = Font.system(size: 18, weight: .semibold)
-    static let cardTitle = Font.system(size: 15.5, weight: .semibold)
-    static let body = Font.system(.body)
-    static let callout = Font.system(.callout)
-    static let subheadline = Font.system(.subheadline)
-    static let footnote = Font.system(.footnote)
-    static let caption = Font.system(.caption)
-    static let micro = Font.system(size: 11, weight: .semibold)
-    static let mono = Font.system(.footnote, design: .monospaced)
 }
 
 // MARK: - 触感反馈
@@ -204,10 +171,6 @@ struct HMScaleButtonStyle: ButtonStyle {
                 if pressed { HMHaptics.prepare() }
             }
     }
-}
-
-extension ButtonStyle where Self == HMScaleButtonStyle {
-    static var hmPress: HMScaleButtonStyle { HMScaleButtonStyle() }
 }
 
 // MARK: - 胶囊按钮（主要 / 次要 / 危险 / 强调）
@@ -399,61 +362,10 @@ struct HMSheetRowFill: ShapeStyle {
     }
 }
 
-private struct HMSolidSurface<S: InsettableShape>: ViewModifier {
-    let shape: S
-    var fill: Color = HMColor.surface
-    var stroke: Color = HMColor.hairline
-    var shadow: Bool = true
-
-    func body(content: Content) -> some View {
-        return content
-            .background(shape.fill(fill))
-            .overlay(shape.strokeBorder(stroke, lineWidth: 1))
-            .shadow(color: shadow ? HMColor.shadow : Color.clear,
-                    radius: shadow ? 8 : 0,
-                    x: 0,
-                    y: shadow ? 3 : 0)
-    }
-}
-
 extension View {
-    /// 统一实底控件/浮层表面：纯色 + 发丝描边 + 克制阴影（无 Material、无高光假玻璃）。
-    func hmSolid<S: InsettableShape>(in shape: S,
-                                     fill: Color = HMColor.surface,
-                                     stroke: Color = HMColor.hairline,
-                                     shadow: Bool = true) -> some View {
-        return modifier(HMSolidSurface(shape: shape, fill: fill, stroke: stroke, shadow: shadow))
-    }
-
     /// sheet 页面统一原生玻璃材质底（系统自动降级）。
     func hmSolidSheet() -> some View {
         return self.presentationBackground(HMColor.canvas.opacity(0.72))
-    }
-}
-
-/// 通栏页头背景：不透明画布色 + 可选底部发丝线。
-struct HMHeaderBarBackdrop: View {
-    var fill: Color = HMColor.canvas
-    var hairlineOnBottom: Bool = true
-
-    private var alignment: Alignment { hairlineOnBottom ? .bottom : .top }
-
-    var body: some View {
-        ZStack(alignment: alignment) {
-            Rectangle().fill(fill)
-            Rectangle()
-                .fill(HMColor.hairline)
-                .frame(height: 0.5)
-                .frame(maxHeight: .infinity, alignment: alignment)
-        }
-    }
-}
-
-/// 所有底部 sheet 的统一背景：不透明画布色（无 Material / 高光 / 渐变）。
-struct HMSheetSurface: View {
-    var body: some View {
-        HMColor.canvas
-            .ignoresSafeArea()
     }
 }
 
@@ -707,32 +619,5 @@ struct HMSettingRowHeader: View {
             }
             Spacer(minLength: 0)
         }
-    }
-}
-
-/// 会话头部的身份标记：渐变圆角方块 + 当前工作方式图标 + 右下角状态点（生成中=强调色，空闲=绿色）。
-struct HMChatIdentityMark: View {
-    let symbol: String
-    var isActive: Bool = false
-    var size: CGFloat = 34
-
-    var body: some View {
-        ZStack(alignment: .bottomTrailing) {
-            ZStack {
-                RoundedRectangle(cornerRadius: size * 0.32, style: .continuous)
-                    .fill(HMColor.brand)
-                Image(systemName: symbol)
-                    .font(.system(size: size * 0.42, weight: .bold))
-                    .foregroundStyle(HMColor.brandOn)
-            }
-            .frame(width: size, height: size)
-
-            Circle()
-                .fill(isActive ? HMColor.accent : HMColor.success)
-                .frame(width: 9, height: 9)
-                .overlay(Circle().strokeBorder(HMColor.canvas, lineWidth: 2))
-                .offset(x: 3, y: 3)
-        }
-        .frame(width: size + 3, height: size + 3)
     }
 }

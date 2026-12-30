@@ -255,44 +255,6 @@ extension ConversationStore {
                                       results: results)
     }
 
-    func saveProvider(id: String, displayName: String, api: String, baseURL: String, apiKey: String,
-                      modelIDs: [String], includeImages: Bool, reasoningLevels: [String]) async throws {
-        guard let client else { throw WebEngineError(message: "引擎未连接") }
-        let providerID = id.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !providerID.isEmpty, !modelIDs.isEmpty else { throw WebEngineError(message: "请填写提供商 ID 与至少一个模型") }
-        let keyRef = providerID.uppercased().replacingOccurrences(of: "-", with: "_") + "_API_KEY"
-        if !apiKey.isEmpty {
-            _ = try await client.call("credentials/set", args: ["ref": keyRef, "value": apiKey])
-        }
-        let described = try await client.call("settings/describe") as? JSONObject ?? [:]
-        var existingProviders: JSONObject = [:]
-        for ns in described["namespaces"] as? [JSONObject] ?? [] {
-            if ns["ns"] as? String == "llm-pi-ai", let value = ns["value"] as? JSONObject,
-               let providers = value["providers"] as? JSONObject {
-                existingProviders = providers
-            }
-        }
-        var models: [JSONObject] = []
-        for raw in modelIDs where !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let modelID = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            var model: JSONObject = ["id": modelID, "name": modelID, "input": includeImages ? ["text", "image"] : ["text"]]
-            if reasoningLevels.isEmpty {
-                model["reasoningEfforts"] = false
-            } else {
-                var efforts: JSONObject = [:]
-                for level in reasoningLevels { efforts[level] = level }
-                model["reasoningEfforts"] = efforts
-            }
-            models.append(model)
-        }
-        var provider: JSONObject = ["displayName": displayName.isEmpty ? providerID : displayName, "apiKeyEnv": keyRef, "api": api, "baseURL": baseURL, "models": models]
-        if api.isEmpty { provider.removeValue(forKey: "api") }
-        existingProviders[providerID] = provider
-        let patch: JSONObject = ["providers": existingProviders]
-        _ = try await client.call("settings/update", args: ["ns": "llm-pi-ai", "patch": patch])
-        await refreshAfterProviderChange()
-    }
-
     func refreshAfterProviderChange() async {
         guard let client, mux != nil else { return }
         errorText = nil

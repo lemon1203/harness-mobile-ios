@@ -35,12 +35,6 @@ enum HMRootArchivedFilter: String, CaseIterable, Identifiable {
     }
 }
 
-/// 根 NavigationStack 的聊天路由。
-enum HMRootRoute: Hashable {
-    case localChat
-    case remoteChat(profileID: UUID, sessionID: String)
-}
-
 /// 仅记忆非敏感的最后选中数据源，随档案变化清理失效 id。
 enum HMRootSourcePersistence {
     private static let key = "harness-" + "mobile.root.selected-source.v1"

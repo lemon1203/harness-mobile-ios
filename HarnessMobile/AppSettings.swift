@@ -491,19 +491,6 @@ final class AppSettings: ObservableObject {
         showsWorkProcess(for: backend)
     }
 
-    func setActivityVisibility(_ value: ActivityVisibility, for backend: ActivityDisplayBackend) {
-        setShowWorkProcess(value != .hidden, for: backend)
-        if value == .compact { setWorkStepsMode(.compact, for: backend) }
-    }
-
-    func setActivityExpansion(_ value: ActivityExpansion, for backend: ActivityDisplayBackend) {
-        switch value {
-        case .collapsed: setWorkStepsMode(.standard, for: backend)
-        case .auto: setWorkStepsMode(.detailed, for: backend)
-        case .expanded: setWorkStepsMode(.verbose, for: backend)
-        }
-    }
-
     func showsWorkProcess(for backend: ActivityDisplayBackend) -> Bool {
         guard activityDisplayScope == .separate else { return showWorkProcess }
         switch backend {

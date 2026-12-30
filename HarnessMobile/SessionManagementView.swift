@@ -30,7 +30,7 @@ private struct SessionManagementNotice: Identifiable, Equatable {
     let isError: Bool
 }
 
-/// 回收站/归档的唯一逻辑与内容实现：设置二级页直接嵌入；侧栏快捷入口由下方 `SessionManagementView` 包成原生大 sheet。
+/// 回收站/归档的唯一逻辑与内容实现：设置二级页直接嵌入。
 /// `embedded == false` 时在内容所属 NavigationStack 上提供原生刷新 + 关闭 toolbar；嵌入设置页时仅保留原生返回，刷新由下拉完成。
 struct SessionManagementContent: View {
     @ObservedObject var chat: ConversationStore
@@ -670,23 +670,6 @@ struct SessionManagementContent: View {
         }
         let last = (row.projectDir as NSString).lastPathComponent
         return last.isEmpty ? "未知原工作区" : last
-    }
-}
-
-/// 侧栏底部「回收站与归档」快捷入口：保留原有原生大 sheet 形态（toolbar 刷新 + 关闭、large detent、拖拽指示）。
-struct SessionManagementView: View {
-    @ObservedObject var chat: ConversationStore
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        NavigationStack {
-            SessionManagementContent(chat: chat, embedded: false, onClose: { dismiss() })
-                .navigationTitle("回收站与归档")
-                .navigationBarTitleDisplayMode(.inline)
-        }
-        .hmSolidSheet()
-        .presentationDetents([.large])
-        .presentationDragIndicator(.visible)
     }
 }
 
