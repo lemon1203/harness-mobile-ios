@@ -62,6 +62,7 @@ struct RootProvidersPage: View {
                             accessibilityLabel: "关闭模型与供应商"
                         )
                     }
+                    .sharedBackgroundVisibility(.hidden)
                 }
                 .hmEnableInteractivePop()
         }

@@ -389,7 +389,7 @@ struct SettingsSendingPage: View {
             }
             Spacer(minLength: 0)
         }
-        .font(.system(size: 12, weight: .medium))
+        .font(.system(size: 14, weight: .regular))
         .foregroundStyle(HMColor.textSecondary)
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
@@ -400,10 +400,10 @@ struct SettingsSendingPage: View {
             HMSettingGlyph(systemName: mode.icon, tint: mode == .steer ? HMColor.accent : HMColor.textSecondary)
             VStack(alignment: .leading, spacing: 2) {
                 Text(mode.title)
-                    .font(.system(size: 15, weight: .medium))
+                    .font(.system(size: 17, weight: .medium))
                     .foregroundStyle(HMColor.textPrimary)
                 Text(mode.detail)
-                    .font(.system(size: 12, weight: .regular))
+                    .font(.system(size: 14, weight: .regular))
                     .foregroundStyle(HMColor.textSecondary)
                     .lineSpacing(1.5)
                     .fixedSize(horizontal: false, vertical: true)
@@ -488,7 +488,7 @@ struct SettingsPermissionPage: View {
             HStack(spacing: 8) {
                 ProgressView().controlSize(.mini).tint(HMColor.accent)
                 Text("正在保存默认权限…")
-                    .font(.system(size: 12.5, weight: .medium))
+                    .font(.system(size: 14, weight: .regular))
                     .foregroundStyle(HMColor.textSecondary)
                 Spacer(minLength: 0)
             }
@@ -635,16 +635,16 @@ struct SettingsDiagnosticsPage: View {
                             HMSettingGlyph(systemName: "doc.on.doc")
                             VStack(alignment: .leading, spacing: 1) {
                                 Text("复制运行日志")
-                                    .font(.system(size: 15, weight: .regular))
+                                    .font(.system(size: 17, weight: .regular))
                                     .foregroundStyle(HMColor.textPrimary)
                                 Text("node-host 状态与最近 64KB engine.log")
-                                    .font(.system(size: 11.5, weight: .regular))
-                                    .foregroundStyle(HMColor.textTertiary)
+                                    .font(.system(size: 14, weight: .regular))
+                                    .foregroundStyle(HMColor.textSecondary)
                             }
                             Spacer(minLength: 8)
                         }
                         .padding(.horizontal, 14)
-                        .frame(minHeight: 56)
+                        .frame(minHeight: 60)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(HMScaleButtonStyle(pressedScale: 0.995))

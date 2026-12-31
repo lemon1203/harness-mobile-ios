@@ -105,10 +105,10 @@ struct SettingsTeaRoomPage: View {
                 HMSettingsGroup(header: "Agent 命令") {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("用法")
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(.system(size: 17, weight: .medium))
                             .foregroundStyle(HMColor.textPrimary)
                         Text("在聊天里让 Agent 执行 `tea-room status` / `tea-room list` / `tea-room read <path>` / `tea-room write <path> [--text ...]` / `tea-room append ...` 读写茶话间文件。")
-                            .font(.system(size: 12.5))
+                            .font(.system(size: 14, weight: .regular))
                             .foregroundStyle(HMColor.textSecondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }

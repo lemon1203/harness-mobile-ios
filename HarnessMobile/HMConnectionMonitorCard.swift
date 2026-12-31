@@ -61,6 +61,8 @@ struct HMConnectionMonitorCard: View {
     let baselineLatencyMS: Int?
     let statusSymbol: String?
     let isMeasuring: Bool
+    /// 外层 ScrollView 非 `.idle` 时置 true：暂停 EKG 时钟，避免滚动期间与手势/惯性帧争抢主线程。
+    let isScrolling: Bool
     let onMeasure: (() -> Void)?
 
     @Environment(\.colorScheme) private var colorScheme
@@ -81,6 +83,7 @@ struct HMConnectionMonitorCard: View {
         baselineLatencyMS: Int? = nil,
         statusSymbol: String? = nil,
         isMeasuring: Bool = false,
+        isScrolling: Bool = false,
         onMeasure: (() -> Void)? = nil
     ) {
         self.computerName = computerName
@@ -92,6 +95,7 @@ struct HMConnectionMonitorCard: View {
         self.baselineLatencyMS = baselineLatencyMS
         self.statusSymbol = statusSymbol
         self.isMeasuring = isMeasuring
+        self.isScrolling = isScrolling
         self.onMeasure = onMeasure
     }
 
@@ -139,8 +143,10 @@ struct HMConnectionMonitorCard: View {
             HMConnectionEKGScopeView(
                 samples: latencySamples,
                 baselineLatencyMS: baselineLatencyMS,
-                tone: tone
+                tone: tone,
+                isScrolling: isScrolling
             )
+            .equatable()
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
@@ -251,35 +257,70 @@ struct HMConnectionMonitorCard: View {
 /// - 波形只由真实延迟样本驱动：P–R 间期与波群宽度随样本 ms 增大而拉长，滚动均值微调基线位置。
 /// - 经典示波器扫描：笔从左到右推进，前方擦除带、后方余晖衰减；每列做子采样防止窄 R 峰漏采。
 /// - 无样本时画平坦基线（不编造心跳）；离线画断续红平线；连接/选线中画掉拍波形；Reduce Motion 完全静止。
-private struct HMConnectionEKGScopeView: View {
+private struct HMConnectionEKGScopeView: View, Equatable {
     let samples: [Int]
     let baselineLatencyMS: Int?
     let tone: HMConnectionMonitorTone
+    let isScrolling: Bool
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
 
+    @State private var clockOffset: TimeInterval = 0
+    @State private var pausedWallTime: TimeInterval?
+
     private static let pitch: CGFloat = 7.0
     private static let sweepSeconds: Double = 4.6
     private static let beatInterval: Double = 1.28
+    private static let frameInterval: Double = 1.0 / 20.0
+    private static let subSamples = 6
     /// Reduce Motion / 后台暂停时固定在一段有完整 QRS 波的相位（4.6s 周期的 ~81%）。
     private static let stillTime: TimeInterval = 3.75
+    private static let thresholds: [Double] = [0.18, 0.36, 0.56, 0.76, 0.90]
+    private static let opacities: [Double] = [0.28, 0.45, 0.64, 0.82, 1.0]
 
-    private var isPaused: Bool {
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.samples == rhs.samples
+            && lhs.baselineLatencyMS == rhs.baselineLatencyMS
+            && lhs.tone == rhs.tone
+            && lhs.isScrolling == rhs.isScrolling
+    }
+
+    private var staticPause: Bool {
         reduceMotion || scenePhase != .active
     }
 
+    private var isPaused: Bool {
+        staticPause || isScrolling
+    }
+
     var body: some View {
-        return TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: isPaused)) { timeline in
-            Canvas { context, size in
-                let time = isPaused ? Self.stillTime : timeline.date.timeIntervalSinceReferenceDate
+        return TimelineView(.animation(minimumInterval: Self.frameInterval, paused: isPaused)) { timeline in
+            Canvas(rendersAsynchronously: true) { context, size in
+                let time = displayTime(timelineDate: timeline.date)
                 draw(context: &context, size: size, time: time)
             }
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
+        .onChange(of: isPaused) { _, paused in
+            let now = Date().timeIntervalSinceReferenceDate
+            if paused {
+                if pausedWallTime == nil { pausedWallTime = now }
+            } else if let start = pausedWallTime {
+                clockOffset += now - start
+                pausedWallTime = nil
+            }
+        }
+    }
+
+    /// 滚动暂停时冻结在按下瞬间的相位（不跳 stillTime），恢复时用 clockOffset 补偿暂停时长、相位连续。
+    private func displayTime(timelineDate: Date) -> TimeInterval {
+        if staticPause { return Self.stillTime }
+        if let pausedWallTime { return pausedWallTime - clockOffset }
+        return timelineDate.timeIntervalSinceReferenceDate - clockOffset
     }
 
     private func gauss(_ x: Double, _ sigma: Double) -> Double {
@@ -310,11 +351,13 @@ private struct HMConnectionEKGScopeView: View {
         return beatValue(after: local, milliseconds: ms)
     }
 
-    /// 一列覆盖 `span` 秒：在列内取 10 个子采样中最强的一个，窄 R 峰不会掉到列缝之间。
+    /// 一列覆盖 `span` 秒：在列内取 6 个子采样中最强的一个，窄 R 峰不会掉到列缝之间。
     private func columnValue(centerTime: Double, span: Double) -> Double {
         var best = 0.0
-        for k in 0..<10 {
-            let t = centerTime - span * 0.5 + Double(k) / 10.0 * span
+        let halfSpan = span * 0.5
+        let step = span / Double(Self.subSamples)
+        for k in 0..<Self.subSamples {
+            let t = centerTime - halfSpan + Double(k) * step
             let v = signal(at: t)
             if abs(v) > abs(best) { best = v }
         }
@@ -337,46 +380,50 @@ private struct HMConnectionEKGScopeView: View {
             time: time
         )
 
-        // 1. 未点亮的底点矩阵（一次 Path 批量填充）。
+        let xPositions: [CGFloat] = (0..<columns).map { originX + CGFloat($0) * pitch }
+
+        // 1. 单趟扫描把全部点分桶到底点 + 5 个亮度 Path（替代原先 6 趟全网格重复扫描与逐帧数组分配）。
         var basePath = Path()
         let baseRadius: CGFloat = contrast == .increased ? 1.25 : 1.1
+        var bucketPaths = [Path](repeating: Path(), count: Self.thresholds.count)
+        let thresholds = Self.thresholds
+
         for row in 0..<rows {
-            for col in 0..<columns where intensities[row * columns + col] < 0.18 {
-                let cx = originX + CGFloat(col) * pitch
-                let cy = originY + CGFloat(row) * pitch
-                basePath.addEllipse(in: CGRect(x: cx - baseRadius, y: cy - baseRadius,
-                                               width: baseRadius * 2, height: baseRadius * 2))
+            let rowBase = row * columns
+            let cy = originY + CGFloat(row) * pitch
+            for col in 0..<columns {
+                let v = intensities[rowBase + col]
+                let cx = xPositions[col]
+                if v < thresholds[0] {
+                    basePath.addEllipse(in: CGRect(x: cx - baseRadius, y: cy - baseRadius,
+                                                   width: baseRadius * 2, height: baseRadius * 2))
+                } else {
+                    let bucket: Int
+                    if v < thresholds[1] {
+                        bucket = 0
+                    } else if v < thresholds[2] {
+                        bucket = 1
+                    } else if v < thresholds[3] {
+                        bucket = 2
+                    } else if v < thresholds[4] {
+                        bucket = 3
+                    } else {
+                        bucket = 4
+                    }
+                    let radius: CGFloat = bucket >= 3 ? 1.5 : 1.4
+                    bucketPaths[bucket].addEllipse(in: CGRect(x: cx - radius, y: cy - radius,
+                                                               width: radius * 2, height: radius * 2))
+                }
             }
         }
         let baseAlpha = colorScheme == .dark ? 0.24 : 0.28
         let baseTint = contrast == .increased ? baseAlpha + 0.12 : baseAlpha
         context.fill(basePath, with: .color(HMColor.textTertiary.opacity(baseTint)))
 
-        // 2. 按亮度分桶点亮 LED 点（5 次批量 fill，兼顾磷光层次与绘制开销）。
-        let thresholds: [Double] = [0.18, 0.36, 0.56, 0.76, 0.90]
-        let opacities: [Double] = [0.28, 0.45, 0.64, 0.82, 1.0]
+        // 2. 按亮度分桶点亮 LED 点（5 次批量 fill，分桶边界/半径/透明度与原实现一致）。
         let traceTint = tone.traceTint
-        for bucket in 0..<thresholds.count {
-            let lower = thresholds[bucket]
-            let upper = bucket + 1 < thresholds.count ? thresholds[bucket + 1] : Double.infinity
-            var path = Path()
-            let radius: CGFloat = bucket >= 3 ? 1.5 : 1.4
-            var hasDot = false
-            for row in 0..<rows {
-                for col in 0..<columns {
-                    let v = intensities[row * columns + col]
-                    if v >= lower && v < upper {
-                        let cx = originX + CGFloat(col) * pitch
-                        let cy = originY + CGFloat(row) * pitch
-                        path.addEllipse(in: CGRect(x: cx - radius, y: cy - radius,
-                                                   width: radius * 2, height: radius * 2))
-                        hasDot = true
-                    }
-                }
-            }
-            if hasDot {
-                context.fill(path, with: .color(traceTint.opacity(opacities[bucket])))
-            }
+        for bucket in 0..<Self.thresholds.count where !bucketPaths[bucket].isEmpty {
+            context.fill(bucketPaths[bucket], with: .color(traceTint.opacity(Self.opacities[bucket])))
         }
 
         // 3. 扫描笔尖：柔和光晕 + 亮点核心（离线时不画活跃笔尖，只留衰减平线）。

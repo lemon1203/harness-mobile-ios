@@ -133,7 +133,7 @@ struct SettingsRunningGlyphPage: View {
                     HMSettingGlyph(systemName: "photo.on.rectangle.angled",
                                    tint: isImporting ? HMColor.textTertiary : HMColor.textSecondary)
                     Text(isImporting ? "正在处理…" : (settings.runningGlyphImage != nil ? "更换自定义图片" : "从相册选择图片"))
-                        .font(.system(size: 15, weight: .medium))
+                        .font(.system(size: 17, weight: .medium))
                         .foregroundStyle(isImporting ? HMColor.textTertiary : HMColor.textPrimary)
                         .lineLimit(1)
                     Spacer(minLength: 8)
@@ -163,7 +163,7 @@ struct SettingsRunningGlyphPage: View {
                     HStack(spacing: HMSettingsTokens.glyphSpacing) {
                         HMSettingGlyph(systemName: "arrow.counterclockwise", tint: HMColor.textSecondary)
                         Text("恢复官方鱼尾")
-                            .font(.system(size: 15, weight: .medium))
+                            .font(.system(size: 17, weight: .medium))
                             .foregroundStyle(HMColor.textPrimary)
                         Spacer(minLength: 8)
                     }
@@ -196,7 +196,7 @@ struct SettingsRunningGlyphPage: View {
                 .frame(width: 48, alignment: .center)
             VStack(alignment: .leading, spacing: 4) {
                 Text("当前自定义剪影")
-                    .font(.system(size: 14.5, weight: .medium))
+                    .font(.system(size: 17, weight: .medium))
                     .foregroundStyle(HMColor.textPrimary)
                 HStack(spacing: 6) {
                     Text("真实尺寸")

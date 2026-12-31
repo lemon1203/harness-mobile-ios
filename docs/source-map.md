@@ -1,6 +1,6 @@
 # 源码地图（Source Map）
 
-> **快速索引：每个文件负责什么、去哪儿找。** 更新于 2026-12-31（build 118 工作树实测）：**161** 个 App Swift + `HarnessMobileTests/` **9** 个测试 Swift = `check.py` 口径 **170** 个 Swift；App 无 >1,200 行文件（最大 `MarkdownView.swift` 1117 行，总 57,166 行）。
+> **快速索引：每个文件负责什么、去哪儿找。** 更新于 2026-12-31（build 119 暂存树实测）：**161** 个 App Swift + `HarnessMobileTests/` **9** 个测试 Swift = `check.py` 口径 **170** 个 Swift；App 无 >1,200 行文件（最大 `MarkdownView.swift` 1117 行，总 57,249 行）。
 > 行数只作体量参考；带 `+` 号的文件（如 `ChatView+Composer.swift`）是从原大文件按职责拆出来的同类型 extension（纯移动）。
 
 ## 1. 一眼定位（按任务找模块）
@@ -24,7 +24,7 @@
 
 ## 2. 文件索引
 
-以下按模块列出 `HarnessMobile/` 下全部 **161** 个 Swift 文件；行数为 2026-12-31 实测（build 118 工作树）。
+以下按模块列出 `HarnessMobile/` 下全部 **161** 个 Swift 文件；行数为 2026-12-31 实测（build 119 暂存树）。
 
 ### 2.1 入口 / 根壳 / 根页 / 全局 UI 基础
 
@@ -38,7 +38,7 @@
 | `Root/HMRootRemoteWorkspaceList.swift` | 984 | 远程工作区/会话列表视图（只读 + 归档恢复等） |
 | `Root/HMRootTypes.swift` | 59 | 根页数据类型：来源/归档筛选/持久化 |
 | `Root/HMRootLastChatStore.swift` | 50 | 上次会话记录（仅 id，不存正文/凭据） |
-| `HMRootUtility.swift` | 153 | 根级弹层：HMRootAddWorkspacePresentation / HMRootUtilitySheet / RootProvidersPage / HMRootUtilityOverlay |
+| `HMRootUtility.swift` | 154 | 根级弹层：HMRootAddWorkspacePresentation / HMRootUtilitySheet / RootProvidersPage / HMRootUtilityOverlay |
 | `AddWorkspaceView.swift` | 101 | 本机新建工作区（沙盒文件夹 + 官方 workspace/create + rename；HMSheetCloseButton + HMSettingsTextField） |
 | `RemoteAddWorkspaceSheet.swift` | 916 | 远程专用新建工作区 Sheet（目录浏览/新建/登记；HMSheetCloseButton + HMSettingsTextField + 内卡 18 + 字号放大；逻辑未改） |
 | `LaunchStatusView.swift` | 128 | 启动/连接状态视图 |
@@ -55,14 +55,14 @@
 | 文件 | 行数 | 职责 |
 |---|---:|---|
 | `ChatView.swift` | 406 | 统一泛型 ChatView<Store> 主文件：存储属性/computed/body（本机远程共用） |
-| `ChatView+Timeline.swift` | 1023 | 消息区域渲染、官方过程分区、键盘/场景事件、snapshotCache 快照复用、officialContext 读快照缓存、回到底部按钮、运行状态结束 hold（32pt opacity 0.18s 门控） |
+| `ChatView+Timeline.swift` | 1027 | 消息区域渲染、官方过程分区、键盘/场景事件、snapshotCache 快照复用、officialContext 读快照缓存、回到底部按钮（一次到底）、运行状态结束 hold（32pt 0.18s 门控）、followBottom 250ms 兜底守卫 |
 | `ChatView+Composer.swift` | 1104 | 输入栏全部：附件/图片/文件导入、权限/模型/发送停止、HMComposerMorphLayout |
 | `ChatView+EmptyState.swift` | 171 | 空态/远控空态/本机欢迎页/工作区卡/错误横幅 |
 | `NewSessionWelcome.swift` | 339 | 双端共享新建会话欢迎页（NewSessionWelcome + Config：模式/Agent 预设/工作区胶囊/建议词） |
 | `ChatView+HistoryJump.swift` | 189 | 远程显式翻页 + 轮次跳转滚动 |
 | `ChatView+SlashCommands.swift` | 126 | 斜杠命令面板筛选、命令反馈条 |
 | `ChatDetailView.swift` | 396 | 本机聊天详情壳：标题胶囊/浮层菜单/会话信息 Sheet/本地动作（含 ChatDetailSheet 等嵌套类型） |
-| `ChatTimelineSupport.swift` | 714 | 时间线滚动/跟随/触发器 + ChatTimelineRenderSnapshot（final class）+ ChatTimelineSnapshotCache / header/segments/finalReply memo |
+| `ChatTimelineSupport.swift` | 727 | 时间线滚动/跟随/触发器 + ChatTimelineAnchor（sizeChanges 锚点按 followBottom 动态：跟随时 .bottom/读历史 nil）+ ChatBottomFollow（仅等高 offset/视口变化判 atBottom）+ SnapshotCache/memo |
 | `HMHeaderBlurView.swift` | 215 | 顶部渐进模糊（OpenCode 同款 UIVisualEffectView + CAFilter variableBlur + 1px mask ramp） |
 | `ChatTimelineWindow.swift` | 452 | 时间线窗口/视口/滚动跟随模型（分段渲染） |
 | `ChatMetrics.swift` | 58 | 会话页排版令牌（字号/行距/间距） |
@@ -158,24 +158,24 @@
 | `AIHubPairingInvite.swift` | 263 | 配对邀请解析与地址规范化（dshpair://） |
 | `AIHubQRScannerView.swift` | 183 | 配对二维码相机视图（AVFoundation） |
 | `AIHubQRScannerScreen.swift` | 90 | AI Hub 配对扫码屏（相机预览 chrome：44pt 玻璃关闭 + 居中标题；错误卡 48 彩色 camera tile；相机逻辑在 AIHubQRScannerView） |
-| `AIHubPairingSheet.swift` | 362 | AI Hub 远程配对 Sheet（共享壳：SettingsDetailScaffold + HMSettingsHeroCard 扫码引导 + 多行粘贴 + InfoRow 摘要 + 彩色候选行 + 主按钮；逻辑未改） |
+| `AIHubPairingSheet.swift` | 363 | AI Hub 远程配对 Sheet（共享壳：SettingsDetailScaffold + HMSettingsHeroCard 扫码引导 + 多行粘贴 + InfoRow 摘要 + 彩色候选行 + 主按钮；逻辑未改） |
 | `RemoteConnectionModels.swift` | 416 | 远程连接领域模型：ConnectionProfile/RemoteConnectionStatus/RemoteSessionRow/WorkspaceGroup/Item/目录/RemoteWriteKey/ActivePrompt |
 | `RemoteConnectionState.swift` | 542 | 远程连接状态主类核心：存储属性/嵌套类型/加载/探测（loadToken stale guard）/自动选线/刷新/加载权限等 |
 | `RemoteConnectionState+WriteActions.swift` | 545 | 统一远程写动作：置顶/重命名/分叉/归档/恢复/删除工作区/新建会话等 |
 | `RemoteConnectionState+Directory.swift` | 188 | 目录根/列表浏览、新建目录、新建工作区 |
 | `ConnectionRegistry.swift` | 175 | 档案注册/状态缓存/线路选择/加载与保存 |
-| `RemoteNetworkLinesSheet.swift` | 479 | 网络线路 Sheet：Hero 连接卡 + 卡片化自动/线路列表（✓=你的选择、使用中徽标、去关闭钮、重新测速在卡内） |
-| `HMConnectionMonitorCard.swift` | 515 | 远程连接监控 Hero 卡（可复用纯值组件）：点阵 EKG 延迟曲线（Canvas+TimelineView）/ 状态 / 地址·线路 / 重新测速钮 |
+| `RemoteNetworkLinesSheet.swift` | 493 | 网络线路 Sheet：Hero 卡 + 卡片化自动/线路列表（✓ 单义、使用中标、去关闭钮、onScrollPhaseChange 滚动暂停 EKG、measureGeneration 测速令牌） |
+| `HMConnectionMonitorCard.swift` | 562 | 远程连接监控 Hero 卡（可复用纯值组件）：EKG TimelineView（30→20fps、滚动 isScrolling 暂停相位冻结/恢复、子采样 6、Canvas 异步、单趟 6 桶、Equatable 手写 ==）+ 状态/地址·线路/重新测速钮 |
 | `RemoteNetworkLines.swift` | 169 | 线路选择模型/探测状态/连接信息解析 |
 
 ### 2.6 设置 / 模型 / 供应商 / 权限
 
 | 文件 | 行数 | 职责 |
 |---|---:|---|
-| `SettingsView.swift` | 203 | 设置中心（Large Title + 分组卡 + 彩色 hub 行；外观组含「运行中图案」入口） |
-| `SettingsDetailPages.swift` | 678 | 设置二级页：模型与供应商/外观/阅读/会话显示/发送等 |
-| `SettingsComponents.swift` | 179 | 设置小组件：HMIconPalette（12 彩色 token + provider FNV 取色）/ HMSettingsIconTile（30·34·48 三档）/ HMSettingGlyph / HMSettingsGroup / HMSettingControlBlock / HMSettingsTokens |
-| `SettingsUIKit.swift` | 514 | 设置页共享组件：HMSettingsBackButton + HMSettingsHubRow（30 彩色 tile、17pt 标题、15 值、58 行高）+ HMSettingsHeroCard + OptionRow/ToggleRow/InfoRow/NoteRow/StatusCard/TextField/DangerSection（大字号阶梯） |
+| `SettingsView.swift` | 204 | 设置中心（Large Title + 分组卡 + 彩色 hub 行；外观组含「运行中图案」入口） |
+| `SettingsDetailPages.swift` | 678 | 设置二级页：模型与供应商/外观/阅读/会话显示/发送/默认权限/诊断关于等（共享组件 17/14 新阶梯 + 局部写死字号提升） |
+| `SettingsComponents.swift` | 179 | 设置小组件：HMIconPalette（12 彩色 token + provider FNV 取色 + 深灰 fallback）/ HMSettingsIconTile（30·34·48 三档）/ HMSettingGlyph / HMSettingsGroup（header 15 medium/footer 14 secondary）/ HMSettingControlBlock（17/14）/ HMSettingsTokens |
+| `SettingsUIKit.swift` | 510 | 设置页共享组件：HMSettingsBackButton（HMGlassChromeButton 44 正圆玻璃 + @Environment isEnabled；调用方 ToolbarItem 需 .sharedBackgroundVisibility(.hidden)）+ HubRow 30 彩 tile/17/15/58 + HeroCard + OptionRow 17/14/60 + ToggleRow 17/14/58·68 + InfoRow 16.5/15 + StatusCard 17/14 + TextField/SecureField 17 + DangerSection 15/14 |
 | `SettingsNotificationsPage.swift` | 200 | 设置→通知页 |
 | `SettingsTeaRoomPage.swift` | 259 | 茶话间（局域网 FileBrowser）设置 |
 | `AppSettings.swift` | 623 | App 设置模型与持久化（外观/字号/过程显示/图片质量等 + runningGlyph/runningGlyphImage 运行中图案） |
@@ -188,10 +188,10 @@
 | `ModelPanelView.swift` | 359 | 模型与推理面板 Sheet（模型/思考档/团队开关） |
 | `PermissionPickerView.swift` | 201 | Agent 权限选择 Sheet |
 | `HMPresetDisplay.swift` | 115 | 预设中文名/说明显示 |
-| `ExtensionsView.swift` | 92 | 扩展 Tab 入口：HMSettingsHeroCard 彩色 48 tile + 真实状态指标（搜索引擎 / 自建引擎 / 网页抓取） |
+| `ExtensionsView.swift` | 93 | 扩展 Tab 入口：HMSettingsHeroCard 彩色 48 tile + 真实状态指标（搜索引擎 / 自建引擎 / 网页抓取） |
 | `HMRunningGlyph.swift` | 255 | 运行中图案模型与存储（whale/symbol/custom、UserDefaults 键、Application Support 文件、ImageIO 降采样 ≤256 + 剪影、原子写、回退） |
 | `HMRunningGlyphView.swift` | 70 | 运行中图案视图（静态官方鲸鱼 / SF Symbol + pulse / 自定义剪影，统一 tint、reduceMotion） |
-| `SettingsRunningGlyphPage.swift` | 254 | 设置→外观与阅读→运行中图案：预览 / 内置 5 SF Symbol / PhotosPicker 自定义剪影 / 恢复官方鱼尾 |
+| `SettingsRunningGlyphPage.swift` | 254 | 设置→外观与阅读→运行中图案：预览 / 内置 5 SF Symbol / PhotosPicker 自定义剪影 / 恢复官方鱼尾（按钮文字 17 medium） |
 
 ### 2.7 会话管理 / 侧栏 / 标签 / 通知
 
@@ -221,7 +221,7 @@
 | `HMDocumentPicker.swift` | 82 | 系统文件选择器封装（asCopy） |
 | `RecentScreenshotCoordinator.swift` | 152 | 最新系统截屏候选（本地缩略图，点击才读原图） |
 | `ArtifactFiles.swift` | 743 | 产物文件卡：本机 QuickLook/分享 + 远程按需查询/分片下载/校验 |
-| `WebSearchSettingsView.swift` | 648 | 网页搜索与获取设置页 |
+| `WebSearchSettingsView.swift` | 653 | 网页搜索与获取设置页（共享壳；字号整体升到 15/14/16.5，信息文字 secondary；优先级/自建配置/测试/Key 管理逻辑未改） |
 | `WebSearchEngineSpecs.swift` | 61 | 五个内置搜索引擎规格 |
 | `WorkbenchView.swift` | 365 | 工作台 Sheet（工作区文件列表/上下文/文件预览） |
 

@@ -54,6 +54,7 @@ struct AIHubPairingSheet: View {
                     .disabled(isPairing)
                     .opacity(isPairing ? 0.45 : 1)
                 }
+                .sharedBackgroundVisibility(.hidden)
             }
         }
         .tint(HMColor.accent)

@@ -51,7 +51,8 @@ extension ChatView {
                 timelineRows(viewport: viewport, snapshot: snapshot)
             }
             .id(sessionKey)
-            .modifier(ChatTimelineAnchor(isEmpty: snapshot.messages.isEmpty && !store.isSending))
+            .modifier(ChatTimelineAnchor(isEmpty: snapshot.messages.isEmpty && !store.isSending,
+                                         followBottom: $followBottom))
             .modifier(ChatBottomFollow(atBottom: $followBottom) { animated in
                 guard followBottom, !isJumpScrolling else { return }
                 scrollToBottom(proxy, animated: animated)
@@ -850,10 +851,13 @@ extension ChatView {
         return base
             .onChange(of: followBottom) { _, now in
                 guard !now else { return }
+                // 250ms 兜底只用于布局抖动/回弹：若期间用户又完成了一次真实拖动手势
+                // （olderScrollSettled 在拖拽结束 90ms 后递增），说明是主动上滑读历史，不恢复跟随。
+                let settled = olderScrollSettled
                 Task { @MainActor in
                     try? await Task.sleep(for: .milliseconds(250))
                     guard !isJumpScrolling else { return }
-                    if !followBottom, timeline.atEnd { followBottom = true }
+                    if !followBottom, olderScrollSettled == settled, timeline.atEnd { followBottom = true }
                 }
             }
             .onChange(of: scenePhase) { _, phase in

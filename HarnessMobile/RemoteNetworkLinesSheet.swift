@@ -13,6 +13,8 @@ struct RemoteNetworkLinesSheet: View {
     @State private var isMeasuring = false
     @State private var switchError: String?
     @State private var measureTask: Task<Void, Never>?
+    @State private var measureGeneration = 0
+    @State private var isScrolling = false
 
     private var currentProfile: ConnectionProfile {
         registry.profiles.first(where: { $0.id == profile.id }) ?? profile
@@ -60,6 +62,10 @@ struct RemoteNetworkLinesSheet: View {
                 .frame(maxWidth: HMSheetMetrics.maxWidth)
                 .frame(maxWidth: .infinity)
             }
+            .onScrollPhaseChange { _, newPhase, _ in
+                let scrolling = newPhase != .idle
+                if isScrolling != scrolling { isScrolling = scrolling }
+            }
             .background(HMBackdrop())
             .tint(HMColor.accent)
             .navigationTitle("网络线路")
@@ -67,7 +73,10 @@ struct RemoteNetworkLinesSheet: View {
         }
         .presentationDragIndicator(.visible)
         .task { await measureAll() }
-        .onDisappear { measureTask?.cancel() }
+        .onDisappear {
+            measureTask?.cancel()
+            isScrolling = false
+        }
     }
 
     // MARK: - Hero 连接监控卡
@@ -83,6 +92,7 @@ struct RemoteNetworkLinesSheet: View {
             baselineLatencyMS: state.rollingLatencyMS,
             statusSymbol: heroStatusSymbol,
             isMeasuring: isMeasuring,
+            isScrolling: isScrolling,
             onMeasure: {
                 Task { await measureAll() }
             }
@@ -434,6 +444,8 @@ struct RemoteNetworkLinesSheet: View {
 
     private func measureAll() async {
         measureTask?.cancel()
+        measureGeneration &+= 1
+        let generation = measureGeneration
         switchError = nil
         let snapshot = lines
         var initial: [String: RemoteLineProbeState] = [:]
@@ -441,11 +453,13 @@ struct RemoteNetworkLinesSheet: View {
         probes = initial
         isMeasuring = true
         let task = Task { @MainActor in
-            defer { isMeasuring = false }
+            defer {
+                if measureGeneration == generation { isMeasuring = false }
+            }
             let instanceId = currentProfile.instanceId
                 ?? AIHubPairedCredentials.load(profileID: currentProfile.id.uuidString)?.instanceId
             let result = await RemoteConnectionState.probeLines(snapshot, instanceId: instanceId)
-            if !Task.isCancelled { probes = result }
+            if !Task.isCancelled && measureGeneration == generation { probes = result }
         }
         measureTask = task
         await task.value

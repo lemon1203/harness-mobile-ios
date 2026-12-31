@@ -104,7 +104,7 @@ struct HMSettingGlyph: View {
     }
 }
 
-/// Fish 分组列表：14pt 节头 / 13.5pt 节脚 + 22pt 圆角 `#F5F5F6` 容器，无描边。
+/// Fish 分组列表：15pt 节头 / 14pt 节脚 + 22pt 圆角 `#F5F5F6` 容器，无描边。
 struct HMSettingsGroup<Content: View>: View {
     var header: String? = nil
     var footer: String? = nil
@@ -120,7 +120,7 @@ struct HMSettingsGroup<Content: View>: View {
         VStack(alignment: .leading, spacing: 6) {
             if let header, !header.isEmpty {
                 Text(header)
-                    .font(.system(size: 14, weight: .medium))
+                    .font(.system(size: 15, weight: .medium))
                     .foregroundStyle(HMColor.textSecondary)
                     .padding(.horizontal, 18)
                     .accessibilityAddTraits(.isHeader)
@@ -133,7 +133,7 @@ struct HMSettingsGroup<Content: View>: View {
             .clipShape(RoundedRectangle(cornerRadius: HMMetrics.radiusL, style: .continuous))
             if let footer, !footer.isEmpty {
                 Text(footer)
-                    .font(.system(size: 13.5, weight: .regular))
+                    .font(.system(size: 14, weight: .regular))
                     .foregroundStyle(HMColor.textSecondary)
                     .lineSpacing(2)
                     .fixedSize(horizontal: false, vertical: true)
@@ -159,11 +159,11 @@ struct HMSettingControlBlock<Control: View>: View {
         VStack(alignment: .leading, spacing: 9) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
-                    .font(.system(size: 16, weight: .medium))
+                    .font(.system(size: 17, weight: .medium))
                     .foregroundStyle(HMColor.textPrimary)
                 if let subtitle, !subtitle.isEmpty {
                     Text(subtitle)
-                        .font(.system(size: 13.5, weight: .regular))
+                        .font(.system(size: 14, weight: .regular))
                         .foregroundStyle(HMColor.textSecondary)
                         .lineSpacing(1.5)
                         .fixedSize(horizontal: false, vertical: true)

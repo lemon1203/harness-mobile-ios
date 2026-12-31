@@ -1,23 +1,19 @@
 import SwiftUI
 
-/// 设置页统一返回按钮：44pt 圆形图标按钮（仅 chevron 图标，不显示文字）。
-/// 宿主位于原生 `.toolbar`（系统已提供玻璃 chrome），不再叠 `HMGlassChromeButton` 的 glassEffect，避免双层玻璃；
-/// `accessibilityLabel` 仍由调用方传入供 VoiceOver。
+/// 设置页统一返回按钮：44pt 正圆 Liquid Glass 图标按钮（仅 chevron 图标，不显示文字）。
+/// 调用方须在所在 `ToolbarItem` 链 `.sharedBackgroundVisibility(.hidden)` 去掉系统共享胶囊玻璃，
+/// 避免系统胶囊与本按钮圆形玻璃叠加成双层背景；`accessibilityLabel` 供 VoiceOver。
 struct HMSettingsBackButton: View {
     let action: () -> Void
     let accessibilityLabel: String
+    @Environment(\.isEnabled) private var isEnabled
 
     var body: some View {
-        Button(action: action) {
-            Image(systemName: "chevron.backward")
-                .font(.system(size: 20, weight: .medium))
-                .frame(width: 44, height: 44)
-                .contentShape(Circle())
-        }
-        .buttonStyle(.plain)
-        .contentShape(Circle())
-        .fixedSize()
-        .accessibilityLabel(accessibilityLabel)
+        HMGlassChromeButton(systemName: "chevron.backward",
+                            label: accessibilityLabel,
+                            isEnabled: isEnabled,
+                            size: 44,
+                            action: action)
     }
 }
 
@@ -195,13 +191,13 @@ struct HMSettingsOptionRow: View {
             }
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
-                    .font(.system(size: 16.5, weight: .medium))
+                    .font(.system(size: 17, weight: .medium))
                     .foregroundStyle(HMColor.textPrimary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
                 if let detail, !detail.isEmpty {
                     Text(detail)
-                        .font(.system(size: 13.5, weight: .regular))
+                        .font(.system(size: 14, weight: .regular))
                         .foregroundStyle(HMColor.textSecondary)
                         .lineSpacing(detailWraps ? 2 : 1.5)
                         .multilineTextAlignment(.leading)
@@ -227,7 +223,7 @@ struct HMSettingsOptionRow: View {
         }
         .padding(.horizontal, HMSettingsTokens.horizontalPadding)
         .padding(.vertical, detailWraps ? 12 : 0)
-        .frame(minHeight: 58)
+        .frame(minHeight: 60)
         .contentShape(Rectangle())
         .accessibilityAddTraits(isSelected ? [.isSelected] : [])
     }
@@ -243,11 +239,11 @@ struct HMSettingsToggleRow: View {
         HStack(alignment: .center, spacing: HMSettingsTokens.glyphSpacing) {
             VStack(alignment: .leading, spacing: 3) {
                 Text(title)
-                    .font(.system(size: 16.5, weight: .medium))
+                    .font(.system(size: 17, weight: .medium))
                     .foregroundStyle(HMColor.textPrimary)
                 if let subtitle, !subtitle.isEmpty {
                     Text(subtitle)
-                        .font(.system(size: 13.5, weight: .regular))
+                        .font(.system(size: 14, weight: .regular))
                         .foregroundStyle(HMColor.textSecondary)
                         .lineSpacing(1.5)
                         .fixedSize(horizontal: false, vertical: true)
@@ -261,7 +257,7 @@ struct HMSettingsToggleRow: View {
         }
         .padding(.horizontal, HMSettingsTokens.horizontalPadding)
         .padding(.vertical, 12)
-        .frame(minHeight: (subtitle?.isEmpty ?? true) ? 54 : 64)
+        .frame(minHeight: (subtitle?.isEmpty ?? true) ? 58 : 68)
     }
 }
 
@@ -282,19 +278,19 @@ struct HMSettingsInfoRow: View {
             }
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
-                    .font(.system(size: 15.5, weight: .regular))
+                    .font(.system(size: 16.5, weight: .regular))
                     .foregroundStyle(HMColor.textPrimary)
                 if let subtitle, !subtitle.isEmpty {
                     Text(subtitle)
-                        .font(.system(size: 13.5, weight: .regular))
+                        .font(.system(size: 14, weight: .regular))
                         .foregroundStyle(HMColor.textSecondary)
                 }
             }
             Spacer(minLength: 10)
             Text(value)
                 .font(monospacedValue
-                      ? Font.system(size: 14, weight: .regular).monospacedDigit()
-                      : Font.system(size: 14, weight: .regular))
+                      ? Font.system(size: 15, weight: .regular).monospacedDigit()
+                      : Font.system(size: 15, weight: .regular))
                 .foregroundStyle(valueTint ?? HMColor.textSecondary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
@@ -414,10 +410,10 @@ struct HMSettingsStatusCard: View {
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(title)
-                        .font(.system(size: 16, weight: .semibold))
+                        .font(.system(size: 17, weight: .semibold))
                         .foregroundStyle(HMColor.textPrimary)
                     Text(detail)
-                        .font(.system(size: 13.5, weight: .regular))
+                        .font(.system(size: 14, weight: .regular))
                         .foregroundStyle(HMColor.textSecondary)
                         .lineLimit(4)
                         .multilineTextAlignment(.leading)
@@ -451,7 +447,7 @@ struct HMSettingsTextField: View {
 
     var body: some View {
         TextField(placeholder, text: $text)
-            .font(.system(size: 16, weight: .regular))
+            .font(.system(size: 17, weight: .regular))
             .padding(.horizontal, 12)
             .frame(minHeight: 44)
             .background(HMColor.field, in: RoundedRectangle(cornerRadius: HMMetrics.radiusS, style: .continuous))
@@ -465,7 +461,7 @@ struct HMSettingsSecureField: View {
 
     var body: some View {
         SecureField(placeholder, text: $text)
-            .font(.system(size: 16, weight: .regular))
+            .font(.system(size: 17, weight: .regular))
             .padding(.horizontal, 12)
             .frame(minHeight: 44)
             .background(HMColor.field, in: RoundedRectangle(cornerRadius: HMMetrics.radiusS, style: .continuous))
@@ -488,7 +484,7 @@ struct HMSettingsDangerSection<Content: View>: View {
         VStack(alignment: .leading, spacing: 6) {
             if let header, !header.isEmpty {
                 Text(header)
-                    .font(.system(size: 14, weight: .medium))
+                    .font(.system(size: 15, weight: .medium))
                     .foregroundStyle(HMColor.danger)
                     .padding(.horizontal, 18)
                     .accessibilityAddTraits(.isHeader)
@@ -503,7 +499,7 @@ struct HMSettingsDangerSection<Content: View>: View {
             )
             if let footer, !footer.isEmpty {
                 Text(footer)
-                    .font(.system(size: 13.5, weight: .regular))
+                    .font(.system(size: 14, weight: .regular))
                     .foregroundStyle(HMColor.textSecondary)
                     .lineSpacing(2)
                     .fixedSize(horizontal: false, vertical: true)

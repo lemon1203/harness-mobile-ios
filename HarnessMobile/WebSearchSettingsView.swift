@@ -97,7 +97,7 @@ struct WebSearchSettingsView: View {
         return HStack(spacing: 8) {
             ProgressView().tint(HMColor.accent)
             Text("正在读取网页搜索设置…")
-                .font(.system(size: 12.5, weight: .medium))
+                .font(.system(size: 14, weight: .regular))
                 .foregroundStyle(HMColor.textSecondary)
         }
         .padding(.vertical, 6)
@@ -114,7 +114,11 @@ struct WebSearchSettingsView: View {
     }
 
     private func sectionHeader(_ title: String) -> some View {
-        return HMSectionLabel(title: title)
+        return Text(title)
+            .font(.system(size: 15, weight: .medium))
+            .foregroundStyle(HMColor.textSecondary)
+            .padding(.horizontal, 4)
+            .accessibilityAddTraits(.isHeader)
     }
 
     private func providerOptionsSection(_ kind: ProviderKind) -> some View {
@@ -146,7 +150,7 @@ struct WebSearchSettingsView: View {
             }
             if !settings.pluginAvailable {
                 Text("内置搜索插件未加载，自建选项暂不可用；请更新 App。")
-                    .font(.system(size: 12, weight: .regular))
+                    .font(.system(size: 14, weight: .regular))
                     .foregroundStyle(HMColor.warning)
                     .padding(.horizontal, HMSettingsTokens.horizontalPadding)
                     .padding(.vertical, 8)
@@ -190,7 +194,7 @@ struct WebSearchSettingsView: View {
                 HStack(spacing: 8) {
                     if savingProviders { ProgressView().controlSize(.small).tint(HMColor.brandOn) }
                     Text(savingProviders ? "正在保存…" : "保存搜索与抓取通道")
-                        .font(.system(size: 14.5, weight: .semibold))
+                        .font(.system(size: 15, weight: .semibold))
                 }
                 .frame(maxWidth: .infinity)
             }
@@ -221,7 +225,7 @@ struct WebSearchSettingsView: View {
                 HStack(spacing: 8) {
                     if savingCustom { ProgressView().controlSize(.small).tint(HMColor.brandOn) }
                     Text(savingCustom ? "正在保存…" : "保存自建搜索配置")
-                        .font(.system(size: 14.5, weight: .semibold))
+                        .font(.system(size: 15, weight: .semibold))
                 }
                 .frame(maxWidth: .infinity)
             }
@@ -243,8 +247,8 @@ struct WebSearchSettingsView: View {
                 }
             }
             Text("从上到下依次尝试；未填写的引擎会被跳过，前面的失败或额度用尽时自动落到下一个可用引擎。")
-                .font(.system(size: 12, weight: .regular))
-                .foregroundStyle(HMColor.textTertiary)
+                .font(.system(size: 14, weight: .regular))
+                .foregroundStyle(HMColor.textSecondary)
                 .lineSpacing(2)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -256,20 +260,20 @@ struct WebSearchSettingsView: View {
         let configured = settings.isEngineConfigured(engine: engine)
         return HStack(spacing: 8) {
             Text("#\(index + 1)")
-                .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                .foregroundStyle(HMColor.textTertiary)
+                .font(.system(size: 14, weight: .semibold, design: .monospaced))
+                .foregroundStyle(HMColor.textSecondary)
                 .frame(width: 26)
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 6) {
                     Text(spec?.title ?? engine)
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(.system(size: 16.5, weight: .semibold))
                         .foregroundStyle(HMColor.textPrimary)
                         .lineLimit(1)
                     capabilityBadge(spec?.supportsFetch ?? false)
                 }
                 Text(configured ? "已配置" : "未配置")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(configured ? HMColor.success : HMColor.textTertiary)
+                    .font(.system(size: 14, weight: .regular))
+                    .foregroundStyle(configured ? HMColor.success : HMColor.textSecondary)
             }
             Spacer(minLength: 4)
             orderMoveButton(systemName: "chevron.up", enabled: index > 0 && !savingCustom,
@@ -312,10 +316,10 @@ struct WebSearchSettingsView: View {
 
     private func capabilityBadge(_ supportsFetch: Bool) -> some View {
         return Text(supportsFetch ? "搜索 · 抓取" : "仅搜索")
-            .font(.system(size: 10.5, weight: .medium))
+            .font(.system(size: 12, weight: .medium))
             .foregroundStyle(supportsFetch ? HMColor.accent : HMColor.textSecondary)
             .padding(.horizontal, 7)
-            .frame(height: 20)
+            .frame(height: 22)
             // 「仅搜索」用 canvas：所在内层卡/优先级行均为 surfaceMuted，避免徽标底色与卡底色同色不可辨。
             .background((supportsFetch ? HMColor.accentSoft : HMColor.canvas), in: Capsule())
     }
@@ -326,7 +330,7 @@ struct WebSearchSettingsView: View {
             TextField("http://192.168.123.2:8888\nhttps://searx.example.com",
                       text: $searxngText,
                       axis: .vertical)
-                .font(.system(size: 13, weight: .regular, design: .monospaced))
+                .font(.system(size: 15, weight: .regular, design: .monospaced))
                 .lineLimit(3...8)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
@@ -335,8 +339,8 @@ struct WebSearchSettingsView: View {
                 .disabled(savingCustom)
                 .accessibilityLabel("SearXNG 实例地址，一行一个")
             Text("按顺序尝试；SearXNG 需在 settings.yml 的 search.formats 启用 json（否则 403）。公网 HTTPS 域名排前，局域网 IP 可作备用；仅用于搜索，不负责 web_fetch。清空地址并保存即可移除。")
-                .font(.system(size: 12, weight: .regular))
-                .foregroundStyle(HMColor.textTertiary)
+                .font(.system(size: 14, weight: .regular))
+                .foregroundStyle(HMColor.textSecondary)
                 .lineSpacing(2)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -369,7 +373,7 @@ struct WebSearchSettingsView: View {
             HStack(spacing: 10) {
                 if configured {
                     Text("已保存（留空则保持不变）")
-                        .font(.system(size: 12, weight: .medium))
+                        .font(.system(size: 14, weight: .medium))
                         .foregroundStyle(HMColor.success)
                 }
                 Spacer(minLength: 0)
@@ -379,7 +383,7 @@ struct WebSearchSettingsView: View {
                         engineToClear = spec.id
                     } label: {
                         Text("清除 Key")
-                            .font(.system(size: 12, weight: .medium))
+                            .font(.system(size: 14, weight: .medium))
                             .foregroundStyle(HMColor.danger)
                     }
                     .buttonStyle(.plain)
@@ -387,8 +391,8 @@ struct WebSearchSettingsView: View {
                 }
             }
             Text(spec.helper)
-                .font(.system(size: 12, weight: .regular))
-                .foregroundStyle(HMColor.textTertiary)
+                .font(.system(size: 14, weight: .regular))
+                .foregroundStyle(HMColor.textSecondary)
                 .lineSpacing(2)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -400,7 +404,7 @@ struct WebSearchSettingsView: View {
     private func engineCardHeader(_ spec: WebSearchEngineSpecs.Spec) -> some View {
         return HStack(spacing: 8) {
             Text(spec.title)
-                .font(.system(size: 14.5, weight: .semibold))
+                .font(.system(size: 16.5, weight: .semibold))
                 .foregroundStyle(HMColor.textPrimary)
                 .lineLimit(1)
             capabilityBadge(spec.supportsFetch)
@@ -429,8 +433,8 @@ struct WebSearchSettingsView: View {
                 }
             }
             Text("每种测试都会做一次搜索，可能消耗额度或触发限额；TinyFish 测试每次消耗一次免费额度。AnySearch / Keenable / Baidu Qianfan 以服务商额度为准。测试不会自动保存配置。")
-                .font(.system(size: 12, weight: .regular))
-                .foregroundStyle(HMColor.textTertiary)
+                .font(.system(size: 14, weight: .regular))
+                .foregroundStyle(HMColor.textSecondary)
                 .lineSpacing(2)
                 .fixedSize(horizontal: false, vertical: true)
             if let testError { HMSettingsStatusNotice(text: testError, tone: .error) }
@@ -458,8 +462,9 @@ struct WebSearchSettingsView: View {
             HStack(spacing: 6) {
                 if testingEngine == spec.id { ProgressView().controlSize(.small) }
                 Text("测试 \(spec.title)")
-                    .font(.system(size: 12.5, weight: .semibold))
+                    .font(.system(size: 14, weight: .semibold))
                     .lineLimit(1)
+                    .minimumScaleFactor(0.8)
             }
             .frame(maxWidth: .infinity, minHeight: 40)
         }
@@ -471,7 +476,7 @@ struct WebSearchSettingsView: View {
     private func testReportView(_ report: ConversationStore.WebSearchKeyTestReport) -> some View {
         return VStack(alignment: .leading, spacing: 6) {
             Text(report.results.isEmpty ? "未返回测试明细" : "\(WebSearchEngineSpecs.title(for: report.engine)) 测试结果（\(report.results.count) 项）")
-                .font(.system(size: 13, weight: .semibold))
+                .font(.system(size: 16.5, weight: .semibold))
                 .foregroundStyle(HMColor.textPrimary)
             ForEach(report.results) { row in
                 testResultRow(row)
@@ -483,27 +488,27 @@ struct WebSearchSettingsView: View {
         return VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 6) {
                 Image(systemName: row.ok ? "checkmark.circle.fill" : "xmark.circle.fill")
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(row.ok ? HMColor.success : HMColor.danger)
                 Text(row.key.isEmpty ? "默认 Key" : row.key)
-                    .font(.system(size: 12, weight: .medium, design: .monospaced))
+                    .font(.system(size: 14, weight: .medium, design: .monospaced))
                     .foregroundStyle(HMColor.textPrimary)
                     .lineLimit(1)
                 Spacer(minLength: 4)
                 if let ms = row.ms {
                     Text("\(ms) ms")
-                        .font(.system(size: 11.5, weight: .medium).monospacedDigit())
-                        .foregroundStyle(HMColor.textTertiary)
+                        .font(.system(size: 14, weight: .medium).monospacedDigit())
+                        .foregroundStyle(HMColor.textSecondary)
                 }
             }
             if let results = row.results {
                 Text("命中 \(results) 条结果")
-                    .font(.system(size: 12, weight: .regular))
+                    .font(.system(size: 14, weight: .regular))
                     .foregroundStyle(HMColor.textSecondary)
             }
             if let error = row.error, !error.isEmpty {
                 Text(error)
-                    .font(.system(size: 12, weight: .regular))
+                    .font(.system(size: 14, weight: .regular))
                     .foregroundStyle(HMColor.danger)
                     .lineSpacing(2)
                     .fixedSize(horizontal: false, vertical: true)

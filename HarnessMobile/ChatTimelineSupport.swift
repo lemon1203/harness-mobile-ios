@@ -78,8 +78,18 @@ internal struct HMChatScrollBoundsBridge: UIViewRepresentable {
 }
 
 /// 初始位置与尺寸变化由系统锚点稳定（Fish Pocket 同款）；空态保持顶部对齐。
+/// 尺寸变化锚点只在跟随中（贴底）时锚到底部：用户上滑读历史后任何内容增高
+/// （展开更早一段 / 翻更早一页 / 流式追加 / 裁剪后重排）都不能被系统把 offset 拉回底部。
 internal struct ChatTimelineAnchor: ViewModifier {
     let isEmpty: Bool
+    @Binding var followBottom: Bool
+
+    /// sizeChanges 角色锚点：读历史时返回 nil（不干预，保留当前 contentOffset，阅读位置交给
+    /// addAbove / compensateGrowthFrom 等一次性补偿维持）。
+    private var sizeChangeAnchor: UnitPoint? {
+        if isEmpty { return UnitPoint.top }
+        return followBottom ? UnitPoint.bottom : nil
+    }
 
     @ViewBuilder
     func body(content: Content) -> some View {
@@ -92,7 +102,7 @@ internal struct ChatTimelineAnchor: ViewModifier {
             } else {
                 content
                     .defaultScrollAnchor(.bottom, for: .initialOffset)
-                    .defaultScrollAnchor(.bottom, for: .sizeChanges)
+                    .defaultScrollAnchor(sizeChangeAnchor, for: .sizeChanges)
                     .defaultScrollAnchor(.top, for: .alignment)
             }
         } else {
@@ -128,7 +138,10 @@ internal struct ChatBottomFollow: ViewModifier {
                 } else if atBottom, new.contentHeight == old.contentHeight, abs(new.offset - old.offset) < 0.5,
                           new.distance > old.distance, new.distance > Self.threshold {
                     follow(true)
-                } else {
+                } else if new.contentHeight == old.contentHeight {
+                    // 只有偏移/视口自身变化（内容高度不变）才用 distance 判定贴底；
+                    // 内容增长或收缩（展开/翻页/裁剪远端行/收起占位）一律不更新 atBottom，
+                    // 避免读历史中的用户被被动恢复跟随、锚点切回 .bottom 后又拉回底部。
                     atBottom = new.distance <= Self.threshold
                 }
             }

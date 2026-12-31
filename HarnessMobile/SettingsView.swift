@@ -174,6 +174,7 @@ struct SettingsView: View {
                 ToolbarItem(placement: .topBarLeading) {
                     HMSettingsBackButton(action: closeUtility, accessibilityLabel: "返回")
                 }
+                .sharedBackgroundVisibility(.hidden)
             }
             .hmEnableInteractivePop()
         }

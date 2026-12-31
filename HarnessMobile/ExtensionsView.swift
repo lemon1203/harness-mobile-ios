@@ -46,6 +46,7 @@ struct ExtensionsView: View {
                 ToolbarItem(placement: .topBarLeading) {
                     HMSettingsBackButton(action: closeUtility, accessibilityLabel: "返回")
                 }
+                .sharedBackgroundVisibility(.hidden)
             }
             .hmEnableInteractivePop()
             .task { await refreshSummary() }
