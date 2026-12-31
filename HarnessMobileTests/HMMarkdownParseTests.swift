@@ -241,8 +241,10 @@ final class HMMarkdownParseTests: XCTestCase {
                 }
                 XCTAssertEqual(result.blocks, HMMarkdownParser.parse(current),
                                "streaming chain diverged at \(length) of \(sample.debugDescription)")
-                XCTAssertEqual(result.blocks, HMMarkdownParser.parse(normalized),
-                               "streaming chain diverged from final parse at \(length)")
+                if length == sample.count {
+                    XCTAssertEqual(result.blocks, HMMarkdownParser.parse(normalized),
+                                   "streaming chain final result diverged from full parse")
+                }
                 previousSource = currentNormalized
                 checkpoint = result.checkpoint
             }

@@ -1,6 +1,6 @@
 # 源码地图（Source Map）
 
-> **快速索引：每个文件负责什么、去哪儿找。** 更新于 2027-01-01（build 130 工作树实测，含并行席位改动）：**169** 个 App Swift + `HarnessMobileTests/` **10** 个测试 Swift = `check.py` 口径 **179** 个 Swift；App 无 >1,200 行文件（最大 `ChatView+Timeline.swift` 1200 行，App 总 60,327 行，测试总 3,036 行）。
+> **快速索引：每个文件负责什么、去哪儿找。** 更新于 2027-01-01（build 131 工作树实测，含并行席位改动）：**169** 个 App Swift + `HarnessMobileTests/` **10** 个测试 Swift = `check.py` 口径 **179** 个 Swift；App 无 >1,200 行文件（最大 `ChatView+Timeline.swift` 1200 行，App 总 60,327 行，测试总 3,038 行）。
 > 行数只作体量参考；带 `+` 号的文件（如 `ChatView+Composer.swift`）是从原大文件按职责拆出来的同类型 extension（纯移动）。
 
 ## 1. 一眼定位（按任务找模块）
@@ -255,7 +255,7 @@
 | `HarnessMobileTests/SessionSearchRulesTests.swift` | 113 | 会话元数据作用域/置顶、标签规范化去重、`#tag` AND 搜索四字段（16 用例） |
 | `HarnessMobileTests/WebSearchEngineSpecsTests.swift` | 60 | 五搜索引擎目录/默认顺序、normalizedOrder 幂等补缺与文案规格（8 用例） |
 | `HarnessMobileTests/HMStreamRevealTests.swift` | 1200 | 流式揭示策略（HMStreamRevealPolicy/Box/Prefix 50 用例：首帧从 0（build 128 大首包不 attach 瞬现）/流式追平收口同批新文本排水不 snap/两拍旧 units→新 units 粘性 wasStreaming 仍排水不 snap/restart/200 字突发 30fps 每帧≤2/finish 排水 2.0s 每帧≤4/drainRate 120 封顶/零积压 idle/reduceMotion/替换对齐/snap 不重播/极端 25,000 字/hardLag 仅排水 drainSince/100cps×5s 快流/100cps×130s 长流不硬截/8.3fps 低帧/resume/box 生命周期/前缀 helper） |
-| `HarnessMobileTests/HMMarkdownParseTests.swift` | 364 | Markdown 解析/增量（build 130 新增 17 用例）：归一化 CRLF/CR；块解析回归（标题/引用/围栏状态/规则/嵌套列表/有序/任务/续行/表格与转义/缺列补空/非标题）；检查点边界（末行可变不记录、空行保留 listIndents/listLevel、未闭合围栏/表格回退构造起点、已闭合围栏后的空行、EOF 截断引用续上合并）；语料 × 每个前缀切分续解析 == 整段（并再续等价）；逐字符流式追加链 == 整段；parseMode 策略（cached/incremental/synchronousFull/background 与上限 3,000 字节）；HMMarkdownBlockCache 全文命中、增量需前缀前驱、追加等价、替换回退整段、逐字符追加链、环淘汰（maxIncrementalRecords）、后台解析入缓存并可续解析 |
+| `HarnessMobileTests/HMMarkdownParseTests.swift` | 366 | Markdown 解析/增量（build 130 新增 17 用例）：归一化 CRLF/CR；块解析回归（标题/引用/围栏状态/规则/嵌套列表/有序/任务/续行/表格与转义/缺列补空/非标题）；检查点边界（末行可变不记录、空行保留 listIndents/listLevel、未闭合围栏/表格回退构造起点、已闭合围栏后的空行、EOF 截断引用续上合并）；语料 × 每个前缀切分续解析 == 整段（并再续等价）；逐字符流式追加链 == 整段；parseMode 策略（cached/incremental/synchronousFull/background 与上限 3,000 字节）；HMMarkdownBlockCache 全文命中、增量需前缀前驱、追加等价、替换回退整段、逐字符追加链、环淘汰（maxIncrementalRecords）、后台解析入缓存并可续解析 |
 
 ## 3. 命名与维护约定
 
