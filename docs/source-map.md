@@ -1,6 +1,6 @@
 # 源码地图（Source Map）
 
-> **快速索引：每个文件负责什么、去哪儿找。** 更新于 2026-12-31（build 125 暂存树实测）：**167** 个 App Swift + `HarnessMobileTests/` **9** 个测试 Swift = `check.py` 口径 **176** 个 Swift；App 无 >1,200 行文件（最大 `ChatView+Timeline.swift` 1199 行，总 59,541 行）。
+> **快速索引：每个文件负责什么、去哪儿找。** 更新于 2026-12-31（build 125 暂存树实测）：**167** 个 App Swift + `HarnessMobileTests/` **9** 个测试 Swift = `check.py` 口径 **176** 个 Swift；App 无 >1,200 行文件（最大 `ChatView+Timeline.swift` 1199 行，总 59,552 行）。
 > 行数只作体量参考；带 `+` 号的文件（如 `ChatView+Composer.swift`）是从原大文件按职责拆出来的同类型 extension（纯移动）。
 
 ## 1. 一眼定位（按任务找模块）
@@ -93,7 +93,7 @@
 | `EffortStardustSlider.swift` | 337 | 推理等级滑条（HMEffortSlider） |
 | `MarkdownView.swift` | 1192 | Markdown 解析/渲染/跨块揭示（1192 行）：表格 helper 已拆到 MarkdownTable.swift；HMMarkdownText makePlan(blocks)→units（inline 字符计数）、游标前普通 Text/当前 HMStreamRevealText(hold)/之后不渲染、原子块 code/table/rule 轮到才淡入；onRevealSettled（非流式且无未揭示字符时 async 回调；onAppear/onChange isStreaming/revealTick/reduceMotion/streamTailMessageID/revealID；revealSnapshot 消费 settledEdge）；离屏 snap 仅当前揭示单元；解析/行内缓存/解析规则未变 |
 | `MarkdownTable.swift` | 167 | Markdown 表格渲染（167 行，125 从 MarkdownView 纯移动）：HMMarkdownTableLayout 列宽计算、WidthBox/WidthCache、HMMarkdownTableBlockView VStack/HStack 固定列宽 + 行级 hairline；HMMarkdownStyle 表格令牌 extension |
-| `HMStreamReveal.swift` | 923 | 流式揭示纯逻辑+视图（923 行）：HMStreamRevealPolicy（base 28/max 60/maxLag 1.5s/首帧/attach 120 尾 2/finish drain 2s/20k·120s）未改；HMStreamRevealQueue 全局字符流（units charCount/startOffset；progress hidden/revealing/complete；Anchor(id,intra,start)/currentAnchor/mappedRevealed/policy.reanchor 重分类锚定；0 字单元先 hidden 再 complete）；HMStreamRevealBox 队列 sync/frame/onBoundary/onFinished/settledEdge/consumeSettledEdge/noteDisappear；旧单目标 API 保留；HMStreamRevealText TextRenderer+hold |
+| `HMStreamReveal.swift` | 934 | 流式揭示纯逻辑+视图（923 行）：HMStreamRevealPolicy（base 28/max 60/maxLag 1.5s/首帧/attach 120 尾 2/finish drain 2s/20k·120s）未改；HMStreamRevealQueue 全局字符流（units charCount/startOffset；progress hidden/revealing/complete；Anchor(id,intra,start)/currentAnchor/mappedRevealed/policy.reanchor 重分类锚定；0 字单元先 hidden 再 complete）；HMStreamRevealBox 队列 sync/frame/onBoundary/onFinished/settledEdge/consumeSettledEdge/noteDisappear/snapAll；旧单目标 API 保留；HMStreamRevealText TextRenderer+hold |
 
 ### 2.3 本机状态层（ConversationStore = ChatStore）
 

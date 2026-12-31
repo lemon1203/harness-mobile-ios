@@ -634,7 +634,8 @@ def main() -> None:
                   "func noteDisappear(unitID", "queue.snapAll()",
                   "mutating func reanchor(revealed", "private func currentAnchor()",
                   "private func mappedRevealed", "func consumeSettledEdge()",
-                  "settledEdge = true", "if policy.revealed < start { return .hidden }"):
+                  "settledEdge = true", "if policy.revealed < start { return .hidden }",
+                  "\n    func snapAll() {", "box.snapAll()"):
         assert token in reveal_src, f"HMStreamReveal.swift 缺少 {token}"
     for token in ("revealBox.sync(units: plan.units", "private func revealSnapshot",
                   "HMStreamRevealUnit(id:", "onRevealSettled: (() -> Void)? = nil",

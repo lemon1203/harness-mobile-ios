@@ -1039,4 +1039,29 @@ final class HMStreamRevealQueueTests: XCTestCase {
         XCTAssertFalse(box.isRevealing)
         XCTAssertNil(box.activeUnitID)
     }
+
+    func testBoxSnapAllSetsSettledEdge() {
+        let box = HMStreamRevealBox()
+        let units = boxUnits(40)
+        box.sync(units: units, revealID: "m1", isStreaming: true, reduceMotion: false, isTail: true)
+        var now = 100.0
+        _ = box.frame(unitID: "prose-0", now: now, isStreaming: true, isTail: true,
+                      onBoundary: {}, onFinished: {})
+        for _ in 0..<3 {
+            now += step
+            _ = box.frame(unitID: "prose-0", now: now, isStreaming: true, isTail: true,
+                          onBoundary: {}, onFinished: {})
+        }
+        XCTAssertTrue(box.isRevealing)
+        XCTAssertFalse(box.consumeSettledEdge())
+        // reduceMotion 兜底路径（揭示器每帧回调里直接 snapAll）：对齐全文 + 留下 settled 边沿。
+        box.snapAll()
+        XCTAssertFalse(box.isRevealing)
+        XCTAssertNil(box.activeUnitID)
+        XCTAssertTrue(box.consumeSettledEdge())
+        XCTAssertFalse(box.consumeSettledEdge())
+        // 已落定后重复 snapAll 不重复置边沿。
+        box.snapAll()
+        XCTAssertFalse(box.consumeSettledEdge())
+    }
 }

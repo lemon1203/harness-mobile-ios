@@ -553,6 +553,17 @@ final class HMStreamRevealBox {
         scheduleBoundary(onBoundary)
     }
 
+    /// 立即对齐全文并停表（揭示器每帧回调里的 reduceMotion 兜底；不依赖父视图先重绘）。
+    /// 若此前仍在揭示，留下一次 settled 边沿：即使没有 isStreaming 变化 / revealTick，
+    /// 父视图（HMMarkdownText）下一次 body 同步或 onChange(reduceMotion) 仍会补 onRevealSettled。
+    /// 已落定后重复调用不重复置边沿；`finishedNotified` 保持不变（排水未走完时由该边沿承担收尾，
+    /// 后续流式恢复会由 `sync` 重新武装通知）。
+    func snapAll() {
+        let wasRevealing = queue.isRevealing
+        queue.snapAll()
+        if wasRevealing && !queue.isRevealing { settledEdge = true }
+    }
+
     private func scheduleBoundary(_ handler: @escaping () -> Void) {
         guard !boundaryScheduled else { return }
         boundaryScheduled = true
