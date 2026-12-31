@@ -398,33 +398,35 @@ struct LocalSidebarPage: View {
     /// 「未分组 / 其他会话」组的本地折叠键；与工作区 id 同存 collapsedWorkspaces。
     private static let orphanGroupID = "__orphan__"
 
-    /// 安静轻列表：行独立 44pt，无外框/无图标块，当前行浅灰底，运行中 18pt 开口环/等待橙点。
+    /// 安静轻列表：行独立 44pt，无外框/无图标块，当前行 accentSoft 轻底 + 左侧 3pt accent 竖条，运行中 18pt 开口环/等待橙点。
     private func sessionGroup(_ rows: [SessionRow]) -> some View {
         return VStack(spacing: 2) {
             ForEach(rows) { row in sessionRow(row) }
         }
     }
 
-    /// 「已置顶」不是文件夹：无折叠箭头，pin 图标 14pt 在 12pt 处、文字从 34pt 起，与组内行对齐。
+    /// 「已置顶」不是文件夹：无折叠箭头，15 medium 组头样式与工作区列表区分层级。
     private var pinnedSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Image(systemName: "pin.fill")
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(HMColor.textSecondary)
                     .frame(width: 14, height: 14)
+                    .accessibilityHidden(true)
                 Text("已置顶")
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(.system(size: 15, weight: .medium))
                     .foregroundStyle(HMColor.textSecondary)
                 Text("\(pinnedRows.count)")
-                    .font(.system(size: 12, weight: .regular))
-                    .foregroundStyle(HMColor.textTertiary)
+                    .font(.system(size: 14, weight: .regular))
+                    .foregroundStyle(HMColor.textSecondary)
                 Spacer(minLength: 0)
             }
-            .padding(.leading, 12)
-            .padding(.trailing, 12)
+            .padding(.leading, HMSidebarRowLayout.contentLeadingInset)
+            .padding(.trailing, HMSidebarRowLayout.contentLeadingInset)
             .padding(.top, 12)
             .padding(.bottom, 4)
+            .accessibilityAddTraits(.isHeader)
             sessionGroup(pinnedRows)
         }
     }
@@ -474,7 +476,7 @@ struct LocalSidebarPage: View {
                                 }
                             },
                             onAction: { action, _ in queueDrawerAction(action, row: row) },
-                            titleLeadingInset: 34)
+                            titleLeadingInset: HMSidebarRowLayout.sessionTitleLeadingInset)
             if deleteInProgressID == row.id {
                 ProgressView()
                     .controlSize(.mini)

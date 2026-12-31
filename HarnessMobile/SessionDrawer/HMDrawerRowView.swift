@@ -26,7 +26,7 @@ struct HMDrawerRowView: View {
     let row: HMDrawerRow
     let onSelect: () -> Void
     let onAction: (HMDrawerAction, HMDrawerRow) -> Void
-    /// 标题左缘：默认 12pt；工作区/未分组/归档组内行传 34pt（12 + 14 图标 + 8 gap），与文件夹名左对齐。
+    /// 标题左缘：默认 12pt；工作区/未分组/归档组内行传 50pt（12 + 28 tile + 10 gap），与工作区名左对齐。
     /// 前导状态槽固定占用 14pt + 8pt 间距；无文件夹图标的行（12pt）也预留同样槽位，避免 running 切换时标题跳动。
     var titleLeadingInset: CGFloat = 12
     /// 行尾附加操作槽宽：仅远程行传 44（覆盖在行尾的 Menu/ProgressView），让选择按钮右侧内容与状态指示左让。
@@ -118,7 +118,7 @@ struct HMDrawerRowView: View {
                 leadingRunningIndicator
                     .frame(width: Layout.leadingStatusSlotWidth, height: 18)
                 Text(row.title)
-                    .font(.body.weight(titleWeight))
+                    .font(.system(size: 16.5, weight: titleWeight))
                     .foregroundStyle(titleColor)
                     .lineLimit(1)
                 Spacer(minLength: 6)
@@ -129,8 +129,16 @@ struct HMDrawerRowView: View {
             .padding(.trailing, 12 + trailingAccessoryWidth)
             .frame(height: 44)
             .background(row.isArchived ? Color.clear
-                        : (row.isCurrent ? HMColor.surfaceMuted : Color.clear),
+                        : (row.isCurrent ? HMColor.accentSoft : Color.clear),
                         in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(alignment: .leading) {
+                if !row.isArchived, row.isCurrent {
+                    Capsule()
+                        .fill(HMColor.accent)
+                        .frame(width: 3, height: 20)
+                        .padding(.leading, 4)
+                }
+            }
             .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
         .buttonStyle(.plain)

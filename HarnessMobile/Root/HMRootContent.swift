@@ -55,12 +55,13 @@ struct HMRootContentView: View {
         ZStack(alignment: .bottom) {
             VStack(spacing: 0) {
                 Text("工作区")
-                    .font(.headline)
+                    .font(.system(size: 15, weight: .medium))
                     .foregroundStyle(HMColor.textSecondary)
                     .lineLimit(1)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, HMMetrics.pagePadding)
                     .padding(.vertical, 6)
+                    .accessibilityAddTraits(.isHeader)
                 if showsModelSetupCard {
                     modelSetupCard
                         .padding(.horizontal, HMMetrics.pagePadding)

@@ -38,6 +38,12 @@ extension ChatView {
                     backToBottomButton(proxy)
                         .padding(.trailing, 14)
                         .padding(.bottom, bottomColumnGap + 12)
+                        // 滚动进行中淡出且不可点，停稳（.idle）后再显示：避免按钮一直压在正在阅读的代码块右下角。
+                        // 只对按钮自身做短动画，不带动整条时间线。
+                        .opacity(isTimelineScrolling ? 0 : 1)
+                        .allowsHitTesting(!isTimelineScrolling)
+                        .accessibilityHidden(isTimelineScrolling)
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: isTimelineScrolling)
                         .transition(.opacity.combined(with: .scale(scale: 0.9, anchor: .bottomTrailing)))
                 }
             }
@@ -57,7 +63,13 @@ extension ChatView {
                 guard followBottom, !isJumpScrolling else { return }
                 scrollToBottom(proxy, animated: animated)
             })
-            .onGeometryChange(for: CGFloat.self, of: { $0.frame(in: .global).minY }, action: { timelineTop = $0 }),
+            .onGeometryChange(for: CGFloat.self, of: { $0.frame(in: .global).minY }, action: { timelineTop = $0 })
+            // 只在滚动相位切换（开始拖动/惯性/程序化滚动 ↔ 停稳）时写一次状态，不随滚动帧触发重绘。
+            .onScrollPhaseChange { _, newPhase, _ in
+                let scrolling = newPhase != .idle
+                guard isTimelineScrolling != scrolling else { return }
+                isTimelineScrolling = scrolling
+            },
             // 用户手指一开始拖动时间线（任何方向，尤其上滑翻更早消息）即自动收起键盘，
             // 由 HMChatDragKeyboardDismissBridge 监听主 UIScrollView pan 的 .began；
             // 不再用 .scrollDismissesKeyboard(.interactively)（它只在朝键盘方向拖时才收）。
@@ -773,6 +785,7 @@ extension ChatView {
                 }
             }
             .onDisappear {
+                isTimelineScrolling = false
                 if composerFocused || !draft.isEmpty || !pendingImages.isEmpty || !pendingFiles.isEmpty {
                     store.noteDraftFocus(for: draftKey)
                 }
@@ -785,6 +798,7 @@ extension ChatView {
         return base
             .onChange(of: store.currentSessionID) { _, _ in
                 clearRunningStatusHold()
+                isTimelineScrolling = false
                 Task { await store.refreshSlashCommands() }
             }
             .onChange(of: store.selectedPreset) { _ in
@@ -820,6 +834,29 @@ extension ChatView {
         return base.onChange(of: scrollRequest) { _, _ in
             if followBottom { scrollToBottom(proxy, animated: false) }
         }
+        // 底部浮动列自身高度变化（新截屏草稿条/错误条/Goal/Todo/slash/待发条/附件托盘/多行输入/统计条）时，
+        // safeAreaInset 只改滚动区底部 inset，内容高度与 offset 不变；跟随中按实测列高主动贴底，
+        // 保证末尾内容（含用量行）不被新长高的列盖住。上滑读历史（followBottom=false）一律不介入。
+        .onChange(of: bottomColumnGap) { oldGap, newGap in
+            guard canRescrollForBottomColumnChange, abs(newGap - oldGap) > 0.5 else { return }
+            bottomColumnRescrollToken &+= 1
+            let token = bottomColumnRescrollToken
+            Task { @MainActor in
+                do { try await Task.sleep(for: .milliseconds(48)) } catch { return }
+                guard !Task.isCancelled, token == bottomColumnRescrollToken,
+                      canRescrollForBottomColumnChange else { return }
+                // force：列高变化可小于 25pt 阈值（多行输入逐行长高），也必须贴到真正底部；
+                // 只会由「列高实测变化 + 跟随中 + 防抖去重」触发一次，滚动本身不改变列高，不会成环。
+                scrollToBottom(proxy, animated: false, force: true)
+            }
+        }
+    }
+
+    /// 列高补滚的介入条件：底部跟随中、不是轮次跳转、键盘没有正在显隐。
+    /// 键盘引起的统计条增减已由既有几何跟随处理；这里避开键盘过渡，防止动画期间重复 scrollTo。
+    private var canRescrollForBottomColumnChange: Bool {
+        followBottom && !isJumpScrolling && !isKeyboardVisible
+            && Date().timeIntervalSince(keyboardLastChangedAt) > 0.6
     }
 
     private func timelineKeyboardEvents<Base: View>(_ base: Base) -> some View {
@@ -843,6 +880,9 @@ extension ChatView {
     private func applyKeyboardVisibility(_ visible: Bool, note: Notification) {
         let animation = reduceMotion ? nil : HMKeyboardAnimation.animation(from: note)
         withTransaction(Transaction(animation: animation)) {
+            if isKeyboardVisible != visible {
+                keyboardLastChangedAt = Date()
+            }
             isKeyboardVisible = visible
         }
     }
@@ -861,7 +901,10 @@ extension ChatView {
                 }
             }
             .onChange(of: scenePhase) { _, phase in
-                if phase == .background { isKeyboardVisible = false }
+                if phase == .background {
+                    isKeyboardVisible = false
+                    isTimelineScrolling = false
+                }
                 handleChatScenePhase(phase, proxy)
             }
     }
@@ -980,7 +1023,8 @@ extension ChatView {
 
     /// 滚到稳定底部哨兵；resetTail 后按布局/内容高度变化等待首轮提交，再有限重试，
     /// 保证一次点击就到真正底部并保持 followBottom，且贴底后立即停止、不反复补滚。
-    private func scrollToBottom(_ proxy: ScrollViewProxy, animated: Bool = true) {
+    /// force=true 时跳过 atEnd 早退：底部列高实测变化（可能 <25pt）也必须贴到真正底部。
+    private func scrollToBottom(_ proxy: ScrollViewProxy, animated: Bool = true, force: Bool = false) {
         let reset = ensureTailWindow()
         Task { @MainActor in
             await Task.yield()
@@ -1005,7 +1049,7 @@ extension ChatView {
             }
             let attempts = reset ? 3 : 1
             for attempt in 0..<attempts {
-                if observedTailLayout, timeline.atEnd { break }
+                if !force, observedTailLayout, timeline.atEnd { break }
                 if animated, !reduceMotion {
                     withAnimation(.easeOut(duration: 0.2)) {
                         proxy.scrollTo(chatBottomAnchorID, anchor: .bottom)
@@ -1018,7 +1062,7 @@ extension ChatView {
                 guard attempt + 1 < attempts else { break }
                 do { try await Task.sleep(for: .milliseconds(32)) } catch { return }
                 scroll?.layoutIfNeeded()
-                if observedTailLayout, timeline.atEnd { break }
+                if !force, observedTailLayout, timeline.atEnd { break }
                 await Task.yield()
             }
         }

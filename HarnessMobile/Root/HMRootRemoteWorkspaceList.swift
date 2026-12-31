@@ -251,12 +251,7 @@ internal struct HMRootRemoteWorkspaceList: View {
                         remoteGroupHeader(item.group, count: item.rows.count)
                         if !collapsedGroupIDs.contains(item.group.id) {
                             if item.rows.isEmpty && !item.group.isUngrouped {
-                                Text("这个工作区还没有会话")
-                                    .font(.system(size: 12.5, weight: .regular))
-                                    .foregroundStyle(HMColor.textTertiary)
-                                    .padding(.leading, 12)
-                                    .padding(.vertical, 6)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                HMSidebarEmptyHint(text: "这个工作区还没有会话")
                             } else {
                                 VStack(spacing: 2) {
                                     ForEach(item.rows) { row in
@@ -423,88 +418,65 @@ internal struct HMRootRemoteWorkspaceList: View {
         }
     }
 
-    /// 「已置顶」不是文件夹：无折叠箭头，pin 图标 14pt 在 12pt 处、文字从 34pt 起，与组内行对齐。
+    /// 「已置顶」不是文件夹：无折叠箭头，15 medium 组头样式与本机 pinnedSection 一致。
     private func remotePlainHeader(_ title: String, count: Int) -> some View {
         return HStack(spacing: 8) {
             Image(systemName: "pin.fill")
-                .font(.system(size: 14, weight: .semibold))
+                .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(HMColor.textSecondary)
                 .frame(width: 14, height: 14)
+                .accessibilityHidden(true)
             Text(title)
-                .font(.system(size: 14, weight: .semibold))
+                .font(.system(size: 15, weight: .medium))
                 .foregroundStyle(HMColor.textSecondary)
                 .lineLimit(1)
             Text("\(count)")
-                .font(.system(size: 12, weight: .regular))
-                .foregroundStyle(HMColor.textTertiary)
+                .font(.system(size: 14, weight: .regular))
+                .foregroundStyle(HMColor.textSecondary)
             Spacer(minLength: 0)
         }
-        .padding(.leading, 12)
-        .padding(.trailing, 12)
+        .padding(.leading, HMSidebarRowLayout.contentLeadingInset)
+        .padding(.trailing, HMSidebarRowLayout.contentLeadingInset)
         .padding(.top, 12)
         .padding(.bottom, 4)
+        .accessibilityAddTraits(.isHeader)
     }
 
-    /// 远程文件夹行：无 chevron；整行 44pt 可点折叠；真实工作区整行长按打开工作区菜单（未分组无菜单）。
+    /// 远程文件夹行：与本机共用 HMSidebarWorkspaceHeader（彩色 tile + 16.5 标题 + 44 折叠热区）；
+    /// 真实工作区整行长按打开工作区菜单（未分组无菜单）。
     /// 行尾不再显示 `…`：有 dispatch 权限时显示与本地一致的 `+` 新建会话，pending 时显示 ProgressView。
     @ViewBuilder
     private func remoteGroupHeader(_ group: RemoteWorkspaceGroup, count: Int) -> some View {
         let pinned = !group.isUngrouped && isWorkspacePinned(group.id)
+        let collapsed = collapsedGroupIDs.contains(group.id)
         if group.isUngrouped {
-            HStack(spacing: 0) {
-                remoteGroupHeaderButton(group, count: count, pinned: false)
+            HMSidebarWorkspaceHeader(
+                title: group.title,
+                count: count,
+                collapsed: collapsed,
+                iconName: "tray",
+                isPinned: false,
+                accessibilityText: "\(group.title)，共 \(count) 个会话，\(collapsed ? "已折叠，轻点展开" : "已展开，轻点折叠")",
+                onToggle: { toggleGroup(group.id) }
+            ) {
+                EmptyView()
             }
-            .padding(.trailing, 12)
         } else {
-            HStack(spacing: 0) {
-                remoteGroupHeaderButton(group, count: count, pinned: pinned)
+            HMSidebarWorkspaceHeader(
+                title: group.title,
+                count: count,
+                collapsed: collapsed,
+                iconName: "folder",
+                isPinned: pinned,
+                accessibilityText: "\(group.title)，\(pinned ? "已置顶，" : "")共 \(count) 个会话，\(collapsed ? "已折叠，轻点展开" : "已展开，轻点折叠")",
+                onToggle: { toggleGroup(group.id) }
+            ) {
                 remoteWorkspaceAccessory(for: group)
             }
-            .padding(.trailing, 12)
             .contextMenu {
                 workspaceContextMenu(for: group, pinned: pinned)
             }
         }
-    }
-
-    @ViewBuilder
-    private func remoteGroupHeaderButton(_ group: RemoteWorkspaceGroup,
-                                         count: Int,
-                                         pinned: Bool) -> some View {
-        let collapsed = collapsedGroupIDs.contains(group.id)
-        let baseIcon = group.isUngrouped ? "tray" : "folder"
-        let icon = collapsed ? baseIcon : baseIcon + ".fill"
-        Button {
-            toggleGroup(group.id)
-        } label: {
-            HStack(spacing: 8) {
-                Image(systemName: icon)
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(HMColor.textSecondary)
-                    .frame(width: 14, height: 14)
-                Text(group.title)
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(HMColor.textSecondary)
-                    .lineLimit(1)
-                Text("\(count)")
-                    .font(.system(size: 12, weight: .regular))
-                    .foregroundStyle(HMColor.textTertiary)
-                if pinned {
-                    Image(systemName: "pin.fill")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(HMColor.textSecondary)
-                        .frame(width: 14, height: 14)
-                        .accessibilityHidden(true)
-                }
-                Spacer(minLength: 4)
-            }
-            .padding(.leading, 12)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .frame(height: 44)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("\(group.title)，\(pinned ? "已置顶，" : "")共 \(count) 个会话，\(collapsed ? "已折叠，轻点展开" : "已展开，轻点折叠")")
     }
 
     /// 真实工作区整行长按菜单：本地偏好（置顶 / 任务提醒）+ 原 `…` 里的写操作（按 files.write / 在线 / pending 禁用）。
@@ -626,7 +598,7 @@ internal struct HMRootRemoteWorkspaceList: View {
                         onAction: { action, _ in
                             handleRemoteAction(action, row: row)
                         },
-                        titleLeadingInset: 34)
+                        titleLeadingInset: HMSidebarRowLayout.sessionTitleLeadingInset)
     }
 
     private func remoteSessionWriteAllowed(permission: String, sessionID: String) -> Bool {

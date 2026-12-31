@@ -552,7 +552,8 @@ private struct ConversationMetadataFooterView: View {
 
     private var metaLine: String? {
         var meta: [String] = []
-        if let usageText = metadata.usageText { meta.append(usageText) }
+        // 单条消息的本轮用量与底栏会话累计区分：远程历史这里只写「本轮用量：输入… · 输出…」。
+        if let usageText = metadata.usageText { meta.append("本轮用量：\(usageText)") }
         if let timingText = metadata.timingText { meta.append(timingText) }
         if let modelText = metadata.modelText { meta.append(modelText) }
         if let lifecycleText = metadata.lifecycleText { meta.append(lifecycleText) }

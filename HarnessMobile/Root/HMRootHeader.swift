@@ -278,21 +278,31 @@ struct HMRootHeaderView: View {
                 HMHaptics.select()
                 selectedSource = .local
             } label: {
-                HStack(spacing: 8) {
+                HStack(spacing: 10) {
+                    HMSettingsIconTile(symbol: "laptopcomputer",
+                                       color: HMIconPalette.blue,
+                                       size: 30,
+                                       iconSize: 15,
+                                       cornerRadius: 8)
                     Text("本机")
-                        .font(.body.weight(selected ? .semibold : .regular))
+                        .font(.system(size: 17, weight: selected ? .semibold : .regular))
                         .foregroundStyle(HMColor.textPrimary.opacity(selected ? 1 : quietPrimaryOpacity))
                     Spacer(minLength: 6)
                     // 尾部状态：就绪=运行中（绿）；未就绪无错误=启动中（tertiary）；未就绪有错误=异常（红）；
                     // 真实错误文本保留在 accessibilityLabel 与「重试」按钮的 hint 中，不再挤在行尾。
                     if chat.isReady {
-                        Text("运行中")
-                            .font(.footnote.weight(.semibold))
-                            .foregroundStyle(HMColor.success)
-                            .lineLimit(1)
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(HMColor.success)
+                                .frame(width: 6, height: 6)
+                            Text("运行中")
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(HMColor.success)
+                        }
+                        .lineLimit(1)
                     } else {
                         Text(failure == nil ? "启动中" : "异常")
-                            .font(.footnote.weight(.semibold))
+                            .font(.system(size: 14, weight: .medium))
                             .foregroundStyle(failure == nil ? HMColor.textTertiary : HMColor.danger)
                             .lineLimit(1)
                     }
@@ -349,9 +359,14 @@ struct HMRootHeaderView: View {
                 HMHaptics.select()
                 selectedSource = .remote(profileID: profile.id)
             } label: {
-                HStack(spacing: 8) {
+                HStack(spacing: 10) {
+                    HMSettingsIconTile(symbol: "desktopcomputer",
+                                       color: HMIconPalette.indigo,
+                                       size: 30,
+                                       iconSize: 15,
+                                       cornerRadius: 8)
                     Text(profile.name)
-                        .font(.body.weight(selected ? .semibold : .regular))
+                        .font(.system(size: 17, weight: selected ? .semibold : .regular))
                         .foregroundStyle(HMColor.textPrimary.opacity(selected ? 1 : quietPrimaryOpacity))
                         .lineLimit(1)
                     Spacer(minLength: 6)
@@ -405,18 +420,18 @@ struct HMRootHeaderView: View {
     private func remoteTrailing(_ state: RemoteConnectionState) -> some View {
         if state.needsRepair || state.status == .unpaired {
             Text("需重新配对")
-                .font(.footnote)
+                .font(.system(size: 14, weight: .regular))
                 .foregroundStyle(HMColor.warning)
         } else if state.status == .online {
             if !state.isAutoSelecting, let ms = state.rollingLatencyMS {
                 Text("\(ms) ms")
-                    .font(.footnote.monospacedDigit().weight(.semibold))
+                    .font(Font.system(size: 14, weight: .medium).monospacedDigit())
                     .foregroundStyle(latencyColor(for: ms))
                     .accessibilityLabel("线路延迟 \(ms) 毫秒")
             }
         } else {
             Text(remoteStatusText(state))
-                .font(.footnote)
+                .font(.system(size: 14, weight: .regular))
                 .foregroundStyle(state.status == .offline ? HMColor.warning : HMColor.textTertiary)
         }
     }

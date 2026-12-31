@@ -112,7 +112,8 @@ internal struct ChatTimelineAnchor: ViewModifier {
 }
 
 /// 距底 25pt 内视为跟随（Fish Pocket BottomFollow）：内容增长自动贴底，
-/// 视口因键盘/输入栏缩小而底边离开时补滚；用户上滑离开后不再强拉。
+/// 视口因键盘/输入栏缩小或底部浮动列（草稿条等）只增 inset 而底边离开时同样补滚；
+/// 后者不算用户上滑、不清 atBottom；用户真正上滑离开后不再强拉。
 internal struct ChatBottomFollow: ViewModifier {
     @Binding var atBottom: Bool
     let follow: (_ animated: Bool) -> Void
@@ -121,6 +122,8 @@ internal struct ChatBottomFollow: ViewModifier {
         var contentHeight: CGFloat
         var distance: CGFloat
         var offset: CGFloat
+        /// 滚动区底部 inset（safeAreaInset 底部浮动列高度与键盘避让合计）。
+        var bottomInset: CGFloat
     }
 
     @ViewBuilder
@@ -130,19 +133,44 @@ internal struct ChatBottomFollow: ViewModifier {
                 Metrics(
                     contentHeight: geometry.contentSize.height,
                     distance: geometry.contentSize.height + geometry.contentInsets.bottom - geometry.visibleRect.maxY,
-                    offset: geometry.contentOffset.y
+                    offset: geometry.contentOffset.y,
+                    bottomInset: geometry.contentInsets.bottom
                 )
             } action: { old, new in
-                if new.contentHeight > old.contentHeight, old.distance <= Self.threshold {
+                // 底部浮动列（新截屏草稿条/错误条/Goal/Todo/附件托盘/多行输入/统计条）长高时，
+                // 内容高度和 offset 都不变，只有底部 inset 与可见区变化，旧 distance 因此变大。
+                // 这是「底部让路」而不是用户上滑，跟随中的读者不能被它判成离开底部。
+                let insetDelta = new.bottomInset - old.bottomInset
+                let distanceDelta = new.distance - old.distance
+                // distance 的增量不超过 inset（+ 内容）增量：说明变多的只是底部让出的高度，
+                // 同一事件里没有额外的用户上滑（上滑会让增量超过它）。
+                let roomShrankOnly = insetDelta > Self.insetEpsilon
+                    && distanceDelta > 0
+                    && distanceDelta <= insetDelta + max(new.contentHeight - old.contentHeight, 0) + 1
+                if new.contentHeight > old.contentHeight, atBottom || old.distance <= Self.threshold {
+                    // 内容长高：跟随中（含补滚动画/让路过渡里 distance 短暂 >25 的帧）继续贴底；
+                    // 读历史（atBottom=false 且 old.distance > 25）不触发。
                     follow(false)
                 } else if atBottom, new.contentHeight == old.contentHeight, abs(new.offset - old.offset) < 0.5,
                           new.distance > old.distance, new.distance > Self.threshold {
+                    // 内容高度与 offset 都没变，只有可见区变矮（键盘/底部浮动列）：继续补滚，atBottom 保持 true。
                     follow(true)
+                } else if roomShrankOnly, atBottom,
+                          new.distance > old.distance, new.distance > Self.threshold {
+                    // 同上，但系统已顺手挪了一点 offset、内容高度同时变化，或 atBottom 处于跟随过渡中时上一条不成立：
+                    // 仍在跟随（atBottom=true）就立即贴底；读历史/轮次跳转（atBottom=false）不进来，也不改 atBottom。
+                    follow(false)
                 } else if new.contentHeight == old.contentHeight {
                     // 只有偏移/视口自身变化（内容高度不变）才用 distance 判定贴底；
                     // 内容增长或收缩（展开/翻页/裁剪远端行/收起占位）一律不更新 atBottom，
                     // 避免读历史中的用户被被动恢复跟随、锚点切回 .bottom 后又拉回底部。
-                    atBottom = new.distance <= Self.threshold
+                    // 跟随中向底部滚动的过渡帧（offset 增大但还没到 25pt 内）不算离开底部，
+                    // 否则补滚动画/逐帧让路中途把 atBottom 清掉，后续回调就不再补滚。
+                    let followingTowardBottom = atBottom && new.offset > old.offset + 0.5
+                        && new.distance > Self.threshold
+                    if !followingTowardBottom {
+                        atBottom = new.distance <= Self.threshold
+                    }
                 }
             }
         } else {
@@ -151,6 +179,8 @@ internal struct ChatBottomFollow: ViewModifier {
     }
 
     fileprivate static let threshold: CGFloat = 25
+    /// inset 变化噪声阈值：避免亚点/取整抖动在布局往返中反复触发。
+    fileprivate static let insetEpsilon: CGFloat = 0.5
 }
 
 /// iOS 17 无 scroll geometry：通过底部哨兵是否在可见范围内判断是否在底部。

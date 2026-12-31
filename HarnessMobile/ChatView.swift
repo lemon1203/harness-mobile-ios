@@ -58,6 +58,8 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
     @State internal var busyModeOverride: BusyEnterMode?
     /// 是否位于底部并跟随最新输出；由 ChatBottomFollow 的 25pt 距底阈值驱动，不再依赖手势探测。
     @State internal var followBottom = true
+    /// 时间线滚动中（手指拖动/惯性/程序化滚动）：回到底部按钮暂时淡出且不可点，停稳（.idle）后再显示。
+    @State internal var isTimelineScrolling = false
     /// 底部浮动列自身高度（ScrollView 底边 − 底部列顶边，全局坐标派生）：
     /// 两处 onGeometryChange 各自只写自己的坐标，任一更新自动重算，不依赖回调顺序；
     /// 供「回到底部」按钮上浮，可见消息区高度为 `viewport.size.height - bottomColumnGap`。
@@ -77,6 +79,8 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
     @State internal var timelineTop: CGFloat = 0
     /// 发送/回到底部时请求一次直接贴底（不依赖多次延迟补滚）。
     @State internal var scrollRequest = 0
+    /// 底部浮动列高度变化后的补滚令牌：合并连续布局变化，只对停稳后的最后一次补滚。
+    @State internal var bottomColumnRescrollToken = 0
     /// 轮次跳转期间暂停贴底跟随，避免补页/窗口展开时与目标滚动打架。
     @State internal var isJumpScrolling = false
     @State internal var jumpScrollToken = 0
@@ -102,6 +106,8 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
     @State internal var pendingPermissionChoice: PermissionOption?
     /// 软键盘可见期间统计条从底部 VStack 移除，不随键盘顶起；输入栏仍由系统键盘安全区正常上推。
     @State internal var isKeyboardVisible = false
+    /// 最近一次键盘显隐切换的时刻：统计条随键盘出现/移除造成的列高变化交给现有键盘跟随，列高补滚不重复介入。
+    @State internal var keyboardLastChangedAt: Date = .distantPast
     @FocusState internal var composerFocused: Bool
 
     /// 与官方 dsh-attachment-local 的 maxImagesPerMessage=20 对齐；前端不再写死 4 张。

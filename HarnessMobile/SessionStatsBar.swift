@@ -51,8 +51,8 @@ struct SessionStatsBar: View {
             var tokenLabels: [String] = []
             if stats.totalTokens > 0 {
                 let total = HMStatsFormat.compact(stats.totalTokens)
-                tokenParts.append("\(total) tok")
-                tokenLabels.append("总 Token：\(total) tok")
+                tokenParts.append("会话 \(total) tok")
+                tokenLabels.append("会话总 Token：\(total) tok")
             }
             if let cache = stats.cacheHitPercent {
                 tokenParts.append("缓存命中 \(cache)%")

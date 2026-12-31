@@ -1,6 +1,6 @@
 # 源码地图（Source Map）
 
-> **快速索引：每个文件负责什么、去哪儿找。** 更新于 2026-12-31（build 119 暂存树实测）：**161** 个 App Swift + `HarnessMobileTests/` **9** 个测试 Swift = `check.py` 口径 **170** 个 Swift；App 无 >1,200 行文件（最大 `MarkdownView.swift` 1117 行，总 57,249 行）。
+> **快速索引：每个文件负责什么、去哪儿找。** 更新于 2026-12-31（build 120 暂存树实测）：**161** 个 App Swift + `HarnessMobileTests/` **9** 个测试 Swift = `check.py` 口径 **170** 个 Swift；App 无 >1,200 行文件（最大 `MarkdownView.swift` 1117 行，总 57,346 行）。
 > 行数只作体量参考；带 `+` 号的文件（如 `ChatView+Composer.swift`）是从原大文件按职责拆出来的同类型 extension（纯移动）。
 
 ## 1. 一眼定位（按任务找模块）
@@ -24,7 +24,7 @@
 
 ## 2. 文件索引
 
-以下按模块列出 `HarnessMobile/` 下全部 **161** 个 Swift 文件；行数为 2026-12-31 实测（build 119 暂存树）。
+以下按模块列出 `HarnessMobile/` 下全部 **161** 个 Swift 文件；行数为 2026-12-31 实测（build 120 暂存树）。
 
 ### 2.1 入口 / 根壳 / 根页 / 全局 UI 基础
 
@@ -33,9 +33,9 @@
 | `HarnessMobileApp.swift` | 115 | App 入口：窗口/外观设置与根控制器安全区 |
 | `ContentView.swift` | 901 | 根视图：来源切换、抽屉/全屏页、通知跳转、启动恢复、选择会话、内容就绪门控关抽屉（lastSnapshotAppliedSessionID/onFirstContentReady/remoteReadySessionID + isReady 轮询超时）、自动选线协调 + 2s /health |
 | `Root/HMHalfDrawerContainer.swift` | 754 | 半页抽屉容器：safe area、键盘隔离、抽屉手势动画 |
-| `Root/HMRootHeader.swift` | 441 | 根页头部：搜索状态与标题行/搜索胶囊 |
-| `Root/HMRootContent.swift` | 282 | 根内容区：工作区/本机/远程列表 + 底部胶囊 |
-| `Root/HMRootRemoteWorkspaceList.swift` | 984 | 远程工作区/会话列表视图（只读 + 归档恢复等） |
+| `Root/HMRootHeader.swift` | 456 | 根页头部：来源行（本机蓝 laptopcomputer / 远程靛 desktopcomputer 30 彩 tile、17 标题、14 绿点状态/延迟 ms）+ 搜索/标题行 |
+| `Root/HMRootContent.swift` | 283 | 根内容区：工作区节头 15 medium + 本机/远程列表 + 底部两簇玻璃胶囊 + 无模型引导卡（彩色 tile） |
+| `Root/HMRootRemoteWorkspaceList.swift` | 956 | 远程工作区/会话列表（复用 HMSidebarWorkspaceHeader、排重旧 remoteGroupHeaderButton、空提示共享、50pt 对齐；逻辑未改） |
 | `Root/HMRootTypes.swift` | 59 | 根页数据类型：来源/归档筛选/持久化 |
 | `Root/HMRootLastChatStore.swift` | 50 | 上次会话记录（仅 id，不存正文/凭据） |
 | `HMRootUtility.swift` | 154 | 根级弹层：HMRootAddWorkspacePresentation / HMRootUtilitySheet / RootProvidersPage / HMRootUtilityOverlay |
@@ -43,7 +43,7 @@
 | `RemoteAddWorkspaceSheet.swift` | 916 | 远程专用新建工作区 Sheet（目录浏览/新建/登记；HMSheetCloseButton + HMSettingsTextField + 内卡 18 + 字号放大；逻辑未改） |
 | `LaunchStatusView.swift` | 128 | 启动/连接状态视图 |
 | `InteractivePopGesture.swift` | 430 | 全屏页左缘右滑返回（UIKit 交互手势） |
-| `SidebarComponents.swift` | 92 | 本机/远程侧栏共用纯展示组件（搜索/筛选/工作区头/会话行/空提示） |
+| `SidebarComponents.swift` | 109 | 本机/远程侧栏共用组件：HMSidebarRowLayout（50pt 对齐）/ HMSidebarWorkspaceHeader（28 彩色确定性 tile、16.5 名称、14 计数）/ HMSidebarEmptyHint（14 secondary） |
 | `HMSheetCloseButton.swift` | 25 | sheet 关闭钮共享组件（leading 44pt xmark / 双层 Circle 热区 / Haptic） |
 | `Theme.swift` | 654 | 主题令牌：颜色/圆角/触感/按压样式/通用按钮与组件（radiusM=18、HMSheetMetrics page 容器 16/12/24/16、HMGlassCapsuleModifier(interactive:)、HMNotice(onClose:)、HMIconTile 默认 32/14） |
 | `Diagnostics.swift` | 41 | 本机诊断日志读取与脱敏 |
@@ -54,35 +54,35 @@
 
 | 文件 | 行数 | 职责 |
 |---|---:|---|
-| `ChatView.swift` | 406 | 统一泛型 ChatView<Store> 主文件：存储属性/computed/body（本机远程共用） |
-| `ChatView+Timeline.swift` | 1027 | 消息区域渲染、官方过程分区、键盘/场景事件、snapshotCache 快照复用、officialContext 读快照缓存、回到底部按钮（一次到底）、运行状态结束 hold（32pt 0.18s 门控）、followBottom 250ms 兜底守卫 |
+| `ChatView.swift` | 412 | 聊天页状态：followBottom/busyModeOverride/isTimelineScrolling/runningStatusHoldStart/Token/bottomColumnRescrollToken/keyboardLastChangedAt 等 |
+| `ChatView+Timeline.swift` | 1071 | 消息区域渲染、官方过程分区、键盘/场景事件、snapshotCache 快照复用、officialContext 读快照缓存、回到底部按钮（滚动中 isTimelineScrolling 隐藏/一次到底）、运行状态结束 hold、bottomColumnGap 48ms force 补滚观察器 + keyboardLastChangedAt |
 | `ChatView+Composer.swift` | 1104 | 输入栏全部：附件/图片/文件导入、权限/模型/发送停止、HMComposerMorphLayout |
 | `ChatView+EmptyState.swift` | 171 | 空态/远控空态/本机欢迎页/工作区卡/错误横幅 |
 | `NewSessionWelcome.swift` | 339 | 双端共享新建会话欢迎页（NewSessionWelcome + Config：模式/Agent 预设/工作区胶囊/建议词） |
 | `ChatView+HistoryJump.swift` | 189 | 远程显式翻页 + 轮次跳转滚动 |
 | `ChatView+SlashCommands.swift` | 126 | 斜杠命令面板筛选、命令反馈条 |
 | `ChatDetailView.swift` | 396 | 本机聊天详情壳：标题胶囊/浮层菜单/会话信息 Sheet/本地动作（含 ChatDetailSheet 等嵌套类型） |
-| `ChatTimelineSupport.swift` | 727 | 时间线滚动/跟随/触发器 + ChatTimelineAnchor（sizeChanges 锚点按 followBottom 动态：跟随时 .bottom/读历史 nil）+ ChatBottomFollow（仅等高 offset/视口变化判 atBottom）+ SnapshotCache/memo |
+| `ChatTimelineSupport.swift` | 757 | 时间线滚动/跟随/触发器 + ChatTimelineAnchor（sizeChanges 按 followBottom 动态）+ ChatBottomFollow（bottomInset/roomShrankOnly/followingTowardBottom；读历史不上拉底）+ SnapshotCache/memo |
 | `HMHeaderBlurView.swift` | 215 | 顶部渐进模糊（OpenCode 同款 UIVisualEffectView + CAFilter variableBlur + 1px mask ramp） |
 | `ChatTimelineWindow.swift` | 452 | 时间线窗口/视口/滚动跟随模型（分段渲染） |
 | `ChatMetrics.swift` | 58 | 会话页排版令牌（字号/行距/间距） |
 | `ChatHeaderPanels.swift` | 130 | 标题胶囊锚定浮层（模式/权限面板） |
-| `ChatHeaderComponents.swift` | 167 | 统一聊天页 header（HMChatHeader 三列 + 原生 Menu）与顶部 HMNotice 状态/控制器/浮层 |
+| `ChatHeaderComponents.swift` | 168 | 聊天 header：左玻璃圆/中标题胶囊（标题+副标题 tail 截断）/右更多；三控件间距 10 |
 | `CommandPaletteView.swift` | 599 | 命令反馈条/斜杠命令面板/预设选择/Goal 面板 |
 | `ComposerAttachmentSheet.swift` | 201 | 输入栏“+”附件/模式托盘 |
-| `MessageBubble.swift` | 113 | 本机助手消息气泡（背景/用量页脚/复制） |
+| `MessageBubble.swift` | 113 | 本机助手正文列（无头像全宽列；用量页脚「本轮用量 X tok」、复制按钮、操作） |
 | `ApprovalSheet.swift` | 330 | 审批弹层（允许一次/拒绝，真实错误保留） |
 | `QuestionSheet.swift` | 432 | 提问 Sheet（单选多选/自定义/跳过/CUA 授权限制） |
 | `GoalBarView.swift` | 81 | 输入区上方目标栏 |
 | `TodoPanelView.swift` | 140 | 目标/待办列表面板 |
-| `SessionStatsBar.swift` | 155 | 会话统计条（速度/Token/上下文） |
+| `SessionStatsBar.swift` | 155 | 底栏统计条（会话 X tok / 轮次步数 / 速度 / 缓存命中 / 上下文占用；窄屏缩字） |
 | `StatsOverlayView.swift` | 399 | 统计格式化与明细弹层 |
 | `OfficialProcessPresentation.swift` | 825 | 官方过程展示语义（流程/折叠/文案/时长/状态映射） |
 | `OfficialProcessViews.swift` | 836 | 官方过程视图（运行中状态：静态官方鲸鱼 template + 同色普通 Text + 1s 时间；推理/工具/重试行等） |
 | `ConversationActivityBlock.swift` | 33 | ChatView 实时活动块宿主（ActivityBlock） |
 | `ConversationActivitySupport.swift` | 372 | 活动推理/工具摘要/状态规范化辅助 |
 | `ConversationActivityViews.swift` | 638 | 本机/远程统一过程块视图（摘要/步骤/详情） |
-| `ConversationRows.swift` | 735 | 统一聊天行展示组件（气泡布局/消息行/图片占位/未知块；流式行传 revealID） |
+| `ConversationRows.swift` | 736 | 统一聊天行展示组件（气泡布局/消息行/图片占位/未知块；流式行传 revealID；远程元数据行「本轮用量：…」） |
 | `ConversationUIModel.swift` | 298 | 协议无关聊天展示模型（Row/Activity/Image 等） |
 | `LocalChatUIMapper.swift` | 75 | 本机 ChatMessage/ActivityItem → 统一展示行 |
 | `RemoteHistoryUIMapper.swift` | 356 | 远程 RemoteHistoryItem → 统一展示行 |
@@ -197,7 +197,7 @@
 
 | 文件 | 行数 | 职责 |
 |---|---:|---|
-| `LocalSidebarPage.swift` | 855 | 本机侧边栏整页：工作区/会话列表、重命名/归档/删除、任务提醒；含 5 个私有辅助类型 |
+| `LocalSidebarPage.swift` | 857 | 本机侧栏（50pt 对齐、置顶组头 15 medium 统一、搜索/标签/归档/置顶/折叠/新建逻辑） |
 | `SessionManagementView.swift` | 808 | 回收站/归档管理内容（设置二级页嵌入 SessionManagementContent）；含清理确认 |
 | `SessionDeleteConfirmSheet.swift` | 138 | 彻底删除二次确认面板 |
 | `SessionInfoSheet.swift` | 899 | 统一会话信息卡 Sheet（状态/标题/模型/媒体/任务提醒/删除） |
@@ -209,7 +209,7 @@
 | `TaskNotificationSettingsSheet.swift` | 170 | 任务提醒设置 Sheet（HMSheetCloseButton + 彩色 30 tile 目标头 + 提醒恢复；保存逻辑未改） |
 | `SessionDrawer/HMDrawerModel.swift` | 69 | 抽屉数据模型/行/后端标识 |
 | `SessionDrawer/HMDrawerContextMenu.swift` | 154 | 抽屉动作定义/菜单/本机动作协调器 |
-| `SessionDrawer/HMDrawerRowView.swift` | 205 | 抽屉行视图/运行环 |
+| `SessionDrawer/HMDrawerRowView.swift` | 213 | 会话行（纯文字 16.5；当前 accentSoft r10 底 + 3pt accent 左竖条；运行环/未读/删除进度/长按菜单保留） |
 
 ### 2.8 图片 / 附件 / 预览 / 工作台 / 搜索设置
 

@@ -75,7 +75,7 @@ struct MessageBubble: View {
             if footer.totalTokens > 0, effectiveUsageDetail == .detailed {
                 Image(systemName: "sum")
                     .font(.system(size: 8.5, weight: .semibold))
-                Text("用量 \(HMStatsFormat.compact(footer.totalTokens)) tok")
+                Text("本轮用量 \(HMStatsFormat.compact(footer.totalTokens)) tok")
                 Text("·")
             }
             Image(systemName: "clock")

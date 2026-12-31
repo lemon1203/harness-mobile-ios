@@ -73,7 +73,7 @@ struct HMChatHeader<Store: ConversationStoreProtocol, MenuContent: View>: View {
     @ViewBuilder let menuContent: () -> MenuContent
 
     var body: some View {
-        HStack(alignment: .center, spacing: 8) {
+        HStack(alignment: .center, spacing: 10) {
             HMGlassChromeButton(systemName: "line.3.horizontal",
                                 label: onOpenDrawer != nil ? "打开会话抽屉" : "返回侧边栏") {
                 if let onOpenDrawer {
@@ -110,6 +110,7 @@ struct HMChatHeader<Store: ConversationStoreProtocol, MenuContent: View>: View {
                             .font(.system(size: 11, weight: .regular))
                             .foregroundStyle(showsAmberDot ? HMColor.warning : HMColor.textSecondary)
                             .lineLimit(1)
+                            .truncationMode(.tail)
                     }
                 }
                 .padding(.horizontal, 12)
