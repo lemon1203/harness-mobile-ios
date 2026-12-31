@@ -49,10 +49,6 @@ extension RemoteConversationStore {
             remotePermissionErrorText = "远程会话尚未就绪，无法切换权限。"
             return
         }
-        guard !isSending else {
-            remotePermissionErrorText = "正在生成，停止后可切换权限。"
-            return
-        }
         remotePermissionBusy = true
         remotePermissionErrorText = nil
         remotePermissionLoadErrorText = nil
@@ -310,10 +306,6 @@ extension RemoteConversationStore {
 
     /// 切换远程会话当前模型（POST session/select-model，input 权限）；成功后更新当前选择，失败保留原选择并暴露真实错误。
     func selectModel(_ choice: ModelChoice, effort: String?) async {
-        guard !isSending else {
-            modelErrorText = "正在生成，停止后可切换模型。"
-            return
-        }
         let sid = sessionID
         guard !sid.isEmpty else {
             modelErrorText = "会话尚未就绪，无法切换模型。"

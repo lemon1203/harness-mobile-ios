@@ -1,6 +1,6 @@
 # 源码地图（Source Map）
 
-> **快速索引：每个文件负责什么、去哪儿找。** 更新于 2026-12-31（build 122 暂存树实测）：**162** 个 App Swift + `HarnessMobileTests/` **9** 个测试 Swift = `check.py` 口径 **171** 个 Swift；App 无 >1,200 行文件（最大 `MarkdownView.swift` 1106 行，总 58,069 行）。
+> **快速索引：每个文件负责什么、去哪儿找。** 更新于 2026-12-31（build 123 暂存树实测）：**162** 个 App Swift + `HarnessMobileTests/` **9** 个测试 Swift = `check.py` 口径 **171** 个 Swift；App 无 >1,200 行文件（最大 `MarkdownView.swift` 1199 行，总 58,607 行）。
 > 行数只作体量参考；带 `+` 号的文件（如 `ChatView+Composer.swift`）是从原大文件按职责拆出来的同类型 extension（纯移动）。
 
 ## 1. 一眼定位（按任务找模块）
@@ -19,12 +19,12 @@
 | 图片 / 附件 / 预览 / 工作台 / 网页搜索设置 | `ImageAttachment.swift`、`ImagePreviewView.swift`、`CameraPicker.swift`、`HMDocumentPicker.swift`、`RecentScreenshotCoordinator.swift`、`ArtifactFiles.swift`、`RemoteAttachmentCache.swift`、`WorkbenchView.swift`、`WebSearchSettingsView.swift`、`WebSearchEngineSpecs.swift`、`ExtensionsView.swift` |
 | 本机引擎 / 官方 API 适配 / 诊断 | `NodeHost.swift`、`WebEngine.swift`、`Diagnostics.swift`、`LocalConnectionDiagnostics.swift`、`KeychainStore.swift` |
 | 主题 / 通用组件 | `Theme.swift`、`MarkdownView.swift`、`SidebarComponents.swift`、`InteractivePopGesture.swift`、`LaunchStatusView.swift` |
-| 自动检查 / 搬移校验 / 回放 | `tools/dev_checks/check.py`、`tools/dev_checks/verify_pure_move.py`、`HarnessMobile/DevChecks/official_process_replay.py`、`HarnessMobile/DevChecks/remote_terminal_replay.py`、`HarnessMobile/DevChecks/timeline_window_replay.py` |
+| 自动检查 / 搬移校验 / 回放 | `tools/dev_checks/check.py`、`tools/dev_checks/verify_pure_move.py`、`HarnessMobile/DevChecks/official_process_replay.py`、`HarnessMobile/DevChecks/remote_terminal_replay.py`、`HarnessMobile/DevChecks/timeline_window_replay.py`、`HarnessMobile/DevChecks/markdown_table_replay.py` |
 | 引擎/补丁（Node 侧） | `nodejs-project/main.mjs`、`nodejs-project/container-path-repair.mjs`、`nodejs-project/patches/web-ios.yml`、`nodejs-project/patches/ensure-web-search-free-profile-patch.mjs`、`nodejs-project/patches/plugins/ios-runtime/*.mjs` |
 
 ## 2. 文件索引
 
-以下按模块列出 `HarnessMobile/` 下全部 **162** 个 Swift 文件；行数为 2026-12-31 实测（build 122 暂存树）。
+以下按模块列出 `HarnessMobile/` 下全部 **162** 个 Swift 文件；行数为 2026-12-31 实测（build 123 暂存树）。
 
 ### 2.1 入口 / 根壳 / 根页 / 全局 UI 基础
 
@@ -55,22 +55,22 @@
 | 文件 | 行数 | 职责 |
 |---|---:|---|
 | `ChatView.swift` | 421 | 聊天页状态：followBottom/busyModeOverride/isTimelineScrolling/runningStatusHold*/bottomColumnRescrollToken/keyboardLastChangedAt；canSend 含 !store.busySendInFlight；统一作用域镜像本地 busyEnter→settings |
-| `ChatView+Timeline.swift` | 1097 | 消息区域渲染、官方过程分区、snapshotCache 快照复用、回到底部按钮（isTimelineScrolling 隐藏/一次到底）、运行状态 hold、bottomColumnGap 48ms force 观察器、ChatBottomFollow/Anchor 接线（followsTail/isJumping/force:!animated）、expandOlderWindow trim 让路门（≤144/瞬时≤160）、远程 ChatAutoOlderPageTrigger 背景、单个合并 MessageBubble（isStreaming/showsCopyAction/copied/onCopy）、hmStreamTailMessageID 注入、currentSessionID onChange followBottom=true |
-| `ChatView+Composer.swift` | 1095 | 输入区：附件/草稿/权限/Agent/busyModeChip；sendOrStopButton 分支 busySendInFlight 优先（Stop 或进度占位）、canSendBusy/canSend；用量/按钮 a11y |
+| `ChatView+Timeline.swift` | 1180 | timeline 主视图：内容坐标 `hm-chat-timeline-content` + 行 onGeometryChange 上报、三处 ChatLoadOlderTrigger/一处 ChatAutoOlderPageTrigger 接线、`drawnKey` 首屏 reveal（6×40ms）、`minHeight` 帧非空底对齐、trimTail 让路门 v2、`scrollToBottom(reveal:)`、历史/滚动回调；MessageBubble 合并分支保留 |
+| `ChatView+Composer.swift` | 1096 | composer：attachButton 生成中可加附件（supportsBusySend 且非 busySendInFlight）；model/permission chip 生成中可点（permission !isReady、model !composerActive||!isReady）；agentChip 保持生成中禁用；pendingBusyStrip r18/14 字/门控；busyModeChip 挂载（切回默认 nil）；sendOrStopButton 三态；permissionControl 已删 |
 | `ChatView+EmptyState.swift` | 147 | 空态/远控空态/本机欢迎页/工作区卡/错误横幅 |
 | `NewSessionWelcome.swift` | 341 | 新建会话欢迎页（模式/工作区 44pt 玻璃交互胶囊 14 medium；建议 chips 玻璃交互胶囊 44 + 禁用 0.4；picker 22 圆角/maxW300/行 44/行标题 16.5 medium/节头 15 medium/空态 14 secondary；reduceMotion） |
-| `ChatView+HistoryJump.swift` | 195 | 轮次定位：resolvedTurnUserAnchor/performJumpScroll（isJumpScrolling；defer 后仅 followsTail&&atEnd 恢复 followBottom）/applyRemoteAnchorScroll/beginRemoteOlderLoad/expandOlderWindow/loadOlderPage（去 !store.isSending） |
+| `ChatView+HistoryJump.swift` | 210 | 轮次定位（focus/applyRemoteAnchorScroll/performJumpScroll/defer 恢复）+ beginRemoteOlderLoad（锚行 screenY 收敛、行几何缺失 compensateGrowthFrom 兜底、入口 resetOlderGate）+ 远程到顶自动翻页/下拉/按钮 |
 | `ChatView+SlashCommands.swift` | 126 | 斜杠命令面板筛选、命令反馈条 |
-| `ChatDetailView.swift` | 355 | 本机聊天详情壳：标题胶囊/浮层菜单/会话信息 Sheet/本地动作（含 ChatDetailSheet 等嵌套类型） |
-| `ChatTimelineSupport.swift` | 865 | 时间线滚动/跟随/触发器：ChatTimelineAnchor（无 sizeChanges 锚点；initialOffset bottom/alignment top）、ChatBottomFollow（意图驱动 followsTail/isJumping/onScrollPhaseChange；上滑清零、增长仅 atBottom&&followsTail）、ChatLoadOlderTrigger（常态无闸门自动续载；focus gate=hasFocusAnchor 时 firedSettled 手势闸门）、ChatWindowMoreTrigger（手势闸门+isJumping）、ChatAutoOlderPageTrigger（远程 start==0 自动翻页）、SnapshotCache/memo |
+| `ChatDetailView.swift` | 357 | 本机聊天详情壳：标题胶囊/更多菜单/会话信息 Sheet/本地动作；HMSessionInfoSheet 传 `modelPanel: AnyView(ModelPanelView(store: chat))`（旧 follow-up 兜底保留） |
+| `ChatTimelineSupport.swift` | 896 | 时间线滚动/跟随/触发器：`ChatOlderLoadGate`（仅 `.interacting` 武装、`.idle` takeFire 一次）；`ChatBottomFollow`（意图驱动 + 视口变高/键盘收起 follow(false)、拖动收键盘 `.idle` 补滚、内容收缩补滚）；`ChatLoadOlderTrigger`/`ChatAutoOlderPageTrigger` 受控（viewport/非结构化 Task）；`ChatTimelineAnchor` 非空底对齐；`ChatWindowMoreTrigger` 下行闸门；SnapshotCache |
 | `HMHeaderBlurView.swift` | 215 | 顶部渐进模糊（OpenCode 同款 UIVisualEffectView + CAFilter variableBlur + 1px mask ramp） |
-| `ChatTimelineWindow.swift` | 475 | 有界窗口状态机：hold/expandUp/expandDown/trimHead/trimTail/resetTail；focusedFirst/hasFocusAnchor；trimHead focus 保护（≤maxRows+96）；observeGrowth cap→1（只补首次增长） |
+| `ChatTimelineWindow.swift` | 675 | 有界窗口状态机 + `ChatOlderLoadGate` + 行几何 `rowExtents` + 锚点残差收敛（`anchoredAbove`/`convergeAnchor`/`restoreAnchor`）+ `observeGrowth cap1`/`compensateGrowthFrom` + `focusedFirst/hasFocusAnchor` trimHead 保护 + trimTail 让路门 v2 估算 |
 | `ChatMetrics.swift` | 58 | 会话页排版令牌（字号/行距/间距） |
 | `ChatHeaderPanels.swift` | 4 | 旧锚定面板残留（`HMChatModePanel`/`HMChatHeaderPanel`/`HMChatPanelCloseButton` 已删，仅迁移注释/import；可删除） |
 | `ChatHeaderComponents.swift` | 168 | 聊天 header：左玻璃圆/中标题胶囊（标题+副标题 tail 截断）/右更多；三控件间距 10 |
 | `CommandPaletteView.swift` | 421 | 命令反馈条/斜杠命令面板/Goal 面板（`PresetPickerSheet` 已删；`GoalActionSheet` 写操作按 `canEditGoal` 门控、只读 `HMNotice(.info)`） |
-| `ComposerAttachmentSheet.swift` | 196 | 输入栏“+”附件/模式托盘 |
-| `MessageBubble.swift` | 116 | 本机助手正文列（无头像全宽列；用量页脚「本轮用量 X tok」、复制按钮、showsCopyAction/copied/onCopy；HMMarkdownText isStreaming/revealID/trackedTailID） |
+| `ComposerAttachmentSheet.swift` | 202 | 附件托盘：关闭钮 leading；生成中可加附件（supportsBusySend 且非 busySendInFlight）；footerNote 忙发真实口径；忙发隐藏斜杠命令卡；保留旧字号/旧卡（§8 豁免） |
+| `MessageBubble.swift` | 226 | 本机助手正文列：官方 DSH Web 单行尾部（复制 16 glyph → 数据库用量 pill（≤480 仅图标/宽屏「用量 X tok」）→ 时间；视觉行高 28、44 命中负 padding 不撑布局；`TurnUsageDetailSheet` 仅真实 totalTokens/time；sheet 快照挂稳定 assistantMessage）；HMMarkdownText isStreaming/revealID/trackedTailID |
 | `ApprovalSheet.swift` | 294 | 审批弹层（inline 标题、48/r13 图标块、`HMButtonStyle` 50 主/危险按钮固定底部 `safeAreaInset`、错误 `HMNotice(.error)`） |
 | `QuestionSheet.swift` | 415 | 提问 Sheet（HMSheetMetrics/内卡 r18/输入 16 r10 field/错误 HMNotice/单选多选/自定义/跳过） |
 | `GoalBarView.swift` | 76 | 输入区上方目标栏（r18/22 图标槽/间距 10/中文 `phaseText`/15 medium 标签/14 medium 正文） |
@@ -87,7 +87,7 @@
 | `LocalChatUIMapper.swift` | 75 | 本机 ChatMessage/ActivityItem → 统一展示行 |
 | `RemoteHistoryUIMapper.swift` | 356 | 远程 RemoteHistoryItem → 统一展示行 |
 | `EffortStardustSlider.swift` | 337 | 推理等级滑条（HMEffortSlider） |
-| `MarkdownView.swift` | 1106 | Markdown 解析与渲染（HMMarkdownText）：列表悬挂/嵌套/任务框、引用、表格、代码块、inline code/文件名强调、缓存；isRevealable=prose|list|quote；items.last(where:) 揭示目标；streamingProse 与新块 restart；hold（正文字体）；revealBox @State 跨流式→排水 |
+| `MarkdownView.swift` | 1199 | Markdown 解析/渲染/流式 reveal（1199 行；表格改 `HMMarkdownTableLayout` 确定性列宽 40–220 + VStack/HStack + `.frame(width:)` + 宽度缓存，弃 Grid；解析/行内缓存/reveal 未动） |
 | `HMStreamReveal.swift` | 650 | 流式揭示（build 121 重调）：HMStreamRevealPolicy（28cps/maxRate60/maxLag1.5 软窗口/首帧 0 或 attach-2/restart/finish 排水 drainRate≤120 定速/hardLag 仅排水 drainSince/drainSince）、HMStreamRevealBox（@State 引用盒：isRevealing/drain/notifyFinishedOnce/switchKey）、TextRenderer glyph frontier + 32 字分块 TextAttribute、HMStreamRevealText（prose/列表行/引用 reveal）、HMBlockArrivalFade、@Entry hmStreamTailMessageID、HMStreamRevealProse（running 含 !isStreaming；onChange(isStreaming) 直调 drain） |
 
 ### 2.3 本机状态层（ConversationStore = ChatStore）
@@ -97,7 +97,7 @@
 | `ChatStore.swift` | 261 | 本机 ConversationStore 主类核心：存储属性/嵌套类型/init/typealias ChatStore |
 | `ChatModels.swift` | 531 | 本机领域模型（ChatMessage/ApprovalInfo/Question/Goal/Stats/Session/Workspace/ProviderConfigDraft 等 39 个顶层类型） |
 | `ChatStore+Lifecycle.swift` | 409 | 配置/握手/事件通道/工作区 follow/重连/审批应答 |
-| `ChatStore+DraftSend.swift` | 257 | 草稿管理、发送/停止、模型切换、busy 发送物化 |
+| `ChatStore+DraftSend.swift` | 257 | 本机发送/忙发/停止：selectModel 生成中允许（仅 guard isReady）；send/sendWhileBusy/cancel 等 121 忙发逻辑未动 |
 | `ChatStore+History.swift` | 434 | 本机历史/翻页：loadOlderHistory（去 !isSending，保留 pendingBusySends/busySendInFlight；generation/token/seq 去重）；rebuildMessagesFromHistory 保存并无条件恢复 isSending/turnStartedAt/turnEndedAt/lastTurnFailed；LocalLiveStreamSnapshot 含 wasSending |
 | `ChatStore+ProcessTimeline.swift` | 529 | 官方过程时间线（本机历史 + 实时） |
 | `ChatStore+ProcessIngest.swift` | 495 | 过程事件摄入/步骤保存/实时 delta 摄入 |
@@ -118,14 +118,14 @@
 |---|---:|---|
 | `RemoteConversationStore.swift` | 299 | 远程会话 store 主类：@Published pendingBusySends/busySendInFlight/busyEnterMode、busySendBaselineSeq/steerInterruptBaselineTurn、setRemoteBusyEnterMode、localSentImagesByClientID 等 |
 | `RemoteConversationStore+Lifecycle.swift` | 505 | 加载/刷新/权威终态跟踪/运行态对账/诊断环/流控/makeClient/错误降级 |
-| `RemoteConversationStore+ModelsPermissions.swift` | 432 | 模型目录/切换、远程权限/团队/统计投影、只读默认、goal 占位 |
+| `RemoteConversationStore+ModelsPermissions.swift` | 424 | 远程模型/权限/团队/预设目录：selectModel、setRemotePermission 去 isSending（保留 busy/gate/sid/回滚/真实错误）；setTeamEnabled 保持 guard !isSending；模型目录/团队/远程权限加载与切换 |
 | `RemoteConversationStore+HistoryTimeline.swift` | 794 | 远程历史→消息映射/合并 + rebuildMessagesSnapshot 唯一出口 + RemoteTimelineRevision 计数（删 pendingBusySends/busyEnterMode 计算 stub，改主类存储属性） |
 | `RemoteConversationStore+ProcessTimeline.swift` | 924 | 官方过程时间线（远程历史确定性近似 + 实时 SSE 顺序） |
 | `RemoteConversationStore+ActivityProcess.swift` | 872 | 过程块 enrich/步骤补页/详情懒加载/live-steps/事件解析辅助 |
 | `RemoteConversationStore+SendDraft.swift` | 972 | 远程发送草稿：普通 send（mode:nil）与忙时 sendWhileBusy/performBusySend（mode queue|steer；拒绝斜杠；草稿 accepted 后精确消费；上传复用；失败 getDelivery/恢复；acceptBusySend/pending；reconcilePendingBusySendsWithHistory/OnLiveUserMessage(clientMessageId,text,seq)；canSend 无 busySendInFlight guard 拦普通路径） |
 | `RemoteConversationStore+SSE.swift` | 709 | 远程 SSE：user/message cid 精确/seq>baseline 文本对账 pending；steer 旧轮迟到 turn/end 保护（currentLiveTurn>endedTurn && endedTurn≤baseline）；live 用户消息/图片注入 |
 | `RemoteConversationStore+Attachments.swift` | 177 | 历史图片加载/缓存、remoteMediaSnapshot、artifact 查询/下载 |
-| `RemoteChatView.swift` | 632 | 远程会话统一聊天页包装：@EnvironmentObject settings；onAppear/onChange(effectiveRemoteBusyEnterMode) → store.setRemoteBusyEnterMode；onFirstContentReady/remoteStateRevision 摘要等 |
+| `RemoteChatView.swift` | 632 | 远程聊天壳：HMSessionInfoSheet 传 modelPanel（focus 保留）；权限门控去 isSending（仍 input/在线/非归档）；loadRemotePermissionIfNeeded 只 busy 守卫；pin/fork/trash/stop 等 isSending 分支不动 |
 | `RemoteChatDraftStore.swift` | 116 | 远程会话内存草稿（App 根持有、按 profile+session 隔离；删档案时 removeProfileDrafts） |
 | `RemoteDraftConversationStore.swift` | 800 | 远程新建会话草稿 store（RemoteDraftConversationStore，首发送才 session/new，幂等）+ 欢迎页包装视图（原 RemoteNewSessionDraftView.swift，build 111 后改名） |
 | `RemoteHistoryStore.swift` | 677 | 远程只读历史状态（分页/增量/代次校验） |
@@ -185,7 +185,7 @@
 | `FetchModelsView.swift` | 261 | 获取并勾选模型页（候选选择） |
 | `ModelConfigView.swift` | 373 | 单个模型设置页（共享壳：容量/输入能力/推理等级 Toggle + 原 Picker + API 值；保存/校验逻辑未改） |
 | `ModelProviderSupport.swift` | 281 | 容量解析/推理等级草稿/发现模型/Provider schema 支持 |
-| `ModelPanelView.swift` | 359 | 模型与推理面板 Sheet（模型/思考档/团队开关） |
+| `ModelPanelView.swift` | 351 | 模型与推理面板 Sheet：模型行/模型列表/推理档位生成中可切换（去 isSending 禁用/提示）；团队协作 Toggle 保持 isSending||!isReady 禁用 |
 | `PermissionPickerView.swift` | 201 | Agent 权限选择 Sheet |
 | `HMPresetDisplay.swift` | 36 | 预设中文名/说明显示（`HMPresetModeSheet` 已删；批 5 统一走 `HMPresetPicker`） |
 | `HMPresetPicker.swift` | 158 | 双端统一模式/预设选择 sheet（原生表面 + inline 标题 + leading HMSheetCloseButton；30/15/r8 彩色 tile、行 56、`.hub` 56 分隔、16.5 medium/14 regular、唯一 ✓ + broken HMBadge；诚实加载/错误/空态） |
@@ -201,7 +201,7 @@
 | `LocalSidebarPage.swift` | 828 | 本机侧栏（50pt 对齐、置顶组头统一；删除/新建提示条改用共享 HMNotice(onClose:)（warning/success/图标保留）；搜索/标签/归档/置顶/折叠/新建逻辑） |
 | `SessionManagementView.swift` | 803 | 回收站/归档管理内容（设置二级页嵌入 SessionManagementContent）；含清理确认 |
 | `SessionDeleteConfirmSheet.swift` | 135 | 彻底删除二次确认面板 |
-| `SessionInfoSheet.swift` | 853 | 会话信息 Sheet（置顶/静音/分叉 3 tile 网格 + 模型/媒体/任务提醒/Agent 权限/移入回收站真实行；3 个假占位 tile 已删） |
+| `SessionInfoSheet.swift` | 866 | 会话信息 Sheet（置顶/静音/分叉 3 tile 网格 + 模型/媒体/任务提醒/Agent 权限/移入回收站真实行；3 个假占位 tile 已删；`modelPanel: AnyView?` 子 sheet：模型立即弹、关闭回信息页；权限子 sheet 不变） |
 | `SessionMediaSheet.swift` | 722 | 会话媒体/文件/链接 Sheet |
 | `SessionTagEditorSheet.swift` | 160 | 会话标签编辑 Sheet（HMSheetCloseButton + HMSettingsTextField + 保存；容器 16/12/24/16） |
 | `SessionLocalMetadata.swift` | 111 | 本机会话元数据（标签/置顶工作区项目，按作用域隔离） |
@@ -264,7 +264,8 @@
 | `tools/dev_checks/verify_pure_move.py` | 纯移动拆分等价校验：多重集 + 文件内子序列顺序 + import 合法/覆盖基线模块 + extension 所属类型；`--base --original --result` |
 | `HarnessMobile/DevChecks/official_process_replay.py` | 官方过程/折叠规则回放检查（纯逻辑，不编译 Swift） |
 | `HarnessMobile/DevChecks/remote_terminal_replay.py` | 远程终端/失败映射回放检查 |
-| `HarnessMobile/DevChecks/timeline_window_replay.py` | 时间线有界窗口/跳转重试纯逻辑回放（7 项） |
+| `HarnessMobile/DevChecks/timeline_window_replay.py` | 时间线有界窗口/跳转重试/闸门/锚点残差/冷启动 reveal/空白与 minHeight 对齐/键盘收起与拖动收键盘回放（1–19 场景） |
+| `HarnessMobile/DevChecks/markdown_table_replay.py` | Markdown 表格列宽/行高/重叠回放（11 项 + 源码不变量；旧 Grid 模型叠印对照、确定性列宽/行高、cache、行级 hairline） |
 | `nodejs-project/main.mjs` | 内嵌 Node 引擎入口：runCli(`--profile web`) + patches 注册 + 旧 agent2api 清理 |
 | `nodejs-project/container-path-repair.mjs` | 启动前旧 iOS 容器路径自愈：当前容器（含暂时不存在的目录）与非 Data 容器路径（App Group/外部目录）保留；仅旧容器 UUID 记录重映射/丢弃，旧容器 projcache 与 session 项目目录移入 quarantine（fail-soft、幂等） |
 | `nodejs-project/tests/container-path-repair.test.mjs` | 上述自愈的离线回归（10 用例；`node tests/container-path-repair.test.mjs` 直跑） |

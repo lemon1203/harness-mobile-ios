@@ -81,8 +81,13 @@ internal struct HMChatScrollBoundsBridge: UIViewRepresentable {
 /// **不再设置 `.sizeChanges` 底部锚点**：该 role 会在任何内容高度变化（展开更早一段 / 翻更早一页 /
 /// 流式追加 / 裁剪重排）时由系统直接调整 contentOffset；且动态改 anchor 值（bottom ↔ nil）在真机上
 /// 并不能可靠地关掉它。用户上滑读历史或轮次跳转后一旦内容变化就会被系统锚回底部。
-/// 因此非空态只保留 `.initialOffset(.bottom)` 与 `.alignment(.top)`，尺寸变化不设锚点
-/// （保留当前 contentOffset），贴底跟随全部交给 `ChatBottomFollow` 的显式滚动。
+/// 因此非空态只保留 `.initialOffset(.bottom)` 与 `.alignment(.bottom)`：
+/// - `.initialOffset(.bottom)` 首帧落底；
+/// - `.alignment(.bottom)` 只在内容小于视口时决定静态对齐（短会话 / 生成中内容不足一屏也贴底，
+///   不把消息顶在上方留大块空白；与 `.sizeChanges` 不同，它不参与尺寸变化时的 contentOffset 锚定）；
+/// - 短内容贴底由两处共同保证：`timelineRowsFrame` 的 `minHeight: visibleHeight` 帧在非空时
+///   `alignment: .bottom`（把 VStack 压到可见区底部；空态仍 `.top`），以及本处的 `.alignment(.bottom)`；
+/// - 尺寸变化不设锚点（保留当前 contentOffset），贴底跟随全部交给 `ChatBottomFollow` 的显式滚动。
 internal struct ChatTimelineAnchor: ViewModifier {
     let isEmpty: Bool
 
@@ -97,7 +102,7 @@ internal struct ChatTimelineAnchor: ViewModifier {
             } else {
                 content
                     .defaultScrollAnchor(.bottom, for: .initialOffset)
-                    .defaultScrollAnchor(.top, for: .alignment)
+                    .defaultScrollAnchor(.bottom, for: .alignment)
             }
         } else {
             content.defaultScrollAnchor(isEmpty ? .top : .bottom)
@@ -112,6 +117,9 @@ internal struct ChatTimelineAnchor: ViewModifier {
 /// - 用户手指开始拖动（`.interacting`）立即暂停跟随；
 /// - 暂停后只有用户向下滚到真正底部（且窗口贴尾）或显式操作（回到底部按钮 / 发送）才恢复；
 /// - 内容长高 / 收缩（展开更早一段、翻更早一页、裁剪远端行、流式追加、占位收起）一律不改跟随状态；
+///   仅在仍在跟随（atBottom && followsTail）时把底边重新贴回可视区下沿：内容长高 / 占位收起（收缩）
+///   走 `follow(false)`，视口变高（键盘收起、底部浮动列变矮，distance 变 ≤0）也走 `follow(false)`（force 贴底）；
+///   读历史 / 非尾窗不介入；
 /// - 轮次跳转期间（isJumping）整个回调短路：跳转前后的窗口重建/重试滚动不得重新武装跟随；
 /// - 只有窗口贴住已加载尾部（followsTail）时增长才允许触发贴底——有界历史窗口里「距底 25pt」
 ///   只是窗口底边；下一次 expandUp 增长若触发 scrollToBottom，会经 ensureTailWindow → resetTail
@@ -162,8 +170,13 @@ internal struct ChatBottomFollow: ViewModifier {
                     if atBottom, followsTail { follow(false) }
                     return
                 }
-                guard contentDelta == 0 else { return }
-                // 内容收缩（裁剪远端行 / 收起占位）：保持 atBottom 不变，也不补滚。
+                if contentDelta < 0 {
+                    // 内容收缩（回合结束移除运行状态占位 / 富行 hold 结束 / 裁剪远端行）：不改变跟随状态，
+                    // 但跟随中且窗口贴尾时末条会被抬起一截（与 composer 间空一块）→ 立即无动画贴底补回。
+                    // 读历史（atBottom == false）与有界历史窗口（followsTail == false）不介入。
+                    if atBottom, followsTail { follow(false) }
+                    return
+                }
 
                 // distance 的增量不超过 inset 增量：说明变多的只是底部让出的高度，
                 // 同一事件里没有额外的用户上滑（上滑会让增量超过它）。
@@ -180,6 +193,16 @@ internal struct ChatBottomFollow: ViewModifier {
                     // 用户自己向下滚到真正底部（且窗口贴尾）才恢复跟随；
                     // 上滑、裁剪、KVO 补偿造成的 distance 变小 offsetDelta 不会为正，不会误触。
                     atBottom = true
+                } else if atBottom, followsTail, abs(offsetDelta) < 0.5, distanceDelta < -0.5 {
+                    // 视口变高（键盘收起 / 底部浮动列变矮）：contentHeight、offset、inset 都没变，
+                    // 只有 visibleRect.maxY 变大、distance 变小 → 旧三分支都不命中，消息会停在旧键盘上沿。
+                    // 跟随时旧 distance ≈ 0，视口变高后 distance 变成 ≤0 的负值 → 不能用
+                    // `new.distance > threshold` 过滤（那样永远不命中）；offset/内容高度未变而
+                    // distance 明显变小已唯一说明可见区变高。
+                    // 必须用 follow(false)（animated=false → scrollToBottom force:true）：animated 路径在
+                    // `!force && atEnd`（atEnd = distance ≤ 25，负值也 true）处会直接 break 不滚，补不到底部。
+                    // 读历史（atBottom == false）与有界历史窗口（followsTail == false）不介入。
+                    follow(false)
                 }
             }
             .onScrollPhaseChange { _, newPhase, context in
@@ -188,12 +211,21 @@ internal struct ChatBottomFollow: ViewModifier {
                     // 手指接管滚动即暂停跟随，不等距离超过 25pt：拖动首帧若恰与内容增长同帧，
                     // 也不会再用旧 atBottom 触发贴底。只认 .interacting，不据此做任何按钮显隐。
                     if atBottom { atBottom = false }
-                } else if newPhase == .idle, followsTail, !atBottom {
+                } else if newPhase == .idle, followsTail {
                     // 手势 / 惯性停稳在真正底部（含底部回弹归位、小幅拖动松手）才恢复跟随。
                     // 有界历史窗口（!followsTail）不在此恢复：距底 ≤25 只是窗口底边。
                     let g = context.geometry
                     let distance = g.contentSize.height + g.contentInsets.bottom - g.visibleRect.maxY
-                    if distance <= Self.threshold { atBottom = true }
+                    if distance <= Self.threshold, !atBottom { atBottom = true }
+                    // 「拖动收键盘」：HMChatDragKeyboardDismissBridge 在 pan `.began` 就 resignFirstResponder，
+                    // `.interacting` 已先把 atBottom 置 false；键盘收起期间视口变高，几何回调到来时
+                    // atBottom=false → 上面的视口变高分支被跳过；慢拖/按住到键盘完全收完再松手时，
+                    // `.idle` 之后不再有几何回调。此时 distance 已 < 0（内容底高于视口底，负值也 ≤25），
+                    // 必须在这里 force 贴底（follow(false) → animated=false → scrollToBottom force:true），
+                    // 否则消息停在旧键盘上沿、followBottom 仍 true → 回底按钮不可见，用户无入口。
+                    // 长内容上滑读历史时 distance 为正 → 不触发、不覆盖用户位置；有界窗口（!followsTail）
+                    // 不进本分支；短内容 distance<0 本就该贴底（follow(false) 无副作用）。
+                    if distance < -0.5 { follow(false) }
                 }
             }
         } else {
@@ -309,17 +341,21 @@ internal struct HMChatDragKeyboardDismissBridge: UIViewRepresentable {
 }
 
 /// 距顶部约 `lead` 屏时，等布局稳定再确认 near，然后按段或按页补更早历史。
-/// 自动续载（Fish 同款）：task id 只由 near + 内容键（会话 / 窗口首行 / 已加载首条）决定。
-/// 每次展开/翻页后窗口首行变化会重启 task；只要顶部仍在 `lead` 屏内就继续补下一段，
-/// 直到顶部被推到 `lead` 屏外（near=false → id=nil 取消）或已到最早 / 出错 / 无进展（键不变不重启）。
-/// 不再使用手势计数闸门（`scrollSettled`/`firedSettled`）：手指按住持续上滑时也能自动续载到最开头。
-/// 例外：轮次跳转刚聚焦的初始窗口（调用方传 `gate: true`，即 `timeline.hasFocusAnchor`）——
-/// 此时内容顶=目标行=window.first，前导触发器在内容最顶≈视口顶，near 恒 true，若不设闸门跳转
-/// 静止 80/300ms 后就会自动 expandUp，focus 16 行窗口被自动撑到 48–128 行（极端短行还会把目标裁掉）。
-/// 闸门开启时同 `ChatWindowMoreTrigger`：一手势最多展开一段、挂载/进入闸门后首登记当前手势序号不自动展开；
-/// 用户首次上滑展开后 `window.first` 前移 → `hasFocusAnchor` 变 false → 闸门关闭恢复自动续载。
+/// **统一手势/停稳闸门（所有上行加载，本机/远程、普通/跳转后一致）**：闸门状态放在
+/// `ChatTimelineViewport.olderGate`（不在这里的 @State，prepend 后内容键变化不会冲掉它）：
+/// - 挂载 / 首屏 / 跳转聚焦时 `near` 可能天生为 true：near 由 false→true **不武装**，只登记，不自动展开；
+/// - 只有新的手指拖动（scrollPhase 进入 `.interacting`）才武装；`near` 只登记（触发器装卸/替换、
+///   被顶出 `lead` 屏外再回来都不会在无手势时自动触发）；
+/// - `settled` 仅在滚动相位回到 `.idle` 时为真；`takeOlderFire` 要求
+///   near && armed && settled && !isJumping && !isLoading && 无错误，成功后立刻解除武装；
+/// - `baseKey`（会话 / 窗口首行 / 已加载首条）只参与 fireKey 内容，**不在内容键变化时重置闸门**，
+///   因此一次上滑/惯性最多加载一段/一页；加载后即使触发器仍在 `lead` 屏内也不会自动连翻，
+///   必须等用户再次上滑（新的 `.interacting` → `.idle`）才加载下一段，可持续多次手势到达最早消息。
+/// 加载本身放到非结构化 `Task { @MainActor }`：闸门消费（armed=false）导致 fireKey 变空、
+/// 视图 task 取消时，不会把正在 await 的分页请求一并取消。
 /// `isJumping`（轮次跳转期间）一律不加载。
 internal struct ChatLoadOlderTrigger: View {
+    @ObservedObject var viewport: ChatTimelineViewport
     let timelineTop: CGFloat
     let settled: Bool
     let taskKey: [String?]?
@@ -329,23 +365,19 @@ internal struct ChatLoadOlderTrigger: View {
     let load: () async -> Void
     /// 触发距离（屏数）：本机默认两屏；远程窗口只按一段（16 行）展开，收得更紧，避免展开时下沿还在视口里。
     var lead: CGFloat = 2
-    /// 用户滚动停止序号（HMChatScrollRevealBridge 在真实拖拽结束后递增）：仅 `gate` 开启时作一手势一次的闸门。
-    var scrollSettled: Int = 0
     /// 轮次跳转进行中：不做任何自动加载（含已排队任务）。
     var isJumping: Bool = false
-    /// 闸门开关：仅「未被动过的轮次跳转聚焦窗口」为 true；普通尾窗/有界窗口保持无闸门自动续载。
-    var gate: Bool = false
-
-    @State internal var near = false
-    @State private var firedSettled = -1
 
     private var baseKey: String {
         taskKey?.map { $0 ?? "" }.joined(separator: "|") ?? ""
     }
 
-    private var fireKey: String? {
-        guard near, !isJumping else { return nil }
-        return gate ? "\(baseKey)|\(scrollSettled)" : baseKey
+    /// 可触发的 fireKey：闸门（near/armed/settled）+ 本地状态都就绪时才非空；
+    /// 空串表示未就绪（task 只跑一次空 guard，不加载）。
+    private var fireKey: String {
+        let gate = viewport.olderGate
+        guard gate.near, gate.armed, gate.settled, !isJumping, !isLoading, errorMessage == nil else { return "" }
+        return baseKey
     }
 
     var body: some View {
@@ -362,35 +394,21 @@ internal struct ChatLoadOlderTrigger: View {
         }
         .onGeometryChange(for: Bool.self) { proxy in
             proxy.frame(in: .global).maxY > timelineTop - lead * (proxy.bounds(of: .scrollView)?.height ?? 0)
-        } action: { near = $0 }
+        } action: { near in
+            viewport.noteOlderTriggerNear(near)
+        }
         .task(id: fireKey) {
-            guard near, errorMessage == nil, !isJumping else { return }
-            if gate {
-                // 进入闸门（跳转结束 / 挂载 / 页 prepend 后）首次求值只登记当前手势序号，不自动展开。
-                if firedSettled < 0 {
-                    firedSettled = scrollSettled
-                    return
-                }
-                guard firedSettled != scrollSettled else { return }
-            }
+            guard !fireKey.isEmpty else { return }
+            // 停稳后（gate.settled 已要求 phase == .idle）再等一拍布局，再次向闸门领取这一次触发资格。
             try? await Task.sleep(for: .milliseconds(settled ? 80 : 300))
-            guard !Task.isCancelled, near, errorMessage == nil, !isJumping else { return }
-            if gate {
-                guard firedSettled != scrollSettled else { return }
-                firedSettled = scrollSettled
+            guard !Task.isCancelled,
+                  viewport.takeOlderFire(isJumping: isJumping,
+                                         isLoading: isLoading,
+                                         hasError: errorMessage != nil) else { return }
+            // 非结构化 Task：闸门消费后 fireKey 变空 / 视图 task 重启都不会取消在途分页。
+            Task { @MainActor in
+                await load()
             }
-            await load()
-        }
-        // 闸门状态变化（进入 focus / 跳转结束 / 内容键变化）时清掉旧的已触发手势序号，
-        // 下一次求值只登记当前序号，避免用跳转前的手势数在跳转后立刻触发自动展开。
-        .onChange(of: gate) { _, on in
-            if on { firedSettled = -1 }
-        }
-        .onChange(of: isJumping) { _, jumping in
-            if !jumping, gate { firedSettled = -1 }
-        }
-        .onChange(of: baseKey) { _, _ in
-            if gate { firedSettled = -1 }
         }
         .accessibilityLabel("正在加载更早的消息")
     }
@@ -458,22 +476,30 @@ internal struct ChatLoadOlderTrigger: View {
 }
 
 /// 远程显式翻页模式：窗口已顶到已加载头部（start == 0）且仍有更早历史时，
-/// 顶部进入离视口 `lead` 屏内就自动再翻一页（复用顶部 bar 的 loading/错误/按钮 UI 与
-/// `beginRemoteOlderLoad`，由 store 的 `isLoadingOlderHistory` / 在途翻页守卫去重；出错不自动重试）。
+/// 顶部进入离视口 `lead` 屏内、且用户完成一次新上滑并停稳后翻一页（复用顶部 bar 的
+/// loading/错误/按钮 UI 与 `beginRemoteOlderLoad`，由 store 的在途翻页守卫去重；出错不自动重试）。
+/// 与 `ChatLoadOlderTrigger` 共用 `ChatTimelineViewport.olderGate`（near false→true 不武装，
+/// 仅新 `.interacting` 手势武装，`.idle` 停稳后 `takeFire` 消费一次）。
 /// 只由调用方在 `start == 0 && hasMore && !loading && error == nil` 时渲染：
 /// 翻页后窗口仍停在新页下方（start = pageSize），本视图消失；新页要等用户继续上滑展开
-/// 到新页头部（再次 start == 0）并靠近顶部才会自动翻下一页，不会一次把全部历史拉完。
+/// 到新页头部（再次 start == 0）并完成新的上滑手势才会翻下一页，不会一次把全部历史拉完。
 internal struct ChatAutoOlderPageTrigger: View {
+    @ObservedObject var viewport: ChatTimelineViewport
     let timelineTop: CGFloat
     let taskKey: [String?]?
     let load: () async -> Void
     var lead: CGFloat = 1
+    /// 轮次跳转进行中：不自动翻页。
+    var isJumping: Bool = false
 
-    @State private var near = false
+    private var baseKey: String {
+        taskKey?.map { $0 ?? "" }.joined(separator: "|") ?? ""
+    }
 
-    private var fireKey: String? {
-        guard near else { return nil }
-        return taskKey?.map { $0 ?? "" }.joined(separator: "|") ?? ""
+    private var fireKey: String {
+        let gate = viewport.olderGate
+        guard gate.near, gate.armed, gate.settled, !isJumping else { return "" }
+        return baseKey
     }
 
     var body: some View {
@@ -481,12 +507,17 @@ internal struct ChatAutoOlderPageTrigger: View {
             .frame(height: 1)
             .onGeometryChange(for: Bool.self) { proxy in
                 proxy.frame(in: .global).maxY > timelineTop - lead * (proxy.bounds(of: .scrollView)?.height ?? 0)
-            } action: { near = $0 }
+            } action: { near in
+                viewport.noteOlderTriggerNear(near)
+            }
             .task(id: fireKey) {
-                guard near else { return }
+                guard !fireKey.isEmpty else { return }
                 try? await Task.sleep(for: .milliseconds(300))
-                guard !Task.isCancelled, near else { return }
-                await load()
+                guard !Task.isCancelled,
+                      viewport.takeOlderFire(isJumping: isJumping, isLoading: false, hasError: false) else { return }
+                Task { @MainActor in
+                    await load()
+                }
             }
             .accessibilityHidden(true)
     }

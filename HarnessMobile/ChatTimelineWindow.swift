@@ -1,6 +1,65 @@
 import SwiftUI
 import UIKit
 
+/// 时间线内容坐标空间名：行几何以内容坐标（不随滚动变化）上报给锚定收敛。
+internal enum ChatTimelineCoordinateSpace {
+    static let content = "hm-chat-timeline-content"
+}
+
+/// 一行在时间线内容坐标中的上下沿（Equatable，供 onGeometryChange 去抖）。
+internal struct ChatRowExtent: Equatable {
+    var minY: CGFloat
+    var maxY: CGFloat
+}
+
+/// 上行历史加载闸门（纯状态机，`timeline_window_replay.py` 有镜像回放用例）。
+/// - `near`：上行触发器进入离视口 `lead` 屏内；near 由 false→true 本身不武装（挂载 / 首屏 /
+///   跳转聚焦时 near 可能天生为 true，不能自动展开）。
+/// - `armed`：**仅新一次手指拖动（`.interacting`）时武装**；`near` 只登记状态，不武装
+///   （触发器卸载/替换时几何值 false→true 抖动不会在无手势的情况下自动触发下一页）；
+/// - `settled`：滚动相位为 `.idle`（挂载默认 true，手势期间为 false）；
+/// - `takeFire`：near && armed && settled && !isJumping && !isLoading && 无错误才消费一次武装，
+///   一手势 / 一次停稳最多加载一段或一页；内容键变化不影响闸门。
+internal struct ChatOlderLoadGate: Equatable {
+    private(set) var near = false
+    private(set) var armed = false
+    private(set) var settled = true
+
+    mutating func reset() {
+        // 不清 near：清掉它会让已经挂载的触发器在下一次几何值变化前读不到 near（吞掉第一下手势）。
+        armed = false
+        settled = true
+    }
+
+    /// 新一次手指拖动：武装并离开停稳态。
+    mutating func beginGesture() {
+        armed = true
+        settled = false
+    }
+
+    /// 滚动相位：仅 `.idle` 视为停稳。
+    mutating func setSettled(_ idle: Bool) {
+        settled = idle
+    }
+
+    /// 触发器 near 变化：只登记，不武装（离开/重新进入 near 区都必须等新一次手指拖动才可加载）。
+    mutating func setNear(_ value: Bool) {
+        near = value
+    }
+
+    func canFire(isJumping: Bool, isLoading: Bool, hasError: Bool) -> Bool {
+        near && armed && settled && !isJumping && !isLoading && !hasError
+    }
+
+    /// 消费一次触发资格；成功后立即解除武装，必须等下一次手势或再次离开 near 区。
+    @discardableResult
+    mutating func takeFire(isJumping: Bool, isLoading: Bool, hasError: Bool) -> Bool {
+        guard canFire(isJumping: isJumping, isLoading: isLoading, hasError: hasError) else { return false }
+        armed = false
+        return true
+    }
+}
+
 /// 按 Fish Pocket 的分段渲染模型管理聊天时间线：记住第一条已画消息的 ID，
 /// 新回复不挤掉已画行，读入更早一页也不会一次把整页铺开。
 ///
@@ -138,20 +197,26 @@ struct ChatTimelineWindow: Equatable {
 @MainActor
 final class ChatTimelineViewport: ObservableObject {
     @Published var window = ChatTimelineWindow()
+    /// 上行历史加载统一闸门（本机/远程、普通/跳转后一致；一手势/一次停稳最多一段/一页）。
+    @Published var olderGate = ChatOlderLoadGate()
     /// 已画行是否短于一屏：短时间线无需保持阅读位置，可以立即补下一段。
     var short = false
     weak var scrollView: UIScrollView?
     private var sizeWatch: NSKeyValueObservation?
     private var openedAt: TimeInterval = 0
+    /// 已画行在内容坐标中的上下沿（由行内 onGeometryChange 上报，不发布）。
+    private var rowExtents: [String: ChatRowExtent] = [:]
+    private var anchorTask: Task<Void, Never>?
+    private var anchorToken = 0
     /// 锚点 inset 补偿序号：只让最近一次 scrollTo 的补偿生效，避免重试时累计扣减。
     var jumpAnchorToken = 0
     /// 轮次跳转聚焦窗口的目标首行 ID：目标仍贴近视口顶部时不允许 trimHead 把它裁掉。
     private var focusedFirst: String?
 
     /// 当前窗口是否仍是轮次跳转刚聚焦的初始窗口（窗口首行仍是跳转目标、用户尚未上滑展开）。
-    /// 上行 `ChatLoadOlderTrigger` 据此开启手势闸门：跳转静止时不自动向上扩张。
-    /// 用户首次上滑展开后 `window.first` 前移，本值转 false，闸门关闭恢复自动续载；
-    /// `hold`（切会话/回尾窗）清空 `focusedFirst`，同样关闭。
+    /// 仅用于 focus 窗口保护语义（`trimHeadIfNeeded` 等）；上行加载闸门已统一放到 `olderGate`，
+    /// 不再依赖本值开关（跳转静止时不自动展开、展开后也保持一手势一段）。
+    /// `hold`（切会话/回尾窗）清空 `focusedFirst`，同 false。
     var hasFocusAnchor: Bool {
         guard let anchor = focusedFirst else { return false }
         return window.first == anchor
@@ -174,6 +239,81 @@ final class ChatTimelineViewport: ObservableObject {
     var stuckAtBottom: Bool {
         guard let scroll = scrollView, scroll.contentSize.height > scroll.bounds.height + 50 else { return false }
         return atEnd
+    }
+
+    // MARK: - 上行历史加载闸门（手势 + 停稳；所有上行加载共用）
+
+    /// 滚动相位变化（`.onScrollPhaseChange`）：`.interacting` 视为新一次手指拖动（武装）；
+    /// 仅 `.idle` 视为停稳，`.interacting/.decelerating/.animating` 都不允许触发。
+    func noteScrollPhase(idle: Bool, interacting: Bool) {
+        var gate = olderGate
+        if interacting {
+            gate.beginGesture()
+        } else {
+            gate.setSettled(idle)
+        }
+        if gate != olderGate { olderGate = gate }
+    }
+
+    /// 上行触发器几何变化：只更新 near（near false→true、true→false 都不武装；只有新 `.interacting` 手势武装）。
+    func noteOlderTriggerNear(_ near: Bool) {
+        var gate = olderGate
+        gate.setNear(near)
+        if gate != olderGate { olderGate = gate }
+    }
+
+    /// 触发器向闸门领取一次触发资格（复核 near/armed/settled + 调用方状态），成功即解除武装。
+    func takeOlderFire(isJumping: Bool, isLoading: Bool, hasError: Bool) -> Bool {
+        var gate = olderGate
+        guard gate.takeFire(isJumping: isJumping, isLoading: isLoading, hasError: hasError) else { return false }
+        olderGate = gate
+        return true
+    }
+
+    /// 切会话 / 轮次跳转开始与结束时清闸门：不自动武装，需用户新的上滑手势。
+    func resetOlderGate() {
+        var gate = olderGate
+        gate.reset()
+        if gate != olderGate { olderGate = gate }
+    }
+
+    // MARK: - 行几何上报与锚定硬保（锚行 screenY 残差收敛）
+
+    /// 行内容坐标回报（不发布，仅锚定收敛读取）。
+    func noteRowExtent(id: String, extent: ChatRowExtent) {
+        rowExtents[id] = extent
+    }
+
+    /// 丢弃已不在窗口内的行几何，避免陈旧坐标被当成锚点。
+    func syncDrawnRows(_ ids: [String]) {
+        guard !rowExtents.isEmpty else { return }
+        let keep = Set(ids)
+        if rowExtents.contains(where: { !keep.contains($0.key) }) {
+            rowExtents = rowExtents.filter { keep.contains($0.key) }
+        }
+    }
+
+    /// 某行当前的屏幕坐标（内容坐标 − contentOffset.y）；锚点捕获用。
+    func anchorScreenY(ofRow id: String) -> CGFloat? {
+        guard let scroll = scrollView, let extent = rowExtents[id] else { return nil }
+        return extent.minY - scroll.contentOffset.y
+    }
+
+    /// 估算一组已画行的总高（内容坐标行高之和）；任一行几何缺失返回 nil（调用方保守处理）。
+    func estimatedHeight(ofRowIDs ids: ArraySlice<String>) -> CGFloat? {
+        var total: CGFloat = 0
+        for id in ids {
+            guard let extent = rowExtents[id] else { return nil }
+            total += max(extent.maxY - extent.minY, 0)
+        }
+        return total
+    }
+
+    /// 滚动内容当前能否纵向滚动（内容高度 + 上下 inset 超过视口高度）。
+    private var isVerticallyScrollable: Bool {
+        guard let scroll = scrollView, scroll.bounds.height > 0 else { return false }
+        let inset = scroll.adjustedContentInset
+        return scroll.contentSize.height + inset.top + inset.bottom > scroll.bounds.height + 1
     }
 
     func hold(_ index: Int, in ids: [String], session: String) {
@@ -199,11 +339,13 @@ final class ChatTimelineViewport: ObservableObject {
         window.isAtHead(in: ids, session: session)
     }
 
-    /// 远程向上展开一段：只在上方加行，沿用一次 contentOffset 补偿，保持阅读位置。
-    /// `force: true` 时即使窗口短于一屏也补偿（远程展开后视觉位置不能跳动）。
+    /// 向上展开一段（远程/有界窗口 / 本机尾窗）：锚定硬保——在 rows 上方只插入更早内容，
+    /// 变更前窗口首行（旧 window.first）的屏幕位置保持不动。
     func expandUp(to index: Int, in ids: [String], session: String, force: Bool = false) {
         guard window.session == session else { return }
-        addAbove(force: force) { window.expandUp(to: index, in: ids, session: session) }
+        anchoredAbove(anchorID: window.first) {
+            window.expandUp(to: index, in: ids, session: session)
+        }
     }
 
     /// 远程向下展开一段已加载的更新消息：只在下方加行，不改 contentOffset。
@@ -271,14 +413,83 @@ final class ChatTimelineViewport: ObservableObject {
         }
     }
 
-    /// 在 rows 上方补一段时，用 UIKit 在内容高度变化的同一次布局里补偿 contentOffset.y，
-    /// 只补一次（首次增长后即停），不调用 scrollTo，也不打断惯性滚动。
-    func addAbove(force: Bool = false, _ change: () -> Void) {
-        guard force || !short, let scroll = scrollView else {
+    /// 以「在 rows 上方插入」的方式变更窗口，并硬保变更前窗口首行的屏幕位置：
+    /// 第一遍沿用同一次布局里的 contentSize KVO 当帧补偿（addAbove 的 cap 1 保留），
+    /// 之后按锚行实际内容坐标逐拍收敛残差（多 pass 增长 / 首次 delta=0 / KVO 误补尾部增长 /
+    /// trim clamp 都由这里补齐）。用户一旦接管滚动（isDragging/isDecelerating）立即停止，不抢意图。
+    func anchoredAbove(anchorID: String?, _ change: () -> Void) {
+        guard let scroll = scrollView else {
             change()
             return
         }
-        observeGrowth(from: scroll.contentSize.height, cap: 1, change)
+        guard let anchorID, let extent = rowExtents[anchorID] else {
+            // 首帧行几何尚未回报：退回一次性 contentSize 增长补偿。
+            if isVerticallyScrollable {
+                observeGrowth(from: scroll.contentSize.height, cap: 1, change)
+            } else {
+                change()
+            }
+            return
+        }
+        let screenY = extent.minY - scroll.contentOffset.y
+        if isVerticallyScrollable {
+            observeGrowth(from: scroll.contentSize.height, cap: 1, change)
+        } else {
+            // 内容不足一屏：minHeight 帧底对齐会让旧行自然停在原位，不能把 offset 推到越界区。
+            change()
+        }
+        convergeAnchor(id: anchorID, screenY: screenY)
+    }
+
+    /// 布局落定后把锚行拉回捕获时的屏幕位置（远程翻页后上方顶栏 UI 高度变化等；调用方先捕获 screenY）。
+    func restoreAnchor(id: String, screenY: CGFloat) {
+        convergeAnchor(id: id, screenY: screenY)
+    }
+
+    /// 锚行几何尚未回报时的兜底：一次性 contentSize 增长补偿（只补首次正增长；远程显式翻页加载后
+    /// 典型只有顶栏 UI 高度差引起的内容高度变化）。已有锚行几何时优先用 `restoreAnchor`。
+    func compensateGrowthFrom(_ expectedHeight: CGFloat) {
+        guard let scroll = scrollView else { return }
+        observeGrowth(from: max(expectedHeight, 0), cap: 1) {}
+    }
+
+    /// 残差收敛（OpenCode 等价 SwiftUI 版）：每拍
+    /// `delta = (锚行内容坐标 − 当前 offset) − 锚定时屏幕坐标`，offset += delta 并夹到有效范围；
+    /// |delta| ≤ 0.5 连续 20 拍或 1.2s 截止即停；有变化的迭代最多 8 次。用屏幕坐标而非内容坐标：
+    /// KVO 首遍 / 系统已做的补偿不会重复补，KVO 误补的尾部增长也会被反向抵消。
+    private func convergeAnchor(id: String, screenY: CGFloat) {
+        anchorToken &+= 1
+        let token = anchorToken
+        anchorTask?.cancel()
+        anchorTask = Task { @MainActor [weak self] in
+            let clock = ContinuousClock()
+            let deadline = clock.now + .milliseconds(1200)
+            var quiet = 0
+            var applied = 0
+            while !Task.isCancelled, clock.now < deadline {
+                do { try await Task.sleep(for: .milliseconds(16)) } catch { return }
+                guard let self, token == self.anchorToken, let scroll = self.scrollView else { return }
+                if scroll.isDragging || scroll.isDecelerating { return }
+                scroll.layoutIfNeeded()
+                guard let extent = self.rowExtents[id] else { return }
+                let delta = (extent.minY - scroll.contentOffset.y) - screenY
+                if abs(delta) > 0.5 {
+                    guard applied < 8 else { return }
+                    let inset = scroll.adjustedContentInset
+                    let minY = -inset.top
+                    let maxY = max(minY, scroll.contentSize.height - scroll.bounds.height + inset.bottom)
+                    let target = min(max(scroll.contentOffset.y + delta, minY), maxY)
+                    // 已被边界夹住（短内容不可滚 / 已到顶）：布局本身钉住了锚行，无处可补，停止。
+                    guard abs(target - scroll.contentOffset.y) > 0.01 else { return }
+                    scroll.contentOffset.y = target
+                    applied += 1
+                    quiet = 0
+                } else {
+                    quiet += 1
+                    if quiet >= 20 { return }
+                }
+            }
+        }
     }
 
     /// 在 rows 上方裁剪一段时，用同一次内容高度变化做负向补偿，保持可见行位置不动。
@@ -305,24 +516,13 @@ final class ChatTimelineViewport: ObservableObject {
         }
     }
 
-    /// 一次性内容增长补偿：观察到的内容高度比 `expectedHeight` 高出多少，就补偿相应高度，
-    /// 保持阅读位置（远程翻页新页插入、跳目标后的轻微变化）。只补一次（首次增长后即停），
-    /// 不做循环采样、不调用 scrollTo，不与手指/惯性滚动打架。
-    func compensateGrowthFrom(_ expectedHeight: CGFloat, _ change: () -> Void) {
-        guard let scroll = scrollView else {
-            change()
-            return
-        }
-        observeGrowth(from: max(expectedHeight, 0), cap: 1, change)
-    }
-
     private func endWatch() {
         sizeWatch?.invalidate()
         sizeWatch = nil
     }
 }
 
-/// 挂在时间线内容内部，向上查找承载它的 UIScrollView 供 addAbove 使用。
+/// 挂在时间线内容内部，向上查找承载它的 UIScrollView 供锚定收敛 / 贴底使用。
 struct ChatScrollViewFinder: UIViewRepresentable {
     let viewport: ChatTimelineViewport
 

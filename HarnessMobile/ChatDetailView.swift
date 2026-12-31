@@ -141,7 +141,9 @@ struct ChatDetailView: View {
                 beginLocalTurnJump(entry)
             }
         case .sessionInfo:
-            HMSessionInfoSheet(model: localSessionInfoModel, actions: localSessionInfoActions)
+            HMSessionInfoSheet(model: localSessionInfoModel,
+                               actions: localSessionInfoActions,
+                               modelPanel: AnyView(ModelPanelView(store: chat) { }))
         case .mode:
             HMPresetPicker(store: chat)
         }

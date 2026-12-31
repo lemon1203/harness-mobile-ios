@@ -105,7 +105,7 @@ extension ConversationStore {
     }
 
     func selectModel(_ choice: ModelChoice, effort: String?) async {
-        guard isReady, !isSending else { return }
+        guard isReady else { return }
         do {
             try await applyModel(choice, effort: effort)
         } catch { errorText = error.localizedDescription }

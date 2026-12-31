@@ -17,7 +17,7 @@ struct ComposerAttachmentSheet<Store: ConversationStoreProtocol>: View {
                 VStack(alignment: .leading, spacing: 14) {
                     mediaCard
                     qualityCard
-                    if !store.slashCommands.isEmpty {
+                    if !store.slashCommands.isEmpty, !store.isSending {
                         commandsCard
                     }
                     Text(footerNote)
@@ -67,13 +67,19 @@ struct ComposerAttachmentSheet<Store: ConversationStoreProtocol>: View {
     }
 
     private var footerNote: String {
+        let busySuffix: String
+        if store.capabilities.supportsBusySend {
+            busySuffix = "生成中也可添加，随下一条插话/排队消息一起发送。"
+        } else {
+            busySuffix = store.capabilities.supportsFileAttachments ? "生成中暂不可添加附件。" : "生成中暂不可添加图片。"
+        }
         if store.capabilities.supportsFileAttachments {
             if !store.capabilities.supportsLocalFileUpload {
-                return "拍照/相册图片按所选质量压缩后加入草稿，发送到当前远程电脑端会话；文件会先上传到电脑端本会话收件箱，再以 @路径 随消息发送；生成中暂不可添加附件。"
+                return "拍照/相册图片按所选质量压缩后加入草稿，发送到当前远程电脑端会话；文件会先上传到电脑端本会话收件箱，再以 @路径 随消息发送；\(busySuffix)"
             }
-            return "拍照/相册图片按所选质量压缩后加入草稿；文件会复制到当前工作区 uploads/ 并在发送时附带相对路径；生成中暂不可添加附件。"
+            return "拍照/相册图片按所选质量压缩后加入草稿；文件会复制到当前工作区 uploads/ 并在发送时附带相对路径；\(busySuffix)"
         }
-        return "拍照/相册图片按所选质量压缩后加入草稿，发送到当前远程电脑端会话；生成中暂不可添加图片。"
+        return "拍照/相册图片按所选质量压缩后加入草稿，发送到当前远程电脑端会话；\(busySuffix)"
     }
 
     private var fileAttachmentSubtitle: String {
@@ -158,7 +164,7 @@ struct ComposerAttachmentSheet<Store: ConversationStoreProtocol>: View {
     private func actionRow(icon: String, title: String, subtitle: String,
                            dismissBeforeAction: Bool = true,
                            action: @escaping () -> Void) -> some View {
-        let enabled = store.isReady && !store.isSending
+        let enabled = store.isReady && (!store.isSending || store.capabilities.supportsBusySend) && !store.busySendInFlight
         return Button {
             HMHaptics.tap()
             if dismissBeforeAction { dismiss() }

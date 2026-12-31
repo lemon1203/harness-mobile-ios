@@ -337,7 +337,8 @@ extension ChatView {
     }
 
     private var attachButton: some View {
-        Button {
+        let attachEnabled = store.isReady && (!store.isSending || store.capabilities.supportsBusySend) && !store.busySendInFlight
+        return Button {
             HMHaptics.tap()
             if store.capabilities.supportsComposerAttachments {
                 showAttachmentMenu = true
@@ -353,8 +354,8 @@ extension ChatView {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(!store.isReady || store.isSending)
-        .opacity((!store.isReady || store.isSending) ? 0.4 : 1)
+        .disabled(!attachEnabled)
+        .opacity(attachEnabled ? 1 : 0.4)
         .accessibilityLabel(attachButtonAccessibilityLabel)
     }
 
@@ -445,8 +446,8 @@ extension ChatView {
             .contentShape(Rectangle())
         }
         .buttonStyle(HMScaleButtonStyle())
-        .disabled(store.isSending || !store.isReady)
-        .opacity(store.isSending || !store.isReady ? 0.55 : 1)
+        .disabled(!store.isReady)
+        .opacity(store.isReady ? 1 : 0.55)
         .accessibilityLabel("Agent 权限：\(displayName)，轻点查看或切换")
     }
 
@@ -499,11 +500,11 @@ extension ChatView {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(store.isSending || !composerActive)
-        .opacity(composerActive ? (store.isSending ? 0.55 : 1) : 0)
+        .disabled(!composerActive || !store.isReady)
+        .opacity(composerActive ? (store.isReady ? 1 : 0.55) : 0)
         .offset(y: composerActive ? 0 : 6)
         .blur(radius: composerActive ? 0 : 3)
-        .allowsHitTesting(composerActive && !store.isSending)
+        .allowsHitTesting(composerActive)
         .accessibilityHidden(!composerActive)
         .layoutPriority(1)
         .accessibilityLabel("模型：\(store.selectedModel?.name ?? "未选择")，轻点切换模型")

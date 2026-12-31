@@ -279,7 +279,8 @@ struct RemoteChatView: View {
         case .sessionInfo:
             HMSessionInfoSheet(model: remoteSessionInfoModel,
                                actions: remoteSessionInfoActions,
-                               focus: infoSheetFocus)
+                               focus: infoSheetFocus,
+                               modelPanel: AnyView(ModelPanelView(store: store) { }))
         case .turnNavigation:
             TurnNavigationSheet(source: .remote(turnLoader)) { entry, nextSeq in
                 beginRemoteTurnJump(entry, nextSeq: nextSeq)
@@ -380,10 +381,9 @@ struct RemoteChatView: View {
         return actions
     }
 
-    /// 远程权限切换门控：仅 input 权限、在线、非归档、非发送中可切换，失败给出真实中文原因。
+    /// 远程权限切换门控：仅 input 权限、在线、非归档可切换，失败给出真实中文原因。
     private func remotePermissionBlockedReason() -> String? {
         if let blocked = store.remotePermissionGate?() { return blocked }
-        if store.isSending { return "正在生成，停止后可切换权限。" }
         if store.remotePermissionBusy { return "正在切换远程权限，请稍候。" }
         return nil
     }
@@ -393,7 +393,7 @@ struct RemoteChatView: View {
     private func loadRemotePermissionIfNeeded() {
         guard store.remotePermissionOptions.isEmpty else { return }
         guard store.remotePermissionGate?() == nil else { return }
-        guard !store.isSending, !store.remotePermissionBusy else { return }
+        guard !store.remotePermissionBusy else { return }
         Task { @MainActor in
             await store.loadRemotePermission()
         }

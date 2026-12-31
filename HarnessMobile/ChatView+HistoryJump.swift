@@ -39,8 +39,11 @@ extension ChatView {
         }
     }
 
-    /// 远程显式翻页：一次一页。加载完成前先记录内容高度与锚点，加载完成后用一次性内容增长
-    /// 补偿把阅读位置保持在原锚点，不调用 scrollTo、不反复采样，不与手指/惯性滚动打架。
+    /// 远程显式翻页：一次一页。`loadOlderHistory()` 只把更早一页 prepend 进 store，当前窗口仍绘制
+    /// 原来的行（window.first 不变、window 不自动扩张），所以不对 contentSize 增长盲补——那会把同期的
+    /// 尾部流式增长误当成上方插入。这里以加载前的窗口首行为锚捕获屏幕坐标；加载完成、布局提交后
+    /// 由 `restoreAnchor` 收敛残差（典型只有 start==0 顶栏 → start>0 提示行的高度差），阅读位置保持不动。
+    /// 锚行几何尚未回报（`anchorY == nil`）时退回一次性 contentSize 增长补偿（`compensateGrowthFrom`）。
     internal func beginRemoteOlderLoad() {
         guard store.usesExplicitOlderHistoryLoading,
               store.isReady,
@@ -48,14 +51,23 @@ extension ChatView {
               !store.isLoadingOlderHistory,
               // 只有窗口已顶到已加载头部才允许显式翻页；中途展开窗口时不能有第二页插队。
               timeline.window.isAtHead(in: store.messages.map(\.id.uuidString), session: sessionKey) else { return }
-        let anchorID = store.messages.first?.id
+        let anchorID = timeline.window.first
+        let anchorY = anchorID.flatMap { timeline.anchorScreenY(ofRow: $0) }
         let expectedHeight = timeline.scrollView?.contentSize.height ?? 0
+        // 显式入口（下拉松手 / 顶部按钮）也清闸门：同一次手势/等待不会紧接着再自动多翻一页
+        // （自动翻页自身先经 gate.takeFire 消费，这里 reset 无副作用）。
+        timeline.resetOlderGate()
         Task { @MainActor in
             let changed = await store.loadOlderHistory()
-            guard !Task.isCancelled, changed, anchorID != nil else { return }
+            guard !Task.isCancelled, changed else { return }
             await Task.yield()
-            // 新页插在锚点上方；一次性补偿保持锚点在屏幕上的位置不变。
-            timeline.compensateGrowthFrom(expectedHeight) {}
+            if let anchorID, let anchorY {
+                // 以加载前窗口首行为锚，按实际布局把它的屏幕坐标收敛回捕获值（用户接管滚动即停）。
+                timeline.restoreAnchor(id: anchorID, screenY: anchorY)
+            } else {
+                // 行几何尚未回报：兜底按内容高度增长补一次（等价旧 observeGrowth cap 1）。
+                timeline.compensateGrowthFrom(expectedHeight)
+            }
         }
     }
 
@@ -116,9 +128,12 @@ extension ChatView {
         jumpScrollToken &+= 1
         let token = jumpScrollToken
         isJumpScrolling = true
+        // 跳转期间禁止上行自动加载：开始即清闸门，结束后再清一次（不自动武装，等用户新的上滑手势）。
+        timeline.resetOlderGate()
         defer {
             if token == jumpScrollToken {
                 isJumpScrolling = false
+                timeline.resetOlderGate()
                 // 跳转期间（isJumping 短路）用户若把列表拖回真底并停稳，那一次 `.idle` 被丢弃；
                 // 结束后补一次等价判定：只有窗口真贴尾且当前确实在底部才恢复跟随，
                 // 跳到历史中部（!followsTail 或不在底）不受影响，不会把定位抢回底部。

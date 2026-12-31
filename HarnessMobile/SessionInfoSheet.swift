@@ -108,6 +108,8 @@ struct HMSessionInfoSheet: View {
     let model: HMSessionInfoModel
     let actions: HMSessionInfoActions
     var focus: HMSessionInfoFocus? = nil
+    /// 模型子面板：非 nil 时点模型行在信息页之上直接弹子 sheet（关闭后回到信息页），不再先关信息页。
+    var modelPanel: AnyView? = nil
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -126,6 +128,7 @@ struct HMSessionInfoSheet: View {
     @State private var showTrashConfirm = false
     @State private var showMedia = false
     @State private var showPermissionPicker = false
+    @State private var showModelPanel = false
     @State private var permissionChoiceBuffer: HMSessionInfoPermissionChoice?
     @State private var pendingPermissionConfirm: HMSessionInfoPermissionChoice?
     @State private var permissionBusy = false
@@ -139,7 +142,7 @@ struct HMSessionInfoSheet: View {
     // MARK: - 材质与尺寸
 
     private var canOpenModelRow: Bool {
-        model.canOpenModel && actions.openModel != nil
+        model.canOpenModel && (actions.openModel != nil || modelPanel != nil)
     }
 
     private var modelAccessibilityValue: String {
@@ -251,6 +254,11 @@ struct HMSessionInfoSheet: View {
             SessionMediaSheet(media: model.media,
                               remoteInfoLoader: actions.remoteArtifactInfoLoader,
                               remoteDownloader: actions.remoteArtifactDownloader)
+        }
+        .sheet(isPresented: $showModelPanel) {
+            if let modelPanel {
+                modelPanel
+            }
         }
         }
     }
@@ -664,10 +672,15 @@ struct HMSessionInfoSheet: View {
     // MARK: - 动作执行
 
     private func openModel() {
-        guard canOpenModelRow, let openModel = actions.openModel else { return }
+        guard canOpenModelRow else { return }
         HMHaptics.tap()
         actionError = nil
         actionNotice = nil
+        if modelPanel != nil {
+            showModelPanel = true
+            return
+        }
+        guard let openModel = actions.openModel else { return }
         openModel()
         dismiss()
     }

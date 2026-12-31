@@ -88,11 +88,9 @@ struct ModelPanelView<Store: ConversationStoreProtocol>: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .disabled(store.isSending)
-            .opacity(store.isSending ? 0.6 : 1)
             .background(HMSheetRowFill(), in: RoundedRectangle(cornerRadius: HMSheetMetrics.rowCornerRadius, style: .continuous))
             .accessibilityLabel("切换模型，当前 \(current?.name ?? "未选择")")
-            .accessibilityHint(store.isSending ? "正在生成，停止后可切换模型" : "打开模型列表")
+            .accessibilityHint("打开模型列表")
 
             if let current, !efforts.isEmpty {
                 reasoningBox(current)
@@ -173,10 +171,6 @@ struct ModelPanelView<Store: ConversationStoreProtocol>: View {
                     onCommit: { step in
                         let idx = min(max(step, 0), efforts.count - 1)
                         let effort = efforts[idx]
-                        if store.isSending {
-                            selectionError = "正在生成，停止后可切换推理等级。"
-                            return
-                        }
                         HMHaptics.select()
                         selectionError = nil
                         Task { @MainActor in
@@ -338,8 +332,6 @@ struct ModelPanelView<Store: ConversationStoreProtocol>: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(store.isSending)
-        .opacity(store.isSending ? 0.6 : 1)
         .background(HMSheetRowFill(), in: RoundedRectangle(cornerRadius: HMSheetMetrics.rowCornerRadius, style: .continuous))
         .accessibilityLabel("\(choice.name)，\(choice.providerName)\(selected ? "，当前已选" : "")")
     }
