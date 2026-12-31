@@ -21,24 +21,144 @@ enum OfficialWorkStepsMode: String, CaseIterable, Identifiable, Hashable {
         }
     }
 
-    /// 组头：compact/standard 始终；detailed 仅历史（运行轮不显示组头）；verbose 始终不显示。
-    func showsGroupHeader(closed: Bool, runningTurn: Bool) -> Bool {
+    /// 官方 presentation-policy.ts POLICIES 矩阵（collapseTiming/foldedReplies 独立于档位）。
+    func policy(collapseTiming: OfficialCollapseTiming = .completion,
+                foldedReplies: OfficialFoldedReplies = .all) -> OfficialPresentationPolicy {
+        let spec: (fold: Bool, grouping: OfficialStepGrouping, live: Bool, reasoning: Bool, calls: Bool)
         switch self {
-        case .compact, .standard: return true
-        case .detailed: return closed || !runningTurn
-        case .verbose: return false
+        case .compact: spec = (true, .collapsed, false, false, false)
+        case .standard: spec = (true, .collapsed, true, true, false)
+        case .detailed: spec = (true, .history, true, true, false)
+        case .verbose: spec = (false, .none, false, true, true)
+        }
+        return OfficialPresentationPolicy(mode: self,
+                                          collapseTiming: collapseTiming,
+                                          foldedReplies: foldedReplies,
+                                          foldCompletedTurns: spec.fold,
+                                          stepGrouping: spec.grouping,
+                                          liveProcessDetail: spec.live,
+                                          settledReasoningPreview: spec.reasoning,
+                                          programCallsOpen: spec.calls)
+    }
+}
+
+/// 官方 chat-settings.ts COLLAPSE_TIMINGS（默认 completion）。
+enum OfficialCollapseTiming: String, CaseIterable, Identifiable, Hashable {
+    case completion
+    case nextInput = "next-input"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .completion: return "回答结束后"
+        case .nextInput: return "下次有新消息时"
+        }
+    }
+}
+
+/// 官方 presentation-policy.ts stepGrouping。
+enum OfficialStepGrouping: String, Equatable {
+    case collapsed
+    case history
+    case none
+}
+
+/// 官方 ChatPresentationPolicy：四档 × 收起时机 × 收起后回复。
+struct OfficialPresentationPolicy: Equatable {
+    let mode: OfficialWorkStepsMode
+    let collapseTiming: OfficialCollapseTiming
+    let foldedReplies: OfficialFoldedReplies
+    let foldCompletedTurns: Bool
+    let stepGrouping: OfficialStepGrouping
+    let liveProcessDetail: Bool
+    let settledReasoningPreview: Bool
+    /// 官方只作用于 ui-tool code 行变体的程序调用（subCalls）：移动插件过程数据没有 subCalls，
+    /// 本端不展示也不伪造程序调用子调用 → 恒 N/A（字段保留以完整镜像官方策略矩阵）。
+    let programCallsOpen: Bool
+
+    /// 官方 step-process.ts stepRunsGrouped：collapsed 恒分组；history 仅关闭且不延迟收起的轮次分组；none 不分组。
+    static func stepRunsGrouped(_ grouping: OfficialStepGrouping, turnOpen: Bool, deferCollapse: Bool) -> Bool {
+        grouping == .collapsed || (grouping == .history && !turnOpen && !deferCollapse)
+    }
+}
+
+enum OfficialReasoningPreview {
+    static func firstLine(_ text: String) -> String {
+        let normalized = normalizeNewlines(text)
+        guard let newline = normalized.firstIndex(of: "\n") else { return normalized }
+        return String(normalized[..<newline])
+    }
+
+    /// 官方最新完成段落首行：/\r?\n(?:[\t ]*\r?\n)+/ 分段，段内首行 trim 非空；末段需有换行。
+    static func latestCompletedParagraphFirstLine(_ text: String) -> String {
+        let normalized = normalizeNewlines(text)
+        var summary = ""
+        var paragraphStart = normalized.startIndex
+        var searchStart = normalized.startIndex
+        while true {
+            let next = separator(in: normalized, from: searchStart)
+            let paragraphEnd = next?.firstNewline ?? normalized.endIndex
+            if let newline = normalized[paragraphStart...].firstIndex(of: "\n"), newline <= paragraphEnd {
+                let candidate = String(normalized[paragraphStart..<newline])
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !candidate.isEmpty { summary = candidate }
+            }
+            guard let next else { return summary }
+            paragraphStart = next.end
+            searchStart = next.end
         }
     }
 
-    /// 组正文是否直接平铺（无需开组）：detailed 运行中、verbose 全部。
-    func showsGroupBodyFlat(closed: Bool, runningTurn: Bool) -> Bool {
-        switch self {
-        case .compact, .standard: return false
-        case .detailed: return !closed && runningTurn
-        case .verbose: return true
-        }
+    /// Swift Character 把 "\r\n" 视为单个 Character；按官方 JS `\r?\n` 口径只把 CRLF 规范成 LF（孤立 '\r' 不处理）。
+    private static func normalizeNewlines(_ text: String) -> String {
+        text.replacingOccurrences(of: "\r\n", with: "\n")
     }
 
+    static func summary(text: String, running: Bool) -> String {
+        let summaryText = running ? latestCompletedParagraphFirstLine(text) : firstLine(text)
+        return summaryText.replacingOccurrences(of: "**", with: "")
+    }
+
+    static func preview(summary: String, expanded: Bool, running: Bool,
+                        policy: OfficialPresentationPolicy) -> String? {
+        guard !expanded, !summary.isEmpty, running || policy.settledReasoningPreview else { return nil }
+        return summary
+    }
+
+    private struct SeparatorMatch { let end: String.Index; let firstNewline: String.Index }
+
+    private static func lineBreak(in text: String,
+                                  at index: String.Index) -> (end: String.Index, newline: String.Index)? {
+        guard index < text.endIndex else { return nil }
+        if text[index] == "\n" { return (text.index(after: index), index) }
+        guard text[index] == "\r" else { return nil }
+        let next = text.index(after: index)
+        guard next < text.endIndex, text[next] == "\n" else { return nil }
+        return (text.index(after: next), next)
+    }
+
+    private static func separator(in text: String, from start: String.Index) -> SeparatorMatch? {
+        var cursor = start
+        while cursor < text.endIndex {
+            if let first = lineBreak(in: text, at: cursor) {
+                var end = first.end
+                var repetitions = 0
+                while true {
+                    var probe = end
+                    while probe < text.endIndex, text[probe] == "\t" || text[probe] == " " {
+                        probe = text.index(after: probe)
+                    }
+                    guard let next = lineBreak(in: text, at: probe) else { break }
+                    end = next.end
+                    repetitions += 1
+                }
+                if repetitions > 0 { return SeparatorMatch(end: end, firstNewline: first.newline) }
+            }
+            cursor = text.index(after: cursor)
+        }
+        return nil
+    }
 }
 
 enum OfficialFoldedReplies: String, CaseIterable, Identifiable, Hashable {
@@ -475,6 +595,20 @@ enum OfficialTurnHeaderPresentation {
                                        defaultOpen: alwaysOpen,
                                        isFailed: kind.lowercased() == "error",
                                        isStopped: ["aborted", "interrupted"].contains(kind.lowercased()))
+    }
+
+    /// 官方 TurnProcessNodeView `open = !foldable || turnProcess.open`：
+    /// verbose（foldCompletedTurns=false）不可折叠且默认展开；detailed+next-input 延迟期默认展开。
+    static func displayState(_ state: OfficialTurnHeaderState,
+                             policy: OfficialPresentationPolicy,
+                             stepDefer: Bool) -> OfficialTurnHeaderState {
+        if !policy.foldCompletedTurns {
+            return OfficialTurnHeaderState(title: state.title, canCollapse: false, defaultOpen: true,
+                                           isFailed: state.isFailed, isStopped: state.isStopped)
+        }
+        guard stepDefer else { return state }
+        return OfficialTurnHeaderState(title: state.title, canCollapse: state.canCollapse, defaultOpen: true,
+                                       isFailed: state.isFailed, isStopped: state.isStopped)
     }
 }
 

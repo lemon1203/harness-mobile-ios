@@ -1,13 +1,15 @@
 import SwiftUI
 
-// MARK: - 流式揭示（build 125：整条消息全局顺序揭示 + 稳态打字节奏 + 生成结束排水）
+// MARK: - 流式揭示（build 125：整条消息全局顺序揭示 + 稳态打字节奏 + build 127：已揭示前缀布局）
 //
-// 机制借自 OpenCode iOS ArrivingText / TranscriptTextReveal 的「完整文本先布局、只改绘制」：
-// - 已收到的全文照常解析与布局，未揭示的 glyph 只是不绘制（仍参与排版），因此不重排、不跳行；
+// 布局机制（build 127）：只有已揭示前缀参与布局，未揭示文本不占位：
+// - 揭示单元每帧按 revealed 字符数取 `AttributedString` 前缀 `Text(attributed[..<prefixEnd])`，
+//   前缀增长多少布局就长多少，行随揭示出现（不再全文布局 + TextRenderer 只画前缀 glyph 的预占空白）；
+// - 字符边界索引按同一文本缓存（`HMStreamRevealPrefixCache`，引用语义、随状态盒存活），每帧只做前缀切片；
 // - 整条流式消息是一条全局顺序揭示队列（`HMStreamRevealQueue`）：按最终渲染顺序依次揭示
 //   每个 prose 段 / 列表每一行 / 引用；代码 / 表格 / 分隔线是原子块，游标轮到才出现；
 // - 只有「当前揭示单元」挂 30fps TimelineView 时钟，按字符前沿推进；块完成后父视图按边界重绘一次，
-//   上一块切回普通 Text（完整高度一致），下一块从 0 开始带 hold 逐字；旧块不再 snap 全文；
+//   上一块切回普通 Text（与最终高度一致），下一块从 0 开始逐字；旧块不再 snap 全文；
 // - 新到达的块（代码 / 表格 / 分隔线）在游标轮到时做一次性 opacity 淡入；
 // - 生成中：稳态 baseRate=28 字符/秒，追赶封顶 maxRate=60 字符/秒（30fps 下每帧 ≤2 字；掉帧时 dt 封顶 0.1s，单帧最多 6 字），
 //   不再按 backlog/0.28s 无限提速，也不再到点硬截；
@@ -487,6 +489,7 @@ struct HMStreamRevealQueue {
 /// 队列 / 游标由纯逻辑 `HMStreamRevealQueue` 承载；本类只负责回调去重与异步通知。
 final class HMStreamRevealBox {
     private var queue = HMStreamRevealQueue()
+    private let prefixCache = HMStreamRevealPrefixCache()
     private var finishedNotified = false
     private var boundaryScheduled = false
     private var settledEdge = false
@@ -500,6 +503,11 @@ final class HMStreamRevealBox {
     var activeUnitID: String? { queue.activeUnitID }
 
     func progress(of unitID: String) -> HMStreamRevealUnitProgress { queue.progress(of: unitID) }
+
+    /// 当前揭示单元的已揭示前缀（布局只含该前缀；同一文本的字符边界索引缓存复用）。
+    func prefix(of attributed: AttributedString, revealed: Int) -> AttributedString {
+        prefixCache.prefix(of: attributed, revealed: revealed)
+    }
 
     /// 由 `HMMarkdownText` 在 body 求值时同步整个队列（幂等；不写 SwiftUI 状态）。
     func sync(units: [HMStreamRevealUnit], revealID: String, isStreaming: Bool,
@@ -615,43 +623,40 @@ final class HMStreamRevealBox {
     }
 }
 
-// MARK: - glyph 前沿渲染器
+// MARK: - 已揭示前缀（build 127：布局=已揭示前缀，未揭示文本不占位）
 
-/// 流式 prose 的 run 分块标签（每 ≤32 字符一块）：只让 `TextRenderer` 看到小块 run，不参与排版。
-/// 属性值不同才会拆 run，所以带 index。
-nonisolated struct HMStreamRevealChunk: TextAttribute {
-    var index: Int
+/// 已揭示字符数 → 前缀字符数（clamp 到 0...total）：纯 helper，便于 XCTest 覆盖边界。
+enum HMStreamRevealPrefix {
+    static func length(revealed: Int, total: Int) -> Int {
+        min(max(revealed, 0), max(total, 0))
+    }
 }
 
-/// 只绘制读序前 `revealed` 个 glyph / run slice 的 `TextRenderer`。
-/// 布局仍由完整文本决定（未揭示的 glyph 不绘制但占位），每帧只换 `revealed` 一个 Int：
-/// 不重建 AttributedString、不重排、不触发 Markdown 重解析。
-/// 已完全揭示的 run 走 `draw(run)` 快路径；只有前沿所在的单个 run 逐 slice 绘制。
-/// 调用方（`HMStreamChunkedText`）把流式文本按 ≤32 字符切块并打上 `HMStreamRevealChunk` 标签，
-/// 因此前沿 run 很小：每帧绘制调用数 ≈ 已揭示块数 + ≤32，不会随长段落退化成 O(已揭示字符数) 次逐字绘制。
-nonisolated struct HMStreamFrontierRenderer: TextRenderer {
-    var revealed: Int
+/// 字符边界索引缓存（引用语义，由 `HMStreamRevealBox` 持有、跨帧存活；不在 body 求值期写 SwiftUI 状态）。
+/// 同一文本只构建一次 `[AttributedString.Index]`，每帧 O(1) 取前缀边界并切片；
+/// 文本变化（新 chunk 到达 / 换单元）才重建。文本相等性比较每帧一次（只读线性，远小于 Text 布局成本）。
+final class HMStreamRevealPrefixCache {
+    private var text = AttributedString()
+    private var boundaries: [AttributedString.Index] = []
 
-    func draw(layout: Text.Layout, in context: inout GraphicsContext) {
-        guard revealed > 0 else { return }
-        var seen = 0
-        for line in layout {
-            for run in line {
-                let count = run.count
-                if seen + count <= revealed {
-                    context.draw(run)
-                    seen += count
-                    continue
-                }
-                guard seen < revealed else { return }
-                var remaining = revealed - seen
-                for slice in run {
-                    guard remaining > 0 else { break }
-                    context.draw(slice)
-                    remaining -= 1
-                }
-                return
-            }
+    /// 返回 `attributed` 前 `revealed` 个字符的前缀（按 grapheme 边界，不切在字符中间）。
+    func prefix(of attributed: AttributedString, revealed: Int) -> AttributedString {
+        if boundaries.isEmpty || text != attributed {
+            text = attributed
+            rebuildBoundaries()
+        }
+        let clamped = HMStreamRevealPrefix.length(revealed: revealed, total: boundaries.count - 1)
+        return AttributedString(text[text.startIndex..<boundaries[clamped]])
+    }
+
+    private func rebuildBoundaries() {
+        boundaries.removeAll(keepingCapacity: true)
+        boundaries.reserveCapacity(text.characters.count + 1)
+        var index = text.startIndex
+        boundaries.append(index)
+        while index < text.endIndex {
+            index = text.characters.index(after: index)
+            boundaries.append(index)
         }
     }
 }
@@ -668,7 +673,7 @@ struct HMStreamRevealParams {
     let key: String
     /// 该单元在全局字符流中的起始偏移（由 `HMMarkdownText` 的渲染计划计算）。
     let startOffset: Int
-    /// 该单元可见字符数（不含尾部 lineHold）。
+    /// 该单元可见字符数（= attributed 字符数）。
     let charCount: Int
     let isStreaming: Bool
     let reduceMotion: Bool
@@ -678,70 +683,16 @@ struct HMStreamRevealParams {
     let onFinished: () -> Void
 }
 
-/// 尾行 hold：6 组 ZWSP + WORD JOINER（零宽）。只追加在渲染串尾部，不改写 `text` 原文与缓存键。
-enum HMStreamLineHold {
-    static let text = String(repeating: "\u{200B}\u{2060}", count: 6)
-    /// 由 `text` 推导的 grapheme 数（6 组 × 2 = 12），用于从可见字符数里扣减。
-    static let characterCount = HMStreamLineHold.text.count
-}
-
-/// 把 AttributedString 按 chunkSize 个字符切成带 `HMStreamRevealChunk` 标签的片段，再平衡拼接成一个 Text。
-/// 目的：让 `TextRenderer` 看到的 run 以 ≤ chunkSize 字符为界 —— 已揭示的 run 一次 `draw(run)`，
-/// 只有前沿所在的小 run 逐 slice 绘制，避免长段落每帧 O(已揭示字符数) 次逐字绘制。
-/// 文本内容与排版属性（字体 / 颜色 / 行内代码底 / 链接）原样保留。
-enum HMStreamChunkedText {
-    static func make(_ attributed: AttributedString, chunkSize: Int = 32) -> Text {
-        let characters = attributed.characters
-        guard !characters.isEmpty else { return Text(verbatim: "") }
-        var parts: [Text] = []
-        parts.reserveCapacity(characters.count / chunkSize + 1)
-        var cursor = characters.startIndex
-        var chunk = 0
-        while cursor < characters.endIndex {
-            let next = characters.index(cursor, offsetBy: chunkSize, limitedBy: characters.endIndex) ?? characters.endIndex
-            parts.append(Text(AttributedString(attributed[cursor..<next]))
-                .customAttribute(HMStreamRevealChunk(index: chunk)))
-            cursor = next
-            chunk += 1
-        }
-        return concatenated(parts)
-    }
-
-    /// 平衡拼接（两两合并）。SwiftUI 的 Text 拼接是嵌套解析的：逐个折叠会形成与片段数同深的链，
-    /// 长回复可能压爆主线程 1MB 栈（对齐 OpenCode `Text.concatenated` 的修复）；两两合并深度 log2(n)。
-    static func concatenated(_ parts: [Text]) -> Text {
-        guard !parts.isEmpty else { return Text(verbatim: "") }
-        var level = parts
-        while level.count > 1 {
-            var next: [Text] = []
-            next.reserveCapacity((level.count + 1) / 2)
-            var index = level.startIndex
-            while index < level.endIndex {
-                let after = level.index(after: index)
-                if after < level.endIndex {
-                    next.append(Text("\(level[index])\(level[after])"))
-                } else {
-                    next.append(level[index])
-                }
-                index = level.index(index, offsetBy: 2, limitedBy: level.endIndex) ?? level.endIndex
-            }
-            level = next
-        }
-        return level[0]
-    }
-}
-
-/// 一段可揭示文本：`reveal == nil` 时走普通 Text（历史 / 完成 / 非揭示目标）；否则走 glyph 前沿揭示。
-/// 揭示时在渲染串尾部追加零宽 hold（字体与正文一致，只稳定尾行折行、不改布局度量）。
+/// 一段可揭示文本：`reveal == nil` 时走普通 Text（历史 / 完成 / 非揭示目标）；
+/// 否则走「已揭示前缀」布局（前缀随游标增长撑出高度，未揭示文本不占位）。
 struct HMStreamRevealText: View {
     let attributed: AttributedString
     let lineSpacing: CGFloat
-    let holdFont: Font
     let reveal: HMStreamRevealParams?
 
     var body: some View {
         if let reveal {
-            HMStreamRevealProse(text: HMStreamChunkedText.make(held()),
+            HMStreamRevealProse(attributed: attributed,
                                 charCount: reveal.charCount,
                                 revealID: reveal.revealID,
                                 trackedTailID: reveal.trackedTailID,
@@ -759,29 +710,18 @@ struct HMStreamRevealText: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
-
-    /// 尾部追加零宽 hold：必须显式用正文同一字体，否则 Text 会退回环境默认 `.body`
-    /// （17pt 且随 Dynamic Type 缩放），小号字号或大号 Dynamic Type 下会把尾行撑高、完成帧回落。
-    private func held() -> AttributedString {
-        var result = attributed
-        var hold = AttributedString(HMStreamLineHold.text)
-        hold.font = holdFont
-        result.append(hold)
-        return result
-    }
 }
 
 // MARK: - 揭示视图（当前揭示单元）
 
-/// 当前揭示单元的流式视图：完整 Text 照常布局，只按字符前沿绘制。
+/// 当前揭示单元的流式视图：布局只包含已揭示前缀（前缀增长多少布局就长多少，行随揭示出现）。
 /// 由 `HMMarkdownText` 只挂载到「当前揭示单元」（全局顺序队列的游标所在块）；
-/// 块完成后父视图把它切回普通 Text，并给下一块挂载新的揭示视图（父视图只按块边界重绘一次）。
+/// 块完成后父视图把它切回普通 Text（边界处内容 / 样式与最终文本一致），并给下一块挂载新的揭示视图。
 /// 时钟只属于这一个 Text：`.animation(minimumInterval: 1/30, paused:)`，不驱动整条时间线。
 struct HMStreamRevealProse: View {
-    /// 已按 ≤32 字符切块、带 `HMStreamRevealChunk` 标签的完整文本（含尾部 lineHold）。
-    /// 完整文本由调用方每次块边界 / flush 构造一次；每帧只换 renderer 的 revealed，不重建 Text。
-    let text: Text
-    /// 该单元可见字符数（不含尾部 lineHold 的零宽字符）：追平后暂停时钟 + 排水完成判定。
+    /// 该单元完整文本（解析 / 行内样式缓存给出，块边界或 flush 时更新一次）。
+    let attributed: AttributedString
+    /// 该单元可见字符数（= attributed 字符数）：追平后暂停时钟 + 排水完成判定。
     let charCount: Int
     let revealID: String
     let trackedTailID: UUID?
@@ -814,10 +754,10 @@ struct HMStreamRevealProse: View {
 
     /// 显式 internal init：`@State private` 存储属性会让合成的 memberwise init 变成 private，
     /// 这里只暴露渲染所需的输入（onScreen / settledCount 走默认值）。
-    init(text: Text, charCount: Int, revealID: String, trackedTailID: UUID?, proseKey: String,
+    init(attributed: AttributedString, charCount: Int, revealID: String, trackedTailID: UUID?, proseKey: String,
          lineSpacing: CGFloat, reduceMotion: Bool, isStreaming: Bool, box: HMStreamRevealBox,
          onBoundary: @escaping () -> Void, onFinished: @escaping () -> Void) {
-        self.text = text
+        self.attributed = attributed
         self.charCount = charCount
         self.revealID = revealID
         self.trackedTailID = trackedTailID
@@ -835,13 +775,12 @@ struct HMStreamRevealProse: View {
             let now = context.date.timeIntervalSinceReferenceDate
             let revealed = revealValue(now: now)
             let _ = scheduleSettledIfNeeded(revealed: revealed)
-            text
+            Text(box.prefix(of: attributed, revealed: revealed))
                 .lineSpacing(lineSpacing)
-                .textRenderer(HMStreamFrontierRenderer(revealed: revealed))
         }
         .fixedSize(horizontal: false, vertical: true)
         .frame(maxWidth: .infinity, alignment: .leading)
-        // 流式 / 排水期间这一段不可选中（避免选中尚未绘制的 glyph）；切回普通 Text 后恢复可选中。
+        // 流式 / 排水期间这一段不可选中（未揭示文本不布局、不进入选区）；切回普通 Text 后恢复可选中。
         .textSelection(.disabled)
         .onAppear { onScreen = true }
         .onDisappear {

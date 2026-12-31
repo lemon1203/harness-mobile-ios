@@ -70,9 +70,12 @@ extension RemoteConversationStore {
         attachmentRevision &+= 1
     }
 
-    /// 历史图片 → ChatImageAttachment：已加载真实像素/加载中/失败三态，user 与 assistant 均适用。
+    /// 历史图片 → ChatImageAttachment：user 用 item.images（含工具结果图），assistant 只用正文 image 块
+    /// （工具结果图不作为助手消息图片显示，官方只在助手正文渲染 content image 块）。
     internal func historyImages(for item: RemoteHistoryItem) -> [ChatImageAttachment] {
-        let descriptors = item.images + item.unavailableImages
+        let descriptors = item.role == "assistant"
+            ? item.blockImages + item.unavailableImages
+            : item.images + item.unavailableImages
         return descriptors.enumerated().map { index, image in
             let attachmentID = image.attachmentId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let imageType = (image.mediaType ?? "").trimmingCharacters(in: .whitespacesAndNewlines)

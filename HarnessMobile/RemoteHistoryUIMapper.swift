@@ -76,7 +76,8 @@ enum RemoteHistoryUIMapper {
             turn: item.turn
         )
 
-        let images = (item.images + item.unavailableImages).map { image in
+        // 助手消息只展示正文 image 块（不存在时用 unavailableImages 占位），工具结果图不并入消息图片。
+        let images = ((isUser ? item.images : item.blockImages) + item.unavailableImages).map { image in
             ConversationImage(id: "\(item.id)-\(image.attachmentId ?? "")-\(image.name ?? "")-\(image.mediaType ?? "")",
                               name: image.name,
                               mediaType: image.mediaType,

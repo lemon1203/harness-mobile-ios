@@ -486,6 +486,7 @@ extension ChatView {
         let showRunningStatus: Bool
         let showOlderControl: Bool
         let isUserAnchor: Bool
+        var stepDeferCollapse: Bool = false
 
         var hasVisibleContent: Bool {
             ChatOfficialVisibility.hasVisibleContent(showCore: showCore, showHeader: showHeader,
@@ -535,20 +536,14 @@ extension ChatView {
         let timeline = flow.timeline
         let switchOn = settings.showsWorkProcess(for: backend)
         let folded = settings.foldedReplies(for: backend)
-        let mode = settings.workStepsMode(for: backend)
+        let policy = settings.presentationPolicy(for: backend)
         let rawHeader = snapshot.headerState(forTurn: turn, flow: flow, isLive: flowIsLive)
-        let header: OfficialTurnHeaderState? = rawHeader.map { state in
-            guard mode == .verbose else { return state }
-            return OfficialTurnHeaderState(title: state.title,
-                                           canCollapse: false,
-                                           defaultOpen: true,
-                                           isFailed: state.isFailed,
-                                           isStopped: state.isStopped)
-        }
+        let stepDefer = snapshot.stepDeferCollapse(for: turn, policy: policy)
+        let header = rawHeader.map { OfficialTurnHeaderPresentation.displayState($0, policy: policy, stepDefer: stepDefer) }
         let choiceKey = "\(sessionKey)|\(turn)"
         let processOpen: Bool = {
             guard switchOn else { return false }
-            if mode == .verbose { return true }
+            if policy.mode == .verbose { return true }
             guard let header else { return true }
             if header.canCollapse { return officialTurnChoices[choiceKey] ?? header.defaultOpen }
             return header.defaultOpen
@@ -595,7 +590,8 @@ extension ChatView {
                 showRunningStatus: timeline.isOpen && isLastVisible,
                 showOlderControl: showProcess && isFirstVisible
                     && (flow.olderStepsHasMore || flow.olderStepsLoading || flow.olderStepsError != nil),
-                isUserAnchor: false
+                isUserAnchor: false,
+                stepDeferCollapse: stepDefer
             )
         }
 
@@ -615,8 +611,21 @@ extension ChatView {
                 showRunningStatus: switchOn && timeline.isOpen,
                 showOlderControl: shouldShowProcess
                     && (flow.olderStepsHasMore || flow.olderStepsLoading || flow.olderStepsError != nil),
-                isUserAnchor: true
+                isUserAnchor: true,
+                stepDeferCollapse: stepDefer
             )
+        }
+        // build 126：不在 assistantIDs（空正文）的纯工具步骤行，官方整条 return null，不再留空行吃 flowGap；isStreaming 仅限 sourceSeq == nil 的未落盘草稿（历史纯工具行末尾在 isSending 时不得误判）；whitespace-only assistant 不在 assistantIDs、unknownBlocks 吞掉属低风险边界未扩范围。
+        if message.role == .assistant,
+           ChatOfficialVisibility.isContentlessAssistantRow(
+               text: message.text, imageCount: message.images.count,
+               showsFooter: message.isTurnTail && message.footer != nil,
+               isStreaming: store.isSending && message.sourceSeq == nil && message.id == snapshot.lastAssistantID
+                   && snapshot.lastMessageID == message.id) {
+            return OfficialMessageContext(turn: turn, flow: flow, header: header,
+                                          showHeader: false, showCore: false, showPrefix: false,
+                                          prefixItems: [], showSuffix: false, suffixItems: [],
+                                          showRunningStatus: false, showOlderControl: false, isUserAnchor: false)
         }
         return nil
     }
@@ -700,7 +709,8 @@ extension ChatView {
                         if context.showSuffix {
                             OfficialFlowItemsView(items: context.suffixItems,
                                                   timeline: context.flow.timeline,
-                                                  backend: store.activityDisplayBackend) { step, turn in
+                                                  backend: store.activityDisplayBackend,
+                                                  stepDeferCollapse: context.stepDeferCollapse) { step, turn in
                                     Task { await store.loadActivityStepDetail(step, turn: turn) }
                             }
                         }
@@ -721,7 +731,7 @@ extension ChatView {
         if context.showPrefix {
             OfficialFlowItemsView(items: context.prefixItems,
                                   timeline: context.flow.timeline,
-                                  backend: store.activityDisplayBackend,
+                                  backend: store.activityDisplayBackend, stepDeferCollapse: context.stepDeferCollapse,
                                   olderControl: context.showOlderControl
                                     ? OfficialOlderStepsControl(hasMore: context.flow.olderStepsHasMore,
                                                                 loading: context.flow.olderStepsLoading,
@@ -946,8 +956,7 @@ extension ChatView {
         }
     }
 
-    /// 列高补滚的介入条件：底部跟随中、不是轮次跳转、键盘没有正在显隐。
-    /// 键盘引起的统计条增减已由既有几何跟随处理；这里避开键盘过渡，防止动画期间重复 scrollTo。
+    /// 列高补滚介入条件：跟随中、非跳转、键盘不在显隐（键盘引起的统计条增减已由既有几何跟随处理）。
     private var canRescrollForBottomColumnChange: Bool {
         followBottom && !isJumpScrolling && !isKeyboardVisible
             && Date().timeIntervalSince(keyboardLastChangedAt) > 0.6
@@ -999,7 +1008,6 @@ extension ChatView {
               store.hasMoreHistory, !store.isLoadingOlderHistory else { return }
         _ = await store.loadOlderHistory()
     }
-
 
     // MARK: - 消息操作（仅复制单条回复；会话级分叉在侧栏 contextMenu）
 
@@ -1081,9 +1089,8 @@ extension ChatView {
         scrollToBottom(proxy, animated: true)
     }
 
-    /// App 退到后台/回桌面再切回前台时，视口高度、error banner、安全区可能在几帧内变化。
-    /// 跟随中则重新贴底；已主动上翻阅读历史则不恢复跟随、不抢位置，
-    /// 仅由 `HMChatScrollBoundsBridge` 对越界 offset 做 clamp 保证内容可见。
+    /// App 回前台时视口高度/error banner/安全区可能几帧内变化：跟随中重新贴底，已上翻阅读历史则不抢位置
+    /// （仅由 `HMChatScrollBoundsBridge` 对越界 offset 做 clamp）。
     private func handleChatScenePhase(_ phase: ScenePhase, _ proxy: ScrollViewProxy) {
         switch phase {
         case .active:
@@ -1095,8 +1102,7 @@ extension ChatView {
         }
     }
 
-    /// 长会话里如果窗口聚焦在历史中段（不贴尾），贴底/跟随最新输出前先切回尾部尾窗，
-    /// 否则底部哨兵只是窗口下沿，滚到的是已画行而不是真正的最新消息。
+    /// 窗口聚焦在历史中段（不贴尾）时，贴底前先切回尾部尾窗，否则底部哨兵只是窗口下沿、滚不到最新消息。
     private func ensureTailWindow() -> Bool {
         guard timeline.window.session == sessionKey, !timeline.window.followsTail else { return false }
         guard !store.messages.isEmpty else { return false }
@@ -1105,10 +1111,8 @@ extension ChatView {
         return true
     }
 
-    /// 滚到稳定底部哨兵；resetTail 后按布局/内容高度变化等待首轮提交，再有限重试，
-    /// 保证一次点击就到真正底部并保持 followBottom，且贴底后立即停止、不反复补滚。
-    /// force=true 时跳过 atEnd 早退：底部列高实测变化（可能 <25pt）也必须贴到真正底部。
-    /// reveal=true（首屏/切会话内容刚就绪）走 `revealBottom`：有限轮重试直到距底 ≤1.5pt，用户一动即停。
+    /// 滚到底部哨兵：resetTail 后等首轮布局提交再有限重试（贴底即停、不反复补滚）；force 跳过 atEnd 早退，
+    /// reveal 走 `revealBottom`（≤6 轮 40ms 直到距底 ≤1.5pt，用户一动即停）。
     private func scrollToBottom(_ proxy: ScrollViewProxy,
                                 animated: Bool = true,
                                 force: Bool = false,
@@ -1116,15 +1120,11 @@ extension ChatView {
         let reset = ensureTailWindow()
         Task { @MainActor in
             await Task.yield()
-            // yield 期间用户可能已按下拖动（.interacting 暂停跟随）、上滑或开始轮次跳转：
-            // 放弃这次排队的贴底滚动，绝不把用户已经接管的位置抢回去。
-            // 同时复核 followsTail：follow(false) 入队后 yield 期间 trimTailIfNeeded 可能把窗口
-            // 翻成非尾窗口（!followsTail），此时排队中的 scrollTo 会滚到非尾窗口底哨兵而不是最新消息。
-            // resumeFollow 的 animated 路径已在 ensureTailWindow 同步重置为尾窗并置 true，不受影响。
+            // yield 期间用户可能已拖动/开始跳转，或 trimTailIfNeeded 把窗口翻成非尾窗：放弃这次贴底滚动。
+            // （resumeFollow 的 animated 路径已在 ensureTailWindow 同步重置尾窗并置 true，不受影响。）
             guard followBottom, !isJumpScrolling, timeline.window.followsTail else { return }
             let scroll = timeline.scrollView
-            // resetTail 后新尾窗尚未提交时，旧聚焦窗口的 atEnd 不代表真正到底；
-            // 观察到内容/偏移变化，或至少已对新尾窗提交一次 scrollTo 后才允许 atEnd 早退。
+            // resetTail 后新尾窗未提交时旧聚焦窗口的 atEnd 不代表到底：观察到布局变化或至少提交一次 scrollTo 才允许早退。
             var observedTailLayout = !reset
             if reset {
                 for _ in 0..<4 {
@@ -1166,10 +1166,8 @@ extension ChatView {
         }
     }
 
-    /// 首屏 / 切会话 reveal：尾窗首帧内容会分多次撑高（历史、富行、图片、状态行），
-    /// `.initialOffset(.bottom)` 只在 ScrollView 初次建立时生效（空态建在 top）。
-    /// 有限轮（≤6，间隔 40ms，覆盖重 markdown/图片首屏多次撑高）无动画滚到底哨兵，距底 ≤1.5pt 即停；
-    /// 每轮复核跟随/跳转/贴尾，用户拖动或惯性（isDragging/isDecelerating）立即放弃。
+    /// 首屏/切会话 reveal：`.initialOffset(.bottom)` 只在 ScrollView 初次建立时生效（空态建在 top），
+    /// 尾窗首帧会分多次撑高 → ≤6 轮 × 40ms 无动画滚到底哨兵，距底 ≤1.5pt 即停，用户拖动/惯性/跳转即弃。
     @MainActor
     private func revealBottom(_ proxy: ScrollViewProxy) async {
         for attempt in 0..<6 {

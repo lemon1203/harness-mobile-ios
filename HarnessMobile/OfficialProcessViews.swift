@@ -220,6 +220,8 @@ struct OfficialFlowItemsView: View {
     let items: [OfficialFlowItem]
     let timeline: OfficialTurnTimeline
     let backend: ActivityDisplayBackend
+    /// 官方 deferCollapse 的逐轮结果（bottom 且 next-input 且无待回声输入时 true）：最新完成轮保持平铺。
+    var stepDeferCollapse: Bool = false
     var olderControl: OfficialOlderStepsControl? = nil
     var onLoadOlder: (() -> Void)? = nil
     let onLoadDetail: (ConversationActivityStep, Int?) -> Void
@@ -264,7 +266,8 @@ struct OfficialFlowItemsView: View {
             switch item {
             case .group(let group):
                 OfficialProcessGroupView(group: group, timeline: timeline,
-                                         backend: backend, onLoadDetail: onLoadDetail)
+                                         backend: backend, stepDeferCollapse: stepDeferCollapse,
+                                         onLoadDetail: onLoadDetail)
             case .retry(let chain):
                 OfficialRetryRowView(chain: chain, turnOpen: timeline.isOpen)
             case .notice(let notice):
@@ -280,19 +283,22 @@ struct OfficialProcessGroupView: View {
     let group: OfficialProcessGroup
     let timeline: OfficialTurnTimeline
     let backend: ActivityDisplayBackend
+    var stepDeferCollapse: Bool = false
     let onLoadDetail: (ConversationActivityStep, Int?) -> Void
     @EnvironmentObject private var settings: AppSettings
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var open = false
 
-    private var mode: OfficialWorkStepsMode { settings.workStepsMode(for: backend) }
+    private var policy: OfficialPresentationPolicy { settings.presentationPolicy(for: backend) }
     private var running: Bool { !group.closed }
-    private var showsHeader: Bool {
-        mode.showsGroupHeader(closed: group.closed, runningTurn: timeline.isOpen)
+    /// 官方 stepRunsGrouped(policy.stepGrouping, turnStatus === 'open', bottom && deferCollapse)。
+    private var grouped: Bool {
+        OfficialPresentationPolicy.stepRunsGrouped(policy.stepGrouping,
+                                                   turnOpen: timeline.isOpen,
+                                                   deferCollapse: stepDeferCollapse)
     }
-    private var bodyIsFlat: Bool {
-        mode.showsGroupBodyFlat(closed: group.closed, runningTurn: timeline.isOpen)
-    }
+    private var showsHeader: Bool { grouped }
+    private var bodyIsFlat: Bool { !grouped }
     private var summary: OfficialProcessSummary { group.summary }
     private var headerCategory: OfficialProcessCategory {
         if group.closed {
@@ -301,8 +307,13 @@ struct OfficialProcessGroupView: View {
         return summary.running ?? .thinking
     }
     private var headerTitle: String {
-        return group.closed ? OfficialProcessText.completedTitle(summary)
+        let label = group.closed ? OfficialProcessText.completedTitle(summary)
             : OfficialProcessText.runningTitle(summary)
+        // 官方 ChatGroupSeat：运行中未 closed 且 liveProcessDetail 时标题 = label + ' · ' + runningDetail；detail 空不加。
+        guard !group.closed, policy.liveProcessDetail else { return label }
+        let detail = summary.runningDetail ?? ""
+        guard !detail.isEmpty else { return label }
+        return label + " · " + detail
     }
 
     var body: some View {
@@ -417,6 +428,21 @@ struct OfficialReasoningRowView: View {
         }
         return nil
     }
+    /// 官方 ReasoningRow：summary = (running ? latestCompletedParagraphFirstLine : firstLine) 去 '**'。
+    private var summaryText: String {
+        OfficialReasoningPreview.summary(text: bodyText ?? "", running: running)
+    }
+    /// 折叠且 summary 非空且 (running || policy.settledReasoningPreview) 时「思考」+ ' · ' + summary；展开后无预览。
+    private var previewText: String? {
+        OfficialReasoningPreview.preview(summary: summaryText,
+                                         expanded: expanded,
+                                         running: running,
+                                         policy: settings.presentationPolicy(for: backend))
+    }
+    private var title: String {
+        guard let previewText else { return OfficialCopy.think }
+        return OfficialCopy.think + " · " + previewText
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: HMChatMetrics.compact) {
@@ -429,8 +455,9 @@ struct OfficialReasoningRowView: View {
                     OfficialIcon(asset: "OfficialIcon-think-outline",
                                  size: 16 * settings.chatFontScale,
                                  tint: HMColor.textSecondary)
-                    OfficialShimmerText(text: OfficialCopy.think, running: running,
+                    OfficialShimmerText(text: title, running: running,
                                         font: .system(size: 14 * settings.chatFontScale, weight: .medium))
+                        .lineLimit(1)
                     Spacer(minLength: 0)
                     if running {
                         ProgressView().controlSize(.mini).tint(HMColor.textSecondary)
@@ -445,7 +472,7 @@ struct OfficialReasoningRowView: View {
             }
             .buttonStyle(.plain)
             .accessibilityElement(children: .combine)
-            .accessibilityLabel(OfficialCopy.think)
+            .accessibilityLabel(title)
             .accessibilityValue(expanded ? "已展开" : "已折叠")
             .accessibilityHint(expanded ? "收起思考内容" : "展开思考内容")
             .accessibilityAddTraits(.isButton)

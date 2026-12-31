@@ -632,6 +632,9 @@ internal final class ChatTimelineRenderSnapshot<Store: ConversationStoreProtocol
     let isUserRow: [Bool]
     /// 每轮带 footer 的 turn-tail 助手行（复制/用量/时间）：折叠时优先保留它，保证正文与 footer 一起可见。
     let footerRowIDByTurn: [Int: String]
+    /// 官方 next-input 延迟收起：已加载最新轮次 + 最新轮之后没有新的用户行（待回声乐观行或已回声但事件不带 turn 的用户行）。
+    let latestTurn: Int?
+    let hasPendingTranscriptEcho: Bool
     let lastMessageID: UUID?
     let lastAssistantID: UUID?
     private var flowCache: [Int: OfficialTurnFlow?] = [:]
@@ -690,6 +693,14 @@ internal final class ChatTimelineRenderSnapshot<Store: ConversationStoreProtocol
 
         turns = all.map(\.turn)
         isUserRow = all.map { $0.role == .user }
+        latestTurn = all.last(where: { $0.turn != nil })?.turn
+        if let latestIndex = all.lastIndex(where: { $0.turn != nil }) {
+            // 本机乐观行（turn nil）/ 远程 optimisticSends，以及远程已回声但 user/message 事件不带 data.turn 的用户行，
+            // 出现在最新带 turn 消息之后都说明下一条用户输入已出现 → 最新完成轮立即收起。
+            hasPendingTranscriptEcho = all[(latestIndex + 1)...].contains { $0.role == .user }
+        } else {
+            hasPendingTranscriptEcho = false
+        }
         var footers: [Int: String] = [:]
         for message in all where message.role == .assistant && message.isTurnTail && message.footer != nil {
             guard let turn = message.turn else { continue }
@@ -706,6 +717,12 @@ internal final class ChatTimelineRenderSnapshot<Store: ConversationStoreProtocol
     func lastUserID(forTurn turn: Int) -> UUID? { lastUserIDByTurn[turn] ?? untypedLastUserID }
 
     func footerRowID(forTurn turn: Int) -> String? { footerRowIDByTurn[turn] }
+
+    /// 官方 ChatView deferCollapse：collapseTiming == next-input 且无待回声 transcript 输入，
+    /// 且该组所在轮次是已加载最新轮（ChatGroupSeat 的 bottom）。下条用户消息出现即收起。
+    func stepDeferCollapse(for turn: Int, policy: OfficialPresentationPolicy) -> Bool {
+        policy.collapseTiming == .nextInput && latestTurn == turn && !hasPendingTranscriptEcho
+    }
 
     /// 按 turn 取官方过程 flow：同一 turn 在本次求值内只请求一次 store。
     func flow(forTurn turn: Int, store: Store) -> OfficialTurnFlow? {

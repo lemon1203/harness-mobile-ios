@@ -168,7 +168,24 @@ extension RemoteConversationStore {
             timeline.degradationNotes.append("部分远程过程步骤缺少 seq：按返回顺序前置")
         }
 
+        // build 126：步骤只能出现在所属回复/消息位置之前。未匹配到 item.seq 的步骤按 seq 顺序在
+        // 下一个可见 item 之前 flush（thin 入口快照裁掉纯工具步骤项时，不能把整轮过程组追加到最终回复之后；user 前 flush 的 hasInterleavedInput 属低风险边界未扩范围）。
+        let sortedStepSeqs = stepsBySeq.keys.sorted()
+        var stepSeqCursor = 0
+        func flushProcessSteps(before seq: Int?) {
+            while stepSeqCursor < sortedStepSeqs.count {
+                let stepSeq = sortedStepSeqs[stepSeqCursor]
+                if let seq, stepSeq >= seq { break }
+                stepSeqCursor += 1
+                for (_, raw) in stepsBySeq[stepSeq] ?? [] {
+                    let key = "\(raw.kind)|\(raw.callId ?? "")|\(raw.seq ?? -1)|\(raw.index ?? -1)"
+                    if usedStepKeys.insert(key).inserted { appendProcessStep(raw) }
+                }
+            }
+        }
+
         for item in targetItems {
+            flushProcessSteps(before: item.seq)
             let seqSteps = stepsBySeq[item.seq] ?? []
 
             if item.kind == "retry" {
@@ -281,14 +298,8 @@ extension RemoteConversationStore {
             }
         }
 
-        // 步骤 seq 未匹配任何可见 history item（例如增量页缺口）：仍按稳定顺序补出，不丢过程。
-        if usesProcessSteps {
-            for raw in processSteps {
-                guard raw.seq != nil else { continue }
-                let key = "\(raw.kind)|\(raw.callId ?? "")|\(raw.seq ?? -1)|\(raw.index ?? -1)"
-                if usedStepKeys.insert(key).inserted { appendProcessStep(raw) }
-            }
-        }
+        // 循环结束后剩余步骤（seq 大于最后一个 item）：按 seq 升序在尾部补出，不丢过程。
+        flushProcessSteps(before: nil)
 
         if let final = replyMeta.last(where: { !$0.hasToolCall }) {
             for index in timeline.entries.indices {

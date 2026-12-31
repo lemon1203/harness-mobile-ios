@@ -17,6 +17,8 @@ ROOT = Path(__file__).resolve().parents[2]
 TIMELINE = ROOT / "HarnessMobile" / "ChatView+Timeline.swift"
 SNAPSHOT = ROOT / "HarnessMobile" / "ChatTimelineSupport.swift"
 HELPER = ROOT / "HarnessMobile" / "ChatOfficialVisibility.swift"
+ATTACHMENTS = ROOT / "HarnessMobile" / "RemoteConversationStore+Attachments.swift"
+MAPPER = ROOT / "HarnessMobile" / "RemoteHistoryUIMapper.swift"
 FLOW_GAP = 16.0
 PART = 16
 MAX_ROWS = 48
@@ -40,6 +42,20 @@ def visible_assistant_ids(assistant_ids, final_reply_id, footer_row_id=None,
 
 def has_visible_content(show_core, show_header, show_prefix, show_suffix):
     return bool(show_core or show_header or show_prefix or show_suffix)
+
+
+def is_contentless_assistant_row(text, image_count, shows_footer, is_streaming):
+    """镜像 ChatOfficialVisibility.isContentlessAssistantRow（build 126）。"""
+    if is_streaming or shows_footer or image_count > 0:
+        return False
+    return text.strip() == ""
+
+
+def assistant_row_is_streaming(is_sending, source_seq, message_id, last_assistant_id,
+                               last_message_id, role="assistant"):
+    """镜像 ChatView+Timeline.officialContext 的 isStreaming 入参（仅 sourceSeq == nil 的未落盘草稿）。"""
+    return (is_sending and source_seq is None and role == "assistant"
+            and message_id == last_assistant_id and last_message_id == message_id)
 
 
 def visible_row_ids(ids, contexts_visible):
@@ -472,10 +488,62 @@ def main():
           visible_when_all_hidden == [] and not bool(visible_when_all_hidden))
     print("PASS hidden-first-row anchor: stale extents dropped, visible-row override, no converge jump")
 
-    # ---- 9) 源码不变量（真实 Swift 代码）----
+    # ---- 9) build 126：纯过程助手行（空正文/无图/非流式/无 footer）hidden，不再吃 flowGap ----
+    check("contentless assistant row (empty text, no image, not streaming, no footer) hidden",
+          is_contentless_assistant_row("", 0, False, False))
+    check("whitespace-only assistant row hidden",
+          is_contentless_assistant_row(" \n\t ", 0, False, False))
+    check("streaming assistant row kept even with empty text",
+          not is_contentless_assistant_row("", 0, False, True))
+    check("turn-tail footer assistant row kept even with empty text",
+          not is_contentless_assistant_row("", 0, True, False))
+    check("assistant row with image (content block or unavailable placeholder) kept",
+          not is_contentless_assistant_row("", 1, False, False))
+    check("assistant row with text kept", not is_contentless_assistant_row("正文", 0, False, False))
+    # 真实会话形状：user, 3 个纯工具步骤 assistant 行（seq 9661/9668/9675）, user
+    tool_rows = [{"text": "", "images": 0, "footer": False, "is_streaming": False}
+                 for _ in range(3)]
+    old_contexts = [None] + [None] * 3 + [None]   # 旧：不在 assistantIDs → officialContext nil → legacy 恒可见
+    old_visible = visible_row_ids(["u1", "s0", "s1", "s2", "u2"], old_contexts)
+    check("old nil-context path kept 3 pure tool-step rows in ForEach (3 rows = 48pt flowGap)",
+          old_visible == ["u1", "s0", "s1", "s2", "u2"] and 3 * FLOW_GAP == 48.0)
+    new_contexts = [None] + [
+        not is_contentless_assistant_row(m["text"], m["images"], m["footer"], m["is_streaming"])
+        for m in tool_rows
+    ] + [None]
+    all_ids = ["u1", "s0", "s1", "s2", "u2"]
+    new_visible = visible_row_ids(all_ids, new_contexts)
+    hidden_in_draw = sum(1 for i, rid in enumerate(all_ids)
+                         if rid in new_visible and new_contexts[i] is False)
+    hidden_gap = hidden_in_draw * FLOW_GAP
+    check("build 126: 3 pure process assistant rows are hidden from ForEach and add 0pt gap",
+          new_visible == ["u1", "u2"] and hidden_in_draw == 0 and hidden_gap == 0.0)
+    check("live streaming assistant row stays visible (running status keeps its anchor)",
+          (not is_contentless_assistant_row("", 0, False, True)) is True)
+    check("final turn-tail assistant row with footer stays visible",
+          (not is_contentless_assistant_row("", 0, True, False)) is True)
+    # P1 复核：isSending 时处于末尾的历史纯工具行（sourceSeq 非 nil）不得被误判为流式草稿而豁免隐藏。
+    hist_tail_streaming = assistant_row_is_streaming(True, 9661, "h1", "h1", "h1")
+    hist_tail_hidden = is_contentless_assistant_row("", 0, False, hist_tail_streaming)
+    check("historical pure tool row at tail (isSending, sourceSeq != nil) is NOT streamed -> hidden",
+          hist_tail_streaming is False and hist_tail_hidden is True)
+    check("historical tail pure tool row is filtered out of visibleRows (running state unaffected)",
+          visible_row_ids(["u1", "h1", "u2"], [None, not hist_tail_hidden, None]) == ["u1", "u2"])
+    draft_streaming = assistant_row_is_streaming(True, None, "d1", "d1", "d1")
+    check("real streaming draft (sourceSeq nil, lastAssistant/lastMessage) stays streamed",
+          draft_streaming is True)
+    draft_ids = assistant_ids_by_turn([{"id": "d1", "role": "assistant", "text": "正文", "turn": 1}])
+    check("streaming draft with non-empty text goes through assistantIDs branch (unaffected)",
+          draft_ids == {1: ["d1"]}
+          and not is_contentless_assistant_row("正文", 0, False, draft_streaming))
+    print("PASS build 126: contentless tool-step assistant rows hidden, 48pt blank gone")
+
+    # ---- 10) 源码不变量（真实 Swift 代码）----
     timeline_src = TIMELINE.read_text(encoding="utf-8")
     snapshot_src = SNAPSHOT.read_text(encoding="utf-8")
     helper_src = HELPER.read_text(encoding="utf-8")
+    attachments_src = ATTACHMENTS.read_text(encoding="utf-8")
+    mapper_src = MAPPER.read_text(encoding="utf-8")
     check("helper defines all pure functions",
           all(k in helper_src for k in (
               "static func visibleAssistantIDs(", "static func hasVisibleContent(",
@@ -488,6 +556,24 @@ def main():
     check("helper renderRangeClosingTurn closes by turn (turns + isUser), not role-only",
           "turns: [Int?]," in helper_src and "isUser: [Bool]" in helper_src
           and "nextTurn != activeTurn" in helper_src and "activeTurn" in helper_src)
+    check("helper defines isContentlessAssistantRow (streaming/footer/image keep, trimmed empty hidden)",
+          "static func isContentlessAssistantRow(text: String, imageCount: Int," in helper_src
+          and "if isStreaming || showsFooter || imageCount > 0 { return false }" in helper_src
+          and "text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty" in helper_src)
+    check("officialContext calls isContentlessAssistantRow (footer/streaming semantics preserved)",
+          "ChatOfficialVisibility.isContentlessAssistantRow(" in timeline_src
+          and "text: message.text, imageCount: message.images.count," in timeline_src
+          and "showsFooter: message.isTurnTail && message.footer != nil," in timeline_src
+          and "isStreaming: store.isSending && message.sourceSeq == nil && message.id == snapshot.lastAssistantID" in timeline_src
+          and "snapshot.lastMessageID == message.id) {" in timeline_src)
+    check("historyImages uses assistant blockImages only (tool-result images not message images)",
+          'let descriptors = item.role == "assistant"' in attachments_src
+          and "? item.blockImages + item.unavailableImages" in attachments_src
+          and ": item.images + item.unavailableImages" in attachments_src
+          and "let descriptors = item.images + item.unavailableImages" not in attachments_src)
+    check("RemoteHistoryUIMapper.messageRow uses assistant blockImages only",
+          "(isUser ? item.images : item.blockImages) + item.unavailableImages" in mapper_src
+          and "let images = (item.images + item.unavailableImages)" not in mapper_src)
     check("officialContext passes footerRowID from snapshot",
           "footerRowID: snapshot.footerRowID(forTurn: turn)" in timeline_src
           and "func footerRowID(forTurn turn: Int) -> String?" in snapshot_src)

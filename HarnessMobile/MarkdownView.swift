@@ -962,13 +962,12 @@ struct HMMarkdownText: View {
                                     onFinished: { revealTick &+= 1 })
     }
 
-    /// 当前揭示单元的 prose：只剩它轮到（.revealing）时走 glyph 前沿揭示（全文照常布局，只改绘制）；
+    /// 当前揭示单元的 prose：只剩它轮到（.revealing）时走「已揭示前缀」布局（未揭示文本不占位）；
     /// 已完成或未轮到（后者不会渲染）走普通 Text 路径。
     private func proseView(_ textBlocks: [HMMarkdownBlock], unitID: String, plan: RenderPlan,
                            progress: [String: HMStreamRevealUnitProgress]) -> some View {
         return HMStreamRevealText(attributed: combinedAttributed(textBlocks),
                                   lineSpacing: HMChatMetrics.bodyLineSpacing(scale: settings.chatFontScale),
-                                  holdFont: HMChatMetrics.bodyFont(scale: settings.chatFontScale),
                                   reveal: revealParams(for: unitID, plan: plan, progress: progress))
     }
 
@@ -998,7 +997,7 @@ struct HMMarkdownText: View {
 
     /// 把连续的段落/标题拼成单个 AttributedString，保留标题字号/字重与行内粗体、斜体、
     /// 删除线、行内代码（含文件名强调色 + 浅底）与链接样式。
-    /// 尾行 hold 由 `HMStreamRevealText` 在揭示分支追加（字体与正文一致），这里保持纯文本。
+    /// `HMStreamRevealText` 揭示分支直接切该文本的已揭示前缀，这里保持纯文本。
     private func combinedAttributed(_ textBlocks: [HMMarkdownBlock]) -> AttributedString {
         var result = AttributedString()
         for (index, block) in textBlocks.enumerated() {
@@ -1077,10 +1076,9 @@ struct HMMarkdownListRow: View {
                 .font(markerFont)
                 .foregroundStyle(markerColor)
                 .frame(minWidth: HMMarkdownStyle.markerMinWidth, alignment: .trailing)
-            // 普通行（reveal == nil）走原 Text；流式最后一行走 glyph 前沿揭示（尾部 hold 用同一正文字体）。
+            // 普通行（reveal == nil）走原 Text；流式当前行只布局已揭示前缀。
             HMStreamRevealText(attributed: attributed,
                                lineSpacing: HMChatMetrics.bodyLineSpacing(scale: scale),
-                               holdFont: HMChatMetrics.bodyFont(scale: scale),
                                reveal: reveal)
         }
         .padding(.leading, CGFloat(level) * HMMarkdownStyle.listIndent)
@@ -1111,7 +1109,6 @@ struct HMMarkdownQuoteView: View {
     var body: some View {
         HMStreamRevealText(attributed: HMMarkdownInlineCache.shared.attributed(source: content, fontSize: fontSize, style: .quote),
                            lineSpacing: HMChatMetrics.bodyLineSpacing(scale: scale),
-                           holdFont: HMChatMetrics.bodyFont(scale: scale),
                            reveal: reveal)
             .padding(.leading, HMMarkdownStyle.quoteLeading)
             .padding(.vertical, HMMarkdownStyle.quoteVertical)

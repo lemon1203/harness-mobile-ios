@@ -40,6 +40,14 @@ enum ChatOfficialVisibility {
         showCore || showHeader || showPrefix || showSuffix
     }
 
+    /// 纯过程助手行（空正文、无图、非流式、无 turn-tail footer）按官方 hidden 处理：不进列表、不吃行距。
+    /// 流式中的实时行 / 带 footer 的最终回复 / 正文或可用图片行一律保留。
+    static func isContentlessAssistantRow(text: String, imageCount: Int,
+                                          showsFooter: Bool, isStreaming: Bool) -> Bool {
+        if isStreaming || showsFooter || imageCount > 0 { return false }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     /// 实际进入行列表/绘制登记的可见行下标（`contextsVisible` 与 rows 同序；nil 表示 legacy 行，恒可见）。
     /// 隐藏行不进入 ForEach：既不再累积 VStack 行距，也不再上报/保留陈旧行几何。
     static func visibleRowIndices(contextsVisible: [Bool?]) -> [Int] {

@@ -665,8 +665,46 @@ def main() -> None:
     # completionAddsTrailingReplacement 的假设：完成帧 footer 容器已占真实高度（不再等 settle 才长出来）
     assert "private func completionAddsTrailingReplacement" in timeline_src
     assert "completionAddsTrailingReplacement(snapshot)" in timeline_src
+    # 9b) 布局机制不变量（build 127）：揭示分支只布局已揭示前缀，未揭示文本不再占位。
+    assert "Text(box.prefix(of: attributed, revealed: revealed))" in reveal_src, \
+        "揭示分支必须按 revealed 取前缀 Text"
+    assert ".textRenderer(" not in reveal_src, \
+        "揭示分支不得再用全文 Text + TextRenderer 只画前缀 glyph（未揭示文本会预占空白）"
+    for dead in ("HMStreamFrontierRenderer", "HMStreamChunkedText", "HMStreamLineHold",
+                 "HMStreamRevealChunk", "held()"):
+        assert dead not in reveal_src, f"HMStreamReveal.swift 仍残留旧全文布局实现 {dead}"
+    for token in ("enum HMStreamRevealPrefix",
+                  "static func length(revealed: Int, total: Int) -> Int",
+                  "final class HMStreamRevealPrefixCache",
+                  "private let prefixCache = HMStreamRevealPrefixCache()",
+                  "if boundaries.isEmpty || text != attributed",
+                  "func prefix(of attributed: AttributedString, revealed: Int) -> AttributedString",
+                  "return AttributedString(text[text.startIndex..<boundaries[clamped]])",
+                  "func prefix(of attributed: AttributedString, revealed: Int) -> AttributedString {\n"
+                  "        prefixCache.prefix(of: attributed, revealed: revealed)"):
+        assert token in reveal_src, f"HMStreamReveal.swift 缺少前缀布局实现 {token}"
+    assert reveal_src.count("Text(attributed)") == 1, \
+        "全文 Text(attributed) 只能出现在 reveal == nil 的普通分支"
+    assert "} else {\n            Text(attributed)\n                .lineSpacing(lineSpacing)" in reveal_src, \
+        "reveal == nil / 已完成分支继续走普通 Text(attributed)"
+    prose_src = reveal_src[reveal_src.index("struct HMStreamRevealProse"):]
+    for token in ("TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !running))",
+                  "Text(box.prefix(of: attributed, revealed: revealed))",
+                  ".lineSpacing(lineSpacing)",
+                  ".fixedSize(horizontal: false, vertical: true)",
+                  ".frame(maxWidth: .infinity, alignment: .leading)",
+                  ".textSelection(.disabled)",
+                  "box.frame(unitID: proseKey",
+                  "box.notifyFinishedOnce(onFinished)"):
+        assert token in prose_src, f"HMStreamRevealProse 缺少 {token}"
+    assert "holdFont" not in view_src and ".textRenderer" not in view_src, \
+        "MarkdownView 不再给揭示分支传全文 TextRenderer / hold 字体"
+    assert view_src.count("HMStreamRevealText(attributed:") == 3, \
+        "正文 / 列表行 / 引用三处共用 HMStreamRevealText（前缀揭示）"
     print(f"PASS source invariants: queue + cursor wiring + settled footer gate; "
           f"MarkdownView={len(view_src.splitlines())}/1200 HMStreamReveal={len(reveal_src.splitlines())}/1200")
+    print("PASS prefix layout invariants: reveal branch slices revealed prefix Text; "
+          "no full-text TextRenderer/hold layout; three shared call sites")
 
     print("ALL STREAM REVEAL REPLAY CHECKS PASSED")
 

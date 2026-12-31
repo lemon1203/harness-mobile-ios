@@ -1,6 +1,6 @@
 # 源码地图（Source Map）
 
-> **快速索引：每个文件负责什么、去哪儿找。** 更新于 2026-12-31（build 125 暂存树实测）：**167** 个 App Swift + `HarnessMobileTests/` **9** 个测试 Swift = `check.py` 口径 **176** 个 Swift；App 无 >1,200 行文件（最大 `ChatView+Timeline.swift` 1199 行，总 59,552 行）。
+> **快速索引：每个文件负责什么、去哪儿找。** 更新于 2026-12-31（build 127 工作树实测）：**167** 个 App Swift + `HarnessMobileTests/` **9** 个测试 Swift = `check.py` 口径 **176** 个 Swift；App 无 >1,200 行文件（最大 `ChatView+Timeline.swift` 1197 行，总 59,761 行）。
 > 行数只作体量参考；带 `+` 号的文件（如 `ChatView+Composer.swift`）是从原大文件按职责拆出来的同类型 extension（纯移动）。
 
 ## 1. 一眼定位（按任务找模块）
@@ -24,7 +24,7 @@
 
 ## 2. 文件索引
 
-以下按模块列出 `HarnessMobile/` 下全部 **167** 个 Swift 文件；行数为 2026-12-31 实测（build 125 暂存树）。
+以下按模块列出 `HarnessMobile/` 下全部 **167** 个 Swift 文件；行数为 2026-12-31 实测（build 127 工作树）。
 
 ### 2.1 入口 / 根壳 / 根页 / 全局 UI 基础
 
@@ -57,15 +57,15 @@
 | 文件 | 行数 | 职责 |
 |---|---:|---|
 | `ChatView.swift` | 423 | 统一聊天页（423 行）：sheet 呈现注入 `hmSheetDismissing`（showModelPanel !showModelPanel / showPermissionPicker !showPermissionPicker）；其余同前 |
-| `ChatView+Timeline.swift` | 1199 | timeline 主视图（1199 行）：contextVisibility→visibleIndices→visibleRows/visibleRowIDs 单源；隐藏行不进 ForEach；drawnIDs 仅可见行+visibleKey；pinsToBottom 按可见行；首可见行 anchorID override；hideNonFinalReplies 契约；renderRangeClosingTurn(turns/isUserRow) 渲染范围扩到 turn 尾；footerRowID 传 officialContext；`runningShowsDivider` 计算（lastVisible 空→liveActivityAbove；role!=user→true；user isUserAnchor→showPrefix||showHeader||liveActivityAbove；纯 user→liveActivityAbove）；running 行 offset -4（视觉间距 12、布局 32）；`completionAddsTrailingReplacement`=assistant+isTurnTail+(footer!=nil || trim 非空)；构造 `HMAssistantTurnFooterConfig`（message.footer/copy/copied/onCopy）传 ConversationRowHost；minHeight 帧底对齐、首屏 reveal 6×40ms、trimTail 门 v2、MessageBubble 合并保留 |
+| `ChatView+Timeline.swift` | 1197 | timeline 主视图（1197 行）：contextVisibility→visibleIndices→visibleRows/visibleRowIDs 单源；隐藏行不进 ForEach；`officialContext` 对不在 assistantIDs 的纯过程助手行（空正文/无图/非流式/无 turn-tail footer）返回全 false context（build 126，不进 ForEach 不吃 flowGap）；drawnIDs 仅可见行+visibleKey；pinsToBottom 按可见行；首可见行 anchorID override；hideNonFinalReplies 契约；renderRangeClosingTurn(turns/isUserRow) 渲染范围扩到 turn 尾；footerRowID 传 officialContext；`runningShowsDivider` 计算（lastVisible 空→liveActivityAbove；role!=user→true；user isUserAnchor→showPrefix||showHeader||liveActivityAbove；纯 user→liveActivityAbove）；running 行 offset -4（视觉间距 12、布局 32）；`completionAddsTrailingReplacement`=assistant+isTurnTail+(footer!=nil || trim 非空)；构造 `HMAssistantTurnFooterConfig`（message.footer/copy/copied/onCopy）传 ConversationRowHost；minHeight 帧底对齐、首屏 reveal 6×40ms、trimTail 门 v2、MessageBubble 合并保留；build 127：`officialContext` 用 `settings.presentationPolicy(for:)` + `snapshot.stepDeferCollapse(for:policy:)`（next-input/最新轮/无待回声输入）+ `OfficialTurnHeaderPresentation.displayState`，context 携带 `stepDeferCollapse` 传两处 `OfficialFlowItemsView` |
 | `ChatView+Composer.swift` | 1096 | composer：attachButton 生成中可加附件（supportsBusySend 且非 busySendInFlight）；model/permission chip 生成中可点（permission !isReady、model !composerActive||!isReady）；agentChip 保持生成中禁用；pendingBusyStrip r18/14 字/门控；busyModeChip 挂载（切回默认 nil）；sendOrStopButton 三态；permissionControl 已删 |
 | `ChatView+EmptyState.swift` | 147 | 空态/远控空态/本机欢迎页/工作区卡/错误横幅 |
 | `NewSessionWelcome.swift` | 341 | 新建会话欢迎页（模式/工作区 44pt 玻璃交互胶囊 14 medium；建议 chips 玻璃交互胶囊 44 + 禁用 0.4；picker 22 圆角/maxW300/行 44/行标题 16.5 medium/节头 15 medium/空态 14 secondary；reduceMotion） |
 | `ChatView+HistoryJump.swift` | 210 | 轮次定位（focus/applyRemoteAnchorScroll/performJumpScroll/defer 恢复）+ beginRemoteOlderLoad（锚行 screenY 收敛、行几何缺失 compensateGrowthFrom 兜底、入口 resetOlderGate）+ 远程到顶自动翻页/下拉/按钮 |
 | `ChatView+SlashCommands.swift` | 126 | 斜杠命令面板筛选、命令反馈条 |
 | `ChatDetailView.swift` | 360 | 本机聊天详情壳（360 行）：`.sheet(item:$activeSheet)`/ModelPanel sheet 注入 `hmSheetDismissing`；SessionInfoSheet 传 modelPanel；旧 follow-up 兜底保留 |
-| `ChatTimelineSupport.swift` | 913 | 时间线滚动/跟随/触发器（913 行）：ChatOlderLoadGate/ChatBottomFollow 视口变高·拖动收键盘 idle·内容收缩补滚/ChatLoadOlderTrigger·ChatAutoOlderPageTrigger 受控/ChatTimelineAnchor 底对齐/ChatWindowMoreTrigger 下行闸门；snapshot 新增预计算 `turns`/`isUserRow`/`footerRowIDByTurn`+`footerRowID(forTurn:)`；flow/header/segments/finalReply 记忆化；observeGrowth cap1/compensateGrowthFrom |
-| `ChatOfficialVisibility.swift` | 98 | 助手回复可见性纯逻辑（98 行）：visibleAssistantIDs（footer/turn-tail 行 → finalReplyID → assistantIDs.last）、hasVisibleContent、renderRangeClosingTurn(turns:isUser:) 按 turn 收尾 |
+| `ChatTimelineSupport.swift` | 930 | 时间线滚动/跟随/触发器（930 行）：ChatOlderLoadGate/ChatBottomFollow 视口变高·拖动收键盘 idle·内容收缩补滚/ChatLoadOlderTrigger·ChatAutoOlderPageTrigger 受控/ChatTimelineAnchor 底对齐/ChatWindowMoreTrigger 下行闸门；snapshot 新增预计算 `turns`/`isUserRow`/`footerRowIDByTurn`+`footerRowID(forTurn:)`；flow/header/segments/finalReply 记忆化；observeGrowth cap1/compensateGrowthFrom；build 127 snapshot 另存 `latestTurn`（最后一个带 turn 的消息）与 `hasPendingTranscriptEcho`（最新带 turn 消息之后出现的任何用户行：乐观/待回声/远程 user/message 不带 turn 的已回声行）+ `stepDeferCollapse(for:policy:)` |
+| `ChatOfficialVisibility.swift` | 106 | 助手回复可见性纯逻辑（106 行）：visibleAssistantIDs（footer/turn-tail 行 → finalReplyID → assistantIDs.last）、hasVisibleContent、isContentlessAssistantRow(text:imageCount:showsFooter:isStreaming:)（纯过程助手行按官方 hidden，build 126）、renderRangeClosingTurn(turns:isUser:) 按 turn 收尾 |
 | `HMHeaderBlurView.swift` | 215 | 顶部渐进模糊（OpenCode 同款 UIVisualEffectView + CAFilter variableBlur + 1px mask ramp） |
 | `ChatTimelineWindow.swift` | 675 | 有界窗口状态机 + `ChatOlderLoadGate` + 行几何 `rowExtents` + 锚点残差收敛（`anchoredAbove`/`convergeAnchor`/`restoreAnchor`）+ `observeGrowth cap1`/`compensateGrowthFrom` + `focusedFirst/hasFocusAnchor` trimHead 保护 + trimTail 让路门 v2 估算 |
 | `ChatMetrics.swift` | 58 | 会话页排版令牌（字号/行距/间距） |
@@ -81,19 +81,19 @@
 | `TodoPanelView.swift` | 140 | 待办列表面板（r18/22 进度槽/折叠头 50/15 medium/项 14 只读状态图标、不画 checkbox） |
 | `SessionStatsBar.swift` | 155 | 底栏统计条（会话 X tok / 轮次步数 / 速度 / 缓存命中 / 上下文占用；窄屏缩字） |
 | `StatsOverlayView.swift` | 399 | 统计格式化与明细弹层 |
-| `OfficialProcessPresentation.swift` | 825 | 官方过程展示语义（流程/折叠/文案/时长/状态映射） |
-| `OfficialProcessViews.swift` | 848 | 官方过程视图（848 行）：OfficialRunningStatusView 文字 12*scale + lineSpacing(8)、glyph16/spacing6/minHeight32 保留；新 `showsDivider: Bool=false` → overlay 0.5px HMColor.hairline offset -4（间距内不占高、命中禁用、a11y 隐藏）；hold 整行 opacity 0 含线；其余过程项/组头/思考/工具/审批行不变 |
+| `OfficialProcessPresentation.swift` | 959 | 官方过程展示语义（959 行）：流程/折叠/文案/时长/状态映射；build 127：`OfficialCollapseTiming`（completion/next-input + 官方 zh 标题）、`OfficialStepGrouping`、`OfficialPresentationPolicy`（foldCompletedTurns/stepGrouping/liveProcessDetail/settledReasoningPreview/programCallsOpen + `stepRunsGrouped` 镜像官方 step-process.ts）、`OfficialWorkStepsMode.policy(collapseTiming:foldedReplies:)` 四档 POLICIES 矩阵、`OfficialReasoningPreview`（firstLine/latestCompletedParagraphFirstLine/summary 去 '**'/preview 条件）、`OfficialTurnHeaderPresentation.displayState`（verbose 不可折叠默认展开 / defer 默认展开） |
+| `OfficialProcessViews.swift` | 875 | 官方过程视图（875 行）：OfficialRunningStatusView 文字 12*scale + lineSpacing(8)、glyph16/spacing6/minHeight32 保留；`showsDivider: Bool=false` → overlay 0.5px HMColor.hairline offset -4（间距内不占高、命中禁用、a11y 隐藏）；hold 整行 opacity 0 含线；build 127：`stepDeferCollapse` 透传，组头/正文由 `stepRunsGrouped(policy.stepGrouping, turnOpen: timeline.isOpen, deferCollapse:)` 决定（`showsHeader=grouped`，`bodyIsFlat = !grouped`）；运行中未 closed 且 `liveProcessDetail` 时标题 `label · runningDetail`（空不加）；`OfficialReasoningRowView` 折叠标题「思考 · summary」（running 最近完成段首行 / settled 首行、去 '**'、展开无预览、settled 由 `settledReasoningPreview` 门控）；programCallsOpen 仅作策略字段（无 subCalls 数据 → N/A 不造假） |
 | `ConversationActivityBlock.swift` | 33 | ChatView 实时活动块宿主（ActivityBlock） |
 | `ConversationActivitySupport.swift` | 372 | 活动推理/工具摘要/状态规范化辅助 |
 | `ConversationActivityViews.swift` | 638 | 本机/远程统一过程块视图（摘要/步骤/详情） |
 | `ConversationRows.swift` | 751 | 远程/共享会话行（751 行）：ConversationRowView/ConversationRowHost/ConversationMessageRowView 可选 `footerConfig: HMAssistantTurnFooterConfig? = nil` 透传；助手回合尾行富行改用共享 `HMAssistantTurnFooter`（官方单行：复制完整正文/数据库用量 pill/时间；footer.totalTokens/time 真实；usageDetail per backend）；非尾 metadata 行保留旧 metaLine；其它行/活动/图片占位不变 |
 | `ConversationUIModel.swift` | 298 | 协议无关聊天展示模型（Row/Activity/Image 等） |
 | `LocalChatUIMapper.swift` | 75 | 本机 ChatMessage/ActivityItem → 统一展示行 |
-| `RemoteHistoryUIMapper.swift` | 356 | 远程 RemoteHistoryItem → 统一展示行 |
+| `RemoteHistoryUIMapper.swift` | 357 | 远程 RemoteHistoryItem → 统一展示行（build 126：assistant 消息图片只用正文 blockImages + unavailableImages，工具结果图不显示；user 仍用 item.images） |
 | `EffortStardustSlider.swift` | 337 | 推理等级滑条（HMEffortSlider） |
-| `MarkdownView.swift` | 1192 | Markdown 解析/渲染/跨块揭示（1192 行）：表格 helper 已拆到 MarkdownTable.swift；HMMarkdownText makePlan(blocks)→units（inline 字符计数）、游标前普通 Text/当前 HMStreamRevealText(hold)/之后不渲染、原子块 code/table/rule 轮到才淡入；onRevealSettled（非流式且无未揭示字符时 async 回调；onAppear/onChange isStreaming/revealTick/reduceMotion/streamTailMessageID/revealID；revealSnapshot 消费 settledEdge）；离屏 snap 仅当前揭示单元；解析/行内缓存/解析规则未变 |
+| `MarkdownView.swift` | 1189 | Markdown 解析/渲染/跨块揭示（1189 行）：表格 helper 已拆到 MarkdownTable.swift；HMMarkdownText makePlan(blocks)→units（inline 字符计数）、游标前普通 Text/当前 HMStreamRevealText(已揭示前缀布局)/之后不渲染、原子块 code/table/rule 轮到才淡入；onRevealSettled（非流式且无未揭示字符时 async 回调；onAppear/onChange isStreaming/revealTick/reduceMotion/streamTailMessageID/revealID；revealSnapshot 消费 settledEdge）；离屏 snap 仅当前揭示单元；解析/行内缓存/解析规则未变 |
 | `MarkdownTable.swift` | 167 | Markdown 表格渲染（167 行，125 从 MarkdownView 纯移动）：HMMarkdownTableLayout 列宽计算、WidthBox/WidthCache、HMMarkdownTableBlockView VStack/HStack 固定列宽 + 行级 hairline；HMMarkdownStyle 表格令牌 extension |
-| `HMStreamReveal.swift` | 934 | 流式揭示纯逻辑+视图（923 行）：HMStreamRevealPolicy（base 28/max 60/maxLag 1.5s/首帧/attach 120 尾 2/finish drain 2s/20k·120s）未改；HMStreamRevealQueue 全局字符流（units charCount/startOffset；progress hidden/revealing/complete；Anchor(id,intra,start)/currentAnchor/mappedRevealed/policy.reanchor 重分类锚定；0 字单元先 hidden 再 complete）；HMStreamRevealBox 队列 sync/frame/onBoundary/onFinished/settledEdge/consumeSettledEdge/noteDisappear/snapAll；旧单目标 API 保留；HMStreamRevealText TextRenderer+hold |
+| `HMStreamReveal.swift` | 873 | 流式揭示纯逻辑+视图（873 行）：HMStreamRevealPolicy（base 28/max 60/maxLag 1.5s/首帧/attach 120 尾 2/finish drain 2s/20k·120s）未改；HMStreamRevealQueue 全局字符流（units charCount/startOffset；progress hidden/revealing/complete；Anchor(id,intra,start)/currentAnchor/mappedRevealed/policy.reanchor 重分类锚定；0 字单元先 hidden 再 complete）；HMStreamRevealBox 队列 sync/frame/onBoundary/onFinished/settledEdge/consumeSettledEdge/noteDisappear/snapAll；旧单目标 API 保留；HMStreamRevealText 已揭示前缀布局（HMStreamRevealPrefix/PrefixCache，不再全文 TextRenderer/hold） |
 
 ### 2.3 本机状态层（ConversationStore = ChatStore）
 
@@ -125,11 +125,11 @@
 | `RemoteConversationStore+Lifecycle.swift` | 505 | 加载/刷新/权威终态跟踪/运行态对账/诊断环/流控/makeClient/错误降级 |
 | `RemoteConversationStore+ModelsPermissions.swift` | 424 | 远程模型/权限/团队/预设目录：selectModel、setRemotePermission 去 isSending（保留 busy/gate/sid/回滚/真实错误）；setTeamEnabled 保持 guard !isSending；模型目录/团队/远程权限加载与切换 |
 | `RemoteConversationStore+HistoryTimeline.swift` | 794 | 远程历史→消息映射/合并 + rebuildMessagesSnapshot 唯一出口 + RemoteTimelineRevision 计数（删 pendingBusySends/busyEnterMode 计算 stub，改主类存储属性） |
-| `RemoteConversationStore+ProcessTimeline.swift` | 924 | 官方过程时间线（远程历史确定性近似 + 实时 SSE 顺序） |
+| `RemoteConversationStore+ProcessTimeline.swift` | 935 | 官方过程时间线（远程历史确定性近似 + 实时 SSE 顺序）；build 126：`buildOfficialRemoteHistoryFlow` 用 `flushProcessSteps(before:)` 把未匹配 seq 步骤按 seq 升序插到下一个 item 之前（thin 快照下最终回复后不再残留过程组；seq 匹配到 assistant item 的步骤顺序与旧实现一致，未匹配 seq 的由旧版堆到 flow 尾部改为按 seq 插入，末尾剩余仍按 seq 升序在尾部） |
 | `RemoteConversationStore+ActivityProcess.swift` | 872 | 过程块 enrich/步骤补页/详情懒加载/live-steps/事件解析辅助 |
 | `RemoteConversationStore+SendDraft.swift` | 972 | 远程发送草稿：普通 send（mode:nil）与忙时 sendWhileBusy/performBusySend（mode queue|steer；拒绝斜杠；草稿 accepted 后精确消费；上传复用；失败 getDelivery/恢复；acceptBusySend/pending；reconcilePendingBusySendsWithHistory/OnLiveUserMessage(clientMessageId,text,seq)；canSend 无 busySendInFlight guard 拦普通路径） |
 | `RemoteConversationStore+SSE.swift` | 709 | 远程 SSE：user/message cid 精确/seq>baseline 文本对账 pending；steer 旧轮迟到 turn/end 保护（currentLiveTurn>endedTurn && endedTurn≤baseline）；live 用户消息/图片注入 |
-| `RemoteConversationStore+Attachments.swift` | 177 | 历史图片加载/缓存、remoteMediaSnapshot、artifact 查询/下载 |
+| `RemoteConversationStore+Attachments.swift` | 180 | 历史图片加载/缓存、remoteMediaSnapshot、artifact 查询/下载（build 126：historyImages 对 assistant 只用 blockImages + unavailableImages；预取/索引仍走 item.images） |
 | `RemoteChatView.swift` | 635 | 远程聊天壳（635 行）：`.sheet(item:$activeSheet)`/ModelPanel sheet 注入 `hmSheetDismissing`；SessionInfoSheet 传 modelPanel（focus 保留）；权限门控去 isSending |
 | `RemoteChatDraftStore.swift` | 116 | 远程会话内存草稿（App 根持有、按 profile+session 隔离；删档案时 removeProfileDrafts） |
 | `RemoteDraftConversationStore.swift` | 800 | 远程新建会话草稿 store（RemoteDraftConversationStore，首发送才 session/new，幂等）+ 欢迎页包装视图（原 RemoteNewSessionDraftView.swift，build 111 后改名） |
@@ -178,12 +178,12 @@
 | 文件 | 行数 | 职责 |
 |---|---:|---|
 | `SettingsView.swift` | 212 | 设置中心（Large Title + 分组卡 + 彩色 hub 行；发送行为 hub value = sendingBehaviorSummary：统一本机引擎值 / 分开「本机 X · 远程 Y」） |
-| `SettingsDetailPages.swift` | 784 | 设置二级页（SettingsSendingPage 新增发送行为作用域：统一设置/本机远程分开、统一单组本机引擎+镜像 remote、分开本机引擎+远程 App 偏好；footer 真实口径；发送行为 hub 摘要） |
+| `SettingsDetailPages.swift` | 809 | 设置二级页（809 行）：会话显示页行顺序 作用域 → 显示工作过程 → 工作步骤展示 → **工作步骤收起时机**（回答结束后/下次有新消息时，subtitle 选择何时自动收起工作步骤，统一/分开绑定）→ 收起后显示的回复（仅 mode != verbose 显示，官方）→ 性能与用量（官方组名「性能与用量」+「选择性能与用量信息展示的详细程度」）；工作步骤展示 subtitle 官方「选择希望看到多少工具调用细节」+ 四档语义；SettingsSendingPage 发送行为作用域不变 |
 | `SettingsComponents.swift` | 179 | 设置小组件：HMIconPalette（12 彩色 token + provider FNV 取色 + 深灰 fallback）/ HMSettingsIconTile（30·34·48 三档）/ HMSettingGlyph / HMSettingsGroup（header 15 medium/footer 14 secondary）/ HMSettingControlBlock（17/14）/ HMSettingsTokens |
 | `SettingsUIKit.swift` | 500 | 共享设置组件：HubRow/OptionRow/ToggleRow（原生带 label Toggle）/InfoRow（valueLineLimit 预留）/StatusNotice（HMNotice onClose）/HeroCard 等 |
 | `SettingsNotificationsPage.swift` | 200 | 设置→通知页 |
 | `SettingsTeaRoomPage.swift` | 259 | 茶话间（局域网 FileBrowser）设置 |
-| `AppSettings.swift` | 688 | App 设置模型与持久化（外观/字号/过程显示/图片质量/runningGlyph + 发送行为作用域 SendingBehaviorScope / remoteBusyEnterMode / separateRemoteBusyEnterMode / effectiveRemoteBusyEnterMode） |
+| `AppSettings.swift` | 737 | App 设置模型与持久化（737 行）：build 127 新增 `collapseTiming`（默认 completion；unified + local/remote override，keys collapse-timing[-local|-remote].v1）+ `collapseTiming(for:)`/`setCollapseTiming`/`presentationPolicy(for:)`；新装默认官方 workStepsMode=detailed / foldedReplies=all / collapseTiming=completion（有旧三档键仍走 migrate）；其余外观/字号/过程显示/图片质量/runningGlyph/发送行为作用域不变 |
 | `ProvidersView.swift` | 300 | 供应商列表（单层 NavigationStack、行级隐藏分隔线、删除结果顶部常驻 HMNotice success 4s、44 玻璃加号、去重复计数；官方卡 + 自定义卡） |
 | `OfficialDeepSeekEditorView.swift` | 144 | 官方 DeepSeek API Key 编辑页（共享壳 + 品牌蓝 34 tile + 共享 Secure/TextField 眼睛切换） |
 | `ProviderEditorView.swift` | 385 | 供应商编辑页（SettingsDetailScaffold + HMSettingsGroup/ControlBlock/共享输入/Toggle/InfoRow/彩色 tile；获模型/编辑模型 sheet；垃圾桶删除模型） |
@@ -252,7 +252,7 @@
 | `HarnessMobileTests/RemoteNetworkLinesTests.swift` | 145 | 线路语义/探测文案、URL 规范化、候选去重与 candidateLines 回退规则（12 用例） |
 | `HarnessMobileTests/SessionSearchRulesTests.swift` | 113 | 会话元数据作用域/置顶、标签规范化去重、`#tag` AND 搜索四字段（16 用例） |
 | `HarnessMobileTests/WebSearchEngineSpecsTests.swift` | 60 | 五搜索引擎目录/默认顺序、normalizedOrder 幂等补缺与文案规格（8 用例） |
-| `HarnessMobileTests/HMStreamRevealTests.swift` | 482 | 流式揭示策略（HMStreamRevealPolicy/Box 24 用例：首帧从 0/attach 198→200/restart/200 字突发 30fps 每帧≤2/finish 排水 2.0s 每帧≤4/drainRate 120 封顶/零积压 idle/reduceMotion/替换对齐/snap 不重播/极端 25,000 字/hardLag 仅排水 drainSince/100cps×5s 快流/100cps×130s 长流不硬截/8.3fps 低帧/resume/box 生命周期） |
+| `HarnessMobileTests/HMStreamRevealTests.swift` | 1105 | 流式揭示策略（HMStreamRevealPolicy/Box 24 用例：首帧从 0/attach 198→200/restart/200 字突发 30fps 每帧≤2/finish 排水 2.0s 每帧≤4/drainRate 120 封顶/零积压 idle/reduceMotion/替换对齐/snap 不重播/极端 25,000 字/hardLag 仅排水 drainSince/100cps×5s 快流/100cps×130s 长流不硬截/8.3fps 低帧/resume/box 生命周期） |
 
 ## 3. 命名与维护约定
 
@@ -267,12 +267,12 @@
 |---|---|
 | `tools/dev_checks/check.py` | 本地静态审查：括号平衡、import 语法+白名单、顶层类型重名、跨文件 private/fileprivate 引用（任意修饰符顺序、插值/Self./self?.）、private(set) 跨文件写、private 类型暴露（顶层+嵌套、多行签名）等 |
 | `tools/dev_checks/verify_pure_move.py` | 纯移动拆分等价校验：多重集 + 文件内子序列顺序 + import 合法/覆盖基线模块 + extension 所属类型；`--base --original --result` |
-| `HarnessMobile/DevChecks/official_process_replay.py` | 官方过程/折叠规则回放检查（纯逻辑，不编译 Swift） |
+| `HarnessMobile/DevChecks/official_process_replay.py` | 官方过程/折叠规则回放检查（纯逻辑，不编译 Swift；83 checks，含 build 126 步骤 seq flush 顺序镜像 + build 127 四档策略矩阵/stepRunsGrouped（detailed+next-input+defer）/liveProcessDetail 标题/ReasoningRow 预览镜像与源码不变量） |
 | `HarnessMobile/DevChecks/remote_terminal_replay.py` | 远程终端/失败映射回放检查 |
 | `HarnessMobile/DevChecks/timeline_window_replay.py` | 时间线有界窗口/跳转重试/闸门/锚点残差/冷启动 reveal/空白与 minHeight 对齐/键盘收起/拖动收键盘/视口变高 idle 回放（1–19 场景） |
 | `HarnessMobile/DevChecks/markdown_table_replay.py` | Markdown 表格列宽/行高/重叠回放（11 项 + 源码不变量；旧 Grid 模型叠印对照、确定性列宽/行高、cache、行级 hairline） |
-| `HarnessMobile/DevChecks/official_visibility_replay.py` | 助手可见性/折叠/渲染范围/锚点回放（76 checks；fallback、footer 优先、interleaved turn、隐藏行行距归零、render/window 尾分离） |
-| `HarnessMobile/DevChecks/stream_reveal_replay.py` | 跨块揭示/全局字符流/游标重分类/0 字单元/排水/settled footer 源码不变量回放（8 组镜像 + 不变量；HMStreamRevealQueue/Box、MarkdownView 1192、HMStreamReveal 923、MessageBubble footer 占高门控） |
+| `HarnessMobile/DevChecks/official_visibility_replay.py` | 助手可见性/折叠/渲染范围/锚点回放（94 checks；fallback、footer 优先、interleaved turn、隐藏行行距归零、render/window 尾分离、build 126 纯过程助手行 hidden 矩阵 + 历史末尾纯工具行不被误判流式（sourceSeq 守卫）+ blockImages 源码不变量） |
+| `HarnessMobile/DevChecks/stream_reveal_replay.py` | 跨块揭示/全局字符流/游标重分类/0 字单元/排水/settled footer 源码不变量回放（8 组镜像 + 不变量；HMStreamRevealQueue/Box、MarkdownView 1189、HMStreamReveal 873、MessageBubble footer 占高门控） |
 | `nodejs-project/main.mjs` | 内嵌 Node 引擎入口：runCli(`--profile web`) + patches 注册 + 旧 agent2api 清理 |
 | `nodejs-project/container-path-repair.mjs` | 启动前旧 iOS 容器路径自愈：当前容器（含暂时不存在的目录）与非 Data 容器路径（App Group/外部目录）保留；仅旧容器 UUID 记录重映射/丢弃，旧容器 projcache 与 session 项目目录移入 quarantine（fail-soft、幂等） |
 | `nodejs-project/tests/container-path-repair.test.mjs` | 上述自愈的离线回归（10 用例；`node tests/container-path-repair.test.mjs` 直跑） |

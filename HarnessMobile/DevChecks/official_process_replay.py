@@ -6,6 +6,11 @@ conversation-nodes/README.zh.md、dsh-client-ui-tool tool-call-model.ts、Messag
 """
 
 import math
+import re
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+PROCESS_TIMELINE = ROOT / "HarnessMobile" / "RemoteConversationStore+ProcessTimeline.swift"
 
 DONE = {
     "thinking": "已完成分析", "read": "已读取文件", "readImage": "已读取图片",
@@ -164,6 +169,147 @@ def migrate(visibility, expansion):
     return (True, {"collapsed": "standard", "auto": "detailed", "expanded": "verbose"}[expansion])
 
 
+def order_process_entries(items, steps):
+    """镜像 buildOfficialRemoteHistoryFlow（build 126）：未匹配步骤按 seq flush 到所属 item 之前。
+
+    items: [{"seq", "role"?, "kind"?, "text"?}]（与 targetItems 同序，按 (seq,id)）
+    steps: [{"seq", "index"?, "kind"?, "callId"?}]（processSteps 原始顺序）
+    返回 [("step", kind, seq, index) / ("reply", seq) / ("retry", seq)]。
+    """
+    steps_by_seq, seqless = {}, []
+    for index, step in enumerate(steps):
+        if step.get("seq") is not None:
+            steps_by_seq.setdefault(step["seq"], []).append((index, step))
+        else:
+            seqless.append((index, step))
+    for bucket in steps_by_seq.values():
+        bucket.sort(key=lambda pair: (pair[1].get("index")
+                                      if pair[1].get("index") is not None else 10 ** 9, pair[0]))
+    used, entries = set(), []
+
+    def step_key(step):
+        return (step.get("kind", "tool"), step.get("callId") or "",
+                step.get("seq", -1), step.get("index", -1))
+
+    def append_step(step):
+        entries.append(("step", step.get("kind", "tool"), step.get("seq"), step.get("index")))
+
+    for _, step in seqless:
+        append_step(step)
+
+    sorted_seqs, cursor = sorted(steps_by_seq), [0]
+
+    def flush_before(seq):
+        while cursor[0] < len(sorted_seqs):
+            step_seq = sorted_seqs[cursor[0]]
+            if seq is not None and step_seq >= seq:
+                break
+            cursor[0] += 1
+            for _, step in steps_by_seq[step_seq]:
+                key = step_key(step)
+                if key not in used:
+                    used.add(key)
+                    append_step(step)
+
+    for item in items:
+        flush_before(item["seq"])
+        if item.get("kind") == "retry":
+            entries.append(("retry", item["seq"]))
+            continue
+        if item.get("role") == "user":
+            continue
+        if item.get("role") != "assistant":
+            continue
+        for _, step in steps_by_seq.get(item["seq"], []):
+            key = step_key(step)
+            if key not in used:
+                used.add(key)
+                append_step(step)
+        if item.get("text"):
+            entries.append(("reply", item["seq"]))
+    flush_before(None)
+    return entries
+
+
+# ---- build 127：官方 presentation-policy / step-process / ReasoningRow 纯逻辑镜像 ----
+
+def policy(mode):
+    """镜像 OfficialWorkStepsMode.policy(collapseTiming:foldedReplies:) 的 POLICIES 矩阵。"""
+    table = {
+        "compact": (True, "collapsed", False, False, False),
+        "standard": (True, "collapsed", True, True, False),
+        "detailed": (True, "history", True, True, False),
+        "verbose": (False, "none", False, True, True),
+    }
+    fold, grouping, live, reasoning, calls = table[mode]
+    return {"foldCompletedTurns": fold, "stepGrouping": grouping,
+            "liveProcessDetail": live, "settledReasoningPreview": reasoning,
+            "programCallsOpen": calls}
+
+
+def step_runs_grouped(grouping, turn_open, defer_collapse):
+    """镜像官方 step-process.ts stepRunsGrouped。"""
+    return grouping == "collapsed" or (grouping == "history" and not turn_open and not defer_collapse)
+
+
+def step_defer_collapse(collapse_timing, latest_turn, turn, pending_transcript_echo):
+    """镜像 ChatTimelineSupport.stepDeferCollapse：next-input + 最新轮 + 无待回声 transcript 输入。"""
+    return collapse_timing == "next-input" and latest_turn == turn and not pending_transcript_echo
+
+
+def live_process_title(label, detail, closed, live_detail):
+    """镜像 ChatGroupSeat / OfficialProcessGroupView.headerTitle（' · ' 分隔，空 detail/关闭不加）。"""
+    if closed or not live_detail or detail == "":
+        return label
+    return label + " · " + detail
+
+
+PARAGRAPH_SEPARATOR = re.compile(r"\r?\n(?:[\t ]*\r?\n)+")
+
+
+def normalize_newlines(text):
+    """镜像 Swift normalizeNewlines：只把 CRLF 规范成 LF（孤立 '\\r' 不动，等价 JS \\r?\\n 口径）。"""
+    return text.replace("\r\n", "\n")
+
+
+def first_line(text):
+    normalized = normalize_newlines(text)
+    newline = normalized.find("\n")
+    return normalized if newline == -1 else normalized[:newline]
+
+
+def latest_completed_paragraph_first_line(text):
+    """镜像官方 ReasoningRow.latestCompletedParagraphFirstLine（先按 normalizeNewlines 规范 CRLF）。"""
+    normalized = normalize_newlines(text)
+    summary = ""
+    paragraph_start = 0
+    while True:
+        match = PARAGRAPH_SEPARATOR.search(normalized, paragraph_start)
+        if match is None:
+            paragraph_end = len(normalized)
+        else:
+            paragraph_end = match.start() + match.group(0).index("\n")
+        newline = normalized.find("\n", paragraph_start)
+        if newline != -1 and newline <= paragraph_end:
+            candidate = normalized[paragraph_start:newline].strip()
+            if candidate != "":
+                summary = candidate
+        if match is None:
+            return summary
+        paragraph_start = match.start() + len(match.group(0))
+
+
+def reasoning_summary(text, running):
+    summary_text = latest_completed_paragraph_first_line(text) if running else first_line(text)
+    return summary_text.replace("**", "")
+
+
+def reasoning_preview(summary, expanded, running, settled_preview):
+    if not expanded and summary != "" and (running or settled_preview):
+        return summary
+    return None
+
+
 def check(name, cond):
     if not cond:
         raise AssertionError(name)
@@ -229,8 +375,295 @@ def main():
                                ("full", "expanded", (True, "verbose"))]:
         check(f"migrate {vis}+{exp}", migrate(vis, exp) == expected)
     folded_titles = {"all": "全部回复", "final": "仅最终回答"}
-    check("mobile folded replies default final, all remains available",
+    check("folded reply options use official zh labels",
           folded_titles["final"] == "仅最终回答" and folded_titles["all"] == "全部回复")
+
+    # ---- build 126：步骤按 seq 插到所属回复之前，thin 快照下最终回复之后不再残留过程组 ----
+    full_items = [{"seq": 10, "role": "user"},
+                  {"seq": 11, "role": "assistant", "text": "r1"},
+                  {"seq": 12, "role": "assistant", "text": "r2"}]
+    full_steps = [{"seq": 11, "index": 0, "kind": "tool"},
+                  {"seq": 12, "index": 0, "kind": "tool"}]
+    check("full history: seq-matched steps stay before their own reply (existing order unchanged)",
+          order_process_entries(full_items, full_steps) == [
+              ("step", "tool", 11, 0), ("reply", 11),
+              ("step", "tool", 12, 0), ("reply", 12)])
+
+    thin_items = [{"seq": 653, "role": "user"},
+                  {"seq": 662, "role": "assistant", "text": "final-1"},
+                  {"seq": 675, "role": "assistant", "text": "final-2"}]
+    thin_steps = [{"seq": seq, "index": i, "kind": "tool"}
+                  for i, seq in enumerate([605, 610, 655, 662, 668])]
+    thin_entries = order_process_entries(thin_items, thin_steps)
+    reply_662, reply_675 = thin_entries.index(("reply", 662)), thin_entries.index(("reply", 675))
+    before_662 = {entry[2] for entry in thin_entries[:reply_662] if entry[0] == "step"}
+    between_662_675 = {entry[2] for entry in thin_entries[reply_662 + 1:reply_675] if entry[0] == "step"}
+    check("thin snapshot: steps 605/610/655 land before reply 662 (not after the last reply)",
+          before_662 == {605, 610, 655, 662} and 668 not in before_662)
+    check("thin snapshot: step 668 lands before reply 675; nothing follows the final reply",
+          between_662_675 == {668} and thin_entries[-1] == ("reply", 675))
+    # 旧实现：未匹配 item.seq 的步骤全部 append 到结尾（位于最终回复之后 → suffix 过程组残留）。
+    legacy_tail = [605, 610, 655, 668]
+    legacy_entries = [("step", "tool", 662, 3), ("reply", 662), ("reply", 675)] + [
+        ("step", "tool", seq, i) for i, seq in enumerate([605, 610, 655, 668])]
+    check("old append-to-tail behaviour reproduces process group after final reply",
+          legacy_entries[-1][0] == "step" and {e[2] for e in legacy_entries[3:]} == set(legacy_tail))
+
+    same_seq_steps = [{"seq": 20, "index": 1, "kind": "tool", "callId": "b"},
+                      {"seq": 20, "index": 0, "kind": "tool", "callId": "a"}]
+    check("same seq keeps stepsBySeq index order (index 0 before index 1) before the reply",
+          order_process_entries([{"seq": 20, "role": "assistant", "text": "r"}], same_seq_steps) == [
+              ("step", "tool", 20, 0), ("step", "tool", 20, 1), ("reply", 20)])
+
+    trailing_steps = [{"seq": 42, "index": 0, "kind": "tool"},
+                      {"seq": 35, "index": 0, "kind": "tool"}]
+    check("steps after the last item flush at tail in ascending seq order",
+          order_process_entries([{"seq": 30, "role": "assistant", "text": "r"}], trailing_steps) == [
+              ("reply", 30), ("step", "tool", 35, 0), ("step", "tool", 42, 0)])
+
+    check("seqless steps still prepend (existing behaviour preserved)",
+          order_process_entries(
+              [{"seq": 1, "role": "assistant", "text": "r"}],
+              [{"seq": None, "index": 0, "kind": "think"},
+               {"seq": 1, "index": 0, "kind": "tool"}]) == [
+              ("step", "think", None, 0), ("step", "tool", 1, 0), ("reply", 1)])
+    check("mirror dedupe matches Swift raw.callId ?? \"\" (explicit None equals empty)",
+          order_process_entries(
+              [{"seq": 30, "role": "assistant", "text": "r"}],
+              [{"seq": 30, "index": 0, "kind": "tool", "callId": None},
+               {"seq": 30, "index": 0, "kind": "tool", "callId": ""}]) == [
+              ("step", "tool", 30, 0), ("reply", 30)])
+
+    retry_items = [{"seq": 50, "role": "user"},
+                   {"seq": 60, "kind": "retry"},
+                   {"seq": 70, "role": "assistant", "text": "r"}]
+    check("flush runs before retry/user continue branches (steps land before the next item)",
+          order_process_entries(retry_items, [{"seq": 65, "index": 0, "kind": "tool"},
+                                              {"seq": 55, "index": 0, "kind": "tool"}]) == [
+              ("step", "tool", 55, 0), ("retry", 60), ("step", "tool", 65, 0), ("reply", 70)])
+
+    process_src = PROCESS_TIMELINE.read_text(encoding="utf-8")
+    check("source: sorted seq flush helper replaces append-to-tail fallback",
+          "let sortedStepSeqs = stepsBySeq.keys.sorted()" in process_src
+          and "func flushProcessSteps(before seq: Int?)" in process_src
+          and "for raw in processSteps {" not in process_src
+          and "guard raw.seq != nil else { continue }" not in process_src)
+    flush_call = process_src.index("flushProcessSteps(before: item.seq)")
+    main_loop = process_src.rfind("for item in targetItems {", 0, flush_call)
+    check("source: flush runs at top of targetItems loop (before retry/notice/user continues)",
+          main_loop != -1
+          and process_src[main_loop + len("for item in targetItems {"):flush_call].strip() == ""
+          and flush_call < process_src.index("let seqSteps = stepsBySeq[item.seq]")
+          and flush_call < process_src.index('if item.kind == "retry"')
+          and flush_call < process_src.index('if item.role == "user"'))
+    check("source: remaining steps flushed after loop, seq-matched consumption kept",
+          "flushProcessSteps(before: nil)" in process_src
+          and "for (_, raw) in seqSteps {" in process_src
+          and flush_call < process_src.index("flushProcessSteps(before: nil)")
+          < process_src.index("if let final = replyMeta.last"))
+
+    # ---- build 127：四档策略完全对齐官方 presentation-policy / step-process / ReasoningRow ----
+    official_policies = {
+        "compact": {"foldCompletedTurns": True, "stepGrouping": "collapsed",
+                    "liveProcessDetail": False, "settledReasoningPreview": False,
+                    "programCallsOpen": False},
+        "standard": {"foldCompletedTurns": True, "stepGrouping": "collapsed",
+                     "liveProcessDetail": True, "settledReasoningPreview": True,
+                     "programCallsOpen": False},
+        "detailed": {"foldCompletedTurns": True, "stepGrouping": "history",
+                     "liveProcessDetail": True, "settledReasoningPreview": True,
+                     "programCallsOpen": False},
+        "verbose": {"foldCompletedTurns": False, "stepGrouping": "none",
+                    "liveProcessDetail": False, "settledReasoningPreview": True,
+                    "programCallsOpen": True},
+    }
+    check("build 127 policy matrix matches official presentation-policy.ts for all four modes",
+          all(policy(m) == official_policies[m] for m in ("compact", "standard", "detailed", "verbose")))
+    check("compact vs standard differ (liveProcessDetail + settledReasoningPreview; previously identical)",
+          policy("compact") != policy("standard")
+          and policy("standard")["liveProcessDetail"] and policy("standard")["settledReasoningPreview"]
+          and not policy("compact")["liveProcessDetail"]
+          and not policy("compact")["settledReasoningPreview"])
+    check("verbose folds nothing, groups nothing, previews settled reasoning, opens program calls",
+          policy("verbose") == official_policies["verbose"])
+    check("programCallsOpen is true only for verbose (mobile has no subCalls data -> N/A, never faked)",
+          [m for m in official_policies if policy(m)["programCallsOpen"]] == ["verbose"])
+
+    check("stepRunsGrouped: collapsed groups always (open/closed, defer or not)",
+          all(step_runs_grouped("collapsed", t, d) for t in (True, False) for d in (True, False)))
+    check("stepRunsGrouped: history open turn is flat",
+          step_runs_grouped("history", True, True) is False
+          and step_runs_grouped("history", True, False) is False)
+    check("stepRunsGrouped: history closed groups unless deferred",
+          step_runs_grouped("history", False, False) is True
+          and step_runs_grouped("history", False, True) is False)
+    check("stepRunsGrouped: none never groups",
+          all(step_runs_grouped("none", t, d) is False for t in (True, False) for d in (True, False)))
+    check("deferCollapse: only next-input + latest turn + no pending transcript echo",
+          step_defer_collapse("next-input", 5, 5, False) is True
+          and step_defer_collapse("next-input", 5, 5, True) is False
+          and step_defer_collapse("next-input", 6, 5, False) is False
+          and step_defer_collapse("completion", 5, 5, False) is False)
+    detailed_policy = policy("detailed")
+    detailed_defer_grouped = step_runs_grouped(
+        detailed_policy["stepGrouping"], False,
+        step_defer_collapse("next-input", 5, 5, False))
+    detailed_next_input_grouped = step_runs_grouped(
+        detailed_policy["stepGrouping"], False,
+        step_defer_collapse("next-input", 5, 5, True))
+    detailed_completion_grouped = step_runs_grouped(
+        detailed_policy["stepGrouping"], False,
+        step_defer_collapse("completion", 5, 5, False))
+    check("detailed + next-input + defer: latest completed turn stays flat (no group headers)",
+          detailed_defer_grouped is False)
+    check("detailed + next-input: next user input (pending echo) collapses -> grouped",
+          detailed_next_input_grouped is True)
+    check("detailed + completion: closed historical turns keep group headers",
+          detailed_completion_grouped is True)
+    check("standard/verbose closed turns: standard grouped, verbose flat",
+          step_runs_grouped("collapsed", False, False) is True
+          and step_runs_grouped("none", False, False) is False)
+
+    check("liveProcessDetail title: running adds ' · ' + detail when policy allows",
+          live_process_title("正在读取文件", "README.md", False, True) == "正在读取文件 · README.md")
+    check("liveProcessDetail title: empty detail adds no separator; closed group never adds detail",
+          live_process_title("正在读取文件", "", False, True) == "正在读取文件"
+          and live_process_title("已读取文件", "README.md", True, True) == "已读取文件")
+    check("liveProcessDetail title: compact/verbose policy false never adds detail",
+          live_process_title("正在读取文件", "README.md", False, False) == "正在读取文件")
+
+    check("reasoning firstLine: first newline or full text",
+          first_line("first\nsecond") == "first" and first_line("only") == "only")
+    check("reasoning latestCompletedParagraphFirstLine: latest completed paragraph, trailing no-newline ignored",
+          latest_completed_paragraph_first_line("a\nb") == "a"
+          and latest_completed_paragraph_first_line("first\nsecond\n\nthird\nmore") == "third"
+          and latest_completed_paragraph_first_line("one\n\nlast") == "one"
+          and latest_completed_paragraph_first_line("single") == "")
+    check("reasoning latestCompletedParagraphFirstLine: whitespace blank lines + CRLF separators",
+          latest_completed_paragraph_first_line("a\n \nb") == "a"
+          and latest_completed_paragraph_first_line("a\r\n\r\nb\n") == "b"
+          and latest_completed_paragraph_first_line("a\n\n\nb\n") == "b")
+    check("reasoning summary strips all '**' and selects running vs settled strategy",
+          reasoning_summary("**bold** first\nrest", False) == "bold first"
+          and reasoning_summary("first\nsecond\n\n**third**\nmore", True) == "third")
+    check("reasoning CRLF: firstLine/latestCompleted normalize CRLF to LF (Swift Character fix)",
+          first_line("first\r\nsecond") == "first"
+          and latest_completed_paragraph_first_line("one\r\n\r\ntwo\r\n") == "two"
+          and reasoning_summary("**bold** first\r\nrest", False) == "bold first"
+          and reasoning_summary("first\r\nsecond\r\n\r\n**third**\r\nmore", True) == "third")
+    check("reasoning CRLF: lone '\\r' is not a newline and stays untouched (matches JS)",
+          first_line("first\rsecond") == "first\rsecond"
+          and latest_completed_paragraph_first_line("a\rb\nc") == "a\rb")
+    check("reasoning running preview renders under CRLF paragraphs (no empty preview)",
+          reasoning_preview(reasoning_summary("first\r\n\r\n**tail**\r\n", True),
+                            False, True, False) == "tail")
+    check("reasoning preview: !expanded && summary != '' && (running || settledReasoningPreview)",
+          reasoning_preview("preview", False, False, True) == "preview"
+          and reasoning_preview("preview", True, False, True) is None
+          and reasoning_preview("", False, False, True) is None
+          and reasoning_preview("preview", False, True, False) == "preview"
+          and reasoning_preview("preview", False, False, False) is None)
+
+    presentation_src = (ROOT / "HarnessMobile" / "OfficialProcessPresentation.swift").read_text(encoding="utf-8")
+    views_src = (ROOT / "HarnessMobile" / "OfficialProcessViews.swift").read_text(encoding="utf-8")
+    settings_src = (ROOT / "HarnessMobile" / "AppSettings.swift").read_text(encoding="utf-8")
+    detail_src = (ROOT / "HarnessMobile" / "SettingsDetailPages.swift").read_text(encoding="utf-8")
+    support_src = (ROOT / "HarnessMobile" / "ChatTimelineSupport.swift").read_text(encoding="utf-8")
+    timeline_src = (ROOT / "HarnessMobile" / "ChatView+Timeline.swift").read_text(encoding="utf-8")
+    check("source: OfficialPresentationPolicy + stepRunsGrouped mirror official step-process.ts",
+          "struct OfficialPresentationPolicy: Equatable {" in presentation_src
+          and "func policy(collapseTiming: OfficialCollapseTiming = .completion," in presentation_src
+          and "foldedReplies: OfficialFoldedReplies = .all) -> OfficialPresentationPolicy {" in presentation_src
+          and "static func stepRunsGrouped(_ grouping: OfficialStepGrouping, turnOpen: Bool, deferCollapse: Bool) -> Bool {" in presentation_src
+          and "grouping == .collapsed || (grouping == .history && !turnOpen && !deferCollapse)" in presentation_src)
+    check("source: OfficialTurnHeaderPresentation.displayState mirrors TurnProcessNodeView open state",
+          "static func displayState(_ state: OfficialTurnHeaderState," in presentation_src
+          and "if !policy.foldCompletedTurns {" in presentation_src
+          and "guard stepDefer else { return state }" in presentation_src
+          and "canCollapse: false, defaultOpen: true," in presentation_src)
+    check("source: four-mode policy matrix matches official POLICIES",
+          "case .compact: spec = (true, .collapsed, false, false, false)" in presentation_src
+          and "case .standard: spec = (true, .collapsed, true, true, false)" in presentation_src
+          and "case .detailed: spec = (true, .history, true, true, false)" in presentation_src
+          and "case .verbose: spec = (false, .none, false, true, true)" in presentation_src)
+    check("source: OfficialCollapseTiming mirrors COLLAPSE_TIMINGS + official zh labels",
+          'case nextInput = "next-input"' in presentation_src
+          and 'case .completion: return "回答结束后"' in presentation_src
+          and 'case .nextInput: return "下次有新消息时"' in presentation_src)
+    check("source: OfficialReasoningPreview mirrors ReasoningRow (firstLine/latestCompleted/summary/preview)",
+          "static func latestCompletedParagraphFirstLine(_ text: String) -> String {" in presentation_src
+          and 'replacingOccurrences(of: "**", with: "")' in presentation_src
+          and "guard !expanded, !summary.isEmpty, running || policy.settledReasoningPreview else { return nil }" in presentation_src)
+    check("source: reasoning preview normalizes CRLF before Character-based newline scanning",
+          'text.replacingOccurrences(of: "\\r\\n", with: "\\n")' in presentation_src
+          and "let normalized = normalizeNewlines(text)" in presentation_src
+          and "separator(in: normalized, from: searchStart)" in presentation_src
+          and 'firstIndex(of: "\\n")' in presentation_src)
+    check("source: old showsGroupHeader/showsGroupBodyFlat removed from production code",
+          "showsGroupHeader" not in presentation_src and "showsGroupBodyFlat" not in presentation_src
+          and "showsGroupHeader" not in views_src and "showsGroupBodyFlat" not in views_src)
+    check("source: process group uses stepRunsGrouped (history/detailed defer) and liveProcessDetail title",
+          "OfficialPresentationPolicy.stepRunsGrouped(policy.stepGrouping," in views_src
+          and "turnOpen: timeline.isOpen," in views_src
+          and "deferCollapse: stepDeferCollapse)" in views_src
+          and "guard !group.closed, policy.liveProcessDetail else { return label }" in views_src
+          and 'return label + " · " + detail' in views_src)
+    check("source: group body flat iff !grouped (verbose all; detailed running/deferred)",
+          "private var showsHeader: Bool { grouped }" in views_src
+          and "private var bodyIsFlat: Bool { !grouped }" in views_src)
+    check("source: reasoning row uses official summary/preview and '思考' + ' · ' + preview",
+          'OfficialReasoningPreview.summary(text: bodyText ?? "", running: running)' in views_src
+          and "OfficialReasoningPreview.preview(summary: summaryText," in views_src
+          and 'return OfficialCopy.think + " · " + previewText' in views_src
+          and ".lineLimit(1)" in views_src)
+    check("source: officialContext resolves policy + stepDefer + displayState",
+          "let policy = settings.presentationPolicy(for: backend)" in timeline_src
+          and "let stepDefer = snapshot.stepDeferCollapse(for: turn, policy: policy)" in timeline_src
+          and "OfficialTurnHeaderPresentation.displayState($0, policy: policy, stepDefer: stepDefer)" in timeline_src
+          and "if policy.mode == .verbose { return true }" in timeline_src
+          and "stepDeferCollapse: context.stepDeferCollapse" in timeline_src)
+    check("source: snapshot derives latestTurn + pending transcript echo only from real store data",
+          "let latestTurn: Int?" in support_src and "let hasPendingTranscriptEcho: Bool" in support_src
+          and "latestTurn = all.last(where: { $0.turn != nil })?.turn" in support_src
+          and "hasPendingTranscriptEcho = all[(latestIndex + 1)...].contains { $0.role == .user }" in support_src
+          and "func stepDeferCollapse(for turn: Int, policy: OfficialPresentationPolicy) -> Bool {" in support_src
+          and "policy.collapseTiming == .nextInput && latestTurn == turn && !hasPendingTranscriptEcho" in support_src)
+    check("source: AppSettings persists collapseTiming (unified + local/remote override) with default completion",
+          'static let collapseTimingKey = "harness-mobile.settings.collapse-timing.v1"' in settings_src
+          and 'static let localCollapseTimingKey = "harness-mobile.settings.collapse-timing-local.v1"' in settings_src
+          and 'static let remoteCollapseTimingKey = "harness-mobile.settings.collapse-timing-remote.v1"' in settings_src
+          and ".flatMap { OfficialCollapseTiming(rawValue: $0) } ?? .completion" in settings_src
+          and "func collapseTiming(for backend: ActivityDisplayBackend) -> OfficialCollapseTiming {" in settings_src
+          and "func setCollapseTiming(_ value: OfficialCollapseTiming, for backend: ActivityDisplayBackend) {" in settings_src
+          and "func presentationPolicy(for backend: ActivityDisplayBackend) -> OfficialPresentationPolicy {" in settings_src
+          and "workStepsMode(for: backend).policy(collapseTiming: collapseTiming(for: backend)," in settings_src
+          and "foldedReplies: foldedReplies(for: backend))" in settings_src)
+    check("source: new-install defaults official (detailed / all / completion), stored values preserved",
+          "hasLegacyModeKeys" in settings_src
+          and ": (show: true, mode: OfficialWorkStepsMode.detailed)" in settings_src
+          and ".flatMap { OfficialFoldedReplies(rawValue: $0) } ?? .all" in settings_src
+          and "let storedMode = defaults.string(forKey: Self.workStepsModeKey).flatMap { OfficialWorkStepsMode(rawValue: $0) }" in settings_src)
+    check("source: settings rows follow official order 显示工作过程 -> 工作步骤展示 -> 收起时机 -> 收起后回复",
+          0 < detail_src.index('title: "显示工作过程"')
+          < detail_src.index('title: "工作步骤展示"')
+          < detail_src.index('title: "工作步骤收起时机"')
+          < detail_src.index('title: "收起后显示的回复"'))
+    check("source: collapsed-replies row hidden when mode == verbose (official TranscriptViewRow)",
+          "if mode.wrappedValue != .verbose {" in detail_src
+          and detail_src.index("if mode.wrappedValue != .verbose {")
+          < detail_src.index('title: "收起后显示的回复"'))
+    check("source: settings copy uses official zh title/description/options",
+          'subtitle: "选择希望看到多少工具调用细节 · " + modeDescription(mode.wrappedValue)' in detail_src
+          and 'subtitle: "选择何时自动收起工作步骤"' in detail_src
+          and '"工作步骤收起后，保留哪些助手回复 · " + foldedDescription(folded.wrappedValue)' in detail_src
+          and 'HMSettingControlBlock(title: "工作步骤展示",' in detail_src
+          and "options: OfficialCollapseTiming.allCases," in detail_src)
+    check("source: performance group renamed 性能与用量 with official description, old title gone",
+          'usageGroup(header: "性能与用量"' in detail_src
+          and 'usageGroup(header: "性能与用量 · 本机手机"' in detail_src
+          and 'usageGroup(header: "性能与用量 · 远程电脑"' in detail_src
+          and 'subtitle: "选择性能与用量信息展示的详细程度"' in detail_src
+          and "用量与性能" not in detail_src)
     print("ALL OFFICIAL PROCESS REPLAY CHECKS PASSED")
 
 

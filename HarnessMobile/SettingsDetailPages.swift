@@ -174,11 +174,13 @@ struct SettingsConversationDisplayPage: View {
     private var unifiedActivityGroup: some View {
         activityGroup(
             header: "工作过程",
-            footer: "统一设置：本机与远程会话共用这一套。四档对应官方 Chat：简洁仅组头摘要；标准组头+实时摘要；详细运行中平铺；完全展开无组头且历史过程直接可见。收起只隐藏过程，最终回复及用量与文件卡仍保留。",
+            footer: "统一设置：本机与远程会话共用这一套。四档对应官方 Chat：简洁仅组头摘要（无实时详情、无思考首行预览）；标准组头+运行中实时详情+已结算思考首行预览；详细运行中与最近完成轮次平铺、历史轮次分组；完全展开无组头全平铺+已结算思考首行预览且不整轮收起。收起只隐藏过程，最终回复及用量与文件卡仍保留。",
             show: Binding(get: { settings.showWorkProcess },
                          set: { value in guard value != settings.showWorkProcess else { return }; settings.showWorkProcess = value }),
             mode: Binding(get: { settings.workStepsMode },
                           set: { value in guard value != settings.workStepsMode else { return }; settings.workStepsMode = value }),
+            collapse: Binding(get: { settings.collapseTiming },
+                              set: { value in guard value != settings.collapseTiming else { return }; settings.collapseTiming = value }),
             folded: Binding(get: { settings.foldedReplies },
                             set: { value in guard value != settings.foldedReplies else { return }; settings.foldedReplies = value })
         )
@@ -202,6 +204,13 @@ struct SettingsConversationDisplayPage: View {
                     settings.setWorkStepsMode(newValue, for: backend)
                 }
             ),
+            collapse: Binding(
+                get: { settings.collapseTiming(for: backend) },
+                set: { newValue in
+                    guard newValue != settings.collapseTiming(for: backend) else { return }
+                    settings.setCollapseTiming(newValue, for: backend)
+                }
+            ),
             folded: Binding(
                 get: { settings.foldedReplies(for: backend) },
                 set: { newValue in
@@ -216,6 +225,7 @@ struct SettingsConversationDisplayPage: View {
                                footer: String,
                                show: Binding<Bool>,
                                mode: Binding<OfficialWorkStepsMode>,
+                               collapse: Binding<OfficialCollapseTiming>,
                                folded: Binding<OfficialFoldedReplies>) -> some View {
         return HMSettingsGroup(header: header, footer: footer) {
             HMSettingsToggleRow(
@@ -226,7 +236,8 @@ struct SettingsConversationDisplayPage: View {
                 isOn: show
             )
             HMSettingsDivider(inset: .control)
-            HMSettingControlBlock(title: "工作步骤展示", subtitle: modeDescription(mode.wrappedValue)) {
+            HMSettingControlBlock(title: "工作步骤展示",
+                                  subtitle: "选择希望看到多少工具调用细节 · " + modeDescription(mode.wrappedValue)) {
                 HMSegmentedPicker(
                     options: OfficialWorkStepsMode.allCases,
                     selection: mode,
@@ -236,17 +247,30 @@ struct SettingsConversationDisplayPage: View {
                 .disabled(!show.wrappedValue)
             }
             HMSettingsDivider(inset: .control)
-            HMSettingControlBlock(
-                title: "收起后显示的回复",
-                subtitle: foldedDescription(folded.wrappedValue)
-            ) {
+            HMSettingControlBlock(title: "工作步骤收起时机", subtitle: "选择何时自动收起工作步骤") {
                 HMSegmentedPicker(
-                    options: OfficialFoldedReplies.allCases,
-                    selection: folded,
+                    options: OfficialCollapseTiming.allCases,
+                    selection: collapse,
                     title: { $0.title }
                 )
                 .opacity(show.wrappedValue ? 1 : 0.4)
                 .disabled(!show.wrappedValue)
+            }
+            // 官方 TranscriptViewRow：verbose 永不折叠整轮，隐藏「收起后显示的回复」行。
+            if mode.wrappedValue != .verbose {
+                HMSettingsDivider(inset: .control)
+                HMSettingControlBlock(
+                    title: "收起后显示的回复",
+                    subtitle: "工作步骤收起后，保留哪些助手回复 · " + foldedDescription(folded.wrappedValue)
+                ) {
+                    HMSegmentedPicker(
+                        options: OfficialFoldedReplies.allCases,
+                        selection: folded,
+                        title: { $0.title }
+                    )
+                    .opacity(show.wrappedValue ? 1 : 0.4)
+                    .disabled(!show.wrappedValue)
+                }
             }
         }
     }
@@ -254,20 +278,20 @@ struct SettingsConversationDisplayPage: View {
     private func modeDescription(_ mode: OfficialWorkStepsMode) -> String {
         switch mode {
         case .compact:
-            return "显示组头摘要，不显示实时详情与思考预览；组正文手动打开。"
+            return "仅组头摘要；无实时详情、无思考首行预览，组正文手动打开。"
         case .standard:
-            return "显示组头摘要与标准模式实时详情、已结算思考首行预览；组正文手动打开。"
+            return "组头摘要 + 运行中实时详情 + 已结算思考首行预览；组正文手动打开。"
         case .detailed:
-            return "运行中轮次不显示组头并直接显示过程正文；历史轮次保留组头，正文手动打开。"
+            return "运行中与最近完成轮次平铺（无组头）；历史轮次分组，正文手动打开。"
         case .verbose:
-            return "无组头；运行与历史过程全部直接显示；单独步骤仍需手动打开，不整轮收起。"
+            return "无组头全平铺；运行与历史过程直接显示、不整轮收起；已结算思考显示首行预览。"
         }
     }
 
     private func foldedDescription(_ folded: OfficialFoldedReplies) -> String {
         switch folded {
         case .final:
-            return "收起工作过程时只保留最终回复；阶段回复随过程隐藏，展开后按原位置显示。手机默认。"
+            return "收起工作过程时只保留最终回复；阶段回复随过程隐藏，展开后按原位置显示。"
         case .all:
             return "官方默认：所有助手回复保持可见，只收起思考、工具、重试与过程组。"
         }
@@ -275,14 +299,14 @@ struct SettingsConversationDisplayPage: View {
 
     @ViewBuilder
     private var usageGroups: some View {
-        let footer = "详细显示轮次、步数、速度、总 token、缓存命中与上下文占用；简洁只显示速度、缓存命中与上下文占用（每轮详细显示用量、简洁只显示时间）。"
+        let footer = "选择性能与用量信息展示的详细程度。详细显示轮次、步数、速度、总 token、缓存命中与上下文占用；简洁只显示速度、缓存命中与上下文占用（每轮详细显示用量、简洁只显示时间）。"
         if settings.activityDisplayScope == .unified {
-            usageGroup(header: "用量与性能", footer: footer, selection: $settings.usageDetail)
+            usageGroup(header: "性能与用量", footer: footer, selection: $settings.usageDetail)
         } else {
-            usageGroup(header: "用量与性能 · 本机手机",
+            usageGroup(header: "性能与用量 · 本机手机",
                        footer: footer + "只影响本机手机上的底部统计条、明细与每轮用量；远程电脑使用自己的口径。",
                        selection: usageBinding(for: .local))
-            usageGroup(header: "用量与性能 · 远程电脑",
+            usageGroup(header: "性能与用量 · 远程电脑",
                        footer: footer + "只影响远程电脑会话的底部统计条、明细与每轮用量；修改这里不会影响本机手机。",
                        selection: usageBinding(for: .remote))
         }
@@ -302,7 +326,8 @@ struct SettingsConversationDisplayPage: View {
                             footer: String,
                             selection: Binding<UsageDetail>) -> some View {
         return HMSettingsGroup(header: header, footer: footer) {
-            HMSettingControlBlock(title: "底部与每轮显示") {
+            HMSettingControlBlock(title: "底部与每轮显示",
+                                  subtitle: "选择性能与用量信息展示的详细程度") {
                 HMSegmentedPicker(
                     options: UsageDetail.allCases,
                     selection: selection,

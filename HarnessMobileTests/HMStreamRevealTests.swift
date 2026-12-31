@@ -1065,3 +1065,41 @@ final class HMStreamRevealQueueTests: XCTestCase {
         XCTAssertFalse(box.consumeSettledEdge())
     }
 }
+
+/// HMStreamRevealPrefix（build 127）：揭示分支按 revealed 取 AttributedString 前缀。
+final class HMStreamRevealPrefixTests: XCTestCase {
+    func testPrefixLengthClampsRevealedToTextBounds() {
+        XCTAssertEqual(HMStreamRevealPrefix.length(revealed: 5, total: 10), 5)
+        XCTAssertEqual(HMStreamRevealPrefix.length(revealed: 0, total: 10), 0)
+        XCTAssertEqual(HMStreamRevealPrefix.length(revealed: -3, total: 10), 0)
+        XCTAssertEqual(HMStreamRevealPrefix.length(revealed: 99, total: 10), 10)
+        XCTAssertEqual(HMStreamRevealPrefix.length(revealed: 3, total: 0), 0)
+        XCTAssertEqual(HMStreamRevealPrefix.length(revealed: 3, total: -5), 0)
+    }
+
+    func testPrefixCacheSlicesByCharacterCountAndRebuildsOnTextChange() {
+        let cache = HMStreamRevealPrefixCache()
+        // 你(1)好(2)a(3)b(4)c(5)😀(6)x(7)y(8)z(9)\n(10)第(11)二(12)行(13)
+        let text = AttributedString("你好abc😀xyz\n第二行")
+        let total = text.characters.count
+        XCTAssertEqual(total, 13)
+        XCTAssertEqual(String(cache.prefix(of: text, revealed: 0).characters), "")
+        XCTAssertEqual(String(cache.prefix(of: text, revealed: 3).characters), "你好a")
+        XCTAssertEqual(String(cache.prefix(of: text, revealed: 5).characters), "你好abc")
+        // emoji 作为一个 grapheme 计 1 字符，不会切在字符中间。
+        XCTAssertEqual(String(cache.prefix(of: text, revealed: 6).characters), "你好abc😀")
+        XCTAssertEqual(cache.prefix(of: text, revealed: total).characters.count, total)
+        // 越界 / 负值 clamp 到完整 / 空前缀。
+        XCTAssertEqual(cache.prefix(of: text, revealed: total + 99).characters.count, total)
+        XCTAssertEqual(cache.prefix(of: text, revealed: -4).characters.count, 0)
+        // 文本变化（新 chunk 到达）→ 重建边界并按新文本切片。
+        let grown = AttributedString("你好abc😀xyz\n第二行追加")
+        XCTAssertEqual(String(cache.prefix(of: grown, revealed: 3).characters), "你好a")
+        XCTAssertEqual(cache.prefix(of: grown, revealed: grown.characters.count).characters.count,
+                       grown.characters.count)
+        // 空文本（含首次调用就是空文本）：始终返回空前缀，不越界。
+        let emptyCache = HMStreamRevealPrefixCache()
+        XCTAssertEqual(emptyCache.prefix(of: AttributedString(), revealed: 2).characters.count, 0)
+        XCTAssertEqual(cache.prefix(of: AttributedString(), revealed: 2).characters.count, 0)
+    }
+}

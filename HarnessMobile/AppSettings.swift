@@ -289,6 +289,9 @@ final class AppSettings: ObservableObject {
     static let foldedRepliesKey = "harness-mobile.settings.folded-replies.v1"
     static let localFoldedRepliesKey = "harness-mobile.settings.folded-replies-local.v1"
     static let remoteFoldedRepliesKey = "harness-mobile.settings.folded-replies-remote.v1"
+    static let collapseTimingKey = "harness-mobile.settings.collapse-timing.v1"
+    static let localCollapseTimingKey = "harness-mobile.settings.collapse-timing-local.v1"
+    static let remoteCollapseTimingKey = "harness-mobile.settings.collapse-timing-remote.v1"
     static let sendingBehaviorScopeKey = "harness-mobile.settings.sending-behavior-scope.v1"
     static let remoteBusyEnterModeKey = "harness-mobile.settings.remote-busy-enter.v1"
     static let separateRemoteBusyEnterModeKey = "harness-mobile.settings.remote-busy-enter-separate.v1"
@@ -405,6 +408,19 @@ final class AppSettings: ObservableObject {
         didSet { persistOptional(remoteFoldedRepliesOverride?.rawValue, key: Self.remoteFoldedRepliesKey) }
     }
 
+    /// 官方默认「回答结束后」自动收起；「下次有新消息时」在 detailed 下延迟收起最新完成轮次。
+    @Published var collapseTiming: OfficialCollapseTiming {
+        didSet { defaults.set(collapseTiming.rawValue, forKey: Self.collapseTimingKey) }
+    }
+
+    @Published private var localCollapseTimingOverride: OfficialCollapseTiming? {
+        didSet { persistOptional(localCollapseTimingOverride?.rawValue, key: Self.localCollapseTimingKey) }
+    }
+
+    @Published private var remoteCollapseTimingOverride: OfficialCollapseTiming? {
+        didSet { persistOptional(remoteCollapseTimingOverride?.rawValue, key: Self.remoteCollapseTimingKey) }
+    }
+
     /// 发送行为作用范围：默认统一；切换只写 scope key，不清除已保存的本机引擎设置或远程偏好。
     @Published var sendingBehaviorScope: SendingBehaviorScope {
         didSet { defaults.set(sendingBehaviorScope.rawValue, forKey: Self.sendingBehaviorScopeKey) }
@@ -456,7 +472,12 @@ final class AppSettings: ObservableObject {
         self.imageSendQuality = ImageSendQuality(rawValue: defaults.string(forKey: Self.imageQualityKey) ?? "") ?? .high
 
         // 旧三档/展开方式只用于一次性迁移；新键存在后一律以新模型为准。
-        let migratedBase = Self.migrate(visibility: legacyVisibility, expansion: legacyExpansion)
+        // 新装（从未写过旧键）按官方默认 detailed；已有旧键的升级仍按旧三档迁移（不改坏迁移路径）。
+        let hasLegacyModeKeys = defaults.object(forKey: Self.activityVisibilityKey) != nil
+            || defaults.object(forKey: Self.activityExpansionKey) != nil
+        let migratedBase: (show: Bool, mode: OfficialWorkStepsMode) = hasLegacyModeKeys
+            ? Self.migrate(visibility: legacyVisibility, expansion: legacyExpansion)
+            : (show: true, mode: OfficialWorkStepsMode.detailed)
         let storedShow = defaults.object(forKey: Self.showWorkProcessKey) as? Bool
         let storedMode = defaults.string(forKey: Self.workStepsModeKey).flatMap { OfficialWorkStepsMode(rawValue: $0) }
         self.showWorkProcess = storedShow ?? migratedBase.show
@@ -493,11 +514,17 @@ final class AppSettings: ObservableObject {
         }
 
         self.foldedReplies = defaults.string(forKey: Self.foldedRepliesKey)
-            .flatMap { OfficialFoldedReplies(rawValue: $0) } ?? .final
+            .flatMap { OfficialFoldedReplies(rawValue: $0) } ?? .all
         self.localFoldedRepliesOverride = defaults.string(forKey: Self.localFoldedRepliesKey)
             .flatMap { OfficialFoldedReplies(rawValue: $0) }
         self.remoteFoldedRepliesOverride = defaults.string(forKey: Self.remoteFoldedRepliesKey)
             .flatMap { OfficialFoldedReplies(rawValue: $0) }
+        self.collapseTiming = defaults.string(forKey: Self.collapseTimingKey)
+            .flatMap { OfficialCollapseTiming(rawValue: $0) } ?? .completion
+        self.localCollapseTimingOverride = defaults.string(forKey: Self.localCollapseTimingKey)
+            .flatMap { OfficialCollapseTiming(rawValue: $0) }
+        self.remoteCollapseTimingOverride = defaults.string(forKey: Self.remoteCollapseTimingKey)
+            .flatMap { OfficialCollapseTiming(rawValue: $0) }
         self.sendingBehaviorScope = SendingBehaviorScope(rawValue: defaults.string(forKey: Self.sendingBehaviorScopeKey) ?? "") ?? .unified
         let storedRemoteBusyRaw = defaults.string(forKey: Self.remoteBusyEnterModeKey)
         self.remoteBusyEnterMode = storedRemoteBusyRaw.flatMap { BusyEnterMode(rawValue: $0) } ?? .queue
@@ -597,6 +624,20 @@ final class AppSettings: ObservableObject {
         }
     }
 
+    func collapseTiming(for backend: ActivityDisplayBackend) -> OfficialCollapseTiming {
+        guard activityDisplayScope == .separate else { return collapseTiming }
+        switch backend {
+        case .local: return localCollapseTimingOverride ?? collapseTiming
+        case .remote: return remoteCollapseTimingOverride ?? collapseTiming
+        }
+    }
+
+    /// 官方 ChatPresentationPolicy（mode × collapseTiming × foldedReplies）；视图只消费该策略。
+    func presentationPolicy(for backend: ActivityDisplayBackend) -> OfficialPresentationPolicy {
+        workStepsMode(for: backend).policy(collapseTiming: collapseTiming(for: backend),
+                                           foldedReplies: foldedReplies(for: backend))
+    }
+
     func setShowWorkProcess(_ value: Bool, for backend: ActivityDisplayBackend) {
         guard activityDisplayScope == .separate else { showWorkProcess = value; return }
         switch backend {
@@ -618,6 +659,14 @@ final class AppSettings: ObservableObject {
         switch backend {
         case .local: localFoldedRepliesOverride = value
         case .remote: remoteFoldedRepliesOverride = value
+        }
+    }
+
+    func setCollapseTiming(_ value: OfficialCollapseTiming, for backend: ActivityDisplayBackend) {
+        guard activityDisplayScope == .separate else { collapseTiming = value; return }
+        switch backend {
+        case .local: localCollapseTimingOverride = value
+        case .remote: remoteCollapseTimingOverride = value
         }
     }
 
