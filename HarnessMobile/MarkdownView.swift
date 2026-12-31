@@ -44,14 +44,6 @@ enum HMMarkdownStyle {
     static let quoteBarWidth: CGFloat = 3
     static let quoteBarCornerRadius: CGFloat = 1.5
     static let quoteVertical: CGFloat = HMChatMetrics.compact
-    /// 表格：字号 15pt（subheadline）、列距 20pt（TranscriptMetrics.turn）、行距 10pt、单元格最大宽 220pt。
-    static let tableFontSize: CGFloat = 15
-    static let tableColumnSpacing: CGFloat = 20
-    static let tableRowSpacing: CGFloat = 10
-    static let tableCellMaxWidth: CGFloat = 220
-    /// 表格列最小宽度（空列 / 单字符列不塌缩）。
-    static let tableMinColumnWidth: CGFloat = 40
-    static let tableRuleInset: CGFloat = 6
 
     /// 链接 / 文件名强调色：OpenCode ThemePalette.link（system 主题 tint：浅 #007AFF / 深 #0A84FF）。
     /// 我们的 HMColor.accent 收敛为墨色（与正文同色），无法表达“文件名颜色不同”，
@@ -633,34 +625,45 @@ final class HMMarkdownInlineCache: @unchecked Sendable {
 struct HMMarkdownText: View {
     @EnvironmentObject private var settings: AppSettings
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.hmStreamTailMessageID) private var streamTailMessageID
     let text: String
-    /// 流式参数：最后一个可揭示块（prose / 列表末行 / 引用）启用「尾行 hold + glyph 前沿揭示」，
-    /// 新到达块做一次性淡入；生成结束后若仍有未打完的字，继续排水打完再切普通 Text。
+    /// 流式参数：整条流式消息按最终渲染顺序全局揭示（prose / 列表每行 / 引用逐字；代码 / 表格 /
+    /// 分隔线原子块轮到才出现）；新到达块做一次性淡入；生成结束后跨块排水打完再切普通 Text。
     /// 历史消息完全走原路径，零额外时钟与渲染开销。
     var isStreaming: Bool = false
-    /// 消息 / 文本身份：变化时揭示前沿立即对齐全文（不重播旧动画）。缺省空串由视图身份保证隔离。
+    /// 消息 / 文本身份：变化时揭示队列立即对齐全文（不重播旧动画）。缺省空串由视图身份保证隔离。
     var revealID: String = ""
     /// 该条 ChatMessage 的 UUID（仅 MessageBubble 路径提供）：用于「新消息到达 → 立即结束排水」判定。
     var trackedTailID: UUID? = nil
+    /// 揭示全部落定（切回普通 Text）时异步回调：MessageBubble 据此再显示尾部 / 复制按钮。
+    var onRevealSettled: (() -> Void)? = nil
     /// 解析结果缓存：只在文本真正变化时重新解析；父视图（例如流式输出时的 ChatView）重绘时，
     /// 历史消息不会在每次 token 到达时被重复解析/重新排版，保证长会话 VStack 渲染仍然轻量。
     @State private var blocks: [HMMarkdownBlock]
-    /// 流式块级到达记录（引用语义）：只在 isStreaming 时把首次出现的渲染项标为「到达」。
+    /// 流式块级到达记录（引用语义）：只在揭示期间把首次出现的渲染项标为「到达」。
     @State private var arrivals = HMStreamArrivalTracker()
-    /// 揭示状态盒（引用语义）：跨「流式 → 排水 → 普通 Text」存活；生成结束后靠 `isRevealing` 决定是否继续挂揭示视图。
+    /// 揭示状态盒（引用语义）：跨「流式 → 排水 → 普通 Text」存活；队列 / 游标在盒内，跨块不重建。
     @State private var revealBox = HMStreamRevealBox()
-    /// 排水完成时由揭示视图回调递增，触发 body 重算 → 切回普通 Text（恢复可选中）。
-    @State private var revealFinishTick = 0
+    /// 揭示回调（块边界 / 排水完成）由揭示视图异步递增，触发 body 重算 → 切下一块或切回普通 Text。
+    @State private var revealTick = 0
 
-    init(text: String, isStreaming: Bool = false, revealID: String = "", trackedTailID: UUID? = nil) {
+    init(text: String, isStreaming: Bool = false, revealID: String = "", trackedTailID: UUID? = nil,
+         onRevealSettled: (() -> Void)? = nil) {
         self.text = text
         self.isStreaming = isStreaming
         self.revealID = revealID
         self.trackedTailID = trackedTailID
+        self.onRevealSettled = onRevealSettled
         _blocks = State(initialValue: HMMarkdownBlockCache.shared.blocks(for: text))
     }
 
     private var bodySize: CGFloat { HMChatMetrics.scaled(HMChatMetrics.bodySize, by: settings.chatFontScale) }
+
+    /// 时间线尾条判定：`@Entry hmStreamTailMessageID` 与 trackedTailID 不等（新消息到达）→ 立即对齐全文。
+    private var streamIsTail: Bool {
+        guard let tail = streamTailMessageID, let tracked = trackedTailID else { return true }
+        return tail == tracked
+    }
 
     private enum RenderItemKind: String {
         case prose, list, quote, table, code, rule
@@ -696,13 +699,6 @@ struct HMMarkdownText: View {
         }
     }
 
-    /// 揭示模式：plain = 普通 Text；streaming = 生成中逐字；draining = 生成已结束、把剩余字符按限速打完。
-    private enum RevealMode {
-        case plain
-        case streaming
-        case draining
-    }
-
     /// 渲染项身份 = 种类 + 首块在 `blocks` 中的下标：流式追加只改变最后一项的内容，
     /// 已存在项的 id 不变（替代原先 `ForEach(0..<items.count)` 的 index 身份，避免重挂载 / 丢状态）。
     private struct RenderEntry: Identifiable {
@@ -710,7 +706,22 @@ struct HMMarkdownText: View {
         let item: RenderItem
     }
 
-    private var renderItems: [RenderEntry] {
+    /// 渲染计划：渲染项 + 全局揭示单元（按最终渲染顺序展开；随 blocks 在 body 内重建，解析与行内样式走缓存）。
+    /// 揭示进度不在此处：它由 `HMStreamRevealBox`（引用语义）的全局字符游标单独驱动，
+    /// 每帧只重绘当前揭示单元，不重排 / 不重解析全部块。
+    private struct RenderPlan {
+        let items: [RenderEntry]
+        let units: [HMStreamRevealUnit]
+        let startOffsets: [Int]
+        let indexByID: [String: Int]
+
+        func unit(_ id: String) -> (unit: HMStreamRevealUnit, startOffset: Int)? {
+            guard let index = indexByID[id] else { return nil }
+            return (units[index], startOffsets[index])
+        }
+    }
+
+    private static func makeRenderItems(from blocks: [HMMarkdownBlock]) -> [RenderEntry] {
         var items: [RenderEntry] = []
         var prose: [HMMarkdownBlock] = []
         var proseStart = 0
@@ -762,52 +773,167 @@ struct HMMarkdownText: View {
         return items
     }
 
+    /// 把渲染项展开为全局揭示单元：
+    /// - prose / 引用各 1 个可揭示单元；列表每行 1 个可揭示单元（id "渲染项 id#行号"）；
+    /// - 代码 / 表格 / 分隔线为原子单元（charCount 0，游标轮到才出现）。
+    /// 全局字符流按可揭示单元的 charCount 累加；原子单元的 startOffset 不消耗字符。
+    private static func makePlan(from blocks: [HMMarkdownBlock]) -> RenderPlan {
+        let items = makeRenderItems(from: blocks)
+        var units: [HMStreamRevealUnit] = []
+        for entry in items {
+            switch entry.item {
+            case .prose(let textBlocks):
+                units.append(HMStreamRevealUnit(id: entry.id, isRevealable: true,
+                                                charCount: proseCharacterCount(textBlocks)))
+            case .list(let listBlocks):
+                for (rowIndex, block) in listBlocks.enumerated() {
+                    units.append(HMStreamRevealUnit(id: "\(entry.id)#\(rowIndex)", isRevealable: true,
+                                                    charCount: listCharacterCount(block)))
+                }
+            case .quote(let content):
+                units.append(HMStreamRevealUnit(id: entry.id, isRevealable: true,
+                                                charCount: inlineCharacterCount(content, style: .quote)))
+            case .table, .code, .rule:
+                units.append(HMStreamRevealUnit(id: entry.id, isRevealable: false, charCount: 0))
+            }
+        }
+        var startOffsets: [Int] = []
+        startOffsets.reserveCapacity(units.count)
+        var indexByID: [String: Int] = [:]
+        indexByID.reserveCapacity(units.count)
+        var offset = 0
+        for (index, unit) in units.enumerated() {
+            startOffsets.append(offset)
+            indexByID[unit.id] = index
+            if unit.isRevealable { offset += unit.charCount }
+        }
+        return RenderPlan(items: items, units: units, startOffsets: startOffsets, indexByID: indexByID)
+    }
+
+    /// 行内字符数：与视图构造走同一解析与缓存（字号不影响 Markdown 解析出的字符，固定 17 命中缓存）。
+    private static func inlineCharacterCount(_ source: String, style: HMMarkdownInlineStyle) -> Int {
+        HMMarkdownInlineCache.shared.attributed(source: source, fontSize: 17, style: style).characters.count
+    }
+
+    /// 连续 prose（段落 + 标题以 "\n\n" 拼接）的字符数，与 `combinedAttributed` 的拼接一致。
+    private static func proseCharacterCount(_ blocks: [HMMarkdownBlock]) -> Int {
+        var count = 0
+        var isFirst = true
+        for block in blocks {
+            switch block {
+            case .paragraph(let content):
+                if !isFirst { count += 2 }
+                count += inlineCharacterCount(content, style: .body)
+                isFirst = false
+            case .heading(let level, let content):
+                if !isFirst { count += 2 }
+                count += inlineCharacterCount(content, style: level == 1 ? .headingBold : .headingSemibold)
+                isFirst = false
+            default:
+                continue
+            }
+        }
+        return count
+    }
+
+    private static func listCharacterCount(_ block: HMMarkdownBlock) -> Int {
+        switch block {
+        case .bullet(_, let text), .ordered(_, _, let text):
+            return inlineCharacterCount(text, style: .body)
+        case .task(_, let state, let text):
+            return inlineCharacterCount(text, style: state == .done ? .listDone : .body)
+        default:
+            return 0
+        }
+    }
+
     var body: some View {
-        let items = renderItems
-        let _ = revealFinishTick
-        // 揭示目标 = 最后一个可逐字揭示的块（prose / 列表 / 引用）；它即使后面已经开始出现
-        // 代码块 / 表格，也继续把自己的前沿放完（不因结构变化整段弹出）。
-        let revealTargetID: String? = items.last(where: { $0.item.isRevealable })?.id
-        // 生成中 → 揭示；生成结束但状态盒仍在揭示（排水未完成）→ 继续挂载排水；否则普通 Text。
-        // 注意：这里读的是状态盒（引用语义）的 isRevealing，生成结束的那一帧它仍为 true，
-        // 所以不会出现「完成帧先闪一次全文再排水」的跳变。
-        let revealMode: RevealMode = (isStreaming || revealBox.isRevealing)
-            ? (isStreaming ? .streaming : .draining)
-            : .plain
+        let plan = Self.makePlan(from: blocks)
+        let _ = revealTick
+        let snapshot = revealSnapshot(plan)
+        let visibleItems = plan.items.filter { entryVisible($0, progress: snapshot.progress) }
+        let arrivalStreaming = isStreaming || snapshot.revealing
         VStack(alignment: .leading, spacing: HMChatMetrics.paragraphGap) {
-            ForEach(items) { entry in
-                HMBlockArrivalFade(arriving: arrivals.arrive(entry.id, streaming: isStreaming),
+            ForEach(visibleItems) { entry in
+                HMBlockArrivalFade(arriving: arrivals.arrive(entry.id, streaming: arrivalStreaming),
                                    reduceMotion: reduceMotion) {
-                    itemView(entry.item,
-                             revealMode: entry.id == revealTargetID ? revealMode : .plain,
-                             revealKey: entry.id)
+                    itemView(entry, plan: plan, progress: snapshot.progress)
                 }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .tint(HMMarkdownStyle.accent)
         .textSelection(.enabled)
-        .onChange(of: text) { newValue in
+        .onAppear { notifySettledIfNeeded() }
+        .onChange(of: text) { _, newValue in
             blocks = HMMarkdownBlockCache.shared.blocks(for: newValue)
         }
         .onChange(of: isStreaming) { _, streaming in
             if !streaming { arrivals.reset() }
+            notifySettledIfNeeded()
+        }
+        .onChange(of: reduceMotion) { _, _ in notifySettledIfNeeded() }
+        .onChange(of: streamTailMessageID) { _, _ in notifySettledIfNeeded() }
+        .onChange(of: revealID) { _, _ in notifySettledIfNeeded() }
+        .onChange(of: revealTick) { _, _ in
+            notifySettledIfNeeded()
+        }
+    }
+
+    /// 每个单元的进度快照（不可变，传给子视图构造）：未轮到的不渲染，当前单元挂揭示视图，其余普通 Text。
+    private struct RevealSnapshot {
+        let revealing: Bool
+        let progress: [String: HMStreamRevealUnitProgress]
+    }
+
+    /// 同步整个揭示队列（幂等）：流式保留进度；完成进入 / 继续排水；
+    /// reduceMotion / 非尾条（新消息到达）/ 历史 / 消息身份变化 → 立即对齐全文。
+    private func revealSnapshot(_ plan: RenderPlan) -> RevealSnapshot {
+        revealBox.sync(units: plan.units,
+                       revealID: revealID,
+                       isStreaming: isStreaming,
+                       reduceMotion: reduceMotion,
+                       isTail: streamIsTail)
+        // body 级 snap（排水期间切 reduceMotion / 新消息到达 / 消息身份变化 / 重分类追平）没有
+        // isStreaming 变化也没有 revealTick：消费一次「revealing → 落定」边沿，异步补 onRevealSettled。
+        if revealBox.consumeSettledEdge() { notifySettledIfNeeded() }
+        guard revealBox.isRevealing else { return RevealSnapshot(revealing: false, progress: [:]) }
+        var progress: [String: HMStreamRevealUnitProgress] = [:]
+        progress.reserveCapacity(plan.units.count)
+        for unit in plan.units {
+            progress[unit.id] = revealBox.progress(of: unit.id)
+        }
+        return RevealSnapshot(revealing: true, progress: progress)
+    }
+
+    /// 渲染项是否已轮到：已轮到的单元才渲染（游标之后的块不占位、不提前露出）。
+    private func entryVisible(_ entry: RenderEntry,
+                              progress: [String: HMStreamRevealUnitProgress]) -> Bool {
+        guard !progress.isEmpty else { return true }
+        switch entry.item {
+        case .list(let listBlocks):
+            return listBlocks.indices.contains { index in
+                progress["\(entry.id)#\(index)"] != .hidden
+            }
+        default:
+            return progress[entry.id] != .hidden
         }
     }
 
     @ViewBuilder
-    private func itemView(_ item: RenderItem, revealMode: RevealMode, revealKey: String) -> some View {
-        switch item {
+    private func itemView(_ entry: RenderEntry, plan: RenderPlan,
+                          progress: [String: HMStreamRevealUnitProgress]) -> some View {
+        switch entry.item {
         case .prose(let textBlocks):
             // 单个 Text 承载整段连续文本：SwiftUI 的 `.textSelection(.enabled)` 只能在同一个
             // Text 内跨行拖动选择；原先每块/每行独立 Text 会把选区截断在单行或单块。
-            proseView(textBlocks, revealMode: revealMode, revealKey: revealKey)
+            proseView(textBlocks, unitID: entry.id, plan: plan, progress: progress)
         case .list(let listBlocks):
-            listView(listBlocks, revealMode: revealMode, revealKey: revealKey)
+            listView(listBlocks, entryID: entry.id, plan: plan, progress: progress)
         case .quote(let content):
             HMMarkdownQuoteView(content: content,
                                 scale: settings.chatFontScale,
-                                reveal: revealParams(for: revealMode, key: revealKey))
+                                reveal: revealParams(for: entry.id, plan: plan, progress: progress))
         case .table(let header, let rows):
             HMMarkdownTableBlockView(header: header, rows: rows, scale: settings.chatFontScale)
         case .code(let language, let content):
@@ -818,42 +944,56 @@ struct HMMarkdownText: View {
         }
     }
 
-    /// 组装揭示参数：`revealMode == .plain` 返回 nil（走普通 Text）。
-    /// `onFinished` 只在排水完成时由揭示视图异步回调一次 → 递增 `revealFinishTick` 触发 body 重算 → 切回普通 Text。
-    private func revealParams(for mode: RevealMode, key: String) -> HMStreamRevealParams? {
-        guard mode != .plain else { return nil }
+    /// 组装当前揭示单元的揭示参数：仅 `.revealing` 的单元返回非 nil（其余走普通 Text / 整块显示）。
+    /// `onBoundary` / `onFinished` 由揭示视图异步回调 → 递增 `revealTick` 触发 body 重算
+    /// （切下一块 / 切回普通 Text，一次块边界一次重算，不是每帧）。
+    private func revealParams(for unitID: String, plan: RenderPlan,
+                              progress: [String: HMStreamRevealUnitProgress]) -> HMStreamRevealParams? {
+        guard progress[unitID] == .revealing, let resolved = plan.unit(unitID) else { return nil }
         return HMStreamRevealParams(box: revealBox,
                                     revealID: revealID,
                                     trackedTailID: trackedTailID,
-                                    key: key,
-                                    isStreaming: mode == .streaming,
+                                    key: unitID,
+                                    startOffset: resolved.startOffset,
+                                    charCount: resolved.unit.charCount,
+                                    isStreaming: isStreaming,
                                     reduceMotion: reduceMotion,
-                                    onFinished: { revealFinishTick &+= 1 })
+                                    onBoundary: { revealTick &+= 1 },
+                                    onFinished: { revealTick &+= 1 })
     }
 
-    /// 最后一段 prose：流式 / 排水时走 glyph 前沿揭示（全文照常布局，只改绘制）；其余走原 Text 路径。
-    private func proseView(_ textBlocks: [HMMarkdownBlock], revealMode: RevealMode, revealKey: String) -> some View {
+    /// 当前揭示单元的 prose：只剩它轮到（.revealing）时走 glyph 前沿揭示（全文照常布局，只改绘制）；
+    /// 已完成或未轮到（后者不会渲染）走普通 Text 路径。
+    private func proseView(_ textBlocks: [HMMarkdownBlock], unitID: String, plan: RenderPlan,
+                           progress: [String: HMStreamRevealUnitProgress]) -> some View {
         return HMStreamRevealText(attributed: combinedAttributed(textBlocks),
                                   lineSpacing: HMChatMetrics.bodyLineSpacing(scale: settings.chatFontScale),
                                   holdFont: HMChatMetrics.bodyFont(scale: settings.chatFontScale),
-                                  reveal: revealParams(for: revealMode, key: revealKey))
+                                  reveal: revealParams(for: unitID, plan: plan, progress: progress))
     }
 
-    /// 列表：只有最后一行（正在增长的那一条）挂揭示，key 带行号 → 新条目出现时从 0 逐字重启；
-    /// 旧条目失去揭示目标即切回普通 Text（完整显示）。
+    /// 列表：每行是全局队列里的独立单元（id "渲染项 id#行号"），逐行依次揭示；
+    /// 未轮到的行不渲染，已完成的行走普通 Text，当前行挂揭示参数。
     @ViewBuilder
-    private func listView(_ listBlocks: [HMMarkdownBlock], revealMode: RevealMode, revealKey: String) -> some View {
-        let lastIndex = listBlocks.count - 1
+    private func listView(_ listBlocks: [HMMarkdownBlock], entryID: String, plan: RenderPlan,
+                          progress: [String: HMStreamRevealUnitProgress]) -> some View {
         VStack(alignment: .leading, spacing: HMMarkdownStyle.listGap) {
             ForEach(0..<listBlocks.count, id: \.self) { rowIndex in
-                HMMarkdownListRow(block: listBlocks[rowIndex],
-                                  scale: settings.chatFontScale,
-                                  reveal: rowIndex == lastIndex
-                                    ? revealParams(for: revealMode, key: "\(revealKey)#\(rowIndex)")
-                                    : nil)
+                let unitID = "\(entryID)#\(rowIndex)"
+                if progress.isEmpty || progress[unitID] != .hidden {
+                    HMMarkdownListRow(block: listBlocks[rowIndex],
+                                      scale: settings.chatFontScale,
+                                      reveal: revealParams(for: unitID, plan: plan, progress: progress))
+                }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// 揭示已落定（非流式且无未揭示字符）时异步回调：MessageBubble 据此显示尾部 / 复制按钮。
+    private func notifySettledIfNeeded() {
+        guard let onRevealSettled, !isStreaming, !revealBox.isRevealing else { return }
+        DispatchQueue.main.async(execute: onRevealSettled)
     }
 
     /// 把连续的段落/标题拼成单个 AttributedString，保留标题字号/字重与行内粗体、斜体、
@@ -901,7 +1041,7 @@ struct HMMarkdownText: View {
 struct HMMarkdownListRow: View {
     let block: HMMarkdownBlock
     let scale: CGFloat
-    /// 流式 / 排水期间：只有正在增长的最后一行带揭示参数（key 含行号）；其余行为 nil → 普通 Text。
+    /// 流式 / 排水期间：只有当前揭示行带揭示参数（key 含行号）；已完成 / 未轮到的行为 nil 或不渲染。
     var reveal: HMStreamRevealParams? = nil
 
     private var fontSize: CGFloat { HMChatMetrics.scaled(HMChatMetrics.bodySize, by: scale) }
@@ -983,154 +1123,7 @@ struct HMMarkdownQuoteView: View {
     }
 }
 
-/// 表格列宽计算（纯逻辑）：每列取表头与本列所有单元格单行固有宽的最大值并收敛到 [minWidth, maxWidth]；
-/// 先定列宽再由 Text 在该宽度内换行撑高行。算法与 DevChecks/markdown_table_replay.py 对照。
-enum HMMarkdownTableLayout {
-    static func columnWidths(header: [String], rows: [[String]], fontSize: CGFloat,
-                             maxWidth: CGFloat = HMMarkdownStyle.tableCellMaxWidth,
-                             minWidth: CGFloat = HMMarkdownStyle.tableMinColumnWidth,
-                             measure: (String, HMMarkdownInlineStyle, CGFloat) -> CGFloat) -> [CGFloat] {
-        let columns = max(header.count, rows.map { $0.count }.max() ?? 0)
-        guard columns > 0 else { return [] }
-        var widths = [CGFloat](repeating: minWidth, count: columns)
-        for column in 0..<columns {
-            var widest: CGFloat = 0
-            if column < header.count {
-                widest = max(widest, measure(header[column], .tableHeader, fontSize))
-            }
-            for row in rows where column < row.count {
-                widest = max(widest, measure(row[column], .tableCell, fontSize))
-            }
-            widths[column] = min(maxWidth, max(minWidth, widest.rounded(.up)))
-        }
-        return widths
-    }
-
-    /// UIKit 单行固有宽：沿用与 HMMarkdownInline.attributed 相同的行内语义（粗体加粗、行内代码 0.92× 等宽）。
-    static func measure(_ source: String, style: HMMarkdownInlineStyle, fontSize: CGFloat) -> CGFloat {
-        let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        let parsed = (try? AttributedString(markdown: source, options: options)) ?? AttributedString(source)
-        let baseWeight: UIFont.Weight = style == .tableHeader ? .semibold : .regular
-        let codeSize = max(11, fontSize * 0.92)
-        var width: CGFloat = 0
-        for run in parsed.runs {
-            let piece = String(parsed[run.range].characters)
-            guard !piece.isEmpty else { continue }
-            let intent = run.inlinePresentationIntent ?? []
-            let weight: UIFont.Weight = intent.contains(.stronglyEmphasized) ? .bold : baseWeight
-            let font: UIFont = intent.contains(.code)
-                ? UIFont.monospacedSystemFont(ofSize: codeSize, weight: weight)
-                : UIFont.systemFont(ofSize: fontSize, weight: weight)
-            width += (piece as NSString).size(withAttributes: [.font: font]).width
-        }
-        return width
-    }
-}
-
-final class HMMarkdownTableWidthBox {
-    let widths: [CGFloat]
-
-    init(widths: [CGFloat]) {
-        self.widths = widths
-    }
-}
-
-/// 列宽缓存：键 = 算法版本 + 字号 bitPattern + 上限 + 表头/各行单元格（数量与 UTF-8 长度前缀）；列宽只由文本与字号决定。
-final class HMMarkdownTableWidthCache: @unchecked Sendable {
-    static let shared = HMMarkdownTableWidthCache()
-
-    private let cache = NSCache<NSString, HMMarkdownTableWidthBox>()
-
-    private init() {
-        cache.countLimit = 512
-        cache.totalCostLimit = 2 * 1024 * 1024
-    }
-
-    func widths(header: [String], rows: [[String]], fontSize: CGFloat) -> [CGFloat] {
-        let maxWidth = HMMarkdownStyle.tableCellMaxWidth
-        var parts = ["t1", "\(Double(fontSize).bitPattern)", "\(Double(maxWidth).bitPattern)", "h\(header.count)"]
-        parts.append(contentsOf: header.map { "c\($0.utf8.count):\($0)" })
-        for row in rows {
-            parts.append("r\(row.count)")
-            parts.append(contentsOf: row.map { "c\($0.utf8.count):\($0)" })
-        }
-        let key = parts.joined(separator: "|") as NSString
-        if let hit = cache.object(forKey: key) {
-            return hit.widths
-        }
-        let value = HMMarkdownTableLayout.columnWidths(
-            header: header, rows: rows, fontSize: fontSize, maxWidth: maxWidth,
-            measure: HMMarkdownTableLayout.measure)
-        let cost = parts.reduce(0) { $0 + $1.utf8.count } + 128
-        cache.setObject(HMMarkdownTableWidthBox(widths: value), forKey: key, cost: cost)
-        return value
-    }
-}
-
-/// 管道表格：横向可滚动的确定性列布局（VStack 行 + HStack 单元格 + 显式列宽）。列宽先按全表单行固有宽算出
-/// （上限 220pt），Text 在确定宽度内换行，行高由行内最高单元格自然撑开；行距 10pt、列距 20pt。
-/// 不再用「Grid + maxWidth + fixedSize」：无界提议下列宽/行高分趟测量，文本折行后行高仍按单行计 → 相邻行叠印。
-struct HMMarkdownTableBlockView: View {
-    let header: [String]
-    let rows: [[String]]
-    let scale: CGFloat
-    private let columnWidths: [CGFloat]
-
-    init(header: [String], rows: [[String]], scale: CGFloat) {
-        self.header = header
-        self.rows = rows
-        self.scale = scale
-        self.columnWidths = HMMarkdownTableWidthCache.shared.widths(
-            header: header, rows: rows,
-            fontSize: HMChatMetrics.scaled(HMMarkdownStyle.tableFontSize, by: scale))
-    }
-
-    private var fontSize: CGFloat { HMChatMetrics.scaled(HMMarkdownStyle.tableFontSize, by: scale) }
-
-    private var tableWidth: CGFloat {
-        columnWidths.reduce(CGFloat(0), +) + CGFloat(max(0, columnWidths.count - 1)) * HMMarkdownStyle.tableColumnSpacing
-    }
-
-    var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            VStack(alignment: .leading, spacing: HMMarkdownStyle.tableRowSpacing) {
-                row(header, style: .tableHeader, showsRule: true)
-                ForEach(Array(rows.enumerated()), id: \.offset) { entry in
-                    row(entry.element, style: .tableCell, showsRule: entry.offset < rows.count - 1)
-                }
-            }
-            .frame(width: tableWidth, alignment: .leading)
-            .padding(HMChatMetrics.codePadding)
-        }
-        .background(HMColor.codeSurface, in: RoundedRectangle(cornerRadius: HMChatMetrics.cardCornerRadius, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: HMChatMetrics.cardCornerRadius, style: .continuous)
-                .strokeBorder(HMColor.hairline, lineWidth: 0.8)
-        )
-    }
-
-    private func row(_ cells: [String], style: HMMarkdownInlineStyle, showsRule: Bool) -> some View {
-        return HStack(alignment: .top, spacing: HMMarkdownStyle.tableColumnSpacing) {
-            ForEach(0..<columnWidths.count, id: \.self) { column in
-                cell(cells.indices.contains(column) ? cells[column] : "", column: column, style: style)
-            }
-        }
-        .frame(width: tableWidth, alignment: .leading)
-        .padding(.bottom, showsRule ? HMMarkdownStyle.tableRuleInset : 0)
-        .overlay(alignment: .bottom) {
-            if showsRule {
-                Rectangle().fill(HMColor.hairline).frame(height: 0.5)
-            }
-        }
-    }
-
-    private func cell(_ text: String, column: Int, style: HMMarkdownInlineStyle) -> some View {
-        return Text(HMMarkdownInlineCache.shared.attributed(source: text, fontSize: fontSize, style: style))
-            .lineSpacing(HMChatMetrics.codeLineSpacing(scale: scale))
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(width: columnWidths[column], alignment: .leading)
-    }
-}
+// 表格样式令牌 / 列宽布局 / 宽度缓存 / HMMarkdownTableBlockView 已拆到 MarkdownTable.swift。
 
 /// 代码块：顶部语言标签 + 复制按钮，正文等宽可横向滚动、可选中。
 struct HMCodeBlockView: View {

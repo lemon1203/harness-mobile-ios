@@ -1,6 +1,6 @@
 # XCTest 基建与第一批纯逻辑单测（task-51）
 
-状态：已落地 `HarnessMobileTests` unhosted 测试 target + 9 个测试文件（159 个用例）+
+状态：已落地 `HarnessMobileTests` unhosted 测试 target + 9 个测试文件（180 个用例）+
 CI 独立 `test` job。本机（Windows）无 swiftc/Xcode，未实际编译；首次编译验证在 CI。
 
 ## 1. 架构决策：unhosted 逻辑测试 target（不依赖 app target）
@@ -56,7 +56,7 @@ arm64/x86_64 runner 均可（测试代码本身不含 NodeMobile 引用）。
 `ChatTimelineWindow`（非 `@MainActor`）。全部测试方法均非隔离上下文，无需
 `@MainActor`；未使用 `@testable import`（同 module 直接编译，internal 可见）。
 
-## 3. 测试清单（9 文件 / 159 用例）
+## 3. 测试清单（9 文件 / 180 用例）
 
 | 文件 | 用例数 | 覆盖点 |
 | --- | --- | --- |
@@ -68,7 +68,7 @@ arm64/x86_64 runner 均可（测试代码本身不含 NodeMobile 引用）。
 | `RemoteHistoryModelsTests.swift` | 26 | JSON 助手（NSNumber 桥接/ rounding/非有限/NSNull/sortedKeys）；会话详情；历史行必填字段/text 回退拼接/未知块保留/tool-call 结构化与字符串 phase/内联图片 base64；页解析跳过坏行/缺 items 抛错/默认值；merge preferIncoming/mergeOlder 终态不回退/seq+id 稳定排序/幂等；toolPatches 更新 blocks 与 process steps/changedIDs/幂等/空补丁/未知 callId；metadataRowIDs 每轮最后正文助手行 |
 | `ModelProviderSupportTests.swift` | 15 | 容量 K/M 格式化；parse 空/合法/非法（0/负/小数/科学计数/超 Int64）；positiveInt JSON 容错；档位 canonical 排序+未知字母序；schema 不可得兜底；Gemini 协议收窄/回退/保序；reasoningError 全分支（禁用跳过/空档位/重复/缺 wire/仅 off/Gemini 锁定） |
 | `WebSearchEngineSpecsTests.swift` | 8 | 目录与默认顺序一致；normalizedOrder nil/空补齐、保序补缺、丢未知、去重、全反转保留、幂等；spec/title/keyField/badge/placeholder 文案 |
-| `HMStreamRevealTests.swift` | 24 | 揭示前沿（build 121 节奏修订）：常量区间（baseRate 26–30 字符/秒、maxRate 55–65、maxLag 1.2–2.0s、drainMaxRate ≤160、attachThreshold ≥120、hardBacklog ≥10,000、hardLag ≥60s）；首帧从 0 逐字（首帧只建基准，第 2 帧出第 1 字、约 1 字/帧）；中途 attach（首次观察 200 字）只留尾部 2 字；历史 / reduceMotion / 消息替换（非首次 messageID 变化）立即对齐；同一消息新揭示目标 restart 从 0；小 backlog 按 baseRate 逐字；200 字突发每帧 ≤2 字；生成结束 finish 进入排水（不 snap），排水每帧 ≤4 字、约 2s 内排完、完成后 idle；排水速率封顶 drainMaxRate；零积压 finish 直接 idle；finish + reduceMotion / 新 messageID 对齐；snap 立即停表且不重播旧字；极端积压（25,000 字）与 hardLag（120s）才强制对齐；混合增量流式+排水全程单调、不超 received；快上游（约 100 字符/秒 × 5s）流式每帧 ≤2 字、排水每帧 ≤4 字且 ≤66 帧；8.3fps 低帧率仍逐帧推进；snap 后 10s 回来首帧只建基准；`HMStreamRevealBox` 首帧 / 增长 / 新目标 restart / 排水完成 isRevealing=false；hardLag 120s 在屏幕内流式不触发（等待 121s 不硬截，之后逐帧打完）；hardLag 只在排水阶段从进入排水起算、超 120s 才对齐；约 100 字符/秒 × 130 秒长高速流流式全程每帧 ≤2 字（30fps）不硬截，结束进入排水每帧 ≤4 字（30fps）打完 |
+| `HMStreamRevealTests.swift` | 45 | 揭示前沿（build 121 节奏修订）：常量区间（baseRate 26–30 字符/秒、maxRate 55–65、maxLag 1.2–2.0s、drainMaxRate ≤160、attachThreshold ≥120、hardBacklog ≥10,000、hardLag ≥60s）；首帧从 0 逐字（首帧只建基准，第 2 帧出第 1 字、约 1 字/帧）；中途 attach（首次观察 200 字）只留尾部 2 字；历史 / reduceMotion / 消息替换（非首次 messageID 变化）立即对齐；同一消息新揭示目标 restart 从 0；小 backlog 按 baseRate 逐字；200 字突发每帧 ≤2 字；生成结束 finish 进入排水（不 snap），排水每帧 ≤4 字、约 2s 内排完、完成后 idle；排水速率封顶 drainMaxRate；零积压 finish 直接 idle；finish + reduceMotion / 新 messageID 对齐；snap 立即停表且不重播旧字；极端积压（25,000 字）与 hardLag（120s）才强制对齐；混合增量流式+排水全程单调、不超 received；快上游（约 100 字符/秒 × 5s）流式每帧 ≤2 字、排水每帧 ≤4 字且 ≤66 帧；8.3fps 低帧率仍逐帧推进；snap 后 10s 回来首帧只建基准；`HMStreamRevealBox` 首帧 / 增长 / 新目标 restart / 排水完成 isRevealing=false；hardLag 120s 在屏幕内流式不触发（等待 121s 不硬截，之后逐帧打完）；hardLag 只在排水阶段从进入排水起算、超 120s 才对齐；约 100 字符/秒 × 130 秒长高速流流式全程每帧 ≤2 字（30fps）不硬截，结束进入排水每帧 ≤4 字（30fps）打完 ；**build 125 新增 21 例**：HMStreamRevealQueueTests（多 prose 顺序/列表逐行+引用/原子块轮到才出/新块到达保留进度/跨块排水≤4 字每帧≤66 帧/全局 backlog 定速/空可揭示单元/原子块-only/空队列/零积压/snap 各态/attach 尾 2/短单段回归/缩短 clamp）、游标身份重分类锚定（锚定单元保留进度/被替换回落边界/中段重分类/缩短不溢出）、0 字单元 hidden 优先、box settledEdge（排水期 reduceMotion/非尾条 body snap 消费一次、排水前不误报）、noteDisappear 仅当前揭示单元；既有 24 例保留 |
 
 断言口径：边界值、空输入、非法输入、幂等/等价、精确错误枚举；固定密码学向量
 （SHA256("x)、base64url(0xAB×32)）已用本地 Python hashlib/base64 复核。

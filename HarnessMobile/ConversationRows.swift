@@ -16,6 +16,7 @@ struct ConversationRowView: View {
     var onLoadStepDetail: ((ConversationActivityStep) -> Void)? = nil
     var artifactInfoLoader: ArtifactRemoteInfoLoader? = nil
     var artifactDownloader: ArtifactRemoteDownloader? = nil
+    var assistantFooter: HMAssistantTurnFooterConfig? = nil
     @EnvironmentObject private var settings: AppSettings
 
     var body: some View {
@@ -29,7 +30,8 @@ struct ConversationRowView: View {
                                        onLoadOlderSteps: onLoadOlderSteps,
                                        onLoadStepDetail: onLoadStepDetail,
                                        artifactInfoLoader: artifactInfoLoader,
-                                       artifactDownloader: artifactDownloader)
+                                       artifactDownloader: artifactDownloader,
+                                       assistantFooter: assistantFooter)
                 .environmentObject(settings)
         case .system(let system):
             ConversationSystemRowView(row: system)
@@ -48,6 +50,7 @@ struct ConversationRowHost: View {
     let onLoadStepDetail: ((ConversationActivityStep) -> Void)?
     let artifactInfoLoader: ArtifactRemoteInfoLoader?
     let artifactDownloader: ArtifactRemoteDownloader?
+    let assistantFooter: HMAssistantTurnFooterConfig?
     @State private var activityChoice: Bool? = nil
 
     init(row: ConversationRow,
@@ -57,7 +60,8 @@ struct ConversationRowHost: View {
          onLoadOlderSteps: (() async -> Void)? = nil,
          onLoadStepDetail: ((ConversationActivityStep) -> Void)? = nil,
          artifactInfoLoader: ArtifactRemoteInfoLoader? = nil,
-         artifactDownloader: ArtifactRemoteDownloader? = nil) {
+         artifactDownloader: ArtifactRemoteDownloader? = nil,
+         assistantFooter: HMAssistantTurnFooterConfig? = nil) {
         self.row = row
         self.activityBackend = activityBackend
         self.activityTimingText = activityTimingText
@@ -66,6 +70,7 @@ struct ConversationRowHost: View {
         self.onLoadStepDetail = onLoadStepDetail
         self.artifactInfoLoader = artifactInfoLoader
         self.artifactDownloader = artifactDownloader
+        self.assistantFooter = assistantFooter
     }
 
     var body: some View {
@@ -77,7 +82,8 @@ struct ConversationRowHost: View {
                             onLoadOlderSteps: onLoadOlderSteps,
                             onLoadStepDetail: onLoadStepDetail,
                             artifactInfoLoader: artifactInfoLoader,
-                            artifactDownloader: artifactDownloader)
+                            artifactDownloader: artifactDownloader,
+                            assistantFooter: assistantFooter)
     }
 }
 
@@ -126,6 +132,7 @@ private struct ConversationMessageRowView: View {
     var onLoadStepDetail: ((ConversationActivityStep) -> Void)? = nil
     var artifactInfoLoader: ArtifactRemoteInfoLoader? = nil
     var artifactDownloader: ArtifactRemoteDownloader? = nil
+    var assistantFooter: HMAssistantTurnFooterConfig? = nil
     @EnvironmentObject private var settings: AppSettings
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var imagesExpanded = false
@@ -362,6 +369,7 @@ private struct ConversationMessageRowView: View {
         if !message.text.isEmpty || message.isStreaming { return true }
         if message.showsAssistantImages, !message.images.isEmpty { return true }
         if !message.unsupportedBlocks.isEmpty { return true }
+        if assistantFooter != nil { return true }
         if let metadata = message.metadata, !metadata.isEmpty { return true }
         if settings.showsActivityBlock(for: activityBackend), let activity = message.activity, !activity.isEmpty { return true }
         return false
@@ -391,7 +399,14 @@ private struct ConversationMessageRowView: View {
                                                   onLoadOlderSteps: onLoadOlderSteps,
                                                   onLoadStepDetail: onLoadStepDetail)
                 }
-                if let metadata = message.metadata, !metadata.isEmpty {
+                if let assistantFooter {
+                    // 助手回合尾行统一用官方单行；非尾行的其它 metadata 仍保留原 metaLine 以免丢信息。
+                    HMAssistantTurnFooter(footer: assistantFooter.footer,
+                                          showsCopy: assistantFooter.showsCopy,
+                                          copied: assistantFooter.copied,
+                                          onCopy: assistantFooter.onCopy,
+                                          usageDetail: settings.usageDetail(for: activityBackend))
+                } else if let metadata = message.metadata, !metadata.isEmpty {
                     ConversationMetadataFooterView(metadata: metadata,
                                                    artifactInfoLoader: artifactInfoLoader,
                                                    artifactDownloader: artifactDownloader)

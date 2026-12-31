@@ -345,15 +345,19 @@ def main() -> None:
     print("PASS header/body rule flags and 10pt row gap (last body row has no rule)")
 
     # 10) 源码不变量：确定性布局、无 Grid、显式列宽、样式令牌、行数上限
+    #     （build 125 起表格实现拆到 MarkdownTable.swift；视图接入仍在 MarkdownView.swift）
     here = os.path.dirname(os.path.abspath(__file__))
     root = os.path.abspath(os.path.join(here, "..", ".."))
     src_path = os.path.join(root, "HarnessMobile", "MarkdownView.swift")
+    table_path = os.path.join(root, "HarnessMobile", "MarkdownTable.swift")
     src = open(src_path, encoding="utf-8").read()
+    table_src = open(table_path, encoding="utf-8").read()
     lines = src.count("\n")
     assert lines <= MAX_FILE_LINES, f"MarkdownView.swift {lines} 行超过 {MAX_FILE_LINES} 上限"
-    start = src.index("struct HMMarkdownTableBlockView")
-    end = src.index("struct HMCodeBlockView")
-    block = src[start:end]
+    table_lines = table_src.count("\n")
+    assert table_lines <= MAX_FILE_LINES, f"MarkdownTable.swift {table_lines} 行超过 {MAX_FILE_LINES} 上限"
+    start = table_src.index("struct HMMarkdownTableBlockView")
+    block = table_src[start:]
     assert "Grid(" not in block and "GridRow" not in block, "表格视图不应再使用 Grid"
     assert ".frame(width: columnWidths[column], alignment: .leading)" in block, "单元格必须有确定宽度"
     assert ".fixedSize(horizontal: false, vertical: true)" in block
@@ -363,19 +367,21 @@ def main() -> None:
     assert ".frame(maxWidth: HMMarkdownStyle.tableCellMaxWidth" not in block, "旧的无界 maxWidth 约束应已移除"
     assert "lineSpacing(HMChatMetrics.codeLineSpacing(scale: scale))" in block
     assert ".textSelection" not in block and "lineLimit(" not in block, "单元格不得截断，选区沿用外层 textSelection"
+    token_src = src + "\n" + table_src
     for token in ["tableFontSize: CGFloat = 15", "tableColumnSpacing: CGFloat = 20", "tableRowSpacing: CGFloat = 10",
                   "tableCellMaxWidth: CGFloat = 220", "tableMinColumnWidth: CGFloat = 40", "tableRuleInset: CGFloat = 6"]:
-        assert token in src, f"缺少样式令牌 {token}"
-    layout_start = src.index("enum HMMarkdownTableLayout")
-    layout_end = src.index("final class HMMarkdownTableWidthBox")
-    layout_block = src[layout_start:layout_end]
+        assert token in token_src, f"缺少样式令牌 {token}"
+    layout_start = table_src.index("enum HMMarkdownTableLayout")
+    layout_end = table_src.index("final class HMMarkdownTableWidthBox")
+    layout_block = table_src[layout_start:layout_end]
     assert "min(maxWidth, max(minWidth, widest.rounded(.up)))" in layout_block
     assert "rows.map { $0.count }.max() ?? 0" in layout_block
     assert "measure: (String, HMMarkdownInlineStyle, CGFloat) -> CGFloat" in layout_block
     metrics = open(os.path.join(root, "HarnessMobile", "ChatMetrics.swift"), encoding="utf-8").read()
     assert "static let codeLeading: CGFloat = 3" in metrics, "行距令牌应为正值 3"
     assert "scaled(codeLeading, by: scale)" in metrics
-    print(f"PASS source invariants: deterministic table layout, no Grid, explicit width, tokens, {lines}/1200 lines")
+    print(f"PASS source invariants: deterministic table layout, no Grid, explicit width, tokens, "
+          f"MarkdownView={lines}/1200 MarkdownTable={table_lines}/1200 lines")
 
     # 11) 首屏第一条消息 / 历史消息 / 流式完成态共用同一路径（源码核对：itemView 对 .table 直接渲染块视图）
     assert re.search(r"case \.table\(let header, let rows\):\s*\n\s*HMMarkdownTableBlockView\(header: header, rows: rows, scale: settings\.chatFontScale\)", src)

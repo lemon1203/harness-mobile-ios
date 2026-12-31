@@ -34,8 +34,7 @@ extension ChatView {
                     backToBottomButton(proxy)
                         .padding(.trailing, 14)
                         .padding(.bottom, bottomColumnGap + 12)
-                        // 滚动进行中淡出且不可点，停稳（.idle）后再显示：避免按钮一直压在正在阅读的代码块右下角。
-                        // 只对按钮自身做短动画，不带动整条时间线。
+                        // 滚动中淡出且不可点，停稳后再显示；只对按钮自身做短动画，不带动整条时间线。
                         .opacity(isTimelineScrolling ? 0 : 1)
                         .allowsHitTesting(!isTimelineScrolling)
                         .accessibilityHidden(isTimelineScrolling)
@@ -58,8 +57,7 @@ extension ChatView {
                                        followsTail: timeline.window.followsTail,
                                        isJumping: isJumpScrolling) { animated in
                 guard followBottom, !isJumpScrolling, timeline.window.followsTail else { return }
-                // 跟随时（animated == false 的增长/让路补滚）跳过 atEnd 早退：已移除系统 sizeChanges
-                // 底部锚点，单次内容增高可能小于 25pt，timeline.atEnd 仍为 true，不 force 会漏滚、尾部被盖住。
+                // 跟随时跳过 atEnd 早退：单次内容增高可能小于 25pt 导致 timeline.atEnd 仍为 true，不 force 会漏滚。
                 scrollToBottom(proxy, animated: animated, force: !animated)
             })
             .onGeometryChange(for: CGFloat.self, of: { $0.frame(in: .global).minY }, action: { timelineTop = $0 })
@@ -114,13 +112,26 @@ extension ChatView {
         let drawnKey: [String]? = rows.isEmpty ? nil
             : [sessionKey, firstDrawnID ?? "", lastDrawnID ?? "", visibleKey]
         let runningStatus = reachTail ? officialRunningStatus(in: contexts) : nil
-        // 结构性拆分：VStack 内容按「前导触发器 / 行列表 / 尾部」三块交给独立的小 builder，
-        // 外层修饰链拆成两个泛型函数，避免单个巨型 @ViewBuilder 让类型检查超时（CI #109 exit 65）。
+        // 运行状态上分割线：对齐官方「前一可见 flow 非 user/hidden/empty」，含折进 user 行的过程内容或上方实时活动块。
+        let lastVisible = visibleRows.last
+        let liveActivityAbove = store.showsLiveActivityBlock && store.turnStartedAt != nil
+            && snapshot.messages.last?.role != .assistant
+            && snapshot.messages.last.flatMap { store.activityGroup(for: $0) } == nil
+            && store.liveActivityGroup != nil
+        let runningShowsDivider: Bool = {
+            guard let lastVisible else { return liveActivityAbove }
+            if lastVisible.message.role != .user { return true }
+            if let ctx = lastVisible.context, ctx.isUserAnchor {
+                return ctx.showPrefix || ctx.showHeader || liveActivityAbove
+            }
+            return liveActivityAbove
+        }()
+        // 按「前导 / 行列表 / 尾部」拆 builder，外层修饰拆泛型函数，避免巨型 ViewBuilder 类型检查超时。
         let stack = timelineRowsStack(snapshot: snapshot,
                                       range: range,
                                       rows: rows,
                                       visibleRows: visibleRows,
-                                      runningStatus: runningStatus)
+                                      runningStatus: runningStatus, runningShowsDivider: runningShowsDivider)
         let framed = timelineRowsFrame(stack, viewport: viewport, start: start, ids: ids,
                                        pinsToBottom: !visibleRowIDs.isEmpty)
         // 时间线尾条 id：流式揭示在「新消息到达」（本消息不再是尾条）时立即对齐全文、结束排水，不继续打旧消息。
@@ -139,7 +150,7 @@ extension ChatView {
                                    range: Range<Int>,
                                    rows: [ChatMessage],
                                    visibleRows: [OfficialDrawnRow],
-                                   runningStatus: OfficialRunningStatusState?) -> some View {
+                                   runningStatus: OfficialRunningStatusState?, runningShowsDivider: Bool) -> some View {
         let start = range.lowerBound
         let end = range.upperBound
         let ids = snapshot.ids
@@ -157,12 +168,11 @@ extension ChatView {
                                     lastDrawnID: lastDrawnID,
                                     ids: ids,
                                     reachTail: reachTail,
-                                    runningStatus: runningStatus)
+                                    runningStatus: runningStatus, runningShowsDivider: runningShowsDivider)
         }
         // 行几何以内容坐标上报（不随滚动变化）：锚定收敛读取该坐标，滚动时不触发几何回调。
         .coordinateSpace(name: ChatTimelineCoordinateSpace.content)
-        // B1.3：运行状态「有 → 无」时按需保留同高占位（见 syncRunningStatusHold）。
-        // 只观察「是否有活动运行状态」这一个 Bool，不随流式正文每次增长触发。
+        // B1.3：只观察「是否有活动运行状态」这一个 Bool 来同步同高占位，不随流式正文增长触发。
         .onChange(of: runningStatus != nil, initial: true) { _, active in
             syncRunningStatusHold(active: active,
                                   startedAt: runningStatus?.startedAt,
@@ -263,7 +273,7 @@ extension ChatView {
                                          lastDrawnID: String?,
                                          ids: [String],
                                          reachTail: Bool,
-                                         runningStatus: OfficialRunningStatusState?) -> some View {
+                                         runningStatus: OfficialRunningStatusState?, runningShowsDivider: Bool) -> some View {
         if !reachTail {
             ChatWindowMoreTrigger(
                 timelineTop: timelineTop,
@@ -282,11 +292,13 @@ extension ChatView {
             ActivityBlock(store: store, backend: store.activityDisplayBackend)
                  .id("activity-live")
         }
-        // 运行状态作为尾部独立兄弟行（对齐 fish-pocket）：流式增高只推它上面的内容，仅窗口贴尾时渲染。
-        // B1.3：结束消失后按 syncRunningStatusHold 留同高隐形占位（同 id 只过渡 opacity，不算最后可见行）。
+        // 运行状态独立尾行，仅窗口贴尾时渲染；B1.3 结束后按需留同高隐形占位（不占最后可见行）。
         if reachTail, runningStatus != nil || runningStatusHoldStart != nil {
             let active = runningStatus != nil
-            OfficialRunningStatusView(startedAt: active ? runningStatus?.startedAt : runningStatusHoldStart)
+            OfficialRunningStatusView(startedAt: active ? runningStatus?.startedAt : runningStatusHoldStart,
+                                      showsDivider: runningShowsDivider)
+                // 官方 flow-gap 12pt：视觉行上移 4pt（divider 落在上间距内），布局槽仍占 32pt 保持 hold 同高。
+                .offset(y: -4)
                 .opacity(active ? 1 : 0)
                 .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: active)
                 .allowsHitTesting(active)
@@ -335,8 +347,7 @@ extension ChatView {
                                                start: Int,
                                                ids: [String],
                                                pinsToBottom: Bool) -> some View {
-        // 可见消息区高度 = 视口高 − 底部列自身高度；room/minHeight 同基准，
-        // 不再对 bounds(of:.scrollView).height 二次扣减底部列高度。
+        // 可见消息区高度 = 视口高 − 底部列高度（room/minHeight 同基准，不二次扣减）。
         let visibleHeight = max(viewport.size.height - bottomColumnGap, 1)
         return base
             .padding(.horizontal, HMChatMetrics.contentGutter)
@@ -374,8 +385,7 @@ extension ChatView {
             .onChange(of: drawnKey, initial: true) { _, drawn in
                 timeline.syncDrawnRows(drawnIDs)
                 guard drawn != nil else { return }
-                // 只在初始/切会话（窗口 session 尚未建立）时把已画行记入窗口；
-                // 跳转/展开/裁剪后的窗口由 focus/expand/trim 维护，hold 会把 48 行压回 16 行尾窗且无补偿，不能在这里重复调用。
+                // 只在初始/切会话把已画行记入窗口；跳转/裁剪后的窗口由 focus/expand/trim 维护，避免重复 hold 压窗。
                 if timeline.window.session != sessionKey {
                     timeline.hold(start, in: ids, session: sessionKey)
                 }
@@ -417,16 +427,14 @@ extension ChatView {
             let fresh = ChatTimelineRenderSnapshot(store: store)
             guard !fresh.ids.isEmpty,
                   let first = timeline.window.first, fresh.ids.contains(first) else { return }
-            // 下沿裁剪前确认下方余量 ≥ 裁掉行高估算 + 半屏，避免 UIKit 把 contentOffset 夹回新底边（读历史整屏下跳）；
-            // 让路门：maxRows + 96 = 144 行内先不裁，超过后下一轮强制裁回 48 行（瞬时 ≤160 行）。
+            // 下沿裁剪前确认下方余量足够（让路门 144 行内先不裁），避免 UIKit 夹回 contentOffset 导致读历史下跳。
             let range = timeline.window.range(in: fresh.ids, session: sessionKey)
             if let scroll = timeline.scrollView,
                range.count <= ChatTimelineWindow.maxRows + 96 {
                 let inset = scroll.adjustedContentInset
                 let below = scroll.contentSize.height + inset.bottom
                     - (scroll.contentOffset.y + scroll.bounds.height)
-                // 用行几何估算将被裁掉的下沿行高之和：下方余量至少覆盖「裁掉高度 + 半屏」才裁，
-                // 否则裁后 UIKit 会把 contentOffset 夹回新底边（读历史时整屏下跳）。行几何缺失时保守按一屏估。
+                // 下方余量至少覆盖裁掉行高 + 半屏才裁，行几何缺失时保守按一屏估。
                 let cut = range.lowerBound + ChatTimelineWindow.maxRows
                 let trimmedHeight = cut < range.upperBound
                     ? (timeline.estimatedHeight(ofRowIDs: fresh.ids[cut..<range.upperBound]) ?? scroll.bounds.height)
@@ -658,14 +666,10 @@ extension ChatView {
         runningStatusHoldStart = nil
     }
 
-    /// 完成帧是否会在最后一条助手消息下方新增 footer / 复制 actions（MessageBubble 路径）。
-    /// 富行（工具 / 思考 / 图片 / 未知块，`conversationRow != nil`）不渲染这组替代行，返回 false。
+    /// 完成帧是否新增 footer / 复制 actions（footer 非 nil 或正文 trim 后非空）。
     private func completionAddsTrailingReplacement(_ snapshot: ChatTimelineRenderSnapshot<Store>) -> Bool {
-        guard let last = snapshot.messages.last,
-              last.role == .assistant,
-              last.isTurnTail,
-              !last.text.isEmpty else { return false }
-        return store.conversationRow(for: last) == nil
+        guard let last = snapshot.messages.last, last.role == .assistant, last.isTurnTail else { return false }
+        return last.footer != nil || !last.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     @ViewBuilder
@@ -752,6 +756,16 @@ extension ChatView {
     private func legacyTimelineMessageItem(_ message: ChatMessage,
                                            suppressLegacyActivity: Bool = false,
                                            snapshot: ChatTimelineRenderSnapshot<Store>) -> some View {
+        let isStreamingMessage = store.isSending && message.role == .assistant
+            && message.id == snapshot.lastAssistantID && snapshot.lastMessageID == message.id
+        let assistantFooter: HMAssistantTurnFooterConfig? = {
+            guard message.role == .assistant, message.isTurnTail, !isStreamingMessage else { return nil }
+            return HMAssistantTurnFooterConfig(
+                footer: message.footer,
+                showsCopy: !message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                copied: copiedMessageID == message.id,
+                onCopy: { copyMessageText(message) })
+        }()
         if let rawRichRow = store.conversationRow(for: message) {
             let richRow: ConversationRow = {
                 var resolved = suppressLegacyActivity ? rowWithoutActivity(rawRichRow) : rawRichRow
@@ -765,8 +779,7 @@ extension ChatView {
                 }
                 return resolved
             }()
-            // 远程富行（工具/思考活动、只读图片、元数据、结构化系统/未知占位）统一复用共享行组件；
-            // 按稳定消息 id 保持每行 activityChoice，AppSettings 决定显示与默认折叠。
+            // 远程富行复用共享行组件；按稳定消息 id 保持每行 activityChoice，AppSettings 决定默认折叠。
             let richActivity = richRow.messageActivity
             let loadOlderSteps: (() async -> Void)? = richActivity.map { group in
                 { await store.loadMoreActivitySteps(for: group) }
@@ -797,11 +810,10 @@ extension ChatView {
                                 },
                                 artifactDownloader: { path in
                                     try await store.downloadRemoteArtifact(path: path)
-                                })
+                                },
+                                assistantFooter: assistantFooter)
                 .id(message.id)
         } else if message.role != .tool {
-            let isLastAssistant = message.role == .assistant && message.id == snapshot.lastAssistantID
-            let isStreamingMessage = store.isSending && isLastAssistant && snapshot.lastMessageID == message.id
             let showActions = message.role == .assistant && !isStreamingMessage
                 && !message.text.isEmpty && message.isTurnTail
             let historyActivity = suppressLegacyActivity ? nil : store.activityGroup(for: message)
@@ -881,8 +893,7 @@ extension ChatView {
                 isTimelineScrolling = false
                 // 切会话：清上行加载闸门（不自动武装，等用户新的上滑手势）并回到尾部跟随。
                 timeline.resetOlderGate()
-                // 切会话后 ScrollView 由 .id(sessionKey) 重建并按 initialOffset 落底；
-                // 旧会话若在上滑读历史（followBottom=false），不重置会让新会话回底钮常显、生成中不跟随。
+                // 切会话后旧会话若在上滑读历史，不重置 followBottom 会让回底钮常显、生成中不跟随。
                 followBottom = true
                 Task { await store.refreshSlashCommands() }
             }
@@ -919,8 +930,7 @@ extension ChatView {
         return base.onChange(of: scrollRequest) { _, _ in
             if followBottom { scrollToBottom(proxy, animated: false) }
         }
-                // 底部浮动列自身高度变化（新截屏草稿条/错误条/Goal/Todo/slash/待发条/附件托盘/多行输入/统计条）时，
-                // safeAreaInset 只改底部 inset 不改内容高度/offset；跟随中按实测列高贴底，上滑读历史不介入。
+                // 底部浮动列自身高度变化（统计条/待发条等）时：跟随中按实测列高贴底，上滑读历史不介入。
         .onChange(of: bottomColumnGap) { oldGap, newGap in
             guard canRescrollForBottomColumnChange, abs(newGap - oldGap) > 0.5 else { return }
             bottomColumnRescrollToken &+= 1

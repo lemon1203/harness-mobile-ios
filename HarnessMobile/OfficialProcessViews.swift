@@ -175,6 +175,7 @@ struct OfficialTurnHeaderView: View {
 
 struct OfficialRunningStatusView: View {
     let startedAt: Date?
+    var showsDivider: Bool = false
     @EnvironmentObject private var settings: AppSettings
 
     var body: some View {
@@ -185,14 +186,25 @@ struct OfficialRunningStatusView: View {
                                size: 16 * settings.chatFontScale)
             TimelineView(.periodic(from: .now, by: 1)) { context in
                 Text(OfficialTurnDisplay.runningIndicator(startedAt: startedAt, now: context.date))
-                    .font(.system(size: 13 * settings.chatFontScale))
+                    .font(.system(size: 12 * settings.chatFontScale))
                     .monospacedDigit()
                     .foregroundStyle(OfficialRunningPalette.base)
                     .lineLimit(1)
+                    .lineSpacing(8)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .frame(minHeight: 32)
+        .overlay(alignment: .top) {
+            if showsDivider {
+                Rectangle()
+                    .fill(HMColor.hairline)
+                    .frame(height: 0.5)
+                    .offset(y: -4)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
         .accessibilityElement(children: .combine)
     }
 }
