@@ -372,7 +372,9 @@ private struct ConversationMessageRowView: View {
         if assistantHasVisibleContent {
             VStack(alignment: .leading, spacing: HMChatMetrics.clustered) {
                 if !message.text.isEmpty {
-                    HMMarkdownText(text: message.text, isStreaming: message.isStreaming)
+                    HMMarkdownText(text: message.text,
+                                   isStreaming: message.isStreaming,
+                                   revealID: message.id)
                 }
                 if message.showsAssistantImages, !message.images.isEmpty {
                     assistantImagesView

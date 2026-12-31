@@ -20,13 +20,6 @@ struct ModelConfigView: View {
         _tokensText = State(initialValue: model.maxTokens.map { ModelCapacity.format($0) } ?? "")
     }
 
-    private func sectionHeader(_ title: String) -> some View {
-        return Text(title)
-            .font(.system(size: 12, weight: .semibold))
-            .foregroundStyle(HMColor.textSecondary)
-            .tracking(0.4)
-    }
-
     private var contextParse: ModelCapacity.ParseResult { ModelCapacity.parse(contextText) }
     private var tokensParse: ModelCapacity.ParseResult { ModelCapacity.parse(tokensText) }
 
@@ -60,24 +53,20 @@ struct ModelConfigView: View {
 
     var body: some View {
         NavigationStack {
-            Form {
-                modelSection
-                capacitySection
-                inputSection
-                reasoningSection
+            SettingsDetailScaffold(title: "模型设置") {
+                VStack(alignment: .leading, spacing: HMSettingsTokens.sectionSpacing) {
+                    modelSection
+                    capacitySection
+                    inputSection
+                    reasoningSection
+                }
             }
-            .hmFormBackground()
-            .navigationTitle("模型设置")
-            .navigationBarTitleDisplayMode(.inline)
+            .scrollDismissesKeyboard(.interactively)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button {
-                        HMHaptics.tap()
+                    HMSheetCloseButton(accessibilityLabel: "取消模型设置") {
                         dismiss()
-                    } label: {
-                        Image(systemName: "xmark")
                     }
-                    .accessibilityLabel("取消模型设置")
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button {
@@ -95,148 +84,137 @@ struct ModelConfigView: View {
     // MARK: Sections
 
     private var modelSection: some View {
-        Section {
-            LabeledContent("模型 ID") {
-                Text(model.id)
-                    .font(.system(size: 13, weight: .medium, design: .monospaced))
-                    .foregroundStyle(HMColor.textSecondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-            VStack(alignment: .leading, spacing: 4) {
-                Text("显示名称")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(HMColor.textSecondary)
-                TextField("留空时使用模型 ID", text: $model.name)
-                    .font(.system(size: 15))
+        HMSettingsGroup(
+            header: "模型",
+            footer: "显示名称用于模型列表与模型切换器；留空保存时回退为模型 ID。"
+        ) {
+            HMSettingsInfoRow(title: "模型 ID", value: model.id, monospacedValue: true)
+            HMSettingsDivider(inset: .control)
+            HMSettingControlBlock(title: "显示名称") {
+                HMSettingsTextField(placeholder: "留空时使用模型 ID", text: $model.name)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .accessibilityLabel("显示名称")
             }
-            .padding(.vertical, 2)
-        } header: {
-            sectionHeader("模型")
-        } footer: {
-            Text("显示名称用于模型列表与模型切换器；留空保存时回退为模型 ID。")
-                .font(.system(size: 11.5))
-                .foregroundStyle(HMColor.textTertiary)
         }
     }
 
     private var capacitySection: some View {
-        Section {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("上下文窗口")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(HMColor.textSecondary)
-                TextField("留空使用默认（如 131072、256K、1M）", text: $contextText)
-                    .font(.system(size: 15, design: .monospaced))
+        HMSettingsGroup(
+            header: "上下文与输出",
+            footer: "留空表示不覆盖引擎默认值；支持纯数字或 K / M 简写（K=1000，M=1,000,000），须为正数。"
+        ) {
+            HMSettingControlBlock(title: "上下文窗口") {
+                HMSettingsTextField(placeholder: "留空使用默认（如 131072、256K、1M）", text: $contextText)
                     .keyboardType(.asciiCapable)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .accessibilityLabel("上下文窗口")
                 if let contextError {
                     Text(contextError)
-                        .font(.system(size: 11.5))
+                        .font(.system(size: 13.5, weight: .regular))
                         .foregroundStyle(HMColor.danger)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            .padding(.vertical, 2)
-            VStack(alignment: .leading, spacing: 4) {
-                Text("最大输出 token 数")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(HMColor.textSecondary)
-                TextField("留空使用默认（如 8192、64K、1M）", text: $tokensText)
-                    .font(.system(size: 15, design: .monospaced))
+            HMSettingsDivider(inset: .control)
+            HMSettingControlBlock(title: "最大输出 token 数") {
+                HMSettingsTextField(placeholder: "留空使用默认（如 8192、64K、1M）", text: $tokensText)
                     .keyboardType(.asciiCapable)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .accessibilityLabel("最大输出 token 数")
                 if let tokensError {
                     Text(tokensError)
-                        .font(.system(size: 11.5))
+                        .font(.system(size: 13.5, weight: .regular))
                         .foregroundStyle(HMColor.danger)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            .padding(.vertical, 2)
-        } header: {
-            sectionHeader("上下文与输出")
-        } footer: {
-            Text("留空表示不覆盖引擎默认值；支持纯数字或 K / M 简写（K=1000，M=1,000,000），须为正数。")
-                .font(.system(size: 11.5))
-                .foregroundStyle(HMColor.textTertiary)
         }
     }
 
     private var inputSection: some View {
-        Section {
-            Toggle("文本输入", isOn: $model.includeText)
-            Toggle("图片输入", isOn: $model.includeImage)
-        } header: {
-            sectionHeader("输入能力")
-        } footer: {
-            Text("关闭表示模型不支持对应输入。")
-                .font(.system(size: 11.5))
-                .foregroundStyle(HMColor.textTertiary)
+        HMSettingsGroup(header: "输入能力", footer: "关闭表示模型不支持对应输入。") {
+            HMSettingsToggleRow(title: "文本输入", isOn: $model.includeText)
+            HMSettingsDivider(inset: .control)
+            HMSettingsToggleRow(title: "图片输入", isOn: $model.includeImage)
         }
     }
 
     private var reasoningSection: some View {
-        Section {
-            Toggle("启用推理等级", isOn: Binding(get: { model.reasoningEnabled }, set: { enabled in
-                model.reasoningEnabled = enabled
-                if enabled {
-                    if model.efforts.isEmpty { model.efforts = initialEfforts() }
-                } else {
-                    model.efforts = []
-                }
-            }))
-            .accessibilityLabel("启用推理等级")
+        VStack(alignment: .leading, spacing: 6) {
+            HMSettingsGroup(header: "思考档位 / 推理等级") {
+                HMSettingsToggleRow(title: "启用推理等级", isOn: reasoningEnabledBinding)
 
-            if model.reasoningEnabled {
-                ForEach(model.efforts.indices, id: \.self) { index in
-                    if index < model.efforts.count {
-                        effortRow(index: index, entry: model.efforts[index])
+                if model.reasoningEnabled {
+                    ForEach(model.efforts.indices, id: \.self) { index in
+                        if index < model.efforts.count {
+                            HMSettingsDivider(inset: .control)
+                            effortRow(index: index, entry: model.efforts[index])
+                        }
+                    }
+                    if nextEffortLevel() != nil {
+                        HMSettingsDivider(inset: .control)
+                        addEffortRow
                     }
                 }
-                if nextEffortLevel() != nil {
-                    Button {
-                        HMHaptics.tap()
-                        addEffort()
-                    } label: {
-                        Label("添加档位", systemImage: "plus.circle.fill")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(HMColor.accent)
-                            .frame(minHeight: 36, alignment: .leading)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("添加推理档位")
-                }
             }
-        } header: {
-            sectionHeader("思考档位 / 推理等级")
-        } footer: {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("参数值写入请求的推理强度，默认与档位名相同；Off 表示关闭思考（API 参数值禁用）。可选档位来自当前 DSH schema。")
-                if model.reasoningEnabled && reasoningLevelsOnly {
-                    Text("当前为 Gemini 协议：仅允许 minimal、low、medium、high，API 参数值须与档位名相同，不支持 Off。")
-                }
-                if let reasoningError {
-                    Text(reasoningError)
-                        .foregroundStyle(HMColor.danger)
-                }
-            }
-            .font(.system(size: 11.5))
-            .foregroundStyle(HMColor.textTertiary)
-            .fixedSize(horizontal: false, vertical: true)
+            reasoningNote
         }
     }
 
+    private var reasoningEnabledBinding: Binding<Bool> {
+        Binding(get: { model.reasoningEnabled }, set: { enabled in
+            model.reasoningEnabled = enabled
+            if enabled {
+                if model.efforts.isEmpty { model.efforts = initialEfforts() }
+            } else {
+                model.efforts = []
+            }
+        })
+    }
+
+    private var reasoningNote: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("参数值写入请求的推理强度，默认与档位名相同；Off 表示关闭思考（API 参数值禁用）。可选档位来自当前 DSH schema。")
+            if model.reasoningEnabled && reasoningLevelsOnly {
+                Text("当前为 Gemini 协议：仅允许 minimal、low、medium、high，API 参数值须与档位名相同，不支持 Off。")
+            }
+            if let reasoningError {
+                Text(reasoningError)
+                    .foregroundStyle(HMColor.danger)
+            }
+        }
+        .font(.system(size: 13.5, weight: .regular))
+        .foregroundStyle(HMColor.textSecondary)
+        .lineSpacing(2)
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(.horizontal, 18)
+    }
+
+    private var addEffortRow: some View {
+        Button {
+            HMHaptics.tap()
+            addEffort()
+        } label: {
+            HStack(spacing: HMSettingsTokens.glyphSpacing) {
+                HMSettingGlyph(systemName: "plus.circle.fill", tint: HMColor.accent)
+                Text("添加档位")
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(HMColor.accent)
+                Spacer(minLength: 8)
+            }
+            .padding(.horizontal, HMSettingsTokens.horizontalPadding)
+            .frame(minHeight: 52)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("添加推理档位")
+    }
+
     private func effortRow(index: Int, entry: ReasoningEffortDraft) -> some View {
-        return HStack(spacing: 6) {
+        return HStack(spacing: 8) {
             Picker("档位", selection: levelBinding(at: index)) {
                 ForEach(choicesForEffort(at: index), id: \.self) { level in
                     Text(level).tag(level)
@@ -245,13 +223,14 @@ struct ModelConfigView: View {
             .pickerStyle(.menu)
             .labelsHidden()
             .frame(width: 108, alignment: .leading)
+            .tint(HMColor.accent)
             .accessibilityLabel("第 \(index + 1) 行档位，当前 \(entry.level)")
 
-            TextField(apiPlaceholder(for: entry), text: apiValueBinding(at: index))
-                .font(.system(size: 13.5, weight: .medium, design: .monospaced))
+            HMSettingsTextField(placeholder: apiPlaceholder(for: entry), text: apiValueBinding(at: index))
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .disabled(entry.level == "off" || reasoningLevelsOnly)
+                .opacity(entry.level == "off" || reasoningLevelsOnly ? 0.55 : 1)
                 .frame(minWidth: 64, maxWidth: .infinity, alignment: .leading)
                 .accessibilityLabel(entry.level == "off" ? "关闭思考，API 参数值不可编辑" : "\(entry.level) 的 API 参数值")
 
@@ -268,6 +247,9 @@ struct ModelConfigView: View {
             .buttonStyle(.plain)
             .accessibilityLabel("删除档位 \(entry.level)")
         }
+        .padding(.horizontal, HMSettingsTokens.horizontalPadding)
+        .padding(.vertical, 7)
+        .frame(minHeight: 58)
     }
 
     // MARK: Reasoning helpers

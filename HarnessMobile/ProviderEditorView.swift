@@ -52,178 +52,24 @@ struct ProviderEditorView: View {
         return hasBaseURL && (hasKey || existing != nil)
     }
 
-    private func sectionHeader(_ title: String) -> some View {
-        return Text(title)
-            .font(.system(size: 12, weight: .semibold))
-            .foregroundStyle(HMColor.textSecondary)
-            .tracking(0.4)
-    }
-
     var body: some View {
         NavigationStack {
-            Form {
-            Section {
-                HStack(spacing: 10) {
-                    Image(systemName: "tag.fill")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(HMColor.textTertiary)
-                        .frame(width: 18)
-                    TextField("供应商名称", text: $displayName)
-                        .font(.system(size: 15))
-                }
-                HStack(spacing: 10) {
-                    Image(systemName: "link")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(HMColor.textTertiary)
-                        .frame(width: 18)
-                    TextField("Base URL（如 https://.../v1）", text: $baseURL)
-                        .font(.system(size: 15))
-                        .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
-                }
-                HStack(spacing: 10) {
-                    Image(systemName: "key.fill")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(HMColor.textTertiary)
-                        .frame(width: 18)
-                    Group {
-                        if revealKey {
-                            TextField(keyPlaceholder, text: $apiKey)
-                        } else {
-                            SecureField(keyPlaceholder, text: $apiKey)
-                        }
+            SettingsDetailScaffold(title: existing == nil ? "添加模型供应商" : "编辑模型供应商") {
+                VStack(alignment: .leading, spacing: HMSettingsTokens.sectionSpacing) {
+                    providerGroup
+                    catalogGroup
+                    modelsGroup
+                    if let errorText {
+                        HMNotice(text: errorText, tone: .error)
                     }
-                    .font(.system(size: 15))
-                    .textInputAutocapitalization(.never).autocorrectionDisabled()
-                    .textContentType(.password)
-                    if !apiKey.isEmpty {
-                        Button {
-                            revealKey.toggle()
-                            HMHaptics.tap()
-                        } label: {
-                            Image(systemName: revealKey ? "eye.slash" : "eye")
-                                .font(.system(size: 14, weight: .medium))
-                                .foregroundStyle(HMColor.textSecondary)
-                                .frame(width: 32, height: 32)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(revealKey ? "隐藏 API Key" : "显示 API Key")
-                    }
-                }
-            } header: {
-                sectionHeader("供应商")
-            } footer: {
-                if let keyNotice {
-                    Text(keyNotice)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(HMColor.textSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
-
-            Section {
-                Button {
-                    if existing == nil,
-                       apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        errorText = "请输入 API Key（仅首次需要；保存后会记住）"
-                        HMHaptics.warning()
-                        return
-                    }
-                    HMHaptics.tap()
-                    showFetcher = true
-                } label: {
-                    HStack(spacing: 9) {
-                        Image(systemName: "arrow.down.circle.fill")
-                            .font(.system(size: 15, weight: .semibold))
-                        Text("获取模型")
-                            .font(.system(size: 15, weight: .semibold))
-                        Spacer(minLength: 6)
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(HMColor.textTertiary)
-                    }
-                    .foregroundStyle(canFetch && !saving ? HMColor.accent : HMColor.textTertiary)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(!canFetch || saving)
-            } header: {
-                sectionHeader("模型目录")
-            } footer: {
-                Text(existing == nil
-                     ? "填写地址和 API Key 后点获取模型，弹窗中勾选要提供的模型；保存后本机记住 Key。"
-                     : "已保存的 Key 会自动填入并用 ••• 遮挡，可直接获取/调整模型；只有未在本机记住时才需重新输入。")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(HMColor.textTertiary)
-            }
-
-            Section {
-                if models.isEmpty {
-                    HStack(spacing: 8) {
-                        Image(systemName: "cube")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(HMColor.textTertiary)
-                        Text("还没有模型，请先点上方「获取模型」")
-                            .font(.system(size: 13))
-                            .foregroundStyle(HMColor.textTertiary)
-                    }
-                    .padding(.vertical, 3)
-                }
-                ForEach(models) { model in
-                    Button {
-                        HMHaptics.tap()
-                        editingModel = model
-                    } label: {
-                        HStack(spacing: 10) {
-                            HMIconTile(systemName: "cube.fill", tint: HMColor.accent, size: 30, iconSize: 12)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(model.name)
-                                    .font(.system(size: 14, weight: .medium))
-                                    .foregroundStyle(HMColor.textPrimary)
-                                    .lineLimit(1)
-                                Text(model.id == model.name ? summary(of: model) : "\(model.id) · \(summary(of: model))")
-                                    .font(.system(size: 11.5))
-                                    .foregroundStyle(HMColor.textSecondary)
-                                    .lineLimit(1)
-                            }
-                            Spacer(minLength: 4)
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundStyle(HMColor.textTertiary)
-                        }
-                        .padding(.vertical, 3)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                }
-                .onDelete { models.remove(atOffsets: $0) }
-            } header: {
-                sectionHeader("模型（\(models.count)）")
-            } footer: {
-                Text("点开单个模型可设置显示名称、上下文窗口、最大输出 token 数、输入能力与思考档位；左滑可移除模型。")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(HMColor.textTertiary)
-            }
-
-            if let errorText {
-                Section {
-                    HMNotice(text: errorText, tone: .error)
-                        .listRowInsets(EdgeInsets(top: 6, leading: 6, bottom: 6, trailing: 6))
-                }
-            }
-            }
-            .hmFormBackground()
-            .navigationTitle(existing == nil ? "添加模型供应商" : "编辑模型供应商")
-            .navigationBarTitleDisplayMode(.inline)
+            .scrollDismissesKeyboard(.interactively)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button {
-                        HMHaptics.tap()
+                    HMSheetCloseButton(accessibilityLabel: "取消") {
                         dismiss()
-                    } label: {
-                        Image(systemName: "xmark")
                     }
-                    .accessibilityLabel("取消")
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button {
@@ -253,6 +99,186 @@ struct ProviderEditorView: View {
                 }
             }
         }
+    }
+
+    // MARK: - 分区
+
+    private var providerGroup: some View {
+        HMSettingsGroup(header: "供应商", footer: keyNotice) {
+            HMSettingControlBlock(title: "供应商名称") {
+                HMSettingsTextField(placeholder: "供应商名称", text: $displayName)
+            }
+            HMSettingsDivider(inset: .control)
+            HMSettingControlBlock(title: "Base URL") {
+                HMSettingsTextField(placeholder: "Base URL（如 https://.../v1）", text: $baseURL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+            }
+            HMSettingsDivider(inset: .control)
+            HMSettingControlBlock(title: "API Key") {
+                keyFieldRow
+            }
+        }
+    }
+
+    private var keyFieldRow: some View {
+        HStack(spacing: 8) {
+            Group {
+                if revealKey {
+                    HMSettingsTextField(placeholder: keyPlaceholder, text: $apiKey)
+                } else {
+                    HMSettingsSecureField(placeholder: keyPlaceholder, text: $apiKey)
+                }
+            }
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .textContentType(.password)
+            if !apiKey.isEmpty {
+                Button {
+                    revealKey.toggle()
+                    HMHaptics.tap()
+                } label: {
+                    Image(systemName: revealKey ? "eye.slash" : "eye")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(HMColor.textSecondary)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(revealKey ? "隐藏 API Key" : "显示 API Key")
+            }
+        }
+    }
+
+    private var catalogGroup: some View {
+        HMSettingsGroup(
+            header: "模型目录",
+            footer: existing == nil
+                ? "填写地址和 API Key 后点获取模型，弹窗中勾选要提供的模型；保存后本机记住 Key。"
+                : "已保存的 Key 会自动填入并用 ••• 遮挡，可直接获取/调整模型；只有未在本机记住时才需重新输入。"
+        ) {
+            fetchModelsRow
+        }
+    }
+
+    private var fetchModelsRow: some View {
+        let enabled = canFetch && !saving
+        return Button {
+            if existing == nil,
+               apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                errorText = "请输入 API Key（仅首次需要；保存后会记住）"
+                HMHaptics.warning()
+                return
+            }
+            HMHaptics.tap()
+            showFetcher = true
+        } label: {
+            HStack(spacing: HMSettingsTokens.glyphSpacing) {
+                HMSettingGlyph(systemName: "arrow.down.circle.fill",
+                               tint: enabled ? HMColor.accent : HMColor.textTertiary)
+                Text("获取模型")
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(enabled ? HMColor.accent : HMColor.textTertiary)
+                Spacer(minLength: 8)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(HMColor.textTertiary)
+            }
+            .padding(.horizontal, HMSettingsTokens.horizontalPadding)
+            .frame(minHeight: 54)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .accessibilityLabel("获取模型")
+    }
+
+    private var modelsGroup: some View {
+        HMSettingsGroup(
+            header: "模型（\(models.count)）",
+            footer: "点开单个模型可设置显示名称、上下文窗口、最大输出 token 数、输入能力与思考档位；点右侧垃圾桶可移除模型。"
+        ) {
+            if models.isEmpty {
+                emptyModelsRow
+            } else {
+                ForEach(Array(models.enumerated()), id: \.element.id) { index, model in
+                    modelRow(model)
+                    if index < models.count - 1 {
+                        HMSettingsDivider(inset: .hub)
+                    }
+                }
+            }
+        }
+    }
+
+    private var emptyModelsRow: some View {
+        HStack(spacing: HMSettingsTokens.glyphSpacing) {
+            HMSettingGlyph(systemName: "cube", tint: HMColor.textTertiary)
+            Text("还没有模型，请先点上方「获取模型」")
+                .font(.system(size: 13.5, weight: .regular))
+                .foregroundStyle(HMColor.textSecondary)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, HMSettingsTokens.horizontalPadding)
+        .frame(minHeight: 52)
+    }
+
+    private func modelRow(_ model: ModelConfigDraft) -> some View {
+        return HStack(spacing: 2) {
+            Button {
+                HMHaptics.tap()
+                editingModel = model
+            } label: {
+                HStack(spacing: 12) {
+                    HMSettingsIconTile(symbol: "cube.fill", color: providerTint, size: 30)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(model.name)
+                            .font(.system(size: 16, weight: .medium))
+                            .foregroundStyle(HMColor.textPrimary)
+                            .lineLimit(1)
+                        Text(model.id == model.name ? summary(of: model) : "\(model.id) · \(summary(of: model))")
+                            .font(.system(size: 13.5, weight: .regular))
+                            .foregroundStyle(HMColor.textSecondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 6)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(HMColor.textTertiary)
+                }
+                .padding(.leading, HMSettingsTokens.horizontalPadding)
+                .padding(.trailing, 6)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, minHeight: 58, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(model.name)，\(summary(of: model))，点击设置")
+
+            Button {
+                removeModel(model)
+            } label: {
+                Image(systemName: "trash")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(HMColor.danger)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("移除模型 \(model.name)")
+        }
+        .padding(.trailing, 4)
+    }
+
+    private var providerTint: Color {
+        let trimmed = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = trimmed.isEmpty ? (existing?.displayName ?? "供应商") : trimmed
+        return HMIconPalette.providerColor(for: name)
+    }
+
+    private func removeModel(_ model: ModelConfigDraft) {
+        models.removeAll { $0.id == model.id }
     }
 
     private var editorCanSave: Bool {

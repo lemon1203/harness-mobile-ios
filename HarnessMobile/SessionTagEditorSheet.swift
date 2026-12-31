@@ -55,41 +55,33 @@ struct SessionTagEditorSheet: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: HMSheetMetrics.sectionSpacing) {
                     Text("为「\(displayTitle)」设置本地标签")
-                        .font(.system(size: 13.5, weight: .medium))
+                        .font(.system(size: 13.5, weight: .regular))
                         .foregroundStyle(HMColor.textSecondary)
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
 
                     VStack(alignment: .leading, spacing: 8) {
                         HMSectionLabel(title: "标签")
-                        HStack(spacing: 9) {
-                            Image(systemName: "tag")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(HMColor.textTertiary)
-                            TextField("例如：工作, 设计 #待跟进", text: $input)
-                                .font(.system(size: 15))
-                                .foregroundStyle(HMColor.textPrimary)
-                                .tint(HMColor.accent)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                                .submitLabel(.done)
-                                .focused($inputFocused)
-                                .onSubmit { save() }
-                        }
-                        .padding(.horizontal, 13)
-                        .frame(height: 50)
-                        .background(HMColor.surface, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+                        HMSettingsTextField(placeholder: "例如：工作, 设计 #待跟进", text: $input)
+                            .foregroundStyle(HMColor.textPrimary)
+                            .tint(HMColor.accent)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .submitLabel(.done)
+                            .focused($inputFocused)
+                            .onSubmit { save() }
+                            .accessibilityLabel("标签")
 
                         HStack(alignment: .top, spacing: 8) {
                             Text("用逗号或空格分隔，最多 \(SessionTagRules.maxCount) 个；留空保存会清除该会话的标签。")
-                                .font(.system(size: 12.5))
+                                .font(.system(size: 13.5))
                                 .foregroundStyle(HMColor.textSecondary)
                                 .fixedSize(horizontal: false, vertical: true)
                             Spacer(minLength: 6)
                             Text("\(parsedTags.count)/\(SessionTagRules.maxCount)")
-                                .font(.system(size: 12.5, weight: exceedsLimit ? .semibold : .regular).monospacedDigit())
+                                .font(.system(size: 13.5, weight: exceedsLimit ? .semibold : .regular).monospacedDigit())
                                 .foregroundStyle(exceedsLimit ? HMColor.warning : HMColor.textTertiary)
                         }
 
@@ -100,30 +92,29 @@ struct SessionTagEditorSheet: View {
 
                     HStack(alignment: .top, spacing: 10) {
                         Image(systemName: "info.circle")
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(.system(size: 14, weight: .semibold))
                             .foregroundStyle(HMColor.textTertiary)
                             .padding(.top, 1)
                         Text(scopeHelpText)
-                            .font(.system(size: 12.5))
+                            .font(.system(size: 13.5))
                             .foregroundStyle(HMColor.textSecondary)
                             .lineSpacing(3)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    .padding(13)
-                    .hmCard(radius: 16, fill: HMColor.surface, shadow: false)
+                    .padding(14)
+                    .hmCard(radius: HMMetrics.radiusM, fill: HMColor.surface, shadow: false)
                 }
-                .padding(.horizontal, 18)
-                .padding(.top, 12)
-                .padding(.bottom, 24)
-                .frame(maxWidth: 640)
+                .padding(.horizontal, HMSheetMetrics.pageHorizontalPadding)
+                .padding(.top, HMSheetMetrics.pageTopPadding)
+                .padding(.bottom, HMSheetMetrics.pageBottomPadding)
+                .frame(maxWidth: HMSheetMetrics.maxWidth)
                 .frame(maxWidth: .infinity)
             }
             .navigationTitle("会话标签")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") {
-                        HMHaptics.tap()
+                ToolbarItem(placement: .topBarLeading) {
+                    HMSheetCloseButton(accessibilityLabel: "取消") {
                         dismiss()
                     }
                 }

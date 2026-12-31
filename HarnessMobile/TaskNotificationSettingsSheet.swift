@@ -22,7 +22,7 @@ struct TaskNotificationSettingsSheet: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: HMSheetMetrics.sectionSpacing) {
                     targetHeader
 
                     if !preferences.masterEnabled {
@@ -43,18 +43,17 @@ struct TaskNotificationSettingsSheet: View {
 
                     restoreButton
                 }
-                .padding(.horizontal, HMMetrics.pagePadding)
-                .padding(.top, 12)
-                .padding(.bottom, 24)
-                .frame(maxWidth: 640)
+                .padding(.horizontal, HMSheetMetrics.pageHorizontalPadding)
+                .padding(.top, HMSheetMetrics.pageTopPadding)
+                .padding(.bottom, HMSheetMetrics.pageBottomPadding)
+                .frame(maxWidth: HMSheetMetrics.maxWidth)
                 .frame(maxWidth: .infinity)
             }
             .navigationTitle("任务提醒")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") {
-                        HMHaptics.tap()
+                ToolbarItem(placement: .topBarLeading) {
+                    HMSheetCloseButton(accessibilityLabel: "取消") {
                         dismiss()
                     }
                 }
@@ -77,16 +76,18 @@ struct TaskNotificationSettingsSheet: View {
         return "bubble.left.fill"
     }
 
+    private var targetIconColor: Color {
+        if case .workspace = context.target { return HMIconPalette.blue }
+        return HMIconPalette.indigo
+    }
+
     private var targetHeader: some View {
-        HStack(alignment: .center, spacing: 11) {
-            HMIconTile(systemName: targetIconName,
-                       tint: HMColor.textSecondary,
-                       size: 34,
-                       iconSize: 13)
+        HStack(alignment: .center, spacing: 12) {
+            HMSettingsIconTile(symbol: targetIconName, color: targetIconColor)
             VStack(alignment: .leading, spacing: 2) {
                 Text(context.targetKindLabel)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(HMColor.textTertiary)
+                    .font(.system(size: 13.5, weight: .regular))
+                    .foregroundStyle(HMColor.textSecondary)
                 Text(context.displayTitle)
                     .font(.system(size: 18, weight: .semibold))
                     .foregroundStyle(HMColor.textPrimary)
@@ -96,9 +97,9 @@ struct TaskNotificationSettingsSheet: View {
             }
             Spacer(minLength: 0)
         }
-        .padding(13)
+        .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .hmCard(radius: 18, fill: HMColor.surface, shadow: false)
+        .hmCard(radius: HMMetrics.radiusM, fill: HMColor.surface, shadow: false)
         .accessibilityElement(children: .combine)
     }
 
@@ -137,11 +138,11 @@ struct TaskNotificationSettingsSheet: View {
                 HMSettingGlyph(systemName: "arrow.uturn.backward", tint: HMColor.textSecondary)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("恢复跟随全局")
-                        .font(.system(size: 15, weight: .medium))
+                        .font(.system(size: 16.5, weight: .medium))
                         .foregroundStyle(hasOverride ? HMColor.textPrimary : HMColor.textTertiary)
                     Text("清除此目标的单独设置，按工作区 / 全局默认生效")
-                        .font(.system(size: 12, weight: .regular))
-                        .foregroundStyle(HMColor.textTertiary)
+                        .font(.system(size: 13.5, weight: .regular))
+                        .foregroundStyle(HMColor.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 0)
@@ -155,7 +156,7 @@ struct TaskNotificationSettingsSheet: View {
         .buttonStyle(.plain)
         .disabled(!hasOverride)
         .opacity(hasOverride ? 1 : 0.6)
-        .hmCard(radius: 18, fill: HMColor.surface, shadow: false)
+        .hmCard(radius: HMMetrics.radiusM, fill: HMColor.surface, shadow: false)
         .accessibilityLabel("恢复跟随全局")
         .accessibilityHint(hasOverride ? "清除此目标的单独提醒设置" : "当前已跟随全局默认")
     }

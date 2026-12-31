@@ -119,6 +119,16 @@ extension ChatView {
                                     reachTail: reachTail,
                                     runningStatus: runningStatus)
         }
+        // B1.3：运行状态「有 → 无」时按需保留同高占位（见 syncRunningStatusHold）。
+        // 只观察「是否有活动运行状态」这一个 Bool，不随流式正文每次增长触发。
+        .onChange(of: runningStatus != nil, initial: true) { _, active in
+            syncRunningStatusHold(active: active,
+                                  startedAt: runningStatus?.startedAt,
+                                  snapshot: snapshot)
+        }
+        .onChange(of: reachTail) { _, tail in
+            if !tail { clearRunningStatusHold() }
+        }
     }
 
     /// 前导块：空态 + 三种「加载更早」触发器（远程显式加载 / 窗口上方隐藏行 / 本机分页），条件与参数与原实现一致。
@@ -219,8 +229,15 @@ extension ChatView {
         // 运行状态作为时间线尾部的独立兄弟行（对齐 fish-pocket RunningIndicator）：
         // 流式正文增高只推动它上面的内容，这一行稳定贴底、不随每行重排/重置 shimmer。
         // 仅在窗口到达已加载尾部时渲染，跳转/中段窗口不会出现虚假的运行行，也不改变窗口范围。
-        if let runningStatus {
-            OfficialRunningStatusView(startedAt: runningStatus.startedAt)
+        // B1.3：turn 结束、运行状态消失后，按 syncRunningStatusHold 的决定保留同高隐形占位：
+        // 同一视图（同 id）只过渡自身 opacity，占位不算「最后可见行」、不拦截触控 / 无障碍。
+        if reachTail, runningStatus != nil || runningStatusHoldStart != nil {
+            let active = runningStatus != nil
+            OfficialRunningStatusView(startedAt: active ? runningStatus?.startedAt : runningStatusHoldStart)
+                .opacity(active ? 1 : 0)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: active)
+                .allowsHitTesting(active)
+                .accessibilityHidden(!active)
                 .id("hm-official-running-status")
         }
         Color.clear
@@ -508,6 +525,46 @@ extension ChatView {
         return nil
     }
 
+    /// B1.3：运行状态「有 → 无」时决定是否保留同高占位。
+    /// - 变为活动：记录开始时间（占位态由活动状态本身承担）。
+    /// - 结束且完成帧同时出现替代行（MessageBubble 的用量 footer / 复制 actions）：不保留 ——
+    ///   尾部本就会因替代行增高，再保留 32pt 槽会在占位释放时多一次回落，反而更跳。
+    /// - 结束且没有替代行：保留约 0.18s（≥ 数个布局提交周期），opacity 先渐隐再移除。
+    private func syncRunningStatusHold(active: Bool,
+                                       startedAt: Date?,
+                                       snapshot: ChatTimelineRenderSnapshot<Store>) {
+        runningStatusHoldToken &+= 1
+        if active {
+            runningStatusHoldStart = startedAt
+            return
+        }
+        guard runningStatusHoldStart != nil, !completionAddsTrailingReplacement(snapshot) else {
+            runningStatusHoldStart = nil
+            return
+        }
+        let token = runningStatusHoldToken
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(180))
+            guard runningStatusHoldToken == token else { return }
+            runningStatusHoldStart = nil
+        }
+    }
+
+    private func clearRunningStatusHold() {
+        runningStatusHoldToken &+= 1
+        runningStatusHoldStart = nil
+    }
+
+    /// 完成帧是否会在最后一条助手消息下方新增 footer / 复制 actions（MessageBubble 路径）。
+    /// 富行（工具 / 思考 / 图片 / 未知块，`conversationRow != nil`）不渲染这组替代行，返回 false。
+    private func completionAddsTrailingReplacement(_ snapshot: ChatTimelineRenderSnapshot<Store>) -> Bool {
+        guard let last = snapshot.messages.last,
+              last.role == .assistant,
+              last.isTurnTail,
+              !last.text.isEmpty else { return false }
+        return store.conversationRow(for: last) == nil
+    }
+
     @ViewBuilder
     private func officialTimelineMessageItem(_ message: ChatMessage,
                                              context: OfficialMessageContext?,
@@ -726,6 +783,7 @@ extension ChatView {
                                                    snapshot: ChatTimelineRenderSnapshot<Store>) -> some View {
         return base
             .onChange(of: store.currentSessionID) { _, _ in
+                clearRunningStatusHold()
                 Task { await store.refreshSlashCommands() }
             }
             .onChange(of: store.selectedPreset) { _ in

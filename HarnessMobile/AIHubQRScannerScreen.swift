@@ -19,21 +19,20 @@ internal struct AIHubQRScannerScreen: View {
             .ignoresSafeArea()
 
             VStack(spacing: 0) {
-                HStack {
-                    Spacer(minLength: 0)
-                    Button {
-                        HMHaptics.tap()
-                        dismiss()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(Color.white)
-                            .frame(width: 44, height: 44)
-                            .background(Color.black.opacity(0.46), in: Circle())
-                            .contentShape(Circle())
+                ZStack {
+                    Text("扫码配对")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(Color.white)
+                        .lineLimit(1)
+                    HStack {
+                        Spacer(minLength: 0)
+                        HMGlassChromeButton(systemName: "xmark", label: "关闭扫码", size: 44) {
+                            HMHaptics.tap()
+                            dismiss()
+                        }
                     }
-                    .accessibilityLabel("关闭扫码")
                 }
+                .frame(maxWidth: .infinity)
                 .padding(.horizontal, 16)
                 .padding(.top, 8)
 
@@ -41,14 +40,18 @@ internal struct AIHubQRScannerScreen: View {
 
                 if let cameraMessage {
                     VStack(spacing: 12) {
-                        Image(systemName: "camera.fill")
-                            .font(.system(size: 28, weight: .semibold))
-                            .foregroundStyle(HMColor.textSecondary)
+                        HMSettingsIconTile(
+                            symbol: "camera.fill",
+                            color: HMIconPalette.orange,
+                            size: 48,
+                            iconSize: 22,
+                            cornerRadius: 13
+                        )
                         Text("无法扫码")
-                            .font(.system(size: 17, weight: .semibold))
+                            .font(.system(size: 18, weight: .semibold))
                             .foregroundStyle(HMColor.textPrimary)
                         Text(cameraMessage)
-                            .font(.system(size: 13))
+                            .font(.system(size: 13.5, weight: .regular))
                             .foregroundStyle(HMColor.textSecondary)
                             .multilineTextAlignment(.center)
                             .lineSpacing(3)
@@ -57,25 +60,27 @@ internal struct AIHubQRScannerScreen: View {
                             HMHaptics.tap()
                             dismiss()
                         }
-                        .buttonStyle(HMButtonStyle(kind: .primary, height: 44, fullWidth: false))
-                        .padding(.top, 2)
+                        .buttonStyle(HMButtonStyle(kind: .primary, height: 46, fullWidth: true))
+                        .padding(.top, 4)
                     }
                     .padding(22)
                     .frame(maxWidth: 320)
-                    .background(HMColor.surface, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(HMColor.hairline, lineWidth: 0.8))
+                    .background(HMColor.surface, in: RoundedRectangle(cornerRadius: HMMetrics.radiusL, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: HMMetrics.radiusL, style: .continuous).strokeBorder(HMColor.hairline, lineWidth: 0.8))
                     .padding(.bottom, 36)
                 } else {
-                    HStack(spacing: 7) {
+                    HStack(spacing: 8) {
                         Image(systemName: "qrcode.viewfinder")
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(.system(size: 14, weight: .semibold))
                         Text("对准电脑面板上的 AI Hub 配对二维码")
                             .font(.system(size: 13.5, weight: .medium))
                     }
                     .foregroundStyle(Color.white)
                     .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                    .background(Color.black.opacity(0.58), in: Capsule())
+                    .padding(.vertical, 11)
+                    .background(Color.black.opacity(0.62), in: Capsule())
+                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 0.8))
+                    .padding(.horizontal, 24)
                     .padding(.bottom, 36)
                 }
             }

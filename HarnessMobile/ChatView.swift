@@ -82,6 +82,11 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
     @State internal var jumpScrollToken = 0
     @State internal var copiedMessageID: UUID?
     @State internal var copyResetToken = 0
+    /// 运行状态行结束后保留同高占位（B1.3）：最近一次运行状态的开始时间；
+    /// 非 nil 且当前没有活动运行状态时，尾部渲染同高 32pt 的隐形占位，避免完成瞬间尾部回缩。
+    @State internal var runningStatusHoldStart: Date?
+    /// 占位令牌：活动状态重新出现 / 切会话 / 离开尾部时递增，令旧的清除任务失效。
+    @State internal var runningStatusHoldToken = 0
     /// 官方轮次总折叠（L1）手动选择：key = session|turn；nil 跟随官方默认。
     @State internal var officialTurnChoices: [String: Bool] = [:]
     @State internal var commandNotice: HMChatCommandNotice?

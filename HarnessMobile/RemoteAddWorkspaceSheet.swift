@@ -44,7 +44,7 @@ struct RemoteAddWorkspaceSheet: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: HMSheetMetrics.sectionSpacing) {
                     profileCard
                     if let statusText = connectionNoticeText {
                         connectionNotice(statusText)
@@ -56,10 +56,10 @@ struct RemoteAddWorkspaceSheet: View {
                     }
                     content
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 12)
-                .padding(.bottom, 18)
-                .frame(maxWidth: 720)
+                .padding(.horizontal, HMSheetMetrics.pageHorizontalPadding)
+                .padding(.top, HMSheetMetrics.pageTopPadding)
+                .padding(.bottom, HMSheetMetrics.pageBottomPadding)
+                .frame(maxWidth: HMSheetMetrics.maxWidth)
                 .frame(maxWidth: .infinity)
             }
             .scrollDismissesKeyboard(.interactively)
@@ -70,12 +70,10 @@ struct RemoteAddWorkspaceSheet: View {
             .navigationTitle("新建远程工作区")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") {
-                        HMHaptics.tap()
+                ToolbarItem(placement: .topBarLeading) {
+                    HMSheetCloseButton(accessibilityLabel: "取消新建远程工作区") {
                         dismiss()
                     }
-                    .accessibilityLabel("取消新建远程工作区")
                 }
             }
             .alert("新建远程文件夹", isPresented: $showNewFolderAlert) {
@@ -176,11 +174,11 @@ struct RemoteAddWorkspaceSheet: View {
                 .background(HMColor.surfaceMuted, in: Circle())
             VStack(alignment: .leading, spacing: 2) {
                 Text("远程电脑：\(profile.name)")
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(.system(size: 16.5, weight: .semibold))
                     .foregroundStyle(HMColor.textPrimary)
                     .lineLimit(1)
                 Text("只会在该远程电脑登记工作区，不会在本机创建文件夹或工作区。")
-                    .font(.system(size: 12, weight: .regular))
+                    .font(.system(size: 13.5, weight: .regular))
                     .foregroundStyle(HMColor.textSecondary)
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
@@ -189,7 +187,7 @@ struct RemoteAddWorkspaceSheet: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(HMColor.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .background(HMColor.surface, in: RoundedRectangle(cornerRadius: HMMetrics.radiusM, style: .continuous))
         .accessibilityElement(children: .combine)
     }
 
@@ -201,7 +199,7 @@ struct RemoteAddWorkspaceSheet: View {
                 .padding(.top, 1)
             VStack(alignment: .leading, spacing: 6) {
                 Text(text)
-                    .font(.system(size: 13, weight: .regular))
+                    .font(.system(size: 13.5, weight: .regular))
                     .foregroundStyle(HMColor.textPrimary)
                     .fixedSize(horizontal: false, vertical: true)
                 if state.status == .offline, !state.isLoading {
@@ -217,9 +215,9 @@ struct RemoteAddWorkspaceSheet: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(HMColor.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .background(HMColor.surface, in: RoundedRectangle(cornerRadius: HMMetrics.radiusM, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
+            RoundedRectangle(cornerRadius: HMMetrics.radiusM, style: .continuous)
                 .strokeBorder(HMColor.warning.opacity(0.25), lineWidth: 0.8)
         )
         .accessibilityElement(children: .contain)
@@ -256,7 +254,7 @@ struct RemoteAddWorkspaceSheet: View {
     private var rootChooser: some View {
         return VStack(alignment: .leading, spacing: 8) {
             Text("选择远程目录根")
-                .font(.system(size: 13, weight: .semibold))
+                .font(.system(size: 13.5, weight: .semibold))
                 .foregroundStyle(HMColor.textSecondary)
                 .padding(.horizontal, 4)
             VStack(spacing: 0) {
@@ -271,18 +269,18 @@ struct RemoteAddWorkspaceSheet: View {
                                 .frame(width: 22)
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(root.name.isEmpty ? root.path : root.name)
-                                    .font(.system(size: 15, weight: .medium))
+                                    .font(.system(size: 16.5, weight: .medium))
                                     .foregroundStyle(HMColor.textPrimary)
                                     .lineLimit(1)
                                 Text(root.path)
-                                    .font(.system(size: 12, weight: .regular))
+                                    .font(.system(size: 13.5, weight: .regular))
                                     .foregroundStyle(HMColor.textTertiary)
                                     .lineLimit(1)
                                     .truncationMode(.middle)
                             }
                             Spacer(minLength: 8)
                             Image(systemName: "chevron.right")
-                                .font(.system(size: 11, weight: .bold))
+                                .font(.system(size: 12, weight: .bold))
                                 .foregroundStyle(HMColor.textTertiary)
                                 .accessibilityHidden(true)
                         }
@@ -303,7 +301,7 @@ struct RemoteAddWorkspaceSheet: View {
                 }
             }
             .padding(.vertical, 2)
-            .background(HMColor.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .background(HMColor.surface, in: RoundedRectangle(cornerRadius: HMMetrics.radiusM, style: .continuous))
         }
     }
 
@@ -328,7 +326,7 @@ struct RemoteAddWorkspaceSheet: View {
         return VStack(alignment: .leading, spacing: 8) {
             if listing.crumbs.isEmpty {
                 Text(listing.path)
-                    .font(.system(size: 13, weight: .medium))
+                    .font(.system(size: 13.5, weight: .medium))
                     .foregroundStyle(HMColor.textPrimary)
                     .lineLimit(2)
                     .truncationMode(.middle)
@@ -346,7 +344,7 @@ struct RemoteAddWorkspaceSheet: View {
                                 navigate(to: crumb.path)
                             } label: {
                                 Text(crumb.name.isEmpty ? crumb.path : crumb.name)
-                                    .font(.system(size: 13, weight: crumb.path == listing.path ? .semibold : .regular))
+                                    .font(.system(size: 13.5, weight: crumb.path == listing.path ? .semibold : .regular))
                                     .foregroundStyle(crumb.path == listing.path ? HMColor.textPrimary : HMColor.textSecondary)
                                     .lineLimit(1)
                                     .padding(.vertical, 4)
@@ -358,7 +356,7 @@ struct RemoteAddWorkspaceSheet: View {
                 }
             }
             Text("当前路径：\(listing.path)")
-                .font(.system(size: 12, weight: .regular))
+                .font(.system(size: 13.5, weight: .regular))
                 .foregroundStyle(HMColor.textTertiary)
                 .lineLimit(2)
                 .truncationMode(.middle)
@@ -366,7 +364,7 @@ struct RemoteAddWorkspaceSheet: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(HMColor.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .background(HMColor.surface, in: RoundedRectangle(cornerRadius: HMMetrics.radiusM, style: .continuous))
         .accessibilityElement(children: .contain)
     }
 
@@ -417,9 +415,9 @@ struct RemoteAddWorkspaceSheet: View {
         } label: {
             HStack(spacing: 5) {
                 Image(systemName: icon)
-                    .font(.system(size: 12.5, weight: .semibold))
+                    .font(.system(size: 13, weight: .semibold))
                 Text(title)
-                    .font(.system(size: 13, weight: .medium))
+                    .font(.system(size: 13.5, weight: .medium))
                     .lineLimit(1)
             }
             .foregroundStyle(HMColor.textPrimary)
@@ -444,15 +442,15 @@ struct RemoteAddWorkspaceSheet: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Text("子文件夹")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(HMColor.textSecondary)
                 Text("\(entries.count)")
-                    .font(.system(size: 12, weight: .regular))
+                    .font(.system(size: 13.5, weight: .regular))
                     .foregroundStyle(HMColor.textTertiary)
                 Spacer(minLength: 8)
                 if hiddenCount > 0 {
                     Toggle("显示隐藏文件夹", isOn: $showHidden)
-                        .font(.system(size: 12, weight: .medium))
+                        .font(.system(size: 13.5, weight: .medium))
                         .foregroundStyle(HMColor.textSecondary)
                         .toggleStyle(.switch)
                         .tint(HMColor.accent)
@@ -466,11 +464,11 @@ struct RemoteAddWorkspaceSheet: View {
                 Text(hiddenCount > 0 && !showHidden
                      ? "此目录没有可显示的子文件夹（含 \(hiddenCount) 个隐藏项）"
                      : "此目录没有子文件夹")
-                    .font(.system(size: 13, weight: .regular))
+                    .font(.system(size: 13.5, weight: .regular))
                     .foregroundStyle(HMColor.textTertiary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(14)
-                    .background(HMColor.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .background(HMColor.surface, in: RoundedRectangle(cornerRadius: HMMetrics.radiusM, style: .continuous))
             } else {
                 VStack(spacing: 0) {
                     ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
@@ -489,7 +487,7 @@ struct RemoteAddWorkspaceSheet: View {
                     }
                 }
                 .padding(.vertical, 2)
-                .background(HMColor.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .background(HMColor.surface, in: RoundedRectangle(cornerRadius: HMMetrics.radiusM, style: .continuous))
             }
         }
     }
@@ -502,23 +500,23 @@ struct RemoteAddWorkspaceSheet: View {
                 .frame(width: 22)
             VStack(alignment: .leading, spacing: 1) {
                 Text(entry.name.isEmpty ? entry.path : entry.name)
-                    .font(.system(size: 15, weight: .medium))
+                    .font(.system(size: 16.5, weight: .medium))
                     .foregroundStyle(HMColor.textPrimary)
                     .lineLimit(1)
                 if entry.isHidden {
                     Text("隐藏文件夹")
-                        .font(.system(size: 11, weight: .regular))
+                        .font(.system(size: 13.5, weight: .regular))
                         .foregroundStyle(HMColor.textTertiary)
                 }
             }
             Spacer(minLength: 8)
             Image(systemName: "chevron.right")
-                .font(.system(size: 11, weight: .bold))
+                .font(.system(size: 12, weight: .bold))
                 .foregroundStyle(HMColor.textTertiary)
                 .accessibilityHidden(true)
         }
         .padding(.horizontal, 12)
-        .frame(minHeight: 48)
+        .frame(minHeight: 52)
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
         .accessibilityLabel(entry.name.isEmpty ? entry.path : entry.name)
@@ -532,13 +530,13 @@ struct RemoteAddWorkspaceSheet: View {
                 .controlSize(.small)
                 .tint(HMColor.textSecondary)
             Text(text)
-                .font(.system(size: 13, weight: .regular))
+                .font(.system(size: 13.5, weight: .regular))
                 .foregroundStyle(HMColor.textSecondary)
             Spacer(minLength: 0)
         }
         .padding(14)
         .frame(maxWidth: .infinity, minHeight: 72, alignment: .leading)
-        .background(HMColor.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .background(HMColor.surface, in: RoundedRectangle(cornerRadius: HMMetrics.radiusM, style: .continuous))
         .accessibilityElement(children: .combine)
     }
 
@@ -552,11 +550,11 @@ struct RemoteAddWorkspaceSheet: View {
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(HMColor.warning)
                 Text(title)
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(.system(size: 16.5, weight: .semibold))
                     .foregroundStyle(HMColor.textPrimary)
             }
             Text(message)
-                .font(.system(size: 12.5, weight: .regular))
+                .font(.system(size: 13.5, weight: .regular))
                 .foregroundStyle(HMColor.textSecondary)
                 .lineSpacing(2)
                 .fixedSize(horizontal: false, vertical: true)
@@ -576,7 +574,7 @@ struct RemoteAddWorkspaceSheet: View {
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(HMColor.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .background(HMColor.surface, in: RoundedRectangle(cornerRadius: HMMetrics.radiusM, style: .continuous))
         .accessibilityElement(children: .contain)
     }
 
@@ -590,36 +588,28 @@ struct RemoteAddWorkspaceSheet: View {
                 .frame(height: 0.5)
             if let path = currentListingPath {
                 Text("当前目录")
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(HMColor.textSecondary)
                 Text(path)
-                    .font(.system(size: 11.5, weight: .regular))
+                    .font(.system(size: 13, weight: .regular))
                     .foregroundStyle(HMColor.textTertiary)
                     .lineLimit(2)
                     .truncationMode(.middle)
-                HStack(spacing: 9) {
-                    Image(systemName: "square.and.pencil")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(HMColor.textTertiary)
-                    TextField("工作区名称（可选，默认使用目录名）", text: $workspaceName)
-                        .font(.system(size: 15, weight: .regular))
-                        .foregroundStyle(HMColor.textPrimary)
-                        .tint(HMColor.accent)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .submitLabel(.done)
-                        .onSubmit { createWorkspace() }
-                        .disabled(isCreatingNow || !isOnline || missingWritePermission)
-                }
-                .padding(.horizontal, 12)
-                .frame(height: 46)
-                .background(HMColor.field, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                HMSettingsTextField(placeholder: "工作区名称（可选，默认使用目录名）", text: $workspaceName)
+                    .foregroundStyle(HMColor.textPrimary)
+                    .tint(HMColor.accent)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .submitLabel(.done)
+                    .onSubmit { createWorkspace() }
+                    .disabled(isCreatingNow || !isOnline || missingWritePermission)
+                    .accessibilityLabel("工作区名称")
                 if let createError, !createError.isEmpty {
                     HMNotice(text: createError, tone: .error, icon: "exclamationmark.triangle.fill")
                 }
                 if let reason = createBlockedReason, !reason.isEmpty {
                     Text(reason)
-                        .font(.system(size: 12, weight: .regular))
+                        .font(.system(size: 13.5, weight: .regular))
                         .foregroundStyle(HMColor.warning)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -648,14 +638,14 @@ struct RemoteAddWorkspaceSheet: View {
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(HMColor.textTertiary)
                     Text(listingError != nil ? "目录读取失败，请重试后再创建工作区。" : "请选择一个远程目录后再创建工作区。")
-                        .font(.system(size: 13, weight: .regular))
+                        .font(.system(size: 13.5, weight: .regular))
                         .foregroundStyle(HMColor.textSecondary)
                     Spacer(minLength: 0)
                 }
                 .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
             }
         }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, HMSheetMetrics.pageHorizontalPadding)
         .padding(.top, 10)
         .padding(.bottom, 12)
         .frame(maxWidth: .infinity)

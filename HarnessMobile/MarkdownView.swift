@@ -630,20 +630,37 @@ final class HMMarkdownInlineCache: @unchecked Sendable {
 
 struct HMMarkdownText: View {
     @EnvironmentObject private var settings: AppSettings
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let text: String
-    /// 保留流式参数兼容调用点；build 93 起不再在正文末尾追加自造光标/占位，仅渲染真实文本。
+    /// 流式参数：仅最后一段 prose 启用「尾行 hold + glyph 前沿揭示」，新到达块做一次性淡入；
+    /// 其余情况（历史 / 已完成）完全走原路径，零额外时钟与渲染开销。
     var isStreaming: Bool = false
+    /// 消息 / 文本身份：变化时揭示前沿立即对齐全文（不重播旧动画）。缺省空串由视图身份保证隔离。
+    var revealID: String = ""
     /// 解析结果缓存：只在文本真正变化时重新解析；父视图（例如流式输出时的 ChatView）重绘时，
     /// 历史消息不会在每次 token 到达时被重复解析/重新排版，保证长会话 VStack 渲染仍然轻量。
     @State private var blocks: [HMMarkdownBlock]
+    /// 流式块级到达记录（引用语义）：只在 isStreaming 时把首次出现的渲染项标为「到达」。
+    @State private var arrivals = HMStreamArrivalTracker()
 
-    init(text: String, isStreaming: Bool = false) {
+    /// 尾行 hold：6 组 ZWSP + WORD JOINER（零宽）。只追加在最终渲染串尾部，
+    /// 不改写 `text` 原文、不进解析 / 行内缓存键（缓存仍按原块源文本）。
+    static let lineHoldText = String(repeating: "\u{200B}\u{2060}", count: 6)
+    /// 可见字符数扣减量：由 `lineHoldText` 推导（6 组 × 2 个零宽字符 = 12 个 grapheme），不手写常量。
+    static let lineHoldCharacterCount = HMMarkdownText.lineHoldText.count
+
+    init(text: String, isStreaming: Bool = false, revealID: String = "") {
         self.text = text
         self.isStreaming = isStreaming
+        self.revealID = revealID
         _blocks = State(initialValue: HMMarkdownBlockCache.shared.blocks(for: text))
     }
 
     private var bodySize: CGFloat { HMChatMetrics.scaled(HMChatMetrics.bodySize, by: settings.chatFontScale) }
+
+    private enum RenderItemKind: String {
+        case prose, list, quote, table, code, rule
+    }
 
     /// 连续段落/标题合并成一个可选择的 Text；列表、引用、表格、代码块与分隔线各自成块，
     /// 以便列表用“标记列 + 正文列”实现悬挂缩进（对齐 OpenCode 的结构化行视图）。
@@ -654,46 +671,76 @@ struct HMMarkdownText: View {
         case table(header: [String], rows: [[String]])
         case code(language: String, content: String)
         case rule
+
+        var kind: RenderItemKind {
+            switch self {
+            case .prose: return .prose
+            case .list: return .list
+            case .quote: return .quote
+            case .table: return .table
+            case .code: return .code
+            case .rule: return .rule
+            }
+        }
+
+        var isProse: Bool {
+            if case .prose = self { return true }
+            return false
+        }
     }
 
-    private var renderItems: [RenderItem] {
-        var items: [RenderItem] = []
+    /// 渲染项身份 = 种类 + 首块在 `blocks` 中的下标：流式追加只改变最后一项的内容，
+    /// 已存在项的 id 不变（替代原先 `ForEach(0..<items.count)` 的 index 身份，避免重挂载 / 丢状态）。
+    private struct RenderEntry: Identifiable {
+        let id: String
+        let item: RenderItem
+    }
+
+    private var renderItems: [RenderEntry] {
+        var items: [RenderEntry] = []
         var prose: [HMMarkdownBlock] = []
+        var proseStart = 0
         var list: [HMMarkdownBlock] = []
+        var listStart = 0
+        func append(_ item: RenderItem, firstBlock: Int) {
+            items.append(RenderEntry(id: "\(item.kind.rawValue)-\(firstBlock)", item: item))
+        }
         func flushProse() {
             guard !prose.isEmpty else { return }
-            items.append(.prose(prose))
+            append(.prose(prose), firstBlock: proseStart)
             prose.removeAll(keepingCapacity: true)
         }
         func flushList() {
             guard !list.isEmpty else { return }
-            items.append(.list(list))
+            append(.list(list), firstBlock: listStart)
             list.removeAll(keepingCapacity: true)
         }
-        for block in blocks {
+        for (index, block) in blocks.enumerated() {
             switch block {
             case .paragraph(_), .heading(_, _):
                 flushList()
+                if prose.isEmpty { proseStart = index }
                 prose.append(block)
             case .bullet(_, _), .ordered(_, _, _), .task(_, _, _):
                 flushProse()
+                if list.isEmpty { listStart = index }
                 list.append(block)
             case .quote(let content):
                 flushProse()
                 flushList()
-                items.append(.quote(content))
+                append(.quote(content), firstBlock: index)
             case .table(let header, let rows):
                 flushProse()
                 flushList()
-                items.append(.table(header: header, rows: rows))
+                append(.table(header: header, rows: rows), firstBlock: index)
             case .code(let language, let content):
                 flushProse()
                 flushList()
-                items.append(.code(language: language, content: content))
+                append(.code(language: language, content: content), firstBlock: index)
             case .rule:
                 flushProse()
                 flushList()
-                items.append(.rule)
+                append(.rule, firstBlock: index)
             }
         }
         flushProse()
@@ -703,9 +750,15 @@ struct HMMarkdownText: View {
 
     var body: some View {
         let items = renderItems
+        // 只有「流式消息的最后一段 prose」做 glyph 前沿揭示；它即使后面已经开始出现
+        // 代码块 / 列表，也继续把自己的前沿放完（不因结构变化整段弹出）。
+        let streamingProseID: String? = isStreaming ? items.last(where: { $0.item.isProse })?.id : nil
         VStack(alignment: .leading, spacing: HMChatMetrics.paragraphGap) {
-            ForEach(0..<items.count, id: \.self) { index in
-                itemView(items[index])
+            ForEach(items) { entry in
+                HMBlockArrivalFade(arriving: arrivals.arrive(entry.id, streaming: isStreaming),
+                                   reduceMotion: reduceMotion) {
+                    itemView(entry.item, streamingProse: entry.id == streamingProseID)
+                }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -714,18 +767,18 @@ struct HMMarkdownText: View {
         .onChange(of: text) { newValue in
             blocks = HMMarkdownBlockCache.shared.blocks(for: newValue)
         }
+        .onChange(of: isStreaming) { _, streaming in
+            if !streaming { arrivals.reset() }
+        }
     }
 
     @ViewBuilder
-    private func itemView(_ item: RenderItem) -> some View {
+    private func itemView(_ item: RenderItem, streamingProse: Bool) -> some View {
         switch item {
         case .prose(let textBlocks):
             // 单个 Text 承载整段连续文本：SwiftUI 的 `.textSelection(.enabled)` 只能在同一个
             // Text 内跨行拖动选择；原先每块/每行独立 Text 会把选区截断在单行或单块。
-            Text(combinedAttributed(textBlocks))
-                .lineSpacing(HMChatMetrics.bodyLineSpacing(scale: settings.chatFontScale))
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            proseView(textBlocks, streamingProse: streamingProse)
         case .list(let listBlocks):
             VStack(alignment: .leading, spacing: HMMarkdownStyle.listGap) {
                 ForEach(0..<listBlocks.count, id: \.self) { rowIndex in
@@ -745,9 +798,74 @@ struct HMMarkdownText: View {
         }
     }
 
+    /// 最后一段 prose：流式时走 glyph 前沿揭示（全文照常布局，只改绘制）；其余走原 Text 路径。
+    @ViewBuilder
+    private func proseView(_ textBlocks: [HMMarkdownBlock], streamingProse: Bool) -> some View {
+        let attributed = combinedAttributed(textBlocks, holdsLines: streamingProse)
+        if streamingProse {
+            HMStreamRevealProse(text: streamingChunkedText(attributed),
+                                visibleCount: max(0, attributed.characters.count - Self.lineHoldCharacterCount),
+                                revealID: revealID,
+                                lineSpacing: HMChatMetrics.bodyLineSpacing(scale: settings.chatFontScale),
+                                reduceMotion: reduceMotion)
+        } else {
+            Text(attributed)
+                .lineSpacing(HMChatMetrics.bodyLineSpacing(scale: settings.chatFontScale))
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    /// 流式 prose 的 Text：把完整 AttributedString 按 `chunkSize` 个字符切成带自定义
+    /// `TextAttribute` 的片段，再平衡拼接成一个 Text。
+    /// 目的：让 `TextRenderer` 看到的 run 以 ≤ chunkSize 字符为界 —— 已揭示的 run 一次 `draw(run)`，
+    /// 只有前沿所在的小 run 逐 slice 绘制，避免长段落每帧 O(已揭示字符数) 次逐字绘制。
+    /// 文本内容与排版属性（字体 / 颜色 / 行内代码底 / 链接）原样保留，零宽 hold 也在末尾。
+    private func streamingChunkedText(_ attributed: AttributedString, chunkSize: Int = 32) -> Text {
+        let characters = attributed.characters
+        guard !characters.isEmpty else { return Text(verbatim: "") }
+        var parts: [Text] = []
+        parts.reserveCapacity(characters.count / chunkSize + 1)
+        var cursor = characters.startIndex
+        var chunk = 0
+        while cursor < characters.endIndex {
+            let next = characters.index(cursor, offsetBy: chunkSize, limitedBy: characters.endIndex) ?? characters.endIndex
+            parts.append(Text(AttributedString(attributed[cursor..<next]))
+                .customAttribute(HMStreamRevealChunk(index: chunk)))
+            cursor = next
+            chunk += 1
+        }
+        return Self.concatenatedText(parts)
+    }
+
+    /// 平衡拼接 Text 片段（两两合并）。SwiftUI 的 Text 拼接是嵌套解析的：逐个折叠会形成与片段数
+    /// 同深的链，长回复可能压爆主线程 1MB 栈（对齐 OpenCode `Text.concatenated` 的修复）；
+    /// 两两合并后深度为 log2(片段数)。
+    private static func concatenatedText(_ parts: [Text]) -> Text {
+        guard !parts.isEmpty else { return Text(verbatim: "") }
+        var level = parts
+        while level.count > 1 {
+            var next: [Text] = []
+            next.reserveCapacity((level.count + 1) / 2)
+            var index = level.startIndex
+            while index < level.endIndex {
+                let after = level.index(after: index)
+                if after < level.endIndex {
+                    next.append(Text("\(level[index])\(level[after])"))
+                } else {
+                    next.append(level[index])
+                }
+                index = level.index(index, offsetBy: 2, limitedBy: level.endIndex) ?? level.endIndex
+            }
+            level = next
+        }
+        return level[0]
+    }
+
     /// 把连续的段落/标题拼成单个 AttributedString，保留标题字号/字重与行内粗体、斜体、
     /// 删除线、行内代码（含文件名强调色 + 浅底）与链接样式。
-    private func combinedAttributed(_ textBlocks: [HMMarkdownBlock]) -> AttributedString {
+    /// `holdsLines` 只在流式最后 prose 为 true：尾部追加零宽 hold 稳定尾行折行（只影响渲染）。
+    private func combinedAttributed(_ textBlocks: [HMMarkdownBlock], holdsLines: Bool = false) -> AttributedString {
         var result = AttributedString()
         for (index, block) in textBlocks.enumerated() {
             if index > 0 {
@@ -766,6 +884,14 @@ struct HMMarkdownText: View {
                  .code(_, _), .table(_, _), .rule:
                 continue
             }
+        }
+        if holdsLines {
+            // hold 必须显式用正文同一字体：不设字体时 Text 会退回环境默认 `.body`（17pt 且随 Dynamic Type
+            // 缩放），小号字号（chatFontScale 0.92 → 正文 15.64pt）或大号 Dynamic Type 下 hold 会比正文高，
+            // 流式尾行被撑高、完成帧移除 hold 后回落。零宽字符不影响字形，只对齐行高度量。
+            var hold = AttributedString(Self.lineHoldText)
+            hold.font = HMChatMetrics.bodyFont(scale: settings.chatFontScale)
+            result.append(hold)
         }
         return result
     }

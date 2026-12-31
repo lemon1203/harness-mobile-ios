@@ -20,97 +20,23 @@ internal struct OfficialDeepSeekEditorView: View {
         !saving && !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    private func sectionHeader(_ title: String) -> some View {
-        return Text(title)
-            .font(.system(size: 12, weight: .semibold))
-            .foregroundStyle(HMColor.textSecondary)
-            .tracking(0.4)
-    }
-
     var body: some View {
         NavigationStack {
-            Form {
-                Section {
-                    HStack(spacing: 12) {
-                        HMIconTile(systemName: "sparkles", tint: HMColor.accent, size: 38, iconSize: 16)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("DeepSeek 官方")
-                                .font(.system(size: 15.5, weight: .semibold))
-                                .foregroundStyle(HMColor.textPrimary)
-                            Text("\(OfficialDeepSeekProvider.displayName) · 官方内置 Messages provider")
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(HMColor.textSecondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                    .padding(.vertical, 3)
-                } footer: {
-                    Text("DeepSeek 官方是 DSH 内置的提供商，只需填写 DeepSeek API Key；模型由官方目录随 Key 自动列出，无需填写 Base URL 或手动勾选模型。")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(HMColor.textTertiary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                Section {
-                    HStack(spacing: 10) {
-                        Image(systemName: "key.fill")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(HMColor.textTertiary)
-                            .frame(width: 18)
-                        Group {
-                            if revealKey {
-                                TextField("DeepSeek API Key", text: $apiKey)
-                            } else {
-                                SecureField("DeepSeek API Key", text: $apiKey)
-                            }
-                        }
-                        .font(.system(size: 15))
-                        .textInputAutocapitalization(.never).autocorrectionDisabled()
-                        .textContentType(.password)
-                        .disabled(saving)
-                        if !apiKey.isEmpty {
-                            Button {
-                                revealKey.toggle()
-                                HMHaptics.tap()
-                            } label: {
-                                Image(systemName: revealKey ? "eye.slash" : "eye")
-                                    .font(.system(size: 14, weight: .medium))
-                                    .foregroundStyle(HMColor.textSecondary)
-                                    .frame(width: 32, height: 32)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel(revealKey ? "隐藏 API Key" : "显示 API Key")
-                        }
-                    }
-                } header: {
-                    sectionHeader("官方 API Key")
-                } footer: {
-                    Text("已保存时会自动填入并默认遮挡，可点眼睛临时查看。保存时写入 DSH 官方凭据（\(OfficialDeepSeekProvider.keyRef)），并记住在 Keychain。")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(HMColor.textTertiary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                if let errorText {
-                    Section {
+            SettingsDetailScaffold(title: "DeepSeek 官方") {
+                VStack(alignment: .leading, spacing: HMSettingsTokens.sectionSpacing) {
+                    heroGroup
+                    keyGroup
+                    if let errorText {
                         HMNotice(text: errorText, tone: .error)
-                            .listRowInsets(EdgeInsets(top: 6, leading: 6, bottom: 6, trailing: 6))
                     }
                 }
             }
-            .hmFormBackground()
-            .navigationTitle("DeepSeek 官方")
-            .navigationBarTitleDisplayMode(.inline)
+            .scrollDismissesKeyboard(.interactively)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button {
-                        HMHaptics.tap()
+                    HMSheetCloseButton(accessibilityLabel: "取消") {
                         dismiss()
-                    } label: {
-                        Image(systemName: "xmark")
                     }
-                    .accessibilityLabel("取消")
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button {
@@ -121,6 +47,73 @@ internal struct OfficialDeepSeekEditorView: View {
                     .disabled(!canSave)
                     .accessibilityLabel(saving ? "正在保存官方 API Key" : "保存官方 API Key")
                 }
+            }
+        }
+    }
+
+    // MARK: - 分区
+
+    private var heroGroup: some View {
+        HMSettingsGroup(footer: "DeepSeek 官方是 DSH 内置的提供商，只需填写 DeepSeek API Key；模型由官方目录随 Key 自动列出，无需填写 Base URL 或手动勾选模型。") {
+            HStack(spacing: 14) {
+                HMSettingsIconTile(symbol: "sparkles",
+                                   color: HMIconPalette.deepseek,
+                                   size: 34,
+                                   iconSize: 16,
+                                   cornerRadius: 9)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("DeepSeek 官方")
+                        .font(.system(size: 17.5, weight: .semibold))
+                        .foregroundStyle(HMColor.textPrimary)
+                    Text("\(OfficialDeepSeekProvider.displayName) · 官方内置 Messages provider")
+                        .font(.system(size: 13.5, weight: .regular))
+                        .foregroundStyle(HMColor.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, HMSettingsTokens.horizontalPadding)
+            .padding(.vertical, 14)
+        }
+    }
+
+    private var keyGroup: some View {
+        HMSettingsGroup(
+            header: "官方 API Key",
+            footer: "已保存时会自动填入并默认遮挡，可点眼睛临时查看。保存时写入 DSH 官方凭据（\(OfficialDeepSeekProvider.keyRef)），并记住在 Keychain。"
+        ) {
+            HMSettingControlBlock(title: "DeepSeek API Key") {
+                keyFieldRow
+            }
+        }
+    }
+
+    private var keyFieldRow: some View {
+        HStack(spacing: 8) {
+            Group {
+                if revealKey {
+                    HMSettingsTextField(placeholder: "DeepSeek API Key", text: $apiKey)
+                } else {
+                    HMSettingsSecureField(placeholder: "DeepSeek API Key", text: $apiKey)
+                }
+            }
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .textContentType(.password)
+            .disabled(saving)
+            if !apiKey.isEmpty {
+                Button {
+                    revealKey.toggle()
+                    HMHaptics.tap()
+                } label: {
+                    Image(systemName: revealKey ? "eye.slash" : "eye")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(HMColor.textSecondary)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(revealKey ? "隐藏 API Key" : "显示 API Key")
             }
         }
     }

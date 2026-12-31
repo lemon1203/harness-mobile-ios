@@ -24,33 +24,35 @@ struct AIHubPairingSheet: View {
 
     var body: some View {
         NavigationStack {
-            Form {
-                scannerSection
-                pasteSection
-                if let parseError {
-                    errorSection(parseError)
-                }
-                if let invite {
-                    inviteSummarySection(invite)
-                    candidateSection(invite)
-                    actionSection
-                }
-                if let pairingError {
-                    errorSection(pairingError)
+            SettingsDetailScaffold(title: "配对远程电脑") {
+                VStack(alignment: .leading, spacing: HMSettingsTokens.sectionSpacing) {
+                    scannerSection
+                    pasteSection
+                    if let parseError {
+                        errorNotice(parseError)
+                    }
+                    if let invite {
+                        inviteSummarySection(invite)
+                        candidateSection(invite)
+                        actionSection
+                    }
+                    if let pairingError {
+                        errorNotice(pairingError)
+                    }
                 }
             }
-            .hmFormBackground()
             .hmEnableInteractivePop()
-            .navigationTitle("配对远程电脑")
-            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("返回", systemImage: "chevron.backward") {
-                        pairingTask?.cancel()
-                        closeUtility()
-                    }
-                    .accessibilityLabel("返回")
+                    HMSettingsBackButton(
+                        action: {
+                            pairingTask?.cancel()
+                            closeUtility()
+                        },
+                        accessibilityLabel: "返回"
+                    )
                     .disabled(isPairing)
+                    .opacity(isPairing ? 0.45 : 1)
                 }
             }
         }
@@ -73,136 +75,93 @@ struct AIHubPairingSheet: View {
         if let dismissScreen { dismissScreen() } else { dismiss() }
     }
 
-    private func sectionHeader(_ title: String) -> some View {
-        return Text(title)
-            .font(.system(size: 12, weight: .semibold))
-            .foregroundStyle(HMColor.textSecondary)
-            .tracking(0.4)
-    }
-
-    private func sectionFooter(_ text: String) -> some View {
-        return Text(text)
-            .font(.system(size: 11.5))
-            .foregroundStyle(HMColor.textTertiary)
-            .lineSpacing(2)
-    }
-
-    private func errorSection(_ message: String) -> some View {
-        return Section {
-            HMNotice(text: message, tone: .error, icon: "exclamationmark.triangle.fill")
-                .listRowInsets(EdgeInsets(top: 6, leading: 4, bottom: 6, trailing: 4))
-                .listRowBackground(Color.clear)
-        }
+    private func errorNotice(_ message: String) -> some View {
+        return HMNotice(text: message, tone: .error, icon: "exclamationmark.triangle.fill")
+            .accessibilityElement(children: .combine)
     }
 
     private var scannerSection: some View {
-        return Section {
+        return HMSettingsGroup(
+            header: "扫码配对",
+            footer: "相机只识别 dshpair:// 配对二维码；配对成功后二维码即失效。"
+        ) {
             Button {
                 HMHaptics.tap()
                 pairingError = nil
                 showScanner = true
             } label: {
-                HStack(spacing: 10) {
-                    HMIconTile(systemName: "qrcode.viewfinder", tint: HMColor.accent, size: 32, iconSize: 16)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("扫码配对")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(HMColor.textPrimary)
-                        Text("扫描电脑面板上的 AI Hub 配对二维码")
-                            .font(.system(size: 12))
-                            .foregroundStyle(HMColor.textSecondary)
-                    }
-                    Spacer(minLength: 4)
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(HMColor.textTertiary)
-                }
-                .padding(.vertical, 3)
-                .contentShape(Rectangle())
+                HMSettingsHeroCard(
+                    icon: "qrcode.viewfinder",
+                    color: HMIconPalette.blue,
+                    title: "扫码配对",
+                    subtitle: "扫描电脑面板上的 AI Hub 配对二维码"
+                )
             }
-            .buttonStyle(.plain)
+            .buttonStyle(HMScaleButtonStyle(pressedScale: 0.99))
             .disabled(isPairing)
             .accessibilityLabel("扫码配对")
-        } header: {
-            sectionHeader("扫码配对")
-        } footer: {
-            sectionFooter("相机只识别 dshpair:// 配对二维码；配对成功后二维码即失效。")
         }
     }
 
     private var pasteSection: some View {
-        return Section {
-            TextField("粘贴 dshpair://v1?... 或配对二维码中的 JSON", text: $inviteText, axis: .vertical)
-                .font(.system(size: 13, weight: .regular, design: .monospaced))
-                .lineLimit(4...8)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .disabled(isPairing)
-                .onChange(of: inviteText) { _, _ in
-                    if invite != nil {
-                        invite = nil
-                        selectedCandidateID = nil
-                        pairingError = nil
+        return HMSettingsGroup(
+            header: "粘贴配对链接",
+            footer: "可粘贴电脑面板提供的 dshpair://v1?... 链接，或原始配对 JSON。配对内容只在内存中解析，不会保存原始二维码或票据。"
+        ) {
+            VStack(alignment: .leading, spacing: 12) {
+                TextField("粘贴 dshpair://v1?... 或配对二维码中的 JSON", text: $inviteText, axis: .vertical)
+                    .font(.system(size: 13.5, weight: .regular, design: .monospaced))
+                    .foregroundStyle(HMColor.textPrimary)
+                    .lineLimit(4...8)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 11)
+                    .background(HMColor.field, in: RoundedRectangle(cornerRadius: HMMetrics.radiusS, style: .continuous))
+                    .disabled(isPairing)
+                    .onChange(of: inviteText) { _, _ in
+                        if invite != nil {
+                            invite = nil
+                            selectedCandidateID = nil
+                            pairingError = nil
+                        }
+                    }
+                    .accessibilityLabel("粘贴配对链接或 JSON")
+                Button {
+                    parseInviteText()
+                } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: "text.magnifyingglass")
+                        Text("解析配对内容")
                     }
                 }
-                .accessibilityLabel("粘贴配对链接或 JSON")
-            Button {
-                parseInviteText()
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "text.magnifyingglass")
-                    Text("解析配对内容")
-                    Spacer(minLength: 4)
-                }
-                .font(.system(size: 14.5, weight: .medium))
-                .foregroundStyle(HMColor.accent)
-                .contentShape(Rectangle())
+                .buttonStyle(HMButtonStyle(kind: .secondary, height: 44, fullWidth: true))
+                .disabled(isPairing || inviteText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .accessibilityLabel("解析配对内容")
             }
-            .buttonStyle(.plain)
-            .disabled(isPairing || inviteText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            .accessibilityLabel("解析配对内容")
-        } header: {
-            sectionHeader("粘贴配对链接")
-        } footer: {
-            sectionFooter("可粘贴电脑面板提供的 dshpair://v1?... 链接，或原始配对 JSON。配对内容只在内存中解析，不会保存原始二维码或票据。")
-        }
-    }
-
-    private func infoRow(icon: String, title: String, value: String, monospaced: Bool = false) -> some View {
-        return HStack(spacing: 10) {
-            Image(systemName: icon)
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(HMColor.textTertiary)
-                .frame(width: 18)
-            Text(title)
-                .font(.system(size: 14))
-                .foregroundStyle(HMColor.textSecondary)
-            Spacer(minLength: 8)
-            Text(value)
-                .font(monospaced ? .system(size: 13.5, weight: .medium, design: .monospaced)
-                                 : .system(size: 14.5, weight: .semibold))
-                .foregroundStyle(HMColor.textPrimary)
-                .multilineTextAlignment(.trailing)
-                .lineLimit(2)
+            .padding(HMSettingsTokens.horizontalPadding)
         }
     }
 
     private func inviteSummarySection(_ invite: AIHubPairingInvite) -> some View {
-        return Section {
-            infoRow(icon: "desktopcomputer", title: "电脑名称", value: invite.name)
-            infoRow(icon: "number", title: "实例号", value: invite.maskedInstanceId, monospaced: true)
+        return VStack(alignment: .leading, spacing: 12) {
+            HMSettingsGroup(
+                header: "确认配对",
+                footer: "请确认电脑名称与下面的连接地址。当前版本只支持局域网、VPN 或手填直连地址。"
+            ) {
+                HMSettingsInfoRow(title: "电脑名称", value: invite.name, icon: "desktopcomputer")
+                HMSettingsDivider(inset: .row)
+                HMSettingsInfoRow(title: "实例号", value: invite.maskedInstanceId, icon: "number", monospacedValue: true)
+            }
             HMNotice(text: "配对成功后二维码即失效；配对内容含一次性票据，请勿截图或分享。", tone: .warning, icon: "exclamationmark.triangle.fill")
-                .listRowInsets(EdgeInsets(top: 6, leading: 4, bottom: 6, trailing: 4))
-                .listRowBackground(Color.clear)
-        } header: {
-            sectionHeader("确认配对")
-        } footer: {
-            sectionFooter("请确认电脑名称与下面的连接地址。当前版本只支持局域网、VPN 或手填直连地址。")
         }
     }
 
     private func candidateSection(_ invite: AIHubPairingInvite) -> some View {
-        return Section {
+        return HMSettingsGroup(
+            header: "连接地址（\(invite.candidates.count)）",
+            footer: "按顺序列出局域网/手填直连、IPv6 直连与 routes 中的 HTTP 线路；公网域名或 TryCloudflare 临时隧道可能经外部隧道转发，不一定是局域网直连。已忽略 relay/public 与 TCP 路由。"
+        ) {
             ForEach(invite.candidates) { candidate in
                 let selected = candidate.id == selectedCandidateID
                 Button {
@@ -210,45 +169,48 @@ struct AIHubPairingSheet: View {
                     selectedCandidateID = candidate.id
                     pairingError = nil
                 } label: {
-                    HStack(alignment: .top, spacing: 10) {
+                    HStack(alignment: .top, spacing: HMSettingsTokens.glyphSpacing) {
                         Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                            .font(.system(size: 17, weight: .semibold))
+                            .font(.system(size: 19, weight: .semibold))
                             .foregroundStyle(selected ? HMColor.accent : HMColor.textTertiary)
+                            .frame(width: HMSettingsTokens.glyphWidth, alignment: .center)
                             .padding(.top, 1)
-                        VStack(alignment: .leading, spacing: 2) {
+                        VStack(alignment: .leading, spacing: 3) {
                             Text(candidate.displayAddress)
-                                .font(.system(size: 15, weight: .semibold, design: .monospaced))
+                                .font(.system(size: 15.5, weight: .semibold, design: .monospaced))
                                 .foregroundStyle(HMColor.textPrimary)
                                 .lineLimit(1)
                             Text(candidate.label)
-                                .font(.system(size: 12, weight: .medium))
+                                .font(.system(size: 13.5, weight: .medium))
                                 .foregroundStyle(HMColor.textSecondary)
                             if candidate.urlString != candidate.displayAddress {
                                 Text(candidate.urlString)
-                                    .font(.system(size: 11.5, weight: .regular, design: .monospaced))
+                                    .font(.system(size: 12.5, weight: .regular, design: .monospaced))
                                     .foregroundStyle(HMColor.textTertiary)
                                     .lineLimit(2)
                                     .multilineTextAlignment(.leading)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
                         }
                         Spacer(minLength: 0)
                     }
-                    .padding(.vertical, 3)
+                    .padding(.horizontal, HMSettingsTokens.horizontalPadding)
+                    .padding(.vertical, 12)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .disabled(isPairing)
                 .accessibilityLabel("\(candidate.label)，\(candidate.urlString)\(selected ? "，已选" : "")")
+                .accessibilityAddTraits(selected ? [.isSelected] : [])
+                if candidate.id != invite.candidates.last?.id {
+                    HMSettingsDivider(inset: .row)
+                }
             }
-        } header: {
-            sectionHeader("连接地址（\(invite.candidates.count)）")
-        } footer: {
-            sectionFooter("按顺序列出局域网/手填直连、IPv6 直连与 routes 中的 HTTP 线路；公网域名或 TryCloudflare 临时隧道可能经外部隧道转发，不一定是局域网直连。已忽略 relay/public 与 TCP 路由。")
         }
     }
 
     private var actionSection: some View {
-        return Section {
+        return VStack(alignment: .leading, spacing: 10) {
             Button {
                 startPairing()
             } label: {
@@ -259,17 +221,17 @@ struct AIHubPairingSheet: View {
                             .tint(HMColor.brandOn)
                     }
                     Text(isPairing ? "正在配对…" : "配对并连接")
-                        .font(.system(size: 15.5, weight: .semibold))
                 }
-                .frame(maxWidth: .infinity)
             }
             .buttonStyle(HMButtonStyle(kind: .primary, height: 50, fullWidth: true))
             .disabled(isPairing || selectedCandidate == nil)
-            .listRowInsets(EdgeInsets(top: 6, leading: 4, bottom: 6, trailing: 4))
-            .listRowBackground(Color.clear)
             .accessibilityLabel(isPairing ? "正在配对" : "配对并连接")
-        } footer: {
-            sectionFooter("将向选中的直连地址发送加密配对请求；成功后设备密钥与凭据只保存在本机 Keychain。取消不会保存任何凭据。")
+            Text("将向选中的直连地址发送加密配对请求；成功后设备密钥与凭据只保存在本机 Keychain。取消不会保存任何凭据。")
+                .font(.system(size: 13.5, weight: .regular))
+                .foregroundStyle(HMColor.textSecondary)
+                .lineSpacing(2)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 18)
         }
     }
 
