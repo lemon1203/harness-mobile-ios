@@ -281,10 +281,11 @@ extension RemoteConversationStore {
                 }
             } else {
                 if !seqSteps.isEmpty, hasText { mixedSeqs.insert(item.seq) }
+                let steps: [RemoteTurnStep] = seqSteps.map { $0.step }
                 // 思考步骤在文本前（官方 reasoning 块位于文本前）。
-                var consumed = [Bool](repeating: false, count: seqSteps.count)
-                var reserved = [Bool](repeating: false, count: seqSteps.count)
-                for (index, raw) in seqSteps.enumerated() where raw.kind == "think" {
+                var consumed = [Bool](repeating: false, count: steps.count)
+                var reserved = [Bool](repeating: false, count: steps.count)
+                for (index, raw) in steps.enumerated() where raw.kind == "think" {
                     consumed[index] = true
                     appendStepIfUnused(raw)
                 }
@@ -296,12 +297,19 @@ extension RemoteConversationStore {
                     guard case .toolCall(let call) = block, call.name != "ask_user_question" else { continue }
                     var match: Int?
                     if !call.callId.isEmpty {
-                        match = seqSteps.indices.first {
-                            !consumed[$0] && !reserved[$0] && seqSteps[$0].kind != "think"
-                                && seqSteps[$0].callId == call.callId
+                        for index in steps.indices where !consumed[index] && !reserved[index] {
+                            if steps[index].kind != "think", steps[index].callId == call.callId {
+                                match = index
+                                break
+                            }
                         }
                     } else {
-                        match = seqSteps.indices.first { !consumed[$0] && !reserved[$0] && seqSteps[$0].kind != "think" }
+                        for index in steps.indices where !consumed[index] && !reserved[index] {
+                            if steps[index].kind != "think" {
+                                match = index
+                                break
+                            }
+                        }
                     }
                     if let match {
                         reserved[match] = true
@@ -316,7 +324,7 @@ extension RemoteConversationStore {
                     if case .text(let text) = block, hasText, !text.isEmpty {
                         if !unmatchedEmitted {
                             unmatchedEmitted = true
-                            for (index, raw) in seqSteps.enumerated() where !consumed[index] && !reserved[index] {
+                            for (index, raw) in steps.enumerated() where !consumed[index] && !reserved[index] {
                                 consumed[index] = true
                                 appendStepIfUnused(raw)
                             }
@@ -325,18 +333,18 @@ extension RemoteConversationStore {
                             id: "\(messageID)-\(blockIndex)", messageID: messageID, text: text, isFinal: false)))
                     } else if case .toolCall = block, let match = blockMatch[blockIndex], !consumed[match] {
                         consumed[match] = true
-                        appendStepIfUnused(seqSteps[match])
+                        appendStepIfUnused(steps[match])
                     }
                     blockIndex += 1
                 }
                 if !unmatchedEmitted {
-                    for (index, raw) in seqSteps.enumerated() where !consumed[index] && !reserved[index] {
+                    for (index, raw) in steps.enumerated() where !consumed[index] && !reserved[index] {
                         consumed[index] = true
                         appendStepIfUnused(raw)
                     }
                 }
                 // 防御：已配对但块循环未消费的步骤（理论上不会发生）不丢。
-                for (index, raw) in seqSteps.enumerated() where !consumed[index] {
+                for (index, raw) in steps.enumerated() where !consumed[index] {
                     consumed[index] = true
                     appendStepIfUnused(raw)
                 }

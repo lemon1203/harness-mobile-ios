@@ -1,6 +1,6 @@
 # 源码地图（Source Map）
 
-> **快速索引：每个文件负责什么、去哪儿找。** 更新于 2026-12-31（build 128 工作树实测）：**167** 个 App Swift + `HarnessMobileTests/` **9** 个测试 Swift = `check.py` 口径 **176** 个 Swift；App 无 >1,200 行文件（最大 `ChatView+Timeline.swift` 1200 行，总 59,827 行）。
+> **快速索引：每个文件负责什么、去哪儿找。** 更新于 2026-12-31（build 129 工作树实测）：**167** 个 App Swift + `HarnessMobileTests/` **9** 个测试 Swift = `check.py` 口径 **176** 个 Swift；App 无 >1,200 行文件（最大 `ChatView+Timeline.swift` 1200 行，总 59,835 行）。
 > 行数只作体量参考；带 `+` 号的文件（如 `ChatView+Composer.swift`）是从原大文件按职责拆出来的同类型 extension（纯移动）。
 
 ## 1. 一眼定位（按任务找模块）
@@ -125,7 +125,7 @@
 | `RemoteConversationStore+Lifecycle.swift` | 505 | 加载/刷新/权威终态跟踪/运行态对账/诊断环/流控/makeClient/错误降级 |
 | `RemoteConversationStore+ModelsPermissions.swift` | 424 | 远程模型/权限/团队/预设目录：selectModel、setRemotePermission 去 isSending（保留 busy/gate/sid/回滚/真实错误）；setTeamEnabled 保持 guard !isSending；模型目录/团队/远程权限加载与切换 |
 | `RemoteConversationStore+HistoryTimeline.swift` | 794 | 远程历史→消息映射/合并 + rebuildMessagesSnapshot 唯一出口 + RemoteTimelineRevision 计数（删 pendingBusySends/busyEnterMode 计算 stub，改主类存储属性） |
-| `RemoteConversationStore+ProcessTimeline.swift` | 988 | 官方过程时间线（远程历史确定性近似 + 实时 SSE 顺序）；build 126：`buildOfficialRemoteHistoryFlow` 用 `flushProcessSteps(before:)` 把未匹配 seq 步骤按 seq 升序插到下一个 item 之前（thin 快照下最终回复后不再残留过程组；seq 匹配到 assistant item 的步骤顺序与旧实现一致，未匹配 seq 的由旧版堆到 flow 尾部改为按 seq 插入，末尾剩余仍按 seq 升序在尾部）；build 128：同一 assistant item 的 seqSteps 与 reply 按 item.blocks 块序交织（think 先出、text→reply；tool-call 先配对：ask_user_question 跳过、callId 非空只按 callId 不兜底、缺 callId 才顺序；未匹配任何 block 的步骤在第一条 text reply 前补出，thin 剥块回到 126 行为），与 live 顺序一致 |
+| `RemoteConversationStore+ProcessTimeline.swift` | 996 | 官方过程时间线（远程历史确定性近似 + 实时 SSE 顺序）；build 126：`buildOfficialRemoteHistoryFlow` 用 `flushProcessSteps(before:)` 把未匹配 seq 步骤按 seq 升序插到下一个 item 之前（thin 快照下最终回复后不再残留过程组；seq 匹配到 assistant item 的步骤顺序与旧实现一致，未匹配 seq 的由旧版堆到 flow 尾部改为按 seq 插入，末尾剩余仍按 seq 升序在尾部）；build 128：同一 assistant item 的 seqSteps 与 reply 按 item.blocks 块序交织（think 先出、text→reply；tool-call 先配对：ask_user_question 跳过、callId 非空只按 callId 不兜底、缺 callId 才顺序；未匹配任何 block 的步骤在第一条 text reply 前补出，thin 剥块回到 126 行为），与 live 顺序一致 |
 | `RemoteConversationStore+ActivityProcess.swift` | 872 | 过程块 enrich/步骤补页/详情懒加载/live-steps/事件解析辅助 |
 | `RemoteConversationStore+SendDraft.swift` | 972 | 远程发送草稿：普通 send（mode:nil）与忙时 sendWhileBusy/performBusySend（mode queue|steer；拒绝斜杠；草稿 accepted 后精确消费；上传复用；失败 getDelivery/恢复；acceptBusySend/pending；reconcilePendingBusySendsWithHistory/OnLiveUserMessage(clientMessageId,text,seq)；canSend 无 busySendInFlight guard 拦普通路径） |
 | `RemoteConversationStore+SSE.swift` | 709 | 远程 SSE：user/message cid 精确/seq>baseline 文本对账 pending；steer 旧轮迟到 turn/end 保护（currentLiveTurn>endedTurn && endedTurn≤baseline）；live 用户消息/图片注入 |

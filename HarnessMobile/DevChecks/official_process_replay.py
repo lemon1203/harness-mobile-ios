@@ -529,15 +529,18 @@ def main():
           < process_src.index("if let final = replyMeta.last"))
     # ---- build 128：同一 assistant/message 的步骤与回复按 item.blocks 内容块顺序交织 ----
     check("source: history interleaves seqSteps with reply by item.blocks order",
-          'for (index, raw) in seqSteps.enumerated() where raw.kind == "think"' in process_src
+          "let steps: [RemoteTurnStep] = seqSteps.map { $0.step }" in process_src
+          and 'for (index, raw) in steps.enumerated() where raw.kind == "think"' in process_src
           and "var blockMatch: [Int: Int] = [:]" in process_src
           and "guard case .toolCall(let call) = block, call.name != \"ask_user_question\" else { continue }" in process_src
-          and "!consumed[$0] && !reserved[$0] && seqSteps[$0].kind != \"think\"" in process_src
-          and "&& seqSteps[$0].callId == call.callId" in process_src
-          and "for (index, raw) in seqSteps.enumerated() where !consumed[index] && !reserved[index]" in process_src
+          and "for index in steps.indices where !consumed[index] && !reserved[index]" in process_src
+          and "if steps[index].kind != \"think\", steps[index].callId == call.callId" in process_src
+          and "appendStepIfUnused(steps[match])" in process_src
+          and "for (index, raw) in steps.enumerated() where !consumed[index] && !reserved[index]" in process_src
           and "if !unmatchedEmitted {" in process_src
           and "if case .text(let text) = block, hasText, !text.isEmpty" in process_src
-          and "for (index, raw) in seqSteps.enumerated() where !consumed[index]" in process_src
+          and "for (index, raw) in steps.enumerated() where !consumed[index]" in process_src
+          and "seqSteps.enumerated()" not in process_src
           and "过程先、正文后的稳定近似" not in process_src)
     block_text_then_tool = [{
         "seq": 1605, "role": "assistant", "text": "看到了，这个退回明显",
