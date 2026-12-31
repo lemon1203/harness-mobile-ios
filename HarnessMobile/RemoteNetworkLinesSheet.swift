@@ -51,7 +51,11 @@ struct RemoteNetworkLinesSheet: View {
                     }
 
                     VStack(alignment: .leading, spacing: 8) {
-                        HMSectionLabel(title: "线路选择")
+                        Text("线路选择")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(HMColor.textSecondary)
+                            .padding(.horizontal, 4)
+                            .accessibilityAddTraits(.isHeader)
                         linesCard
                         footerNotes
                     }
@@ -179,10 +183,6 @@ struct RemoteNetworkLinesSheet: View {
         }
         .background(HMColor.surface)
         .clipShape(RoundedRectangle(cornerRadius: HMMetrics.radiusL, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: HMMetrics.radiusL, style: .continuous)
-                .strokeBorder(HMColor.hairline, lineWidth: 0.8)
-        }
     }
 
     private var footerNotes: some View {
@@ -199,12 +199,12 @@ struct RemoteNetworkLinesSheet: View {
                 Text("「使用中」与左侧竖条为当前实际线路")
                     .foregroundStyle(HMColor.textSecondary)
             }
-            .font(.system(size: 11.5))
+            .font(.system(size: 14, weight: .regular))
             .accessibilityElement(children: .combine)
 
             Text("线路地址由电脑自动下发（含配对二维码与连接信息）；自动模式优先直连，直连不可达时经自建中转/Cloudflare 兜底，手动模式固定指定线路。不支持裸 TCP 或厂家云中转。")
-                .font(.system(size: 12))
-                .foregroundStyle(HMColor.textTertiary)
+                .font(.system(size: 14, weight: .regular))
+                .foregroundStyle(HMColor.textSecondary)
                 .lineSpacing(3)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -217,14 +217,14 @@ struct RemoteNetworkLinesSheet: View {
         return Button {
             chooseAutomatic()
         } label: {
-            HStack(spacing: 11) {
+            HStack(spacing: 10) {
                 selectionGlyph(isSelected: selected)
                 VStack(alignment: .leading, spacing: 3) {
                     Text("自动")
-                        .font(.system(size: 15, weight: .semibold))
+                        .font(.system(size: 17, weight: .medium))
                         .foregroundStyle(HMColor.textPrimary)
                     Text("优先直连，直连不可达时经自建中转/Cloudflare 兜底")
-                        .font(.system(size: 12))
+                        .font(.system(size: 14, weight: .regular))
                         .foregroundStyle(HMColor.textSecondary)
                         .lineSpacing(2)
                         .fixedSize(horizontal: false, vertical: true)
@@ -239,7 +239,7 @@ struct RemoteNetworkLinesSheet: View {
                             .accessibilityHidden(true)
                     }
                     Text(autoProbeText)
-                        .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
+                        .font(.system(size: 14, weight: .medium).monospacedDigit())
                         .foregroundStyle(probeTint(autoRowProbe))
                         .lineLimit(1)
                 }
@@ -292,6 +292,7 @@ struct RemoteNetworkLinesSheet: View {
                     .fill(HMColor.accent)
                     .frame(width: 3)
                     .padding(.vertical, 14)
+                    .padding(.leading, 4)
             }
         }
     }
@@ -304,7 +305,7 @@ struct RemoteNetworkLinesSheet: View {
         canSelect: Bool
     ) -> some View {
         let isCurrent = line.urlString == currentURLString
-        HStack(alignment: .center, spacing: 11) {
+        HStack(alignment: .center, spacing: 10) {
             selectionGlyph(isSelected: isPinned)
             lineTextColumn(line, probe: probe, isCurrent: isCurrent)
             Spacer(minLength: 8)
@@ -323,7 +324,7 @@ struct RemoteNetworkLinesSheet: View {
         return VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 6) {
                 Text(line.label)
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(.system(size: 17, weight: .medium))
                     .foregroundStyle(HMColor.textPrimary)
                     .lineLimit(1)
                 if isCurrent {
@@ -331,20 +332,21 @@ struct RemoteNetworkLinesSheet: View {
                 }
             }
             Text(line.displayAddress)
-                .font(.system(size: 12, design: .monospaced))
+                .font(.system(size: 14, weight: .regular))
                 .foregroundStyle(HMColor.textSecondary)
                 .lineLimit(1)
                 .truncationMode(.middle)
             if let helper = line.kind?.helperText, helper != line.label, !helper.isEmpty {
                 Text(helper)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(HMColor.textTertiary)
+                    .font(.system(size: 14, weight: .regular))
+                    .foregroundStyle(HMColor.textSecondary)
                     .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if !isCurrent && !probe.isReachable {
                 Text(Self.unavailableReason(probe))
-                    .font(.system(size: 11))
-                    .foregroundStyle(HMColor.textTertiary)
+                    .font(.system(size: 14, weight: .regular))
+                    .foregroundStyle(HMColor.textSecondary)
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -374,7 +376,7 @@ struct RemoteNetworkLinesSheet: View {
     ) -> some View {
         return VStack(alignment: .trailing, spacing: 6) {
             Text(probe.displayText)
-                .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                .font(.system(size: 14, weight: .medium).monospacedDigit())
                 .foregroundStyle(probeTint(probe))
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
@@ -389,6 +391,8 @@ struct RemoteNetworkLinesSheet: View {
                             .padding(.horizontal, 10)
                             .frame(height: 28)
                             .background(HMColor.control, in: Capsule())
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("手动固定当前线路")
@@ -413,7 +417,7 @@ struct RemoteNetworkLinesSheet: View {
     private func selectionGlyph(isSelected: Bool) -> some View {
         return Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
             .font(.system(size: isSelected ? 18 : 17, weight: .medium))
-            .foregroundStyle(isSelected ? HMColor.accent : HMColor.textTertiary.opacity(0.55))
+            .foregroundStyle(isSelected ? HMColor.accent : HMColor.textSecondary.opacity(0.6))
             .frame(width: 22, height: 22)
             .accessibilityHidden(true)
     }

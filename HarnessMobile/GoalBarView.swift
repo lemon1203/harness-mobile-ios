@@ -9,13 +9,18 @@ struct GoalBarView: View {
     let goal: SessionGoal
     var onOpen: (() -> Void)? = nil
 
-    private var phaseText: String {
-        switch goal.phase {
+    static func phaseText(for phase: String) -> String {
+        switch phase {
         case "active": return "进行中"
         case "paused": return "已暂停"
         case "blocked": return "已阻塞"
-        default: return goal.phase
+        case "completed": return "已完成"
+        default: return "已结束"
         }
+    }
+
+    private var phaseText: String {
+        Self.phaseText(for: goal.phase)
     }
 
     private var phaseTint: Color {
@@ -40,42 +45,32 @@ struct GoalBarView: View {
             onOpen?()
         } label: {
             HStack(spacing: 10) {
-                HMIconTile(systemName: phaseIcon, tint: phaseTint, size: 32, iconSize: 13)
+                HMIconTile(systemName: phaseIcon, tint: phaseTint, size: 22, iconSize: 15)
                 VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 8) {
                         Text("目标")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(HMColor.textSecondary)
-                            .tracking(0.4)
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(HMColor.textPrimary)
                         Text(phaseText)
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.system(size: 13, weight: .medium))
                             .foregroundStyle(phaseTint)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(phaseTint.opacity(0.12), in: Capsule())
                     }
                     Text(goal.blockedMessage ?? goal.objective)
-                        .font(.system(size: 13, weight: .medium))
+                        .font(.system(size: 14, weight: .medium))
                         .foregroundStyle(HMColor.textPrimary)
                         .lineLimit(1)
                 }
                 Spacer(minLength: 0)
-                if onOpen != nil {
-                    Image(systemName: "ellipsis.circle")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(HMColor.textTertiary)
-                        .accessibilityHidden(true)
-                }
             }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 8)
-            .hmCard(radius: 16, fill: HMColor.surface, shadow: false)
-            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .hmCard(radius: 18, fill: HMColor.surface, shadow: false)
+            .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         }
         .buttonStyle(HMScaleButtonStyle())
         .padding(.horizontal, 12)
         .padding(.top, 6)
         .accessibilityLabel("目标：\(goal.blockedMessage ?? goal.objective)，\(phaseText)")
-        .accessibilityHint(onOpen != nil ? "轻点管理目标：暂停、恢复、编辑或清除" : "")
+        .accessibilityHint(onOpen != nil ? "轻点打开目标面板" : "")
     }
 }

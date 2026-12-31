@@ -180,9 +180,9 @@ internal struct QuestionSheet: View {
                         errorRow(errorText)
                     }
                 }
-                .padding(.horizontal, 18)
-                .padding(.top, 14)
-                .padding(.bottom, 20)
+                .padding(.horizontal, HMSheetMetrics.pageHorizontalPadding)
+                .padding(.top, HMSheetMetrics.pageTopPadding)
+                .padding(.bottom, HMSheetMetrics.pageBottomPadding)
             }
             .scrollDismissesKeyboard(.interactively)
             .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -216,7 +216,7 @@ internal struct QuestionSheet: View {
                     .buttonStyle(.plain)
                     .disabled(isBusy)
                 }
-                .padding(.horizontal, 20)
+                .padding(.horizontal, HMSheetMetrics.pageHorizontalPadding)
                 .padding(.top, 10)
                 .padding(.bottom, 12)
                 .background(HMColor.canvas)
@@ -290,14 +290,14 @@ internal struct QuestionSheet: View {
                            scheme == "http" || scheme == "https" {
                             Link(destination: url) {
                                 Text(link)
-                                    .font(.system(size: 12))
+                                    .font(.system(size: 14))
                                     .foregroundStyle(HMColor.accent)
                                     .underline()
                                     .textSelection(.enabled)
                             }
                         } else {
                             Text(link)
-                                .font(.system(size: 12))
+                                .font(.system(size: 14))
                                 .foregroundStyle(HMColor.textSecondary)
                                 .textSelection(.enabled)
                         }
@@ -312,7 +312,7 @@ internal struct QuestionSheet: View {
                         optionRow(option, in: question)
                     }
                 }
-                .background(HMColor.canvas, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .background(HMColor.canvas, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
             }
 
             if !current.skipped && allowsCustom(question) {
@@ -320,13 +320,13 @@ internal struct QuestionSheet: View {
                     ? "输入你的答案"
                     : (question.multiSelect ? "补充你的答案" : "用自己的话回答")
                 TextField(placeholder, text: customBinding(question), axis: .vertical)
-                    .font(.system(size: 14))
+                    .font(.system(size: 16, weight: .regular))
                     .foregroundStyle(HMColor.textPrimary)
                     .lineLimit(1...5)
                     .padding(.horizontal, 14)
                     .frame(minHeight: 44)
                     .padding(.vertical, 8)
-                    .background(HMColor.field, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .background(HMColor.field, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .disabled(isBusy)
                     .accessibilityLabel("第\(index + 1)题自定义回答")
             }
@@ -355,22 +355,17 @@ internal struct QuestionSheet: View {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
                         Text(Self.displayOptionLabel(option.label))
-                            .font(.system(size: 14, weight: .medium))
+                            .font(.system(size: 16.5, weight: .medium))
                             .foregroundStyle(HMColor.textPrimary)
                             .fixedSize(horizontal: false, vertical: true)
                         if recommended {
-                            Text("推荐")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(HMColor.textSecondary)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
-                                .background(HMColor.control, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                            HMBadge(text: "推荐", tint: HMColor.textSecondary)
                         }
                         Spacer(minLength: 0)
                     }
                     if let description = option.description, !description.isEmpty {
                         Text(description)
-                            .font(.system(size: 12))
+                            .font(.system(size: 14, weight: .regular))
                             .foregroundStyle(HMColor.textSecondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -415,18 +410,6 @@ internal struct QuestionSheet: View {
 
     @ViewBuilder
     private func errorRow(_ message: String) -> some View {
-        Label {
-            Text(message)
-                .font(.footnote)
-                .foregroundStyle(HMColor.textSecondary)
-                .lineLimit(3)
-                .textSelection(.enabled)
-        } icon: {
-            Image(systemName: "exclamationmark.circle")
-                .font(.footnote)
-        }
-        .foregroundStyle(HMColor.textSecondary)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityElement(children: .combine)
+        HMNotice(text: message, tone: .error)
     }
 }

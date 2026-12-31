@@ -146,21 +146,21 @@ struct HMRootContentView: View {
             } else {
                 VStack(spacing: 8) {
                     Text("尚未配对远程电脑")
-                        .font(.subheadline.weight(.medium))
+                        .font(.system(size: 14, weight: .regular))
                         .foregroundStyle(HMColor.textSecondary)
                     Text("点击底部「+」连接电脑添加。")
-                        .font(.footnote)
-                        .foregroundStyle(HMColor.textTertiary)
+                        .font(.system(size: 14, weight: .regular))
+                        .foregroundStyle(HMColor.textSecondary)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
     }
 
-    // MARK: - 无模型配置引导（引擎已启动；本机/任意来源顶部可见）
+    // MARK: - 无模型配置引导（引擎已启动；仅本机来源顶部可见）
 
     private var showsModelSetupCard: Bool {
-        chat.isReady && (chat.models.isEmpty || chat.selectedModel == nil)
+        source == .local && chat.isReady && (chat.models.isEmpty || chat.selectedModel == nil)
     }
 
     private var modelSetupCard: some View {
@@ -175,7 +175,7 @@ struct HMRootContentView: View {
                     .font(.system(size: 16.5, weight: .semibold))
                     .foregroundStyle(HMColor.textPrimary)
                 Text("引擎已启动；请添加 DeepSeek 官方 API Key 或自定义模型供应商后开始发送消息。")
-                    .font(.system(size: 13.5, weight: .regular))
+                    .font(.system(size: 14, weight: .regular))
                     .foregroundStyle(HMColor.textSecondary)
                     .lineSpacing(2)
                     .fixedSize(horizontal: false, vertical: true)

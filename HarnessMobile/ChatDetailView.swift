@@ -8,10 +8,8 @@ struct ChatDetailView: View {
     var onSelectSession: ((String) -> Void)? = nil
     @EnvironmentObject private var settings: AppSettings
     @EnvironmentObject private var taskNotificationPreferences: TaskNotificationPreferences
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dismiss) private var dismiss
     @State private var activeSheet: ChatDetailSheet?
-    @State private var headerPanel: HMChatHeaderPanel?
     @State private var showModelSheet = false
     @State private var pendingInfoFollowUp: LocalSessionInfoFollowUp?
     @State private var infoFollowUpToken = 0
@@ -26,12 +24,14 @@ struct ChatDetailView: View {
         case workbench
         case turnNavigation
         case sessionInfo
+        case mode
 
         var id: String {
             switch self {
             case .workbench: return "workbench"
             case .turnNavigation: return "turnNavigation"
             case .sessionInfo: return "sessionInfo"
+            case .mode: return "mode"
             }
         }
     }
@@ -46,7 +46,7 @@ struct ChatDetailView: View {
             HMBackdrop()
             ChatView(
                 store: chat,
-                onOpenModePanel: { openHeaderPanel(.mode) },
+                onOpenModePanel: { presentSheet(.mode) },
                 onOpenModelPanel: { showModelSheet = true },
                 onShowNotice: { notice.show($0, tone: $1) },
                 topContentInset: 56,
@@ -58,28 +58,10 @@ struct ChatDetailView: View {
             HMChatHeaderBackdrop(reveal: headerReveal)
             chatHeader
             HMChatNoticeOverlay(notice: notice.notice, topInset: 58)
-            if let panel = headerPanel {
-                Color.black.opacity(0.07)
-                    .ignoresSafeArea()
-                    .contentShape(Rectangle())
-                    .onTapGesture { closeHeaderPanel() }
-                    .transition(.opacity)
-                    .zIndex(10)
-
-                VStack(spacing: 0) {
-                    headerPanelView(panel)
-                }
-                .contentShape(Rectangle())
-                .padding(.top, 56)
-                .frame(maxWidth: .infinity, alignment: .top)
-                .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
-                .zIndex(11)
-            }
         }
         .navigationBarBackButtonHidden(true)
         .toolbar(.hidden, for: .navigationBar)
         .onDisappear {
-            headerPanel = nil
             showModelSheet = false
             pendingInfoFollowUp = nil
             infoFollowUpToken &+= 1
@@ -102,30 +84,6 @@ struct ChatDetailView: View {
             Button("好", role: .cancel) { turnJumpError = nil }
         } message: {
             Text(turnJumpError ?? "")
-        }
-    }
-
-    // MARK: 标题胶囊锚定浮层（不参与页面 VStack 高度）
-
-    @ViewBuilder
-    private func headerPanelView(_ panel: HMChatHeaderPanel) -> some View {
-        switch panel {
-        case .mode:
-            HMChatModePanel(store: chat) {
-                closeHeaderPanel()
-            }
-        }
-    }
-
-    private func openHeaderPanel(_ panel: HMChatHeaderPanel) {
-        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
-            headerPanel = panel
-        }
-    }
-
-    private func closeHeaderPanel() {
-        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
-            headerPanel = nil
         }
     }
 
@@ -184,13 +142,14 @@ struct ChatDetailView: View {
             }
         case .sessionInfo:
             HMSessionInfoSheet(model: localSessionInfoModel, actions: localSessionInfoActions)
+        case .mode:
+            HMPresetPicker(store: chat)
         }
     }
 
     private func presentSheet(_ sheet: ChatDetailSheet) {
         infoFollowUpToken &+= 1
         pendingInfoFollowUp = nil
-        headerPanel = nil
         activeSheet = sheet
     }
 

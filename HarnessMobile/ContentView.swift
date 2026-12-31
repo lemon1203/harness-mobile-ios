@@ -287,7 +287,6 @@ struct ContentView: View {
                                          search: rootSearch,
                                          onOpenLines: { linesProfileID = $0 },
                                          onRetryLocal: { retryLocalConnection() })
-                        Divider().background(HMColor.hairline)
                         HMRootContentView(chat: chat,
                                           registry: registry,
                                           source: selectedSource,

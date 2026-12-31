@@ -21,7 +21,7 @@ struct HMPermissionPanelInfo {
 
 struct ChatView<Store: ConversationStoreProtocol>: View {
     @ObservedObject var store: Store
-    /// 会话页由标题胶囊统一承接模式浮层；为 nil 时（独立使用 ChatView）保留原底部 sheet 回退。
+    /// 模式选择统一走 `HMPresetPicker`：本机会话页由宿主回调弹出，nil 时（远程草稿/独立 ChatView）走内置底部 sheet。
     var onOpenModePanel: (() -> Void)? = nil
     var onOpenModelPanel: (() -> Void)? = nil
     /// 欢迎页工作区选择卡的「添加工作区」回调；nil 时本机回退 AddWorkspaceView sheet。
@@ -96,7 +96,6 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
     @State internal var commandNotice: HMChatCommandNotice?
     @State internal var commandNoticeToken = 0
     @State internal var isRunningCommand = false
-    @State private var showPresetPicker = false
     @State internal var showModeSheet = false
     @State internal var showAddWorkspace = false
     @State private var showGoalSheet = false
@@ -234,10 +233,6 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
             GoalActionSheet(store: store)
                 .environmentObject(settings)
         }
-        .sheet(isPresented: $showPresetPicker) {
-            PresetPickerSheet(store: store)
-                .environmentObject(settings)
-        }
         .sheet(isPresented: $showStatsDetail) {
             StatsDetailSheet(store: store, initialSection: statsDetailSection)
                 .environmentObject(settings)
@@ -277,7 +272,7 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
             .environmentObject(settings)
         }
         .sheet(isPresented: $showModeSheet) {
-            HMPresetModeSheet(store: store)
+            HMPresetPicker(store: store)
         }
         .sheet(isPresented: $showAddWorkspace) { AddWorkspaceView(chat: store) }
         .photosPicker(isPresented: $showPhotoPicker,

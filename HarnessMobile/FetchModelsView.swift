@@ -56,13 +56,18 @@ struct FetchModelsView: View {
                         VStack(spacing: 12) {
                             ProgressView().tint(HMColor.accent)
                             Text("正在获取模型列表…")
-                                .font(.system(size: 13.5, weight: .medium))
+                                .font(.system(size: 14, weight: .medium))
                                 .foregroundStyle(HMColor.textSecondary)
                         }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else if let errorText {
                         ScrollView {
-                            HMStateCard(icon: "wifi.exclamationmark", title: "获取模型失败", message: errorText, tint: HMColor.danger)
+                            HMStateCard(icon: "wifi.exclamationmark",
+                                        title: "获取模型失败",
+                                        message: errorText,
+                                        tint: HMColor.danger,
+                                        actionTitle: "重试",
+                                        action: { Task { await fetch() } })
                                 .padding(16)
                         }
                     } else if candidates.isEmpty {
@@ -74,7 +79,7 @@ struct FetchModelsView: View {
                         ScrollView {
                             LazyVStack(alignment: .leading, spacing: 8) {
                                 Text("以下是模型提供商的可用模型，勾选要添加的模型；已存在的模型保留你当前的设置，不可重复选择。")
-                                    .font(.system(size: 12))
+                                    .font(.system(size: 14, weight: .regular))
                                     .foregroundStyle(HMColor.textSecondary)
                                     .fixedSize(horizontal: false, vertical: true)
                                     .padding(.bottom, 2)
@@ -95,14 +100,10 @@ struct FetchModelsView: View {
             .navigationTitle("选择模型")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button {
-                        HMHaptics.tap()
+                ToolbarItem(placement: .topBarLeading) {
+                    HMSheetCloseButton(accessibilityLabel: "关闭") {
                         dismiss()
-                    } label: {
-                        Image(systemName: "xmark")
                     }
-                    .accessibilityLabel("取消选择模型")
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button(allSelected ? "取消全选" : "全选") {
@@ -175,13 +176,13 @@ struct FetchModelsView: View {
             }
             VStack(alignment: .leading, spacing: 3) {
                 Text(model.id)
-                    .font(.system(size: 13.5, weight: .medium, design: .monospaced))
+                    .font(.system(size: 15, weight: .medium, design: .monospaced))
                     .foregroundStyle(HMColor.textPrimary)
                     .lineLimit(1)
                     .truncationMode(.middle)
                 if let displayName = model.displayName.flatMap({ $0 == model.id ? nil : $0 }) {
                     Text(displayName)
-                        .font(.system(size: 12))
+                        .font(.system(size: 14, weight: .regular))
                         .foregroundStyle(HMColor.textSecondary)
                         .lineLimit(1)
                 }
@@ -196,20 +197,16 @@ struct FetchModelsView: View {
             Spacer(minLength: 4)
             if isKnown {
                 Text("已添加")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(HMColor.textTertiary)
+                    .font(.system(size: 13, weight: .regular))
+                    .foregroundStyle(HMColor.textSecondary)
                     .padding(.top, 2)
             }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
-        .frame(minHeight: 46, alignment: .leading)
-        .background(isSelected ? HMColor.accentSurface : HMColor.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(isSelected ? HMColor.accent.opacity(0.30) : HMColor.hairline, lineWidth: 0.8)
-        )
-        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .frame(minHeight: 52, alignment: .leading)
+        .background(isSelected ? HMColor.accentSurface : HMColor.surface, in: RoundedRectangle(cornerRadius: HMMetrics.radiusM, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: HMMetrics.radiusM, style: .continuous))
     }
 
     private func capacityBadges(for model: DiscoveredModel) -> [String] {

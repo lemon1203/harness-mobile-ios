@@ -92,10 +92,8 @@ struct ProviderEditorView: View {
                 }
             }
             .sheet(item: $editingModel) { model in
-                NavigationStack {
-                    ModelConfigView(chat: chat, model: model, api: api) { updated in
-                        if let index = models.firstIndex(where: { $0.id == updated.id }) { models[index] = updated }
-                    }
+                ModelConfigView(chat: chat, model: model, api: api) { updated in
+                    if let index = models.firstIndex(where: { $0.id == updated.id }) { models[index] = updated }
                 }
             }
         }
@@ -178,7 +176,7 @@ struct ProviderEditorView: View {
                 HMSettingGlyph(systemName: "arrow.down.circle.fill",
                                tint: enabled ? HMColor.accent : HMColor.textTertiary)
                 Text("获取模型")
-                    .font(.system(size: 16, weight: .medium))
+                    .font(.system(size: 17, weight: .medium))
                     .foregroundStyle(enabled ? HMColor.accent : HMColor.textTertiary)
                 Spacer(minLength: 8)
                 Image(systemName: "chevron.right")
@@ -186,7 +184,7 @@ struct ProviderEditorView: View {
                     .foregroundStyle(HMColor.textTertiary)
             }
             .padding(.horizontal, HMSettingsTokens.horizontalPadding)
-            .frame(minHeight: 54)
+            .frame(minHeight: 58)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -216,7 +214,7 @@ struct ProviderEditorView: View {
         HStack(spacing: HMSettingsTokens.glyphSpacing) {
             HMSettingGlyph(systemName: "cube", tint: HMColor.textTertiary)
             Text("还没有模型，请先点上方「获取模型」")
-                .font(.system(size: 13.5, weight: .regular))
+                .font(.system(size: 14, weight: .regular))
                 .foregroundStyle(HMColor.textSecondary)
             Spacer(minLength: 0)
         }
@@ -234,11 +232,11 @@ struct ProviderEditorView: View {
                     HMSettingsIconTile(symbol: "cube.fill", color: providerTint, size: 30)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(model.name)
-                            .font(.system(size: 16, weight: .medium))
+                            .font(.system(size: 17, weight: .medium))
                             .foregroundStyle(HMColor.textPrimary)
                             .lineLimit(1)
                         Text(model.id == model.name ? summary(of: model) : "\(model.id) · \(summary(of: model))")
-                            .font(.system(size: 13.5, weight: .regular))
+                            .font(.system(size: 14, weight: .regular))
                             .foregroundStyle(HMColor.textSecondary)
                             .lineLimit(1)
                     }

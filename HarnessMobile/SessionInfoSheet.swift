@@ -150,7 +150,7 @@ struct HMSessionInfoSheet: View {
         return model.modelTitle
     }
 
-    /// 六列；辅助功能字号先 3 列、accessibility3 起 2 列（同 OpenCode SessionSheetView）。
+    /// 三列；辅助功能字号先 3 列、accessibility3 起 2 列（同 OpenCode SessionSheetView）。
     private var tileColumns: [GridItem] {
         let across: Int
         if dynamicTypeSize >= .accessibility3 {
@@ -158,7 +158,7 @@ struct HMSessionInfoSheet: View {
         } else if dynamicTypeSize.isAccessibilitySize {
             across = 3
         } else {
-            across = 6
+            across = 3
         }
         return Array(repeating: GridItem(.flexible(), spacing: 0, alignment: .top), count: across)
     }
@@ -326,16 +326,13 @@ struct HMSessionInfoSheet: View {
         }
     }
 
-    // MARK: - 六个固定图标位
+    // MARK: - 三个固定图标位
 
     private var tiles: some View {
         LazyVGrid(columns: tileColumns, spacing: 4) {
             pinTile
-            unreadTile
             muteTile
-            compactTile
             forkTile
-            exportTile
         }
         .padding(.horizontal, -6)
     }
@@ -357,20 +354,6 @@ struct HMSessionInfoSheet: View {
         .accessibilityHint(model.canPin ? (model.isPinned ? "取消置顶" : "置顶该会话") : (model.pinBlockedReason ?? "当前不可置顶"))
     }
 
-    private var unreadTile: some View {
-        Button {
-            showTransientNotice("未读暂未接入")
-        } label: {
-            SessionSheetTile(title: "未读",
-                             systemImage: "envelope.open",
-                             placeholder: true)
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("未读")
-        .accessibilityValue("暂未接入")
-        .accessibilityHint("未读状态暂未接入，不会修改会话状态")
-    }
-
     private var muteTile: some View {
         Button {
             handleMuteTap()
@@ -387,20 +370,6 @@ struct HMSessionInfoSheet: View {
         .accessibilityHint(model.isMuted ? "取消静音并恢复跟随全局默认" : "静音该会话的本地任务提醒")
     }
 
-    private var compactTile: some View {
-        Button {
-            showTransientNotice("压缩暂未接入")
-        } label: {
-            SessionSheetTile(title: "压缩",
-                             systemImage: "rectangle.compress.vertical",
-                             placeholder: true)
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("压缩")
-        .accessibilityValue("暂未接入")
-        .accessibilityHint("压缩暂未接入")
-    }
-
     private var forkTile: some View {
         Button {
             handleForkTap()
@@ -415,20 +384,6 @@ struct HMSessionInfoSheet: View {
         .accessibilityLabel("分叉")
         .accessibilityValue(model.canFork ? "可用" : "不可用")
         .accessibilityHint(model.canFork ? "创建分叉并打开新会话" : (model.forkBlockedReason ?? "当前不可分叉"))
-    }
-
-    private var exportTile: some View {
-        Button {
-            showTransientNotice("分享暂未接入")
-        } label: {
-            SessionSheetTile(title: "分享",
-                             systemImage: "square.and.arrow.up",
-                             placeholder: true)
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("分享")
-        .accessibilityValue("暂未接入")
-        .accessibilityHint("分享暂未接入，不会导出不完整内容")
     }
 
     // MARK: - 详情卡：仅「模型」
@@ -836,18 +791,17 @@ struct HMSessionInfoSheet: View {
 }
 
 /// 参考 OpenCode SessionSheetTile：无底色的安静图标 + 标签（icon 22pt @caption、caption 字阶、选中 semibold）；
-/// 占位仍用 0.42 透明度、禁用 0.55（本仓诚实占位口径，不改）。
+/// 禁用 0.55 透明度。
 private struct SessionSheetTile: View {
     let title: String
     let systemImage: String
     var isOn = false
     var isBusy = false
-    var placeholder = false
     var dimmed = false
     @ScaledMetric(relativeTo: .caption) private var iconSize: CGFloat = 22
 
     private var opacity: Double {
-        placeholder ? 0.42 : (dimmed ? 0.55 : 1)
+        dimmed ? 0.55 : 1
     }
 
     var body: some View {

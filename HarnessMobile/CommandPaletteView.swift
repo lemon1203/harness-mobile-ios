@@ -131,196 +131,6 @@ struct SlashCommandPanel: View {
     }
 }
 
-// MARK: - Agent 预设底部选择面板（官方 agentPresets/list）
-
-struct PresetPickerSheet<Store: ConversationStoreProtocol>: View {
-    @ObservedObject var store: Store
-    @Environment(\.dismiss) private var dismiss
-    @State private var busyPresetID: String?
-    @State private var loading = false
-
-    var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: HMSheetMetrics.sectionSpacing) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "square.stack").font(.system(size: 14, weight: .medium)).foregroundStyle(HMColor.accent)
-                        Text("选择后用该预设新建空白会话 · 当前：\(currentName)")
-                            .font(.system(size: 12, weight: .regular))
-                            .foregroundStyle(HMColor.textSecondary)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.85)
-                    }
-
-                    if let error = store.agentPresetError {
-                        VStack(alignment: .leading, spacing: 9) {
-                            HMNotice(text: error, tone: .error, icon: "exclamationmark.triangle.fill")
-                            Button {
-                                HMHaptics.tap()
-                                Task { await reload() }
-                            } label: {
-                                Label("重新读取预设列表", systemImage: "arrow.clockwise")
-                                    .frame(maxWidth: .infinity)
-                            }
-                            .buttonStyle(HMButtonStyle(kind: .secondary, height: 42))
-                        }
-                    }
-
-                    if store.agentPresets.isEmpty {
-                        VStack(spacing: 10) {
-                            if loading || store.agentPresetError == nil {
-                                ProgressView().tint(HMColor.accent)
-                                Text("正在读取官方预设列表…")
-                                    .font(.system(size: 13, weight: .medium))
-                                    .foregroundStyle(HMColor.textSecondary)
-                            } else {
-                                Text("没有可用的预设")
-                                    .font(.system(size: 13, weight: .medium))
-                                    .foregroundStyle(HMColor.textSecondary)
-                            }
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 28)
-                        .hmCard(radius: 18, fill: HMColor.surface, shadow: false)
-                    } else {
-                        VStack(spacing: 8) {
-                            ForEach(store.agentPresets) { preset in
-                                presetRow(preset)
-                            }
-                        }
-                    }
-
-                    Text("预设列表与名称、说明均由官方引擎返回，App 不硬编码、不改写任何预设的提示词或技能。选择某个预设会用它在后台新建一个空白会话（等价于官方「新建会话时指定 agentPreset」）；带「不可用」标记的预设无法组合，不会提供选择。")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(HMColor.textSecondary)
-                        .lineSpacing(2)
-                        .padding(.horizontal, 4)
-                        .padding(.bottom, 10)
-                }
-                .padding(.horizontal, HMSheetMetrics.pageHorizontalPadding)
-                .padding(.top, HMSheetMetrics.pageTopPadding)
-                .padding(.bottom, HMSheetMetrics.pageBottomPadding)
-                .frame(maxWidth: HMSheetMetrics.maxWidth)
-                .frame(maxWidth: .infinity)
-            }
-            .navigationTitle("Agent 预设")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    HMSheetCloseButton(accessibilityLabel: "关闭 Agent 预设") {
-                        dismiss()
-                    }
-                }
-            }
-        }
-        .hmSolidSheet()
-        .presentationDetents([.medium, .large])
-        .presentationDragIndicator(.visible)
-        .task { await reload() }
-    }
-
-    private var currentName: String {
-        HMPresetDisplay.name(for: store.selectedPreset,
-                             officialName: store.agentPresets.first(where: { $0.id == store.selectedPreset })?.name)
-    }
-
-    private func presetIcon(_ preset: AgentPresetOption) -> String {
-        if preset.broken != nil { return "exclamationmark.triangle" }
-        switch preset.id {
-        case "standard": return "cpu"
-        case "chat": return "bubble.left.fill"
-        default: return "square.stack"
-        }
-    }
-
-    @ViewBuilder
-    private func presetRow(_ preset: AgentPresetOption) -> some View {
-        let isCurrent = preset.id == store.selectedPreset
-        let isBroken = preset.broken != nil
-        let isBusy = busyPresetID == preset.id
-        let disabled = isBroken || isCurrent || busyPresetID != nil || store.isSending
-        let displayName = HMPresetDisplay.name(for: preset.id, officialName: preset.name)
-        let detail = HMPresetDisplay.detail(for: preset.id, officialDescription: preset.description)
-        Button {
-            select(preset)
-        } label: {
-            HStack(alignment: .top, spacing: 11) {
-                HMIconTile(systemName: presetIcon(preset), tint: isBroken ? HMColor.warning : (isCurrent ? HMColor.accent : HMColor.textSecondary), size: 32, iconSize: 14)
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 6) {
-                        Text(displayName)
-                            .font(.system(size: 14.5, weight: .semibold))
-                            .foregroundStyle(HMColor.textPrimary)
-                            .lineLimit(1)
-                        if isCurrent { HMBadge(text: "当前", tint: HMColor.accent) }
-                        if preset.isDefault { HMBadge(text: "默认", tint: HMColor.textSecondary) }
-                        if isBroken { HMBadge(text: "不可用", tint: HMColor.warning) }
-                        Spacer(minLength: 4)
-                    }
-                    if !detail.isEmpty {
-                        Text(detail)
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(HMColor.textSecondary)
-                            .lineSpacing(2)
-                            .multilineTextAlignment(.leading)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    if let broken = preset.broken, !broken.isEmpty {
-                        Text("无法组合：\(broken)")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(HMColor.warning)
-                            .lineSpacing(2)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                if isBusy {
-                    ProgressView().controlSize(.small).tint(HMColor.accent).padding(.top, 3)
-                } else if isCurrent {
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 10, weight: .heavy))
-                        .foregroundStyle(HMColor.accent)
-                        .frame(width: 22, height: 22)
-                        .background(HMColor.accentSoft, in: Circle())
-                        .padding(.top, 2)
-                }
-            }
-            .padding(12)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(isCurrent ? HMColor.accentSurface : HMColor.surface, in: RoundedRectangle(cornerRadius: HMMetrics.radiusM, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: HMMetrics.radiusM, style: .continuous)
-                    .strokeBorder(isCurrent ? HMColor.accent.opacity(0.28) : HMColor.hairline, lineWidth: 0.8)
-            )
-            .opacity(disabled && !isCurrent ? 0.55 : 1)
-            .contentShape(RoundedRectangle(cornerRadius: HMMetrics.radiusM, style: .continuous))
-        }
-        .buttonStyle(HMScaleButtonStyle())
-        .disabled(disabled)
-        .accessibilityLabel("\(displayName)\(preset.isDefault ? "，默认预设" : "")\(isCurrent ? "，当前预设" : "")\(isBroken ? "，不可用" : "")")
-        .accessibilityHint(isCurrent ? "当前已在使用" : (isBroken ? "该预设无法组合，不能选择" : "轻点后用该预设新建空白会话"))
-    }
-
-    private func reload() async {
-        loading = true
-        await store.refreshAgentPresets()
-        loading = false
-    }
-
-    private func select(_ preset: AgentPresetOption) {
-        guard preset.broken == nil, preset.id != store.selectedPreset, busyPresetID == nil, !store.isSending else { return }
-        HMHaptics.select()
-        busyPresetID = preset.id
-        Task {
-            await store.switchPreset(preset.id)
-            busyPresetID = nil
-            if store.selectedPreset == preset.id {
-                HMHaptics.success()
-                dismiss()
-            }
-        }
-    }
-}
-
 // MARK: - 目标操作底部面板（暂停 / 恢复 / 编辑 / 清除）
 
 struct GoalActionSheet<Store: ConversationStoreProtocol>: View {
@@ -334,12 +144,7 @@ struct GoalActionSheet<Store: ConversationStoreProtocol>: View {
     @State private var confirmClear = false
 
     private var phaseText: String {
-        switch store.goal?.phase ?? "" {
-        case "active": return "进行中"
-        case "paused": return "已暂停"
-        case "blocked": return "已阻塞"
-        default: return "已结束"
-        }
+        GoalBarView.phaseText(for: store.goal?.phase ?? "")
     }
 
     private var phaseTint: Color {
@@ -359,7 +164,7 @@ struct GoalActionSheet<Store: ConversationStoreProtocol>: View {
                         if store.goal != nil {
                             Text(phaseText).font(.system(size: 12, weight: .medium)).foregroundStyle(phaseTint)
                         }
-                        Text("暂停、恢复、编辑或清除当前会话目标")
+                        Text(store.capabilities.canEditGoal ? "暂停、恢复、编辑或清除当前会话目标" : "查看当前会话目标内容")
                             .font(.system(size: 12, weight: .regular))
                             .foregroundStyle(HMColor.textSecondary)
                             .lineLimit(1)
@@ -372,16 +177,22 @@ struct GoalActionSheet<Store: ConversationStoreProtocol>: View {
 
                     if let goal = store.goal {
                         objectiveCard(goal)
-                        if editing {
-                            editCard(goal)
+                        if store.capabilities.canEditGoal {
+                            if editing {
+                                editCard(goal)
+                            } else {
+                                actionsCard(goal)
+                            }
                         } else {
-                            actionsCard(goal)
+                            HMNotice(text: "当前连接不支持修改目标，仅可查看。", tone: .info)
                         }
-                        Text("目标由官方 goal 工具/命令持久化；这里的暂停、恢复、编辑、清除直接调用官方 goals 接口，成功后刷新投影，不做本地假更新。")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(HMColor.textSecondary)
-                            .lineSpacing(2)
-                            .padding(.horizontal, 4)
+                        if store.capabilities.canEditGoal {
+                            Text("目标由官方 goal 工具/命令持久化；这里的暂停、恢复、编辑、清除直接调用官方 goals 接口，成功后刷新投影，不做本地假更新。")
+                                .font(.system(size: 14, weight: .regular))
+                                .foregroundStyle(HMColor.textSecondary)
+                                .lineSpacing(2)
+                                .padding(.horizontal, 4)
+                        }
                     } else {
                         VStack(spacing: 12) {
                             HMIconTile(systemName: "scope", tint: HMColor.textSecondary, size: 58, iconSize: 24)
@@ -397,7 +208,7 @@ struct GoalActionSheet<Store: ConversationStoreProtocol>: View {
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 26)
-                        .hmCard(radius: 20, fill: HMColor.surface, shadow: false)
+                        .hmCard(radius: 22, fill: HMColor.surface, shadow: false)
                     }
                 }
                 .padding(.horizontal, HMSheetMetrics.pageHorizontalPadding)
@@ -509,9 +320,9 @@ struct GoalActionSheet<Store: ConversationStoreProtocol>: View {
                     .frame(width: 22)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
-                        .font(.system(size: 14.5, weight: .semibold))
+                        .font(.system(size: 15, weight: .semibold))
                     Text(subtitle)
-                        .font(.system(size: 11.5, weight: .medium))
+                        .font(.system(size: 14, weight: .medium))
                         .opacity(0.78)
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
@@ -535,16 +346,27 @@ struct GoalActionSheet<Store: ConversationStoreProtocol>: View {
 
     private func editCard(_ goal: SessionGoal) -> some View {
         return VStack(alignment: .leading, spacing: 10) {
-            HMSettingRowHeader(icon: "pencil", title: "编辑目标", subtitle: "修改完成后点保存；保存失败不会改动当前目标")
+            HStack(spacing: 10) {
+                HMIconTile(systemName: "pencil", tint: HMColor.textSecondary, size: 22, iconSize: 15)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("编辑目标")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(HMColor.textPrimary)
+                    Text("修改完成后点保存；保存失败不会改动当前目标")
+                        .font(.system(size: 14, weight: .regular))
+                        .foregroundStyle(HMColor.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+            }
             TextField("目标内容", text: $draftObjective, axis: .vertical)
                 .lineLimit(3...8)
-                .font(.system(size: 15))
+                .font(.system(size: 16, weight: .regular))
                 .foregroundStyle(HMColor.textPrimary)
                 .tint(HMColor.accent)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 10)
-                .background(HMColor.fillSoft, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(HMColor.hairline, lineWidth: 0.9))
+                .background(HMColor.field, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .disabled(busyAction != nil)
             HStack(spacing: 10) {
                 Button {

@@ -49,24 +49,18 @@ struct ApprovalSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    HStack(alignment: .top, spacing: 14) {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                .fill(HMColor.warning.opacity(0.14))
-                            Image(systemName: "exclamationmark.shield.fill")
-                                .font(.system(size: 24, weight: .semibold))
-                                .foregroundStyle(HMColor.warning)
-                        }
-                        .frame(width: 54, height: 54)
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("需要你的批准")
-                                .font(.system(size: 22, weight: .bold))
-                                .foregroundStyle(HMColor.textPrimary)
-                            Text("模型请求执行下面的操作，等待你确认。")
-                                .font(.system(size: 13))
-                                .foregroundStyle(HMColor.textSecondary)
-                        }
-                        .padding(.top, 2)
+                    HStack(alignment: .center, spacing: 12) {
+                        HMSettingsIconTile(
+                            symbol: "exclamationmark.shield.fill",
+                            color: HMIconPalette.orange,
+                            size: 48,
+                            iconSize: 22,
+                            cornerRadius: 13
+                        )
+                        Text("模型请求执行下面的操作，等待你确认。")
+                            .font(.system(size: 14, weight: .regular))
+                            .foregroundStyle(HMColor.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
                         Spacer(minLength: 0)
                     }
 
@@ -100,37 +94,42 @@ struct ApprovalSheet: View {
                     .hmCard(radius: 18, fill: HMColor.surface, shadow: false)
 
                     if let errorText, !errorText.isEmpty {
-                        quietErrorLine(errorText)
+                        HMNotice(text: errorText, tone: .error)
                     }
 
                     HStack(alignment: .top, spacing: 8) {
                         Image(systemName: "lock.shield")
-                            .font(.system(size: 12, weight: .semibold))
+                            .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(HMColor.textTertiary)
-                            .padding(.top, 1)
+                            .padding(.top, 2)
                         Text("只允许这一次操作；拒绝后模型不能执行它。")
-                            .font(.system(size: 12.5))
+                            .font(.system(size: 14, weight: .regular))
                             .foregroundStyle(HMColor.textSecondary)
                             .lineSpacing(2)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .padding(.horizontal, 2)
-
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 10) { approvalActions }
-                        VStack(spacing: 10) { approvalActions }
-                    }
-                    .padding(.top, 4)
                 }
-                .padding(.horizontal, 20)
-                .padding(.top, 14)
-                .padding(.bottom, 18)
+                .padding(.horizontal, HMSheetMetrics.pageHorizontalPadding)
+                .padding(.top, HMSheetMetrics.pageTopPadding)
+                .padding(.bottom, HMSheetMetrics.pageBottomPadding)
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 10) { approvalActions }
+                    VStack(spacing: 10) { approvalActions }
+                }
+                .padding(.horizontal, HMSheetMetrics.pageHorizontalPadding)
+                .padding(.top, 10)
+                .padding(.bottom, HMSheetMetrics.pageBottomPadding)
+                .background(HMColor.canvas)
             }
             .navigationTitle("需要你的批准")
             .navigationBarTitleDisplayMode(.inline)
         }
         .hmSolidSheet()
         .presentationDetents([.medium, .large])
+        .interactiveDismissDisabled(true)
         .presentationDragIndicator(.hidden)
     }
 
@@ -151,13 +150,12 @@ struct ApprovalSheet: View {
                 .padding(.top, 2)
             VStack(alignment: .leading, spacing: 3) {
                 Text(title)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(HMColor.textTertiary)
-                    .tracking(0.4)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(HMColor.textSecondary)
                 Text(value)
                     .font(mono
-                        ? .system(size: 13, weight: bold ? .semibold : .medium, design: .monospaced)
-                        : .system(size: 14, weight: bold ? .semibold : .medium))
+                        ? .system(size: 14, weight: bold ? .semibold : .medium, design: .monospaced)
+                        : .system(size: 15, weight: bold ? .semibold : .medium))
                     .foregroundStyle(valueColor)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
@@ -180,40 +178,24 @@ struct ApprovalSheet: View {
         }
     }
 
-    private enum ApprovalActionKind {
-        case primary, destructive
-    }
-
     private func approvalActionButton(
         title: String,
-        kind: ApprovalActionKind,
+        kind: HMButtonStyle.Kind,
         showsProgress: Bool,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
             ZStack {
                 Text(title)
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(kind == .primary ? HMColor.onInk : HMColor.danger)
                     .opacity(showsProgress ? 0 : 1)
                 if showsProgress {
                     ProgressView()
                         .controlSize(.small)
-                        .tint(HMColor.onInk)
+                        .tint(kind == .primary ? HMColor.onInk : HMColor.danger)
                 }
             }
-            .frame(maxWidth: .infinity, minHeight: 48)
-            .background(
-                (kind == .primary ? HMColor.ink : HMColor.danger.opacity(0.09)),
-                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(kind == .primary ? Color.clear : HMColor.danger.opacity(0.35), lineWidth: 1)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(HMButtonStyle(kind: kind, height: 50))
         .disabled(isBusy)
         .accessibilityLabel(title)
     }
@@ -230,9 +212,8 @@ struct ApprovalSheet: View {
                 .padding(.top, 2)
             VStack(alignment: .leading, spacing: 5) {
                 Text("命令")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(HMColor.textTertiary)
-                    .tracking(0.4)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(HMColor.textSecondary)
                 Button {
                     withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) {
                         commandExpanded.toggle()
@@ -240,7 +221,7 @@ struct ApprovalSheet: View {
                 } label: {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text(flattened)
-                            .font(.system(size: 12.5, design: .monospaced))
+                            .font(.system(size: 14, weight: .regular, design: .monospaced))
                             .foregroundStyle(HMColor.textPrimary)
                             .lineLimit(commandExpanded ? nil : 2)
                             .truncationMode(.tail)
@@ -260,7 +241,7 @@ struct ApprovalSheet: View {
                 if commandExpanded {
                     ScrollView([.horizontal, .vertical]) {
                         Text("\(Text(verbatim: "$ ").foregroundStyle(HMColor.textTertiary))\(Text(verbatim: command))")
-                            .font(.system(size: 12, weight: .regular, design: .monospaced))
+                            .font(.system(size: 13, weight: .regular, design: .monospaced))
                             .foregroundStyle(HMColor.textPrimary)
                             .textSelection(.enabled)
                             .fixedSize(horizontal: true, vertical: true)
@@ -273,23 +254,6 @@ struct ApprovalSheet: View {
             Spacer(minLength: 0)
         }
         .padding(.vertical, 11)
-    }
-
-    @ViewBuilder
-    private func quietErrorLine(_ message: String) -> some View {
-        Label {
-            Text(message)
-                .font(.footnote)
-                .foregroundStyle(HMColor.textSecondary)
-                .lineLimit(3)
-                .textSelection(.enabled)
-        } icon: {
-            Image(systemName: "exclamationmark.circle")
-                .font(.footnote)
-        }
-        .foregroundStyle(HMColor.textSecondary)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityElement(children: .combine)
     }
 }
 

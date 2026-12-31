@@ -68,7 +68,7 @@ struct WorkbenchView: View {
 
     private var segmentedControl: some View {
         HMSegmentedPicker(
-            options: TabOption.allCases,
+            options: TabOption.allCases.filter { $0 != .changes },
             selection: Binding<TabOption>(
                 get: { TabOption(rawValue: tab) ?? .files },
                 set: { tab = $0.rawValue }

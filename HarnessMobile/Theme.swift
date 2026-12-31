@@ -525,6 +525,9 @@ struct HMNotice: View {
                         .frame(width: 26, height: 26)
                         .background(HMColor.fillSoft, in: Circle())
                         .contentShape(Circle())
+                        .padding(9)
+                        .contentShape(Rectangle())
+                        .padding(-9)
                 }
                 .buttonStyle(HMScaleButtonStyle())
                 .accessibilityLabel("关闭提示")

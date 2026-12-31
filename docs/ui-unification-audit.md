@@ -1,4 +1,4 @@
-# UI 统一总审计与冻结规范 v1.6
+# UI 统一总审计与冻结规范 v1.7（UI frozen）
 
 - 日期：2026-12-30
 - 基线：build 107（`62c65bb`）
@@ -8,6 +8,7 @@
 - **v1.4 修订（2026-12-31，build 117/118；用户要求整个 App 统一、Kimi 审美把关）**：确立「入口彩色 tile + 大字」语言与共享组件/令牌，替代此前的灰阶 16pt 入口行：① **彩色 tile**：`HMIconPalette`（12 色 + provider FNV 稳定取色 + 未知 fallback `#6E6E73`）、`HMSettingsIconTile`（白 semibold + `color.gradient` + continuous 圆角）三档 **30/15/r8（入口行、根页无模型卡）、34/16/r9（供应商/官方卡）、48/22/r13（Hero 卡）**；详情选项行仍单色 `HMSettingGlyph` 16/22 列，根页/聊天/顶栏动作仍玻璃圆钮 + 单色图标。② **字号阶梯**：Hero 标题 18 semibold；设置 hub 17 regular；供应商/根页卡 16.5 semibold；选项/开关 16.5 medium；ControlBlock 16 medium；输入框 16 regular；Info 15.5；hub value 15 regular；副行/脚注 13.5 regular **textSecondary**（信息文字最低 secondary，textTertiary 只给装饰/chevron/占位）；chevron 13 medium；分组头 14 medium。③ **行高/内距**：hub 58、Option 58、Toggle 54/64、Info 52/62；sheet 容器 `HMSheetMetrics` **16/12/24/16/maxW640**；设置页 16/14/28/20/720；卡片 r22（分组）/r18（内卡/well/sheet 内卡 `HMMetrics.radiusM`）/r10（输入/小标签）；Hero 卡单列 26/20。④ **分隔线**：`HMSettingsDivider` `.row=46`（详情 22 glyph 列 14+22+10）默认、`.hub=56`（首页 30 tile 列 14+30+12）、`.control=14`、`.none`、`.exact`；详情页保持 46 不动，仅首页 hub 行间用 `.hub`。⑤ **sheet 顶栏**：导航式统一 leading 44pt `HMSheetCloseButton`（18 semibold xmark/accent/双层 Circle/plain/fixedSize/内置 Haptic；取消/关闭文字改为 × 并保留原 a11y 文案），trailing 只放确认/保存/操作；半屏自适应面板仍无关闭钮（下滑关）；沉浸式 viewer 右上 44 玻璃圆；导航式容器参数同上。⑥ **Hero 卡**：`HMSettingsHeroCard`（48 tile + 18 标题 + 14 副文 + 可空真实 Metric 行 + 状态行 minH46）用于扩展首页/配对扫码引导；`HMConnectionMonitorCard`（26/20、EKG）为数据页专属 Hero，登记为唯一 26/20 例外。⑦ **信息脚注**：`textSecondary` 13.5；`HMNotice` 保持 12 圆角；`hmSolidSheet` 0.72 画布暂保留，去留列入后续。⑧ 已套用：设置首页/详情共享组件、扩展 Hero、供应商卡、根页无模型卡、运行中图案页、3b/4/7（sheet/Form/配对）、线路延迟页（此前 Kimi Hero EKG 卡）。待套用：批 5 模式选择双端统一、批 6 欢迎页/图片预览/本机提示条、逐页验收表。
 - **v1.5 修订（2026-12-31，build 120；Kimi 把关）**：根页/侧栏对齐彩色 tile + 大字号语言：① **来源行** 30×30 彩色 tile（本机 `laptopcomputer` 蓝、远程 `desktopcomputer` 靛）+ 标题 17（选中 semibold/未选 regular）、状态副行 14（本机就绪 6pt `success` 绿点 + 14 medium 绿字；远程延迟 14 medium monospacedDigit + 原分档色）；② **工作区行** `HMSidebarWorkspaceHeader`（本机/远程共用）：28×28 彩色 tile（r8/icon 14 semibold；真实工作区按名称 `HMIconPalette.providerColor(for:)` FNV 稳定取色，未分组/tray 恒 `HMIconPalette.gray`）、折叠 `folder`/展开 `folder.fill`、名称 16.5 medium textPrimary、计数 14 regular secondary、pin 12 secondary；③ **会话行**（`HMDrawerRowView`）无图标纯文字 16.5（当前 semibold/有状态 medium/普通 regular/归档 regular tertiary）；当前会话 `accentSoft` r10 底 + 3pt `accent`（ink）左胶囊竖条；运行环/未读/attention/删除进度/长按菜单保留；④ **节标题**：「工作区」/置顶组头统一 **15 medium textSecondary + `.isHeader`**，pin 12 + 计数 14 regular；⑤ **对齐**：`HMSidebarRowLayout`（左 12 + tile 28 + 间距 10 = 50pt）——工作区名与会话标题统一 x=50，会话行内 contentLeadingInset=28（18pt 运行环落在 tile 下方 gutter 不压竖条）；`HMSidebarEmptyHint` 14 regular secondary；⑥ 来源选中 `surfaceMuted` r10 + isSelected；底部两簇玻璃胶囊保持玻璃+单色（动作不彩色）；会话页：草稿条等底部列高度变化 → `ChatBottomFollow` roomShrankOnly + 48ms `force` 观察器在跟随中自动补滚、读历史不拉回；回到底部按钮滚动中 `isTimelineScrolling` 隐藏且不可点、停稳 0.15s 淡入；单条消息页脚「本轮用量 X tok」、底栏「会话 X tok」；标题/副标题 `.lineLimit(1)+.truncationMode(.tail)`、头部三控件间距 10。
 - **v1.6 修订（2026-12-31，build 121）**：视觉批 6 收尾：本机提示条迁共享 `HMNotice(onClose:)`（原删除/新建失败 warning=琥珀、成功 success=trash 图标、6s/常驻/token 保留；自绘 14 圆角 banner 删除）；欢迎页模式/工作区胶囊与建议 chips 统一为 44pt 玻璃交互胶囊（`HMGlassCapsuleModifier(interactive: true)`，14 medium），picker 圆角 22（`HMMetrics.radiusL`）/maxW 300/行高 44/行标题 16.5 medium/节头 15 medium secondary/空态 14 secondary/禁用 chips 0.4 透明；图片预览关闭钮 44（`HMGlassChromeButton`）+ 4 处反馈动画 reduceMotion。发送行为作用域（非视觉、写入口径）：统一设置 / 本机、远程分开（独立于会话显示作用域）；统一=本机引擎 `ui-conversation.busyEnter` 镜像；分开=本机引擎 + App 本地远程偏好独立保存（切回统一再切分开仍恢复）；远程通过 `session/send mode=queue|steer` 下发、不改电脑端 DSH 设置；未支持宿主不承诺自动隐藏（真实口径）；composer 在 `store.isSending && supportsBusySend` 时显示既有「插话/排队」chip 与 `pendingBusyStrip`；busy 发送在途 `busySendInFlight` 时主按钮显示 Stop（`isSending && canStop`）或 44pt 进度占位。**预留槽位（Capability-gated，功能未接前不渲染、不放假数据）将在 v1.7「UI frozen」写入：审批卡（ApprovalSheet 结构）、Goal/Todo 条（bottomColumn 顺序）、子代理过程行/列表入口、排队条编辑；本地已有 ApprovalSheet/GoalBarView/TodoPanelView 随 122 全 App 验收对齐。**
+- **v1.7 修订（2026-12-31，build 122，UI frozen）**：Kimi 全 App 逐页终审（P0=0）后的冻结批完成：① **批 5 模式/预设选择双端统一**为 `HMPresetPicker`（原生 sheet + inline 标题 + leading `HMSheetCloseButton`；tile 30/15/r8、spacing 12、行高 56、`.hub` 分隔 56、标题 16.5 medium、副行 14 regular secondary、唯一 ✓ + broken 单 HMBadge「不可用」、空目录诚实加载/错误/空态不再假回退 standard；本机走 `ChatDetailSheet.mode` `.sheet(item:)`、远程 `$showModeSheet`；删旧 `HMChatModePanel`/`HMPresetModeSheet`/`PresetPickerSheet`）；② **聊天区对齐**：`ApprovalSheet`（删双标题、48/r13 图标块、`HMButtonStyle(.primary/.destructive, 50)`、操作区 `safeAreaInset(.bottom)`、错误 `HMNotice(.error)`、padding 16/12/24、`.interactiveDismissDisabled(true)`）；`GoalBarView`/`TodoPanelView`（r18、22 图标槽/间距 10/左右 12（文字 x=44）、中文 phase、15 medium 标签、只读不画 checkbox）；`GoalActionSheet` 写操作按 `capabilities.canEditGoal` 门控（只读 `HMNotice(.info)`，编辑框 16/r10）；`errorBanner`→`HMNotice(.error,onClose:)`；`pendingBusyStrip`（r18 surface、minH 54、22 槽、14 medium/14 regular、去装饰图标、门控加 `supportsBusySend`）；**`busyModeChip` 挂回 composer**（`canSendBusy` 时显示；忙发时尾部 `[busyModeChip, Stop(当 canStop), 忙发发送]` 并暂隐占位 mic，`busySendInFlight` 分支不变）；`QuestionSheet`（HMSheetMetrics、选项内卡 r18、标题 16.5 medium/副文 14、输入 16/r10 field、错误 `HMNotice`）；`NewSessionWelcome` `.pickerCard` 条件 `activePicker != nil`（修受限草稿点工作区胶囊无反应死角）+ broken 预设行 0.55；`ImagePreviewView` 关闭钮移至右上；③ **设置/根页/杂项对齐**：`HMSettingsStatusNotice` 改 `HMNotice(onClose:)`（去游离 ×）；`HMSettingsToggleRow` 原生带 label Toggle（VO 单焦点）；`HMSettingsInfoRow` 加 `valueLineLimit`（默认 1；多行允许换行，当前 0 调用、预留）；`HMNotice` 关闭钮 26 视觉/44 热区；`showsModelSetupCard` 加 `source == .local`（R01）；本机 orphan 组名统一「未分组」、搜索隐藏 0 会话空壳；`HMRootHeader` 状态文字 secondary、去双 Divider；线路页旧小字/热区/间距对齐；`RemoteAddWorkspaceSheet` profileCard 30 靛 tile、分隔 44、tertiary→secondary；`WebSearchSettingsView` 内卡 r18、44 热区、输入 16；`ProvidersView` 去系统行分隔线/重复计数/44 玻璃加号、删除结果改 `HMNotice`；`ProviderEditorView`/`ModelConfigView` 去嵌套 `NavigationStack`；`FetchModelsView` 关闭钮/卡 r18/字号/失败重试；`TurnNavigation`/`SessionDeleteConfirmSheet`/`TrashPurgeConfirm`/`ComposerAttachmentSheet` 关闭钮→`HMSheetCloseButton`、卡 r18、字号升；`StatsOverlayView` 分隔线 48/29、脚注 14 secondary；`WorkbenchView` 隐藏未接入「改动」tab；`SessionInfoSheet` 移除未读/压缩/导出 3 个假占位 tile（保留置顶/静音/分叉快捷入口 + 真实行，常规字号 tile 网格改为 3 列）。④ **本文 §6 写入 Capability-gated 预留槽位规范**（审批卡/Goal/Todo/子代理/排队条），§7 现行令牌表，§8 已知 P2 豁免清单；自 build 122 起进入 **UI frozen**。
 - 依据（详细清单/证据见此三份，均为未提交审计文档）：
   - [聊天/会话页审计](ui-audit-chat.md)：51 条 = A 26 / B 3 / C 9 / D 13，P0 7
   - [根页/抽屉审计](ui-audit-root.md)：40 条 = A 26 / B 3 / C 3 / D 8（另有远程专属 R 类 3 条在第 2 节）
@@ -190,3 +191,102 @@
 6. **提示条统一**：全部迁 `HMNotice`，成功 4s、错误常驻——推荐；本机 `+` 失败提示复用同通道。
 7. **历史翻页**：最终统一显式单页 50 条（远程现口径）；本机对齐前以 `usesExplicitOlderHistoryLoading` 能力位门控且保持同一视觉框架——推荐。
 8. **新建会话页双端统一（用户已确认，v1.2）**：远程与本机共用同一欢迎页（含模式/预设切换、工作区胶囊、Agent|聊天分段/预设列表、建议任务、composer）；远程接插件已有 `agent-presets*` 与 `session/new(agentPreset)`，首次发送落地会话；只读/离线/零工作区/旧宿主同版式 + 诚实禁用/说明。设置里不再加模式选择（这张页 + 已存在会话的 composer Agent chip 是同一能力的两个自然位置）。
+
+## 6. Capability-gated 预留槽位（v1.7「UI frozen」）
+
+这些槽位在远程功能接入前就冻结视觉/位置/门控；**功能没接前整块不渲染，不放假按钮、假数据、假状态、假占位**。本机已有的 `ApprovalSheet`/`GoalBarView`/`TodoPanelView`/`pendingBusyStrip` 已按本节对齐；远程接数据/事件时只填真实数据，不再另造视觉。
+
+### 6.1 总原则
+
+- **只按能力/权限/连接态/真实数据门控**：`AgentCapabilities`、`capabilities.canEditGoal`、`supportsBusySend`、`canRespondApproval`、`canStop` 等；禁止按 `isRemote` 或来源名随手分叉。
+- 不支持/无数据 → **整块不渲染**（不留空壳、不占位）；只读可查看的信息保留，写操作必须额外检查写能力——要么不渲染写按钮，要么保留但禁用并给出真实原因文案。
+- 复用共享视觉：`HMNotice`、`HMSettingsIconTile`/`HMIconTile`/`HMSettingGlyph`、`HMBadge`、`HMButtonStyle`、`HMSettingsGroup`、`HMSheetCloseButton`、`HMSheetMetrics`；新组件须先登记进本规范。
+- 新功能接入流程：能力位/契约 → 按冻结槽位接入 → 同步更新本文对应槽位 → 独立审查确认未分叉。
+
+### 6.2 审批卡（ApprovalSheet）
+
+- **呈现**：`.sheet(item: pendingApproval)`，非 bottomColumn 常驻；门控 `pendingApproval != nil && capabilities.canRespondApproval`；本机/远程共用同一 `ApprovalSheet`。
+- **结构**：导航 inline 标题「需要你的批准」（正文不再重复大标题）；顶部 `HMSettingsIconTile(symbol: "exclamationmark.shield.fill", color: HMIconPalette.orange, size: 48, iconSize: 22, cornerRadius: 13)`；说明 14 regular secondary；详情卡 r18 `HMColor.surface`；行标签 12 medium secondary、值 15 medium textPrimary（命令 monospaced 14）；详情行分隔线 `leadingInset: 43`（14 卡内 + 18 + 11）；命令原文可展开，44 热区。
+- **操作区**：`.safeAreaInset(edge: .bottom)` 固定（`.medium` 半屏也始终可见）；按钮 `HMButtonStyle(kind: .primary, height: 50)`「允许一次」与 `HMButtonStyle(kind: .destructive, height: 50)`「拒绝」；`isRespondingApproval` 期间禁用并显示进度；`onDecision`/haptic/a11y 不变。
+- **状态**：错误 `HMNotice(tone: .error)`；`.presentationDetents([.medium, .large])`、`.presentationDragIndicator(.hidden)`、`.interactiveDismissDisabled(true)`（必须明确决定，不给 ×）；容器 padding `HMSheetMetrics` 16/12/24。
+- **远程接线（后续）**：审批事件 → `pendingApproval`；`AIHubDirectClient.respondApproval`（`approval/respond`）与 `canRespondApproval` 已有；事件订阅/推送/锁屏接入后直接复用本组件。未接入前远程不显示审批卡。
+
+### 6.3 Goal 条 / Todo 条（bottomColumn 第 2、3 槽）
+
+- **bottomColumn 顺序**：`errorBanner → GoalBarView → TodoPanelView → commandNotice → slashPanel → pendingBusyStrip → composer → SessionStatsBar`；外边距 12、间距 6。
+- **GoalBarView**：`goal != nil` 才渲染（无数据不占位）。外卡 r18 `HMColor.surface` 无描边；左 22 图标槽 + 间距 10 + 左右内边距 12（文字 x=44）；主标签「目标」15 medium textPrimary；phase 13 medium secondary，**统一中文**（`GoalBarView.phaseText(for:)`：active→进行中 / paused→已暂停 / blocked→已阻塞 / completed→已完成 / 其它→已结束，不显示英文 raw phase）；正文 14 medium；整行可点打开 `GoalActionSheet`（不画幽灵编辑入口）。
+- **TodoPanelView**：`!todos.isEmpty` 才渲染。外卡 r18；左 22 槽（20 进度环）+ 间距 10 + 左右 12；折叠头高 48–52（现 50）；「任务」15 medium + `fixedSize` + `layoutPriority(2)`；计数/状态 13 medium secondary（去胶囊底）；展开项只读状态图标 + 14 regular，**不画可点 checkbox**；`.accessibilityElement(children: .combine)`。
+- **GoalActionSheet**（CommandPalette 内）：写操作（暂停/恢复/编辑/清除/编辑卡）`if store.capabilities.canEditGoal`；只读时显示 `HMNotice(tone: .info)`「当前连接不支持修改目标，仅可查看。」且副标题「查看当前会话目标内容」，不画假按钮。编辑输入 16 regular / r10 `HMColor.field`；按钮 15 semibold / 14 medium；空态卡 r22；脚注 14 regular secondary。
+- **能力位注意**：本机 `.localDSH` `canEditGoal = true`；远程 `.aiHubWritable` 目前**未传** `canEditGoal`（默认 false）——远程 Goal 接入时须在能力位/宿主投影里显式给真值，否则 `GoalActionSheet` 会按只读显示。
+- **远程接线（后续）**：远程 goal/todo 投影（D 类）接入后直接喂这两个组件，不另写栏；只读时同样只展示、不显示写入口。
+
+### 6.4 子代理
+
+- **一级（已有）**：官方过程区 `OfficialProcessPresentation` 的 `.subagents` 类别（`subagent`/`subagent_fork` → 「正在协调子智能体/已协调/子智能体」）；过程行/审批行认出子代理工具名；沿用过程区既有折叠/行规范。
+- **二级（未接前不渲染）**：子代理列表/打开子代理会话不显示任何入口或占位；**禁止**在 composer 或 bottomColumn 加常驻条。
+- **将来接入（只读优先）**：A 官方过程区组头显示计数 + 可展开子代理列表；或 B `SessionInfoSheet` 只读行；列表行 22 glyph + 16.5 medium 标题 + 14 secondary 副行、行高 ≥56，状态（运行中/完成/失败）取真实字段；新增 `supportsSubagentControl` 之类能力位之前只读，不提供打断/续话假按钮；子代理会话页复用聊天页（只读或按真实能力继续），不另起皮肤。
+
+### 6.5 排队条 / 插话
+
+- **槽位**：bottomColumn 第 6 槽（composer 正上方）；门控 `store.capabilities.supportsBusySend && !pendingForCurrentSession.isEmpty`。
+- **组件 `pendingBusyStrip`**：r18 `HMColor.surface` 无描边；外层横向 12、行内左右 12；行 minHeight 54；行首 22 槽 `HMSettingGlyph`（`hourglass`=排队 / `bolt.fill`=插话；进度用 `ProgressView`）；标题 14 medium textPrimary、摘要/预览 14 regular secondary；去掉纯装饰的尾部图标；a11y combine 保留；文案「已排队/插话请求」真实。
+- **能力分层**：`supportsBusySend`（现有，121 已接 `session/send mode=queue|steer`）；新增能力位（未接前不显示对应按钮）：`supportsBusyQueueCancel`（撤回/取消）、`supportsBusyQueueEdit`（编辑/提前插话）。未接 `session/queue/update` 前不画撤回/编辑/提前插话按钮。
+- **composer 本次模式胶囊**：`canSendBusy`（`isSending && supportsBusySend && !isRunningCommand && hasDraftContent && !busySendInFlight`）时显示 `busyModeChip`（视觉 24 胶囊 + 44 热区；点按 `busyModeOverride = mode.opposite` 只影响当前草稿周期）；忙发时尾部顺序 `[busyModeChip, Stop(当 canStop), 忙发发送]`，占位 mic 暂隐；`busySendInFlight` 分支最优先（`isSending && canStop` → Stop，否则 44 进度）；不得因挂 chip 破坏 121 的 `sendOrStopButton` 分支。
+- **远程接线（后续）**：`session/queue/update` 的编辑/撤回/提前插话（D 类）接入后开启对应能力位并补按钮；状态 sending/queued/steer_requested/failed 只显示真实字段值。
+
+### 6.6 能力位速查（截至 build 122）
+
+| 能力/门控 | 本机 `.localDSH` | 远程 `.aiHubWritable` | 远程 `.aiHubReadOnly` | 用途 |
+|---|---|---|---|---|
+| `canRespondApproval` | ✅ | ✅ | false | 审批卡能否响应当前审批 |
+| `canEditGoal` | ✅ | 默认 false（未传，接远程 Goal 时显式给值） | false | Goal 条写操作/编辑门控 |
+| `supportsBusySend` | ✅ | ✅ | false | composer 忙发 chip/pendingBusyStrip/忙发发送（本机忙发链路 121 已有，chip/pending 同样生效） |
+| `canStop` | ✅ | 按宿主 | 按宿主 | Stop 按钮 |
+| `supportsBusyQueueCancel` / `supportsBusyQueueEdit` | —（未定义前不显示） | 未接 | 未接 | 队列撤回/编辑（后续 `session/queue/update`） |
+| `supportsSubagentControl` | —（未定义前只读） | 未接 | 未接 | 子代理打断/续话（后续） |
+| `canTrash` / 回收站 | ✅ | ❌（插件缺端点，隐藏） | ❌ | 回收站/彻底删除 |
+| `canOpenWorkbench` | ✅ | ❌ | ❌ | 工作台 |
+
+> 表为冻结时的真实接线口径；新增能力位必须同步本表。
+
+## 7. 现行设计令牌速查（v1.7 生效值）
+
+> 历史版本段（v1.4/v1.5 中旧的 16.5/13.5/16 等）只作变更记录；**以本表为现行值**。
+
+- **彩色 tile**：`HMSettingsIconTile` 三档 **30×30 / icon 15 semibold / r8**（入口行、根页来源/模型卡、preset 选择器行）、**34×16/r9**（供应商/官方卡）、**48×22/r13**（Hero 卡：扩展、配对扫码引导、审批卡图标）；详情选项行仍单色 `HMSettingGlyph` 22 列；`HMIconTile` 22/15 用于 Goal/Todo 等左图标槽。
+- **字号/字重/颜色**：
+  - Hero 标题 **18 semibold**；设置 Hub 行标题 **17 regular**（选中 semibold）；供应商/根页卡 **16.5 semibold**。
+  - Option / Toggle / ControlBlock **17 medium**；Info 值 **15–16.5**；Hub value **15 regular**；分组说明 14 regular secondary。
+  - 输入 **16–17 regular**（SearXNG 等宽 16；多行 16；单行设置输入 17）；**不得低于 16**（避免聚焦放大）。
+  - 副行/脚注/说明/信息文字 **14 regular textSecondary**（工具说明/失败原因/warning 原因同为 14）；`textTertiary` 仅装饰/chevron/占位。
+  - 节头/分组头 **15 medium textSecondary**（`.isHeader`）；preset 行标题 16.5 medium、副行 14；审批/Goal 行标签 12–13 medium secondary；chevron **13 medium**（viewer 内小 chevron 可 12）。
+  - 根页来源行标题 17（选中 semibold）/状态 14；工作区名 16.5 medium、计数 14；会话行 16.5（当前 semibold/有状态 medium/普通 regular/归档 tertiary）；Todo 项 14；Stats hero 20 bold、脚注 14 secondary。
+- **行高**：Hub 58；Option 58；Toggle 58/68；Info 52/62；preset/选择器行 56；Todo 折叠头 50；pendingBusyStrip 行 54；sheet 顶栏关闭钮 44；热区不足 44 的一律外层 44 `contentShape`。
+- **圆角**：分组卡 r22（`HMMetrics.radiusL`）；内卡/well/sheet 内卡/审批详情卡/Goal-Todo 外卡 **r18（`HMMetrics.radiusM`）**；输入/小标签 r10（`HMColor.field`）；tile r8/r9/r13；Hero 单列卡 26/20；审批卡图标 r13。
+- **分隔线**：`HMSettingsDivider` `.row = 46`（详情 22 glyph 列 14+22+10）默认、`.hub = 56`（14+30+12）、`.control = 14`、`.exact`；线路页行距 10 → 文字 x=46；Stats statRow 48、legend 29；删除确认分隔线 40。
+- **sheet**：导航式统一 **leading 44pt `HMSheetCloseButton`**（18 semibold xmark/accent/双层 Circle/plain/fixedSize/内置 Haptic），trailing 只放确认/保存/操作；半屏自适应面板无关闭钮（下滑关）；沉浸式 viewer 关闭钮 **右上 44 玻璃圆**；容器 `HMSheetMetrics` **16/12/24/16/maxW640**；卡片不叠第二层玻璃（原生表面 + `HMColor.surface` 内容）。
+- **`HMNotice`**：圆角沿用既有；关闭钮视觉 26 圆 + **44×44 热区**（负 padding 不撑高）；error 常驻、success 4s；`HMNotice(tone: .error/.info/.success/.warning)` 替代自绘错误行/banner。
+- **按钮**：主/危险操作用 `HMButtonStyle(kind: .primary/.destructive, height: 50)`（审批卡等关键操作）；顶栏/行内动作 44 热区；行内「手动固定」等小胶囊 28 视觉 + 44 热区。
+- **bottomColumn**：外边距 12、间距 6；内卡 r18 surface 无描边；字号 14 medium 标题 / 14 regular 副文。
+- **玻璃**：顶栏/聊天动作玻璃圆/胶囊 + 单色图标；入口/卡片用彩色 tile；不在原生菜单上再叠自绘玻璃。
+
+## 8. 已知 P2 冻结豁免清单（不阻塞 UI frozen）
+
+下列项已登记为已知 minor/后续清理；冻结期间不做视觉重排，修 bug 或新功能接入时顺手处理：
+
+1. **表面统一**：`hmSolidSheet` 0.72 画布暂保留（未改原生 no-op）；`SessionMediaSheet` 自绘玻璃/顶栏/36pt tab；`HMChatHeader` 副文 11pt、chevron 9。
+2. **动作入口归位**：More Menu 尚未补置顶/分叉/归档/重命名（`localSessionInfoActions`/`remoteSessionInfoActions` 闭包已有）；`SessionInfoSheet` 保留置顶/静音/分叉快捷 tile + 模型/媒体/任务提醒/Agent 权限/移入回收站真实行（3 个未接入假 tile 已移除；常规字号 tile 网格已改 3 列，无障碍字号 3/2 列）。
+3. **聊天细节**：远程富行（带 activity）无复制按钮、本机 `MessageBubble` 有 44 复制行（格式「本轮用量：」vs「本轮用量」）；远程实时富行不逐字；drain 可能 >2s；复制按钮可在排水期间先出现；回底钮材质仍 `ultraThinMaterial`（隐藏/呼吸行为保留 120 原样，用户确认）；`HMChatMetrics.cardCornerRadius=14`（Markdown 代码块/表格/系统卡）登记例外。
+4. **热区/可达性**：附件 24/20、slash 24、统计 30、媒体 tab 36、加载胶囊 32 等小钮；LocalSidebarPage 工作区菜单缺 VoiceOver `.accessibilityActions`；Increase Contrast 动态色未做；浅色 warning 对比度约 2.77:1（待调）；固定 pt 字号不随 Dynamic Type 缩放（既有共享组件策略）。
+5. **根页/扩展**：`ExtensionsView` 加载失败时可能仍显 0/7 + 绿点（需 store 返回成功标记，未能拿失败信号）；`HMRootRemoteWorkspaceList` 顶部多 HMNotice 未 `onClose`/a11y、空态自绘、归档文案两端不一、reduceMotion 漏、权限不足菜单项静默消失（P1 后续）；`ComposerAttachmentSheet` 仍残留 11.5/13.5 小字与 r14+描边内卡（本轮只改关闭钮与横向 padding）。
+6. **WebSearch/杂项**：提供方单选圈→右 ✓ 未做；HMSegmentedPicker 高度仍 38（44 热区外层）；`AIHubPairingSheet` 地址行/字号小项；`HMSettingRowHeader` 旧小字组件仍被部分详情页使用；`HMSheetMetrics` 两套内边距命名易误用；注释过时（Theme 顶部/Preset/HMPresetDisplay 等）。
+7. **死代码/重复**：`SessionDeleteConfirmSheet` 与 `TrashPurgeConfirmSheet` 约 100 行重复；`SessionMediaSheet.cardFill` 复制 `HMSheetRowFill`；`SessionManagementView embedded==false` 死分支；`HMDrawerRowView:193`/`HMDrawerContextMenu:112` `isRemoteReadOnly` 不可达；`WorkbenchView errorText` 死分支；`HMChatHeader` 相关小残；`permissionControl`、`quietErrorLine` 已删。
+8. **功能后续（按 §6 槽位接入）**：远程审批事件 + 推送/锁屏；远程 Goal/Todo 投影（`canEditGoal` 显式给值）；子代理列表/会话；`session/queue/update` 队列编辑/撤回/提前插话（`supportsBusyQueueCancel/Edit` 能力位）；远程设置/供应商面/搜索/删除回收站后端；P0-C Markdown 冷解析 + B3 增量；插件自持/新增端点。
+9. **已知 121 残留 P2**（详见 README 121 段）：统一冷启动镜像滞后、纯图片 pending 极端闭环、结果不明 cid 复用、steer next-step 语义基线、草稿文件删除竞态、远程能力位静态无协商、`OfficialProcessViews` `isStreaming` 语义变化、多 glyph 近似等。
+
+## 9. 冻结声明（自 build 122 / v1.7 起）
+
+1. **UI frozen**：全 App 视觉语言、页面结构、控件位置顺序、字号/圆角/分隔线/热区、文案模板与交互形态以本规范 v1.7 为准；之后只允许 **bug 修复、一致性回归修复、按 §6 槽位接入已冻结功能的真实数据/交互**。
+2. 任何视觉变更必须：先改本规范（升 v1.8+）→ 说明原因 → 独立审查；不得为某个来源顺手新造 header/menu/row/notice/sheet 或假占位。
+3. 新功能流程：能力位/契约 → 按 §6/§3 既有槽位接入 → 同步更新 §6.6 能力表 → 独立审查 + 门禁（check.py / 三套 replay / Node 10/10；Swift 真编译走 CI）。
+4. 冻结验收基线：build 122（`docs/ui-unification-audit.md` v1.7、`docs/source-map.md`、`README.md` build 122 段）；后续每版 README 记录是否触及 UI（触及必须引用本规范条款）。

@@ -17,11 +17,15 @@ struct AddWorkspaceView<Store: ConversationStoreProtocol>: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: HMSheetMetrics.sectionSpacing) {
                     Text("为不同项目或主题建立独立的会话分组")
-                        .font(.system(size: 13.5, weight: .regular))
+                        .font(.system(size: 14, weight: .regular))
                         .foregroundStyle(HMColor.textSecondary)
 
                     VStack(alignment: .leading, spacing: 8) {
-                        HMSectionLabel(title: "工作区名称")
+                        Text("工作区名称")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(HMColor.textSecondary)
+                            .padding(.horizontal, 4)
+                            .accessibilityAddTraits(.isHeader)
                         HMSettingsTextField(placeholder: "例如：项目资料 / 写作 / 代码", text: $name)
                             .foregroundStyle(HMColor.textPrimary)
                             .tint(HMColor.accent)
@@ -44,7 +48,7 @@ struct AddWorkspaceView<Store: ConversationStoreProtocol>: View {
                             .foregroundStyle(HMColor.textTertiary)
                             .padding(.top, 1)
                         Text("工作区文件夹会创建在 App 自己的数据目录中，并注册到官方 DSH workspace。每个工作区可单独新建会话，会话按工作区在侧边栏分组。")
-                            .font(.system(size: 13.5))
+                            .font(.system(size: 14))
                             .foregroundStyle(HMColor.textSecondary)
                             .lineSpacing(3)
                             .fixedSize(horizontal: false, vertical: true)

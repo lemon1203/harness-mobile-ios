@@ -288,7 +288,7 @@ struct WebSearchSettingsView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
         // 与 searxngCard/apiKeyCard 一致：外层 surface 分组容器上用 surfaceMuted，浅/深色下边界可辨。
-        .hmCard(radius: 14, fill: HMColor.surfaceMuted, shadow: false)
+        .hmCard(radius: HMMetrics.radiusM, fill: HMColor.surfaceMuted, shadow: false)
     }
 
     private func orderMoveButton(systemName: String, enabled: Bool, label: String, action: @escaping () -> Void) -> some View {
@@ -298,7 +298,8 @@ struct WebSearchSettingsView: View {
                 .foregroundStyle(enabled ? HMColor.accent : HMColor.textTertiary)
                 .frame(width: 30, height: 30)
                 .background(HMColor.accentSoft.opacity(enabled ? 1 : 0.4), in: Circle())
-                .contentShape(Circle())
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(!enabled)
@@ -330,7 +331,7 @@ struct WebSearchSettingsView: View {
             TextField("http://192.168.123.2:8888\nhttps://searx.example.com",
                       text: $searxngText,
                       axis: .vertical)
-                .font(.system(size: 15, weight: .regular, design: .monospaced))
+                .font(.system(size: 16, weight: .regular, design: .monospaced))
                 .lineLimit(3...8)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
@@ -346,7 +347,7 @@ struct WebSearchSettingsView: View {
         }
         .padding(12)
         // 内层卡用 surfaceMuted：与外部 surface 分组容器、内部 field 输入框形成可辨的三层层次。
-        .hmCard(radius: 14, fill: HMColor.surfaceMuted, shadow: false)
+        .hmCard(radius: HMMetrics.radiusM, fill: HMColor.surfaceMuted, shadow: false)
     }
 
     @ViewBuilder
@@ -385,6 +386,9 @@ struct WebSearchSettingsView: View {
                         Text("清除 Key")
                             .font(.system(size: 14, weight: .medium))
                             .foregroundStyle(HMColor.danger)
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .disabled(clearingKey || savingCustom)
@@ -398,7 +402,7 @@ struct WebSearchSettingsView: View {
         }
         .padding(12)
         // 同上：卡片 surfaceMuted，HMSettingsSecureField 内部保持 field 底色，浅/深色下边界可辨。
-        .hmCard(radius: 14, fill: HMColor.surfaceMuted, shadow: false)
+        .hmCard(radius: HMMetrics.radiusM, fill: HMColor.surfaceMuted, shadow: false)
     }
 
     private func engineCardHeader(_ spec: WebSearchEngineSpecs.Spec) -> some View {
@@ -466,9 +470,9 @@ struct WebSearchSettingsView: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
             }
-            .frame(maxWidth: .infinity, minHeight: 40)
+            .frame(maxWidth: .infinity, minHeight: 44)
         }
-        .buttonStyle(HMButtonStyle(kind: .secondary, height: 40, fullWidth: true))
+        .buttonStyle(HMButtonStyle(kind: .secondary, height: 44, fullWidth: true))
         .disabled(!enabled)
         .accessibilityLabel("测试 \(spec.title)")
     }
@@ -516,7 +520,7 @@ struct WebSearchSettingsView: View {
         }
         .padding(12)
         // 外层测试分组容器为 surface，内层结果行改 surfaceMuted 与同文件其它内层卡保持同一层次。
-        .hmCard(radius: 12, fill: HMColor.surfaceMuted, shadow: false)
+        .hmCard(radius: HMMetrics.radiusM, fill: HMColor.surfaceMuted, shadow: false)
     }
 
     private var hasCustomConfig: Bool {

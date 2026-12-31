@@ -57,13 +57,17 @@ struct SessionTagEditorSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: HMSheetMetrics.sectionSpacing) {
                     Text("为「\(displayTitle)」设置本地标签")
-                        .font(.system(size: 13.5, weight: .regular))
+                        .font(.system(size: 14, weight: .regular))
                         .foregroundStyle(HMColor.textSecondary)
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
 
                     VStack(alignment: .leading, spacing: 8) {
-                        HMSectionLabel(title: "标签")
+                        Text("标签")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(HMColor.textSecondary)
+                            .padding(.horizontal, 4)
+                            .accessibilityAddTraits(.isHeader)
                         HMSettingsTextField(placeholder: "例如：工作, 设计 #待跟进", text: $input)
                             .foregroundStyle(HMColor.textPrimary)
                             .tint(HMColor.accent)
@@ -76,13 +80,13 @@ struct SessionTagEditorSheet: View {
 
                         HStack(alignment: .top, spacing: 8) {
                             Text("用逗号或空格分隔，最多 \(SessionTagRules.maxCount) 个；留空保存会清除该会话的标签。")
-                                .font(.system(size: 13.5))
+                                .font(.system(size: 14))
                                 .foregroundStyle(HMColor.textSecondary)
                                 .fixedSize(horizontal: false, vertical: true)
                             Spacer(minLength: 6)
                             Text("\(parsedTags.count)/\(SessionTagRules.maxCount)")
-                                .font(.system(size: 13.5, weight: exceedsLimit ? .semibold : .regular).monospacedDigit())
-                                .foregroundStyle(exceedsLimit ? HMColor.warning : HMColor.textTertiary)
+                                .font(.system(size: 14, weight: exceedsLimit ? .semibold : .regular).monospacedDigit())
+                                .foregroundStyle(exceedsLimit ? HMColor.warning : HMColor.textSecondary)
                         }
 
                         if let message = validationMessage {
@@ -96,7 +100,7 @@ struct SessionTagEditorSheet: View {
                             .foregroundStyle(HMColor.textTertiary)
                             .padding(.top, 1)
                         Text(scopeHelpText)
-                            .font(.system(size: 13.5))
+                            .font(.system(size: 14))
                             .foregroundStyle(HMColor.textSecondary)
                             .lineSpacing(3)
                             .fixedSize(horizontal: false, vertical: true)

@@ -112,7 +112,7 @@ struct ModelConfigView: View {
                     .accessibilityLabel("上下文窗口")
                 if let contextError {
                     Text(contextError)
-                        .font(.system(size: 13.5, weight: .regular))
+                        .font(.system(size: 14, weight: .regular))
                         .foregroundStyle(HMColor.danger)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -126,7 +126,7 @@ struct ModelConfigView: View {
                     .accessibilityLabel("最大输出 token 数")
                 if let tokensError {
                     Text(tokensError)
-                        .font(.system(size: 13.5, weight: .regular))
+                        .font(.system(size: 14, weight: .regular))
                         .foregroundStyle(HMColor.danger)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -186,7 +186,7 @@ struct ModelConfigView: View {
                     .foregroundStyle(HMColor.danger)
             }
         }
-        .font(.system(size: 13.5, weight: .regular))
+        .font(.system(size: 14, weight: .regular))
         .foregroundStyle(HMColor.textSecondary)
         .lineSpacing(2)
         .fixedSize(horizontal: false, vertical: true)
@@ -201,7 +201,7 @@ struct ModelConfigView: View {
             HStack(spacing: HMSettingsTokens.glyphSpacing) {
                 HMSettingGlyph(systemName: "plus.circle.fill", tint: HMColor.accent)
                 Text("添加档位")
-                    .font(.system(size: 16, weight: .medium))
+                    .font(.system(size: 17, weight: .medium))
                     .foregroundStyle(HMColor.accent)
                 Spacer(minLength: 8)
             }

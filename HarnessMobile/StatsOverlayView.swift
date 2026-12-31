@@ -148,7 +148,7 @@ struct StatsDetailSheet<Store: ConversationStoreProtocol>: View {
                         }
                     }
                     Text("数据来自官方 session/projections，随会话自动刷新；底部统计条与这里的数值使用同一份解析结果。")
-                        .font(.system(size: 11.5))
+                        .font(.system(size: 14, weight: .regular))
                         .foregroundStyle(HMColor.textSecondary)
                         .lineSpacing(2)
                         .padding(.horizontal, 4)
@@ -194,18 +194,18 @@ struct StatsDetailSheet<Store: ConversationStoreProtocol>: View {
 
             VStack(spacing: 0) {
                 statRow(icon: "cpu", tint: HMColor.accent, label: "模型用时", value: HMStatsFormat.durationMs(stats.llmMs))
-                HMDivider(leadingInset: 40)
+                HMDivider(leadingInset: 48)
                 statRow(icon: "wrench.and.screwdriver", tint: HMColor.accentDeep, label: "工具调用用时", value: HMStatsFormat.durationMs(stats.toolMs))
-                HMDivider(leadingInset: 40)
+                HMDivider(leadingInset: 48)
                 statRow(icon: "timer", tint: HMColor.warning, label: "首 token 平均（TTFT）", value: HMStatsFormat.averageTtft(stats))
-                HMDivider(leadingInset: 40)
+                HMDivider(leadingInset: 48)
                 statRow(icon: "bolt.fill", tint: HMColor.success, label: "输出速度（TPS）", value: HMStatsFormat.outputSpeed(stats))
             }
             .padding(.vertical, 2)
             .hmCard(radius: 18, fill: HMColor.surface, shadow: false)
 
             Text("TTFT = ttftMs ÷ ttftSteps；TPS = decodeTokens ÷ (decodeMs ÷ 1000)。无对应步骤时显示「—」。")
-                .font(.system(size: 11.5))
+                .font(.system(size: 14, weight: .regular))
                 .foregroundStyle(HMColor.textSecondary)
                 .lineSpacing(2)
                 .padding(.horizontal, 4)
@@ -233,14 +233,14 @@ struct StatsDetailSheet<Store: ConversationStoreProtocol>: View {
 
             VStack(spacing: 0) {
                 statRow(icon: "square.stack", tint: HMColor.success, label: "缓存命中", value: HMStatsFormat.cachePercent(stats))
-                HMDivider(leadingInset: 40)
+                HMDivider(leadingInset: 48)
                 statRow(icon: "arrow.down.circle.fill", tint: HMColor.accent, label: "未缓存输入", value: "\(HMStatsFormat.exactCount(stats.uncachedInputTokens)) tok")
-                HMDivider(leadingInset: 40)
+                HMDivider(leadingInset: 48)
                 statRow(icon: "tray.fill", tint: HMColor.accentDeep, label: "缓存读取", value: "\(HMStatsFormat.exactCount(stats.cacheReadTokens)) tok")
-                HMDivider(leadingInset: 40)
+                HMDivider(leadingInset: 48)
                 statRow(icon: "arrow.up.circle.fill", tint: HMColor.warning, label: "输出", value: "\(HMStatsFormat.exactCount(stats.outputTokens)) tok")
                 if stats.cacheWriteTokens > 0 {
-                    HMDivider(leadingInset: 40)
+                    HMDivider(leadingInset: 48)
                     statRow(icon: "externaldrive.fill", tint: HMColor.textSecondary, label: "缓存写入", value: "\(HMStatsFormat.exactCount(stats.cacheWriteTokens)) tok")
                 }
             }
@@ -248,7 +248,7 @@ struct StatsDetailSheet<Store: ConversationStoreProtocol>: View {
             .hmCard(radius: 18, fill: HMColor.surface, shadow: false)
 
             Text("总数 = 未缓存输入 + 缓存读取 + 缓存写入 + 输出；缓存命中 = 缓存读取 ÷（未缓存输入 + 缓存读取 + 缓存写入），四舍五入取整。")
-                .font(.system(size: 11.5))
+                .font(.system(size: 14, weight: .regular))
                 .foregroundStyle(HMColor.textSecondary)
                 .lineSpacing(2)
                 .padding(.horizontal, 4)
@@ -295,9 +295,9 @@ struct StatsDetailSheet<Store: ConversationStoreProtocol>: View {
 
                 VStack(spacing: 0) {
                     legendRow(color: HMColor.accent, label: "系统提示词", value: "~\(HMStatsFormat.compact(stats.systemTokens))")
-                    HMDivider(leadingInset: 26)
+                    HMDivider(leadingInset: 29)
                     legendRow(color: HMColor.accentDeep, label: "工具定义", value: "~\(HMStatsFormat.compact(stats.toolsTokens))")
-                    HMDivider(leadingInset: 26)
+                    HMDivider(leadingInset: 29)
                     legendRow(color: HMColor.warning, label: "对话消息", value: "~\(HMStatsFormat.compact(stats.messageTokens))")
                 }
                 .padding(.vertical, 2)
@@ -309,8 +309,8 @@ struct StatsDetailSheet<Store: ConversationStoreProtocol>: View {
 
             Text(breakdownTotal > 0
                  ? "百分比按官方口径：已用 ÷ 上下文窗口，四舍五入并封顶 100%。分段条按各段占上下文窗口的比例绘制（系统提示词 / 工具定义 / 对话消息）。"
-                 : "已返回上下文占用总量，但暂未返回分段明细（系统提示词 / 工具定义 / 对话消息）；进度条先显示已用总量。")
-                .font(.system(size: 11.5))
+                  : "已返回上下文占用总量，但暂未返回分段明细（系统提示词 / 工具定义 / 对话消息）；进度条先显示已用总量。")
+                .font(.system(size: 14, weight: .regular))
                 .foregroundStyle(HMColor.textSecondary)
                 .lineSpacing(2)
                 .padding(.horizontal, 4)

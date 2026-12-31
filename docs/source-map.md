@@ -1,6 +1,6 @@
 # 源码地图（Source Map）
 
-> **快速索引：每个文件负责什么、去哪儿找。** 更新于 2026-12-31（build 121 暂存树实测）：**161** 个 App Swift + `HarnessMobileTests/` **9** 个测试 Swift = `check.py` 口径 **170** 个 Swift；App 无 >1,200 行文件（最大 `MarkdownView.swift` 1106 行，总 58,479 行）。
+> **快速索引：每个文件负责什么、去哪儿找。** 更新于 2026-12-31（build 122 暂存树实测）：**162** 个 App Swift + `HarnessMobileTests/` **9** 个测试 Swift = `check.py` 口径 **171** 个 Swift；App 无 >1,200 行文件（最大 `MarkdownView.swift` 1106 行，总 58,069 行）。
 > 行数只作体量参考；带 `+` 号的文件（如 `ChatView+Composer.swift`）是从原大文件按职责拆出来的同类型 extension（纯移动）。
 
 ## 1. 一眼定位（按任务找模块）
@@ -8,13 +8,13 @@
 | 我要找… | 先看这些文件 |
 |---|---|
 | App 入口 / 根壳 / 抽屉 / 根页 | `HarnessMobileApp.swift`、`ContentView.swift`、`Root/HMHalfDrawerContainer.swift`、`Root/HMRootHeader.swift`、`Root/HMRootContent.swift`、`Root/HMRootRemoteWorkspaceList.swift`、`Root/HMRootTypes.swift`、`Root/HMRootLastChatStore.swift`、`HMRootUtility.swift` |
-| 聊天界面（本机/远程共用一套） | `ChatView.swift`、`ChatView+Timeline.swift`、`ChatView+Composer.swift`、`ChatView+EmptyState.swift`、`ChatView+HistoryJump.swift`、`ChatView+SlashCommands.swift`、`ChatTimelineSupport.swift`、`ChatDetailView.swift`、`ConversationRows.swift`、`OfficialProcess*.swift`、`MessageBubble.swift`、`ApprovalSheet.swift`、`QuestionSheet.swift`、`ChatHeaderComponents.swift`、`ChatHeaderPanels.swift`、`NewSessionWelcome.swift`、`RemoteDraftConversationStore.swift`、`CommandPaletteView.swift` |
+| 聊天界面（本机/远程共用一套） | `ChatView.swift`、`ChatView+Timeline.swift`、`ChatView+Composer.swift`、`ChatView+EmptyState.swift`、`ChatView+HistoryJump.swift`、`ChatView+SlashCommands.swift`、`ChatTimelineSupport.swift`、`ChatDetailView.swift`、`ConversationRows.swift`、`OfficialProcess*.swift`、`MessageBubble.swift`、`ApprovalSheet.swift`、`QuestionSheet.swift`、`ChatHeaderComponents.swift`、`HMPresetPicker.swift`、`NewSessionWelcome.swift`、`RemoteDraftConversationStore.swift`、`CommandPaletteView.swift` |
 | 发消息 / 停止 / 流式（本机） | `ChatStore.swift`、`ChatStore+DraftSend.swift`、`ChatStore+Events.swift`、`ChatStore+Process*.swift`、`ChatStore+History.swift`、`ChatModels.swift`、`ConversationStoreProtocol.swift`、`AgentBackend.swift` |
 | 发消息 / SSE / 重连 / 翻页（远程） | `RemoteConversationStore.swift`、`RemoteConversationStore+SendDraft.swift`、`+SSE.swift`、`+HistoryTimeline.swift`、`+ProcessTimeline.swift`、`+ActivityProcess.swift`、`+Attachments.swift`、`+Lifecycle.swift`、`+ModelsPermissions.swift`、`RemoteChatView.swift`、`RemoteChatDraftStore.swift` |
 | 远程连接 / 配对 / 线路 / 工作区列表 | `RemoteConnectionState.swift`、`RemoteConnectionModels.swift`、`+WriteActions.swift`、`+Directory.swift`、`ConnectionRegistry.swift`、`AIHubPairingSheet.swift`、`AIHubQRScannerScreen.swift`、`AIHubQRScannerView.swift`、`RemoteNetworkLines*.swift`、`RemoteAddWorkspaceSheet.swift` |
 | AI Hub 协议 / 加密 / 直连客户端 | `AIHubDirectClient.swift`、`AIHubDirectClient+*.swift`（10 个 extension）、`AIHubDirectModels.swift`、`AIHubDirectError.swift`、`AIHubCrypto.swift`、`AIHubSessionStream.swift`、`AIHubGzip.swift`、`AIHubPairingInvite.swift` |
 | 审批 / 提问（远程）与本地审批 | `ApprovalSheet.swift`、`QuestionSheet.swift`、`ChatStore+Lifecycle.swift`、`ChatStore+Events.swift`、`RemoteConversationStore+SSE.swift` |
-| 设置 / 模型 / 供应商 / 权限 / 推理档 | `SettingsView.swift`、`SettingsDetailPages.swift`、`SettingsUIKit.swift`、`AppSettings.swift`、`ProvidersView.swift`、`OfficialDeepSeekEditorView.swift`、`ProviderEditorView.swift`、`FetchModelsView.swift`、`ModelConfigView.swift`、`ModelProviderSupport.swift`、`ModelPanelView.swift`、`PermissionPickerView.swift`、`EffortStardustSlider.swift`、`HMPresetDisplay.swift` |
+| 设置 / 模型 / 供应商 / 权限 / 推理档 | `SettingsView.swift`、`SettingsDetailPages.swift`、`SettingsUIKit.swift`、`AppSettings.swift`、`ProvidersView.swift`、`OfficialDeepSeekEditorView.swift`、`ProviderEditorView.swift`、`FetchModelsView.swift`、`ModelConfigView.swift`、`ModelProviderSupport.swift`、`ModelPanelView.swift`、`PermissionPickerView.swift`、`EffortStardustSlider.swift`、`HMPresetDisplay.swift`、`HMPresetPicker.swift` |
 | 会话管理（侧栏 / 标签 / 回收站 / 归档 / 媒体 / 通知） | `LocalSidebarPage.swift`、`SessionManagementView.swift`、`SessionDeleteConfirmSheet.swift`、`SessionInfoSheet.swift`、`SessionMediaSheet.swift`、`SessionTagEditorSheet.swift`、`SessionLocalMetadata.swift`、`SessionSearchRules.swift`、`TaskNotifications.swift`、`SessionDrawer/*` |
 | 图片 / 附件 / 预览 / 工作台 / 网页搜索设置 | `ImageAttachment.swift`、`ImagePreviewView.swift`、`CameraPicker.swift`、`HMDocumentPicker.swift`、`RecentScreenshotCoordinator.swift`、`ArtifactFiles.swift`、`RemoteAttachmentCache.swift`、`WorkbenchView.swift`、`WebSearchSettingsView.swift`、`WebSearchEngineSpecs.swift`、`ExtensionsView.swift` |
 | 本机引擎 / 官方 API 适配 / 诊断 | `NodeHost.swift`、`WebEngine.swift`、`Diagnostics.swift`、`LocalConnectionDiagnostics.swift`、`KeychainStore.swift` |
@@ -24,14 +24,14 @@
 
 ## 2. 文件索引
 
-以下按模块列出 `HarnessMobile/` 下全部 **161** 个 Swift 文件；行数为 2026-12-31 实测（build 121 暂存树）。
+以下按模块列出 `HarnessMobile/` 下全部 **162** 个 Swift 文件；行数为 2026-12-31 实测（build 122 暂存树）。
 
 ### 2.1 入口 / 根壳 / 根页 / 全局 UI 基础
 
 | 文件 | 行数 | 职责 |
 |---|---:|---|
 | `HarnessMobileApp.swift` | 115 | App 入口：窗口/外观设置与根控制器安全区 |
-| `ContentView.swift` | 901 | 根视图：来源切换、抽屉/全屏页、通知跳转、启动恢复、选择会话、内容就绪门控关抽屉（lastSnapshotAppliedSessionID/onFirstContentReady/remoteReadySessionID + isReady 轮询超时）、自动选线协调 + 2s /health |
+| `ContentView.swift` | 900 | 根视图：来源切换、抽屉/全屏页、通知跳转、启动恢复、选择会话、内容就绪门控关抽屉（lastSnapshotAppliedSessionID/onFirstContentReady/remoteReadySessionID + isReady 轮询超时）、自动选线协调 + 2s /health |
 | `Root/HMHalfDrawerContainer.swift` | 754 | 半页抽屉容器：safe area、键盘隔离、抽屉手势动画 |
 | `Root/HMRootHeader.swift` | 456 | 根页头部：来源行（本机蓝 laptopcomputer / 远程靛 desktopcomputer 30 彩 tile、17 标题、14 绿点状态/延迟 ms）+ 搜索/标题行 |
 | `Root/HMRootContent.swift` | 283 | 根内容区：工作区节头 15 medium + 本机/远程列表 + 底部两簇玻璃胶囊 + 无模型引导卡（彩色 tile） |
@@ -39,13 +39,13 @@
 | `Root/HMRootTypes.swift` | 59 | 根页数据类型：来源/归档筛选/持久化 |
 | `Root/HMRootLastChatStore.swift` | 50 | 上次会话记录（仅 id，不存正文/凭据） |
 | `HMRootUtility.swift` | 154 | 根级弹层：HMRootAddWorkspacePresentation / HMRootUtilitySheet / RootProvidersPage / HMRootUtilityOverlay |
-| `AddWorkspaceView.swift` | 101 | 本机新建工作区（沙盒文件夹 + 官方 workspace/create + rename；HMSheetCloseButton + HMSettingsTextField） |
-| `RemoteAddWorkspaceSheet.swift` | 916 | 远程专用新建工作区 Sheet（目录浏览/新建/登记；HMSheetCloseButton + HMSettingsTextField + 内卡 18 + 字号放大；逻辑未改） |
+| `AddWorkspaceView.swift` | 105 | 本机新建工作区（沙盒文件夹 + 官方 workspace/create + rename；HMSheetCloseButton + HMSettingsTextField） |
+| `RemoteAddWorkspaceSheet.swift` | 912 | 远程专用新建工作区 Sheet（目录浏览/新建/登记；HMSheetCloseButton + HMSettingsTextField + 内卡 18 + 字号放大；逻辑未改） |
 | `LaunchStatusView.swift` | 128 | 启动/连接状态视图 |
 | `InteractivePopGesture.swift` | 430 | 全屏页左缘右滑返回（UIKit 交互手势） |
 | `SidebarComponents.swift` | 109 | 本机/远程侧栏共用组件：HMSidebarRowLayout（50pt 对齐）/ HMSidebarWorkspaceHeader（28 彩色确定性 tile、16.5 名称、14 计数）/ HMSidebarEmptyHint（14 secondary） |
 | `HMSheetCloseButton.swift` | 25 | sheet 关闭钮共享组件（leading 44pt xmark / 双层 Circle 热区 / Haptic） |
-| `Theme.swift` | 654 | 主题令牌：颜色/圆角/触感/按压样式/通用按钮与组件（radiusM=18、HMSheetMetrics page 容器 16/12/24/16、HMGlassCapsuleModifier(interactive:)、HMNotice(onClose:)、HMIconTile 默认 32/14） |
+| `Theme.swift` | 657 | 主题令牌：颜色/圆角/触感/按压样式/通用按钮与组件（radiusM=18、HMSheetMetrics page 容器 16/12/24/16、HMGlassCapsuleModifier(interactive:)、HMNotice(onClose:)、HMIconTile 默认 32/14） |
 | `Diagnostics.swift` | 41 | 本机诊断日志读取与脱敏 |
 | `LocalConnectionDiagnostics.swift` | 60 | 本机引擎握手/初始化失败诊断记录（脱敏写 engine.log + UserDefaults 兜底） |
 | `KeychainStore.swift` | 95 | Keychain 存取（API Key/茶话间密码/AI Hub 凭据） |
@@ -54,27 +54,27 @@
 
 | 文件 | 行数 | 职责 |
 |---|---:|---|
-| `ChatView.swift` | 426 | 聊天页状态：followBottom/busyModeOverride/isTimelineScrolling/runningStatusHold*/bottomColumnRescrollToken/keyboardLastChangedAt；canSend 含 !store.busySendInFlight；统一作用域镜像本地 busyEnter→settings |
+| `ChatView.swift` | 421 | 聊天页状态：followBottom/busyModeOverride/isTimelineScrolling/runningStatusHold*/bottomColumnRescrollToken/keyboardLastChangedAt；canSend 含 !store.busySendInFlight；统一作用域镜像本地 busyEnter→settings |
 | `ChatView+Timeline.swift` | 1097 | 消息区域渲染、官方过程分区、snapshotCache 快照复用、回到底部按钮（isTimelineScrolling 隐藏/一次到底）、运行状态 hold、bottomColumnGap 48ms force 观察器、ChatBottomFollow/Anchor 接线（followsTail/isJumping/force:!animated）、expandOlderWindow trim 让路门（≤144/瞬时≤160）、远程 ChatAutoOlderPageTrigger 背景、单个合并 MessageBubble（isStreaming/showsCopyAction/copied/onCopy）、hmStreamTailMessageID 注入、currentSessionID onChange followBottom=true |
-| `ChatView+Composer.swift` | 1103 | 输入区：附件/草稿/权限/Agent/busyModeChip；sendOrStopButton 分支 busySendInFlight 优先（Stop 或进度占位）、canSendBusy/canSend；用量/按钮 a11y |
-| `ChatView+EmptyState.swift` | 171 | 空态/远控空态/本机欢迎页/工作区卡/错误横幅 |
-| `NewSessionWelcome.swift` | 340 | 新建会话欢迎页（模式/工作区 44pt 玻璃交互胶囊 14 medium；建议 chips 玻璃交互胶囊 44 + 禁用 0.4；picker 22 圆角/maxW300/行 44/行标题 16.5 medium/节头 15 medium/空态 14 secondary；reduceMotion） |
+| `ChatView+Composer.swift` | 1095 | 输入区：附件/草稿/权限/Agent/busyModeChip；sendOrStopButton 分支 busySendInFlight 优先（Stop 或进度占位）、canSendBusy/canSend；用量/按钮 a11y |
+| `ChatView+EmptyState.swift` | 147 | 空态/远控空态/本机欢迎页/工作区卡/错误横幅 |
+| `NewSessionWelcome.swift` | 341 | 新建会话欢迎页（模式/工作区 44pt 玻璃交互胶囊 14 medium；建议 chips 玻璃交互胶囊 44 + 禁用 0.4；picker 22 圆角/maxW300/行 44/行标题 16.5 medium/节头 15 medium/空态 14 secondary；reduceMotion） |
 | `ChatView+HistoryJump.swift` | 195 | 轮次定位：resolvedTurnUserAnchor/performJumpScroll（isJumpScrolling；defer 后仅 followsTail&&atEnd 恢复 followBottom）/applyRemoteAnchorScroll/beginRemoteOlderLoad/expandOlderWindow/loadOlderPage（去 !store.isSending） |
 | `ChatView+SlashCommands.swift` | 126 | 斜杠命令面板筛选、命令反馈条 |
-| `ChatDetailView.swift` | 396 | 本机聊天详情壳：标题胶囊/浮层菜单/会话信息 Sheet/本地动作（含 ChatDetailSheet 等嵌套类型） |
+| `ChatDetailView.swift` | 355 | 本机聊天详情壳：标题胶囊/浮层菜单/会话信息 Sheet/本地动作（含 ChatDetailSheet 等嵌套类型） |
 | `ChatTimelineSupport.swift` | 865 | 时间线滚动/跟随/触发器：ChatTimelineAnchor（无 sizeChanges 锚点；initialOffset bottom/alignment top）、ChatBottomFollow（意图驱动 followsTail/isJumping/onScrollPhaseChange；上滑清零、增长仅 atBottom&&followsTail）、ChatLoadOlderTrigger（常态无闸门自动续载；focus gate=hasFocusAnchor 时 firedSettled 手势闸门）、ChatWindowMoreTrigger（手势闸门+isJumping）、ChatAutoOlderPageTrigger（远程 start==0 自动翻页）、SnapshotCache/memo |
 | `HMHeaderBlurView.swift` | 215 | 顶部渐进模糊（OpenCode 同款 UIVisualEffectView + CAFilter variableBlur + 1px mask ramp） |
 | `ChatTimelineWindow.swift` | 475 | 有界窗口状态机：hold/expandUp/expandDown/trimHead/trimTail/resetTail；focusedFirst/hasFocusAnchor；trimHead focus 保护（≤maxRows+96）；observeGrowth cap→1（只补首次增长） |
 | `ChatMetrics.swift` | 58 | 会话页排版令牌（字号/行距/间距） |
-| `ChatHeaderPanels.swift` | 130 | 标题胶囊锚定浮层（模式/权限面板） |
+| `ChatHeaderPanels.swift` | 4 | 旧锚定面板残留（`HMChatModePanel`/`HMChatHeaderPanel`/`HMChatPanelCloseButton` 已删，仅迁移注释/import；可删除） |
 | `ChatHeaderComponents.swift` | 168 | 聊天 header：左玻璃圆/中标题胶囊（标题+副标题 tail 截断）/右更多；三控件间距 10 |
-| `CommandPaletteView.swift` | 599 | 命令反馈条/斜杠命令面板/预设选择/Goal 面板 |
-| `ComposerAttachmentSheet.swift` | 201 | 输入栏“+”附件/模式托盘 |
+| `CommandPaletteView.swift` | 421 | 命令反馈条/斜杠命令面板/Goal 面板（`PresetPickerSheet` 已删；`GoalActionSheet` 写操作按 `canEditGoal` 门控、只读 `HMNotice(.info)`） |
+| `ComposerAttachmentSheet.swift` | 196 | 输入栏“+”附件/模式托盘 |
 | `MessageBubble.swift` | 116 | 本机助手正文列（无头像全宽列；用量页脚「本轮用量 X tok」、复制按钮、showsCopyAction/copied/onCopy；HMMarkdownText isStreaming/revealID/trackedTailID） |
-| `ApprovalSheet.swift` | 330 | 审批弹层（允许一次/拒绝，真实错误保留） |
-| `QuestionSheet.swift` | 432 | 提问 Sheet（单选多选/自定义/跳过/CUA 授权限制） |
-| `GoalBarView.swift` | 81 | 输入区上方目标栏 |
-| `TodoPanelView.swift` | 140 | 目标/待办列表面板 |
+| `ApprovalSheet.swift` | 294 | 审批弹层（inline 标题、48/r13 图标块、`HMButtonStyle` 50 主/危险按钮固定底部 `safeAreaInset`、错误 `HMNotice(.error)`） |
+| `QuestionSheet.swift` | 415 | 提问 Sheet（HMSheetMetrics/内卡 r18/输入 16 r10 field/错误 HMNotice/单选多选/自定义/跳过） |
+| `GoalBarView.swift` | 76 | 输入区上方目标栏（r18/22 图标槽/间距 10/中文 `phaseText`/15 medium 标签/14 medium 正文） |
+| `TodoPanelView.swift` | 140 | 待办列表面板（r18/22 进度槽/折叠头 50/15 medium/项 14 只读状态图标、不画 checkbox） |
 | `SessionStatsBar.swift` | 155 | 底栏统计条（会话 X tok / 轮次步数 / 速度 / 缓存命中 / 上下文占用；窄屏缩字） |
 | `StatsOverlayView.swift` | 399 | 统计格式化与明细弹层 |
 | `OfficialProcessPresentation.swift` | 825 | 官方过程展示语义（流程/折叠/文案/时长/状态映射） |
@@ -133,7 +133,7 @@
 | `RemoteHistoryPagingViews.swift` | 218 | 远程更早历史状态条 + 下拉触发器 |
 | `RemoteAttachmentCache.swift` | 91 | 远程历史图片磁盘缓存（内容寻址、64MB 上限） |
 | `RemotePermissionSupport.swift` | 298 | 远程权限桥接（/permission 命令读写当前档位/选项） |
-| `TurnNavigation.swift` | 656 | 轮次大纲/远程大纲加载/轮次导航查询 |
+| `TurnNavigation.swift` | 644 | 轮次导航 Sheet（HMSheetCloseButton、搜索 17/r10 field、轮次卡 r18、重试 44、字号 14） |
 
 ### 2.5 远程连接 / 配对 / 线路 / AI Hub 直连协议
 
@@ -164,7 +164,7 @@
 | `RemoteConnectionState+WriteActions.swift` | 545 | 统一远程写动作：置顶/重命名/分叉/归档/恢复/删除工作区/新建会话等 |
 | `RemoteConnectionState+Directory.swift` | 188 | 目录根/列表浏览、新建目录、新建工作区 |
 | `ConnectionRegistry.swift` | 175 | 档案注册/状态缓存/线路选择/加载与保存 |
-| `RemoteNetworkLinesSheet.swift` | 493 | 网络线路 Sheet：Hero 卡 + 卡片化自动/线路列表（✓ 单义、使用中标、去关闭钮、onScrollPhaseChange 滚动暂停 EKG、measureGeneration 测速令牌） |
+| `RemoteNetworkLinesSheet.swift` | 497 | 网络线路 Sheet：Hero 卡 + 卡片化自动/线路列表（✓ 单义、使用中标、去关闭钮、onScrollPhaseChange 滚动暂停 EKG、measureGeneration 测速令牌） |
 | `HMConnectionMonitorCard.swift` | 562 | 远程连接监控 Hero 卡（可复用纯值组件）：EKG TimelineView（30→20fps、滚动 isScrolling 暂停相位冻结/恢复、子采样 6、Canvas 异步、单趟 6 桶、Equatable 手写 ==）+ 状态/地址·线路/重新测速钮 |
 | `RemoteNetworkLines.swift` | 169 | 线路选择模型/探测状态/连接信息解析 |
 
@@ -175,19 +175,20 @@
 | `SettingsView.swift` | 212 | 设置中心（Large Title + 分组卡 + 彩色 hub 行；发送行为 hub value = sendingBehaviorSummary：统一本机引擎值 / 分开「本机 X · 远程 Y」） |
 | `SettingsDetailPages.swift` | 784 | 设置二级页（SettingsSendingPage 新增发送行为作用域：统一设置/本机远程分开、统一单组本机引擎+镜像 remote、分开本机引擎+远程 App 偏好；footer 真实口径；发送行为 hub 摘要） |
 | `SettingsComponents.swift` | 179 | 设置小组件：HMIconPalette（12 彩色 token + provider FNV 取色 + 深灰 fallback）/ HMSettingsIconTile（30·34·48 三档）/ HMSettingGlyph / HMSettingsGroup（header 15 medium/footer 14 secondary）/ HMSettingControlBlock（17/14）/ HMSettingsTokens |
-| `SettingsUIKit.swift` | 510 | 设置页共享组件：HMSettingsBackButton（HMGlassChromeButton 44 正圆玻璃 + @Environment isEnabled；调用方 ToolbarItem 需 .sharedBackgroundVisibility(.hidden)）+ HubRow 30 彩 tile/17/15/58 + HeroCard + OptionRow 17/14/60 + ToggleRow 17/14/58·68 + InfoRow 16.5/15 + StatusCard 17/14 + TextField/SecureField 17 + DangerSection 15/14 |
+| `SettingsUIKit.swift` | 500 | 共享设置组件：HubRow/OptionRow/ToggleRow（原生带 label Toggle）/InfoRow（valueLineLimit 预留）/StatusNotice（HMNotice onClose）/HeroCard 等 |
 | `SettingsNotificationsPage.swift` | 200 | 设置→通知页 |
 | `SettingsTeaRoomPage.swift` | 259 | 茶话间（局域网 FileBrowser）设置 |
 | `AppSettings.swift` | 688 | App 设置模型与持久化（外观/字号/过程显示/图片质量/runningGlyph + 发送行为作用域 SendingBehaviorScope / remoteBusyEnterMode / separateRemoteBusyEnterMode / effectiveRemoteBusyEnterMode） |
-| `ProvidersView.swift` | 278 | 模型供应商列表页（彩色 34 tile 卡 / 16.5 标题 / 13.5 副行；含 private ProviderEditorRoute） |
+| `ProvidersView.swift` | 300 | 供应商列表（单层 NavigationStack、行级隐藏分隔线、删除结果顶部常驻 HMNotice success 4s、44 玻璃加号、去重复计数；官方卡 + 自定义卡） |
 | `OfficialDeepSeekEditorView.swift` | 144 | 官方 DeepSeek API Key 编辑页（共享壳 + 品牌蓝 34 tile + 共享 Secure/TextField 眼睛切换） |
-| `ProviderEditorView.swift` | 387 | 供应商编辑页（SettingsDetailScaffold + HMSettingsGroup/ControlBlock/共享输入/Toggle/InfoRow/彩色 tile；获模型/编辑模型 sheet；垃圾桶删除模型） |
-| `FetchModelsView.swift` | 264 | 获取并勾选模型页（候选选择） |
+| `ProviderEditorView.swift` | 385 | 供应商编辑页（SettingsDetailScaffold + HMSettingsGroup/ControlBlock/共享输入/Toggle/InfoRow/彩色 tile；获模型/编辑模型 sheet；垃圾桶删除模型） |
+| `FetchModelsView.swift` | 261 | 获取并勾选模型页（候选选择） |
 | `ModelConfigView.swift` | 373 | 单个模型设置页（共享壳：容量/输入能力/推理等级 Toggle + 原 Picker + API 值；保存/校验逻辑未改） |
 | `ModelProviderSupport.swift` | 281 | 容量解析/推理等级草稿/发现模型/Provider schema 支持 |
 | `ModelPanelView.swift` | 359 | 模型与推理面板 Sheet（模型/思考档/团队开关） |
 | `PermissionPickerView.swift` | 201 | Agent 权限选择 Sheet |
-| `HMPresetDisplay.swift` | 115 | 预设中文名/说明显示 |
+| `HMPresetDisplay.swift` | 36 | 预设中文名/说明显示（`HMPresetModeSheet` 已删；批 5 统一走 `HMPresetPicker`） |
+| `HMPresetPicker.swift` | 158 | 双端统一模式/预设选择 sheet（原生表面 + inline 标题 + leading HMSheetCloseButton；30/15/r8 彩色 tile、行 56、`.hub` 56 分隔、16.5 medium/14 regular、唯一 ✓ + broken HMBadge；诚实加载/错误/空态） |
 | `ExtensionsView.swift` | 93 | 扩展 Tab 入口：HMSettingsHeroCard 彩色 48 tile + 真实状态指标（搜索引擎 / 自建引擎 / 网页抓取） |
 | `HMRunningGlyph.swift` | 255 | 运行中图案模型与存储（whale/symbol/custom、UserDefaults 键、Application Support 文件、ImageIO 降采样 ≤256 + 剪影、原子写、回退） |
 | `HMRunningGlyphView.swift` | 70 | 运行中图案视图（静态官方鲸鱼 / SF Symbol + pulse / 自定义剪影，统一 tint、reduceMotion） |
@@ -198,11 +199,11 @@
 | 文件 | 行数 | 职责 |
 |---|---:|---|
 | `LocalSidebarPage.swift` | 828 | 本机侧栏（50pt 对齐、置顶组头统一；删除/新建提示条改用共享 HMNotice(onClose:)（warning/success/图标保留）；搜索/标签/归档/置顶/折叠/新建逻辑） |
-| `SessionManagementView.swift` | 808 | 回收站/归档管理内容（设置二级页嵌入 SessionManagementContent）；含清理确认 |
-| `SessionDeleteConfirmSheet.swift` | 138 | 彻底删除二次确认面板 |
-| `SessionInfoSheet.swift` | 899 | 统一会话信息卡 Sheet（状态/标题/模型/媒体/任务提醒/删除） |
+| `SessionManagementView.swift` | 803 | 回收站/归档管理内容（设置二级页嵌入 SessionManagementContent）；含清理确认 |
+| `SessionDeleteConfirmSheet.swift` | 135 | 彻底删除二次确认面板 |
+| `SessionInfoSheet.swift` | 853 | 会话信息 Sheet（置顶/静音/分叉 3 tile 网格 + 模型/媒体/任务提醒/Agent 权限/移入回收站真实行；3 个假占位 tile 已删） |
 | `SessionMediaSheet.swift` | 722 | 会话媒体/文件/链接 Sheet |
-| `SessionTagEditorSheet.swift` | 156 | 会话标签编辑 Sheet（HMSheetCloseButton + HMSettingsTextField + 保存；容器 16/12/24/16） |
+| `SessionTagEditorSheet.swift` | 160 | 会话标签编辑 Sheet（HMSheetCloseButton + HMSettingsTextField + 保存；容器 16/12/24/16） |
 | `SessionLocalMetadata.swift` | 111 | 本机会话元数据（标签/置顶工作区项目，按作用域隔离） |
 | `SessionSearchRules.swift` | 105 | 本地元数据作用域/标签/搜索查询规则 |
 | `TaskNotifications.swift` | 641 | 任务通知偏好/目标/协调（分类、覆盖、通知发送） |
@@ -221,9 +222,9 @@
 | `HMDocumentPicker.swift` | 82 | 系统文件选择器封装（asCopy） |
 | `RecentScreenshotCoordinator.swift` | 152 | 最新系统截屏候选（本地缩略图，点击才读原图） |
 | `ArtifactFiles.swift` | 743 | 产物文件卡：本机 QuickLook/分享 + 远程按需查询/分片下载/校验 |
-| `WebSearchSettingsView.swift` | 653 | 网页搜索与获取设置页（共享壳；字号整体升到 15/14/16.5，信息文字 secondary；优先级/自建配置/测试/Key 管理逻辑未改） |
+| `WebSearchSettingsView.swift` | 657 | 网页搜索与获取设置页（共享壳；字号整体升到 15/14/16.5，信息文字 secondary；优先级/自建配置/测试/Key 管理逻辑未改） |
 | `WebSearchEngineSpecs.swift` | 61 | 五个内置搜索引擎规格 |
-| `WorkbenchView.swift` | 365 | 工作台 Sheet（工作区文件列表/上下文/文件预览） |
+| `WorkbenchView.swift` | 365 | 工作台（文件/上下文两 tab；未接入「改动」tab 已隐藏） |
 
 ### 2.9 引擎宿主 / 官方 API 适配 / 诊断
 

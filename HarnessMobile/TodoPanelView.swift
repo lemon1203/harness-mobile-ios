@@ -31,31 +31,30 @@ struct TodoPanelView: View {
                     collapsed.toggle()
                 }
             } label: {
-                HStack(spacing: 9) {
+                HStack(spacing: 10) {
                     progressRing
+                        .frame(width: 22, height: 22)
                     Text("任务")
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(.system(size: 15, weight: .medium))
                         .foregroundStyle(HMColor.textPrimary)
+                        .fixedSize()
+                        .layoutPriority(2)
                     Text("\(doneCount)/\(totalCount)")
-                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                        .font(.system(size: 13, weight: .medium, design: .monospaced))
                         .foregroundStyle(HMColor.textSecondary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(HMColor.fillSoft, in: Capsule())
                     Spacer(minLength: 4)
                     Text(progressText)
-                        .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                        .font(.system(size: 13, weight: .medium).monospacedDigit())
                         .foregroundStyle(HMColor.textSecondary)
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
-                        .layoutPriority(1)
                     Image(systemName: "chevron.down")
-                        .font(.system(size: 9.5, weight: .bold))
+                        .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(HMColor.textTertiary)
                         .rotationEffect(.degrees(collapsed ? 0 : 180))
                 }
                 .padding(.horizontal, 12)
-                .frame(height: 46)
+                .frame(height: 50)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -67,14 +66,14 @@ struct TodoPanelView: View {
                 VStack(alignment: .leading, spacing: 0) {
                     ForEach(todos.indices, id: \.self) { index in
                         let item = todos[index]
-                        HStack(alignment: .top, spacing: 9) {
+                        HStack(alignment: .top, spacing: 10) {
                             Image(systemName: todoIcon(item.status))
-                                .font(.system(size: 13, weight: .semibold))
+                                .font(.system(size: 14, weight: .semibold))
                                 .foregroundStyle(todoColor(item.status))
-                                .frame(width: 18)
+                                .frame(width: 22)
                                 .padding(.top, 1)
                             Text(item.content)
-                                .font(.system(size: 13.5, weight: item.status == "in_progress" ? .semibold : .regular))
+                                .font(.system(size: 14, weight: item.status == "in_progress" ? .semibold : .regular))
                                 .strikethrough(item.status == "completed", color: HMColor.textTertiary)
                                 .foregroundStyle(item.status == "completed" ? HMColor.textSecondary : HMColor.textPrimary)
                                 .lineSpacing(2)
@@ -82,12 +81,13 @@ struct TodoPanelView: View {
                             Spacer(minLength: 0)
                         }
                         .padding(.vertical, 8)
+                        .accessibilityElement(children: .combine)
                         if index < todos.count - 1 {
-                            HMDivider(leadingInset: 27)
+                            HMDivider(leadingInset: 32)
                         }
                     }
                 }
-                .padding(.horizontal, 14)
+                .padding(.horizontal, 12)
                 .padding(.top, 5)
                 .padding(.bottom, 7)
                 .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .top)))

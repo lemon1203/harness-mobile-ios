@@ -130,7 +130,15 @@ extension ChatView {
                         Spacer(minLength: 0)
                     }
                     HStack(spacing: 2) {
-                        micButton
+                        if canSendBusy {
+                            // 忙发时优先保证模式胶囊 / Stop / 忙发三枚 44×44 控件不挤压；隐藏未接入的占位 mic。
+                            busyModeChip
+                            if store.capabilities.canStop {
+                                stopButton
+                            }
+                        } else {
+                            micButton
+                        }
                         sendOrStopButton
                     }
                 }
@@ -521,29 +529,6 @@ extension ChatView {
         onShowNotice?(text, .info)
     }
 
-    private var permissionControl: some View {
-        Button {
-            HMHaptics.tap()
-            showPermissionPicker = true
-        } label: {
-            HStack(spacing: 5) {
-                HMPermissionGlyph(value: store.currentPermission, size: 22)
-                Text(store.currentPermissionDisplayName)
-                    .font(.system(size: 12.5, weight: .regular))
-                    .lineLimit(1)
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 8.5, weight: .semibold))
-            }
-            .foregroundStyle(isDangerPermission ? HMColor.warning : HMColor.textSecondary)
-            .frame(minHeight: 24)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(HMScaleButtonStyle())
-        .disabled(store.isSending || !store.isReady)
-        .opacity(store.isSending || !store.isReady ? 0.55 : 1)
-        .accessibilityLabel("Agent 权限：\(store.currentPermissionDisplayName)，轻点切换")
-    }
-
     /// 权限选择 sheet 完全收起后再处理选择：危险权限继续走原有 confirmationDialog 二次确认，其余直接调用原 setPermission。
     internal func handlePendingPermissionChoice() {
         guard let option = pendingPermissionChoice else { return }
@@ -566,43 +551,46 @@ extension ChatView {
         }
     }
 
+    @ViewBuilder
     internal var pendingBusyStrip: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            ForEach(pendingForCurrentSession) { item in
-                HStack(spacing: 8) {
-                    Image(systemName: item.mode == .steer ? "bolt.fill" : "hourglass")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(HMColor.accent)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(item.mode == .steer ? "已请求立即插话 · 等待引擎中断当前回复" : "已排队 · 当前回复结束后发送")
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(HMColor.textPrimary)
-                        Text(item.previewText)
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(HMColor.textSecondary)
-                            .lineLimit(1)
+        if store.capabilities.supportsBusySend && !pendingForCurrentSession.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(pendingForCurrentSession) { item in
+                    HStack(spacing: 10) {
+                        HMSettingGlyph(
+                            systemName: item.mode == .steer ? "bolt.fill" : "hourglass",
+                            tint: HMColor.textSecondary
+                        )
+                        .frame(width: 22, height: 22)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(item.mode == .steer ? "已请求立即插话 · 等待引擎中断当前回复" : "已排队 · 当前回复结束后发送")
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(HMColor.textPrimary)
+                            Text(item.previewText)
+                                .font(.system(size: 14, weight: .regular))
+                                .foregroundStyle(HMColor.textSecondary)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 0)
                     }
-                    Spacer(minLength: 4)
-                    Image(systemName: item.mode == .steer ? "arrow.down.right" : "clock")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(HMColor.textTertiary)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, minHeight: 54, alignment: .leading)
+                    .background(HMColor.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .accessibilityElement(children: .combine)
                 }
-                .padding(.horizontal, 11)
-                .padding(.vertical, 8)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(HMColor.hairline, lineWidth: 0.8))
-                .accessibilityElement(children: .combine)
             }
+            .padding(.horizontal, 12)
+            .padding(.bottom, 4)
         }
-        .padding(.horizontal, 14)
-        .padding(.bottom, 4)
     }
 
     private var busyModeChip: some View {
         let mode = effectiveBusyMode
         return Button {
             HMHaptics.select()
-            busyModeOverride = mode.opposite
+            let next = mode.opposite
+            busyModeOverride = (next == store.busyEnterMode) ? nil : next
         } label: {
             HStack(spacing: 4) {
                 Image(systemName: mode.icon)
@@ -615,7 +603,11 @@ extension ChatView {
                     .opacity(0.65)
             }
             .foregroundStyle(busyModeOverride == nil ? HMColor.textSecondary : HMColor.accent)
-            .frame(minHeight: 24)
+            .padding(.horizontal, 7)
+            .frame(height: 24)
+            .background(HMColor.fillSoft, in: Capsule())
+            .fixedSize(horizontal: true, vertical: false)
+            .frame(minWidth: 44, minHeight: 44)
             .contentShape(Rectangle())
         }
         .buttonStyle(HMScaleButtonStyle())

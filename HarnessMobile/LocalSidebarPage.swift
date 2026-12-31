@@ -161,7 +161,7 @@ struct LocalSidebarPage: View {
     /// 仅显示已归档：只保留含归档行的工作区组，避免空壳文件夹；置顶工作区按置顶顺序排前，其余保持原顺序。
     private var displayedWorkspaces: [WorkspaceRow] {
         let filtered: [WorkspaceRow]
-        if archivedFilter == .onlyArchived {
+        if archivedFilter == .onlyArchived || isSearching {
             filtered = chat.workspaces.filter { !sessions(in: $0).isEmpty }
         } else {
             filtered = chat.workspaces
@@ -190,7 +190,7 @@ struct LocalSidebarPage: View {
         case .onlyArchived:
             return !orphanSessions.isEmpty
         case .hidden, .showAll:
-            return !orphanSessions.isEmpty || chat.workspaces.isEmpty
+            return !orphanSessions.isEmpty || (chat.workspaces.isEmpty && !isSearching)
         }
     }
 
@@ -382,7 +382,7 @@ struct LocalSidebarPage: View {
     private var orphanSection: some View {
         let rows = orphanSessions
         let collapsed = isWorkspaceCollapsed(Self.orphanGroupID)
-        let title = chat.workspaces.isEmpty ? "默认工作区" : "其他会话"
+        let title = "未分组"
         return VStack(alignment: .leading, spacing: 6) {
             HMSidebarWorkspaceHeader(
                 title: title,
@@ -405,7 +405,7 @@ struct LocalSidebarPage: View {
         }
     }
 
-    /// 「未分组 / 其他会话」组的本地折叠键；与工作区 id 同存 collapsedWorkspaces。
+    /// 「未分组」组的本地折叠键；与工作区 id 同存 collapsedWorkspaces。
     private static let orphanGroupID = "__orphan__"
 
     /// 安静轻列表：行独立 44pt，无外框/无图标块，当前行 accentSoft 轻底 + 左侧 3pt accent 竖条，运行中 18pt 开口环/等待橙点。
@@ -596,7 +596,7 @@ struct LocalSidebarPage: View {
         case .addDirectoryUnsupported:
             return "当前本机 DSH 0.3 引擎没有多目录工作区 API，工作区路径保持不变。"
         case .delete(_, let title):
-            return "将删除工作区「\(title)」的登记；目录和会话记录都会保留，相关会话会显示在「其他会话」中。"
+            return "将删除工作区「\(title)」的登记；目录和会话记录都会保留，相关会话会显示在「未分组」中。"
         }
     }
 

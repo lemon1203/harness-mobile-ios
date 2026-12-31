@@ -352,14 +352,10 @@ struct TurnNavigationSheet: View {
             .navigationTitle("轮次导航")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button {
-                        HMHaptics.tap()
+                ToolbarItem(placement: .topBarLeading) {
+                    HMSheetCloseButton(accessibilityLabel: "关闭轮次导航") {
                         dismiss()
-                    } label: {
-                        Image(systemName: "xmark")
                     }
-                    .accessibilityLabel("关闭轮次导航")
                 }
             }
         }
@@ -383,7 +379,7 @@ struct TurnNavigationSheet: View {
                     .foregroundStyle(HMColor.textTertiary)
                     .accessibilityHidden(true)
                 TextField("搜索提问、回答或输入轮号", text: $query)
-                    .font(.system(size: 14))
+                    .font(.system(size: 17))
                     .foregroundStyle(HMColor.textPrimary)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
@@ -397,7 +393,7 @@ struct TurnNavigationSheet: View {
                         Image(systemName: "xmark.circle.fill")
                             .font(.system(size: 14))
                             .foregroundStyle(HMColor.textTertiary)
-                            .frame(width: 32, height: 32)
+                            .frame(width: 44, height: 44)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -406,15 +402,11 @@ struct TurnNavigationSheet: View {
             }
             .padding(.leading, 12)
             .padding(.trailing, query.isEmpty ? 12 : 4)
-            .frame(minHeight: 42)
-            .background(HMColor.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(HMColor.hairline, lineWidth: 0.8)
-            )
+            .frame(minHeight: 44)
+            .background(HMColor.field, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             Text("轮号按第 1 轮起显示；搜索提问或回答不区分大小写，输入纯数字按显示轮号精确查找。")
-                .font(.system(size: 11.5, weight: .regular))
-                .foregroundStyle(HMColor.textTertiary)
+                .font(.system(size: 14, weight: .regular))
+                .foregroundStyle(HMColor.textSecondary)
                 .lineSpacing(1.5)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -466,7 +458,7 @@ private struct RemoteTurnNavigationPanel: View {
             ProgressView()
                 .tint(HMColor.accent)
             Text("正在加载轮次记录…")
-                .font(.system(size: 13.5, weight: .medium))
+                .font(.system(size: 14, weight: .regular))
                 .foregroundStyle(HMColor.textSecondary)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -489,11 +481,11 @@ private struct RemoteTurnNavigationPanel: View {
                         Image(systemName: "arrow.clockwise")
                             .font(.system(size: 12, weight: .semibold))
                         Text("重试")
-                            .font(.system(size: 13.5, weight: .semibold))
+                            .font(.system(size: 14, weight: .regular))
                     }
                     .foregroundStyle(HMColor.accent)
                     .padding(.horizontal, 18)
-                    .frame(height: 40)
+                    .frame(height: 44)
                     .background(HMColor.accentSoft, in: Capsule())
                     .contentShape(Capsule())
                 }
@@ -537,14 +529,14 @@ private struct TurnNavigationResults: View {
         VStack(spacing: 0) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text("共 \(displayCount) 轮")
-                    .font(.system(size: 12.5, weight: .semibold))
+                    .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(HMColor.textSecondary)
                     .accessibilityLabel("共 \(displayCount) 轮")
                 Spacer(minLength: 4)
                 if !normalizedQuery.isEmpty {
                     Text("筛选结果")
-                        .font(.system(size: 11.5, weight: .regular))
-                        .foregroundStyle(HMColor.textTertiary)
+                        .font(.system(size: 14, weight: .regular))
+                        .foregroundStyle(HMColor.textSecondary)
                 }
             }
             .padding(.horizontal, HMMetrics.pagePadding)
@@ -609,7 +601,7 @@ private struct TurnNavigationRow: View {
             VStack(alignment: .leading, spacing: 7) {
                 HStack(spacing: 6) {
                     Text("第 \(displayNumber) 轮")
-                        .font(.system(size: 12.5, weight: .semibold))
+                        .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(HMColor.accent)
                     Spacer(minLength: 4)
                     Image(systemName: "chevron.right")
@@ -622,12 +614,8 @@ private struct TurnNavigationRow: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(HMColor.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(HMColor.hairline, lineWidth: 0.8)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .background(HMColor.surface, in: RoundedRectangle(cornerRadius: HMMetrics.radiusM, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: HMMetrics.radiusM, style: .continuous))
         }
         .buttonStyle(HMScaleButtonStyle())
         .accessibilityElement(children: .ignore)
@@ -639,13 +627,13 @@ private struct TurnNavigationRow: View {
     private func summaryLine(tag: String, text: String, lineLimit: Int, tint: Color) -> some View {
         return HStack(alignment: .top, spacing: 7) {
             Text(tag)
-                .font(.system(size: 10.5, weight: .semibold))
+                .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(tint)
                 .frame(width: 18, height: 18)
                 .background(tint.opacity(0.12), in: Circle())
                 .padding(.top, 1)
             Text(text)
-                .font(.system(size: 13, weight: tag == "问" ? .medium : .regular))
+                .font(.system(size: 14, weight: tag == "问" ? .medium : .regular))
                 .foregroundStyle(tag == "问" ? HMColor.textPrimary : HMColor.textSecondary)
                 .lineLimit(lineLimit)
                 .multilineTextAlignment(.leading)

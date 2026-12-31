@@ -685,7 +685,7 @@ private struct TrashPurgeConfirmSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     Text("此操作不可撤销，请确认要永久删除")
-                        .font(.system(size: 12.5, weight: .regular))
+                        .font(.system(size: 14, weight: .regular))
                         .foregroundStyle(HMColor.textSecondary)
                     titleCard
                     consequencesCard
@@ -701,14 +701,10 @@ private struct TrashPurgeConfirmSheet: View {
             .navigationTitle("彻底删除回收站条目？")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button {
-                        HMHaptics.tap()
+                ToolbarItem(placement: .topBarLeading) {
+                    HMSheetCloseButton(accessibilityLabel: "取消，不删除") {
                         dismiss()
-                    } label: {
-                        Image(systemName: "xmark")
                     }
-                    .accessibilityLabel("取消，不删除")
                 }
             }
         }
@@ -732,15 +728,15 @@ private struct TrashPurgeConfirmSheet: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .hmCard(radius: 16, fill: HMColor.surface, shadow: false)
+        .hmCard(radius: HMMetrics.radiusM, fill: HMColor.surface, shadow: false)
     }
 
     private var consequencesCard: some View {
         VStack(alignment: .leading, spacing: 0) {
             consequenceRow(icon: "xmark.octagon.fill", text: "永久删除该会话的日志与投影缓存，无法恢复")
-            HMDivider(leadingInset: 38)
+            HMDivider(leadingInset: 40)
             consequenceRow(icon: "square.stack", text: "同时删除该会话的子会话组")
-            HMDivider(leadingInset: 38)
+            HMDivider(leadingInset: 40)
             consequenceRow(icon: "paperclip", text: "同时删除仅被该会话占用的附件")
         }
         .padding(.vertical, 2)
@@ -755,7 +751,7 @@ private struct TrashPurgeConfirmSheet: View {
                 .frame(width: 18)
                 .padding(.top, 1)
             Text(text)
-                .font(.system(size: 13.5, weight: .medium))
+                .font(.system(size: 14, weight: .medium))
                 .foregroundStyle(HMColor.textPrimary)
                 .lineSpacing(2)
                 .fixedSize(horizontal: false, vertical: true)
@@ -772,7 +768,7 @@ private struct TrashPurgeConfirmSheet: View {
                 .foregroundStyle(HMColor.accent)
                 .padding(.top, 1)
             Text("该条目已在回收站中。只想暂时移除时无需彻底删除；彻底清除后无法再从回收站恢复。")
-                .font(.system(size: 12, weight: .medium))
+                .font(.system(size: 14, weight: .medium))
                 .foregroundStyle(HMColor.textSecondary)
                 .lineSpacing(2)
                 .fixedSize(horizontal: false, vertical: true)
@@ -780,8 +776,7 @@ private struct TrashPurgeConfirmSheet: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
-        .background(HMColor.accentSoft.opacity(0.7), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(HMColor.accent.opacity(0.18), lineWidth: 0.8))
+        .background(HMColor.surface, in: RoundedRectangle(cornerRadius: HMMetrics.radiusM, style: .continuous))
     }
 
     private var buttons: some View {

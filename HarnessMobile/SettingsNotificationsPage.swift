@@ -40,7 +40,7 @@ struct SettingsNotificationsPage: View {
             .accessibilityLabel("系统通知权限，\(notifications.permission.title)")
 
             if notifications.permission == .notDetermined {
-                HMSettingsDivider(inset: .control)
+                HMSettingsDivider(inset: .row)
                 HStack {
                     Spacer(minLength: 0)
                     Button {
@@ -56,27 +56,27 @@ struct SettingsNotificationsPage: View {
                             Text(notifications.isRequestingPermission ? "正在请求…" : "允许通知")
                         }
                     }
-                    .buttonStyle(HMButtonStyle(kind: .secondary, height: 42, fullWidth: false))
+                    .buttonStyle(HMButtonStyle(kind: .secondary, height: 44, fullWidth: false))
                     .disabled(notifications.isRequestingPermission)
                     Spacer(minLength: 0)
                 }
                 .padding(.vertical, 10)
             } else if notifications.permission == .denied {
-                HMSettingsDivider(inset: .control)
+                HMSettingsDivider(inset: .row)
                 HStack {
                     Spacer(minLength: 0)
                     Button("前往系统设置") {
                         HMHaptics.tap()
                         notifications.openSystemSettings()
                     }
-                    .buttonStyle(HMButtonStyle(kind: .secondary, height: 42, fullWidth: false))
+                    .buttonStyle(HMButtonStyle(kind: .secondary, height: 44, fullWidth: false))
                     Spacer(minLength: 0)
                 }
                 .padding(.vertical, 10)
             }
 
             if let error = notifications.permissionError {
-                HMSettingsDivider(inset: .control)
+                HMSettingsDivider(inset: .row)
                 HMNotice(text: error, tone: .error, icon: "exclamationmark.triangle.fill")
                     .padding(11)
             }

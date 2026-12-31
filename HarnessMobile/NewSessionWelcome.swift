@@ -110,7 +110,7 @@ struct NewSessionWelcome: View {
 
                 if let reason = config.disabledReason {
                     Text(reason)
-                        .font(.system(size: 13.5, weight: .medium))
+                        .font(.system(size: 14, weight: .medium))
                         .foregroundStyle(HMColor.warning)
                         .multilineTextAlignment(.center)
                         .fixedSize(horizontal: false, vertical: true)
@@ -150,7 +150,7 @@ struct NewSessionWelcome: View {
 
             if let hint = config.footerHint {
                 Text(hint)
-                    .font(.system(size: 13.5, weight: .regular))
+                    .font(.system(size: 14, weight: .regular))
                     .foregroundStyle(HMColor.textSecondary)
                     .multilineTextAlignment(.center)
                     .padding(.top, 12)
@@ -214,7 +214,7 @@ struct NewSessionWelcome: View {
 
     @ViewBuilder
     private var pickerCard: some View {
-        if let picker = activePicker, !pickerIsDisabled(picker) {
+        if let picker = activePicker {
             VStack(alignment: .leading, spacing: 0) {
                 if picker == .preset {
                     Text("模式 / 预设")
@@ -255,6 +255,7 @@ struct NewSessionWelcome: View {
                             }
                             .buttonStyle(.plain)
                             .disabled(preset.broken != nil || controlsDisabled || config.presetChoicesDisabled)
+                            .opacity(preset.broken == nil ? 1 : 0.55)
                             .accessibilityLabel("切换到 \(HMPresetDisplay.name(for: preset.id, officialName: preset.name))")
                         }
                     }

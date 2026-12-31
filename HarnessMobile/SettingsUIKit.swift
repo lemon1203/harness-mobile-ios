@@ -236,7 +236,7 @@ struct HMSettingsToggleRow: View {
     @Binding var isOn: Bool
 
     var body: some View {
-        HStack(alignment: .center, spacing: HMSettingsTokens.glyphSpacing) {
+        Toggle(isOn: $isOn) {
             VStack(alignment: .leading, spacing: 3) {
                 Text(title)
                     .font(.system(size: 17, weight: .medium))
@@ -249,15 +249,12 @@ struct HMSettingsToggleRow: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            Spacer(minLength: 8)
-            Toggle("", isOn: $isOn)
-                .labelsHidden()
-                .tint(HMColor.accent)
-                .accessibilityLabel(title)
         }
+        .tint(HMColor.accent)
         .padding(.horizontal, HMSettingsTokens.horizontalPadding)
         .padding(.vertical, 12)
         .frame(minHeight: (subtitle?.isEmpty ?? true) ? 58 : 68)
+        .contentShape(Rectangle())
     }
 }
 
@@ -270,6 +267,7 @@ struct HMSettingsInfoRow: View {
     var subtitle: String? = nil
     var valueTint: Color? = nil
     var monospacedValue: Bool = false
+    var valueLineLimit: Int = 1
 
     var body: some View {
         HStack(spacing: HMSettingsTokens.glyphSpacing) {
@@ -280,20 +278,26 @@ struct HMSettingsInfoRow: View {
                 Text(title)
                     .font(.system(size: 16.5, weight: .regular))
                     .foregroundStyle(HMColor.textPrimary)
+                    .lineLimit(valueLineLimit > 1 ? 2 : 1)
+                    .truncationMode(.tail)
+                    .layoutPriority(1)
                 if let subtitle, !subtitle.isEmpty {
                     Text(subtitle)
                         .font(.system(size: 14, weight: .regular))
                         .foregroundStyle(HMColor.textSecondary)
                 }
             }
+            .layoutPriority(1)
             Spacer(minLength: 10)
             Text(value)
                 .font(monospacedValue
                       ? Font.system(size: 15, weight: .regular).monospacedDigit()
                       : Font.system(size: 15, weight: .regular))
                 .foregroundStyle(valueTint ?? HMColor.textSecondary)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
+                .lineLimit(valueLineLimit)
+                .minimumScaleFactor(valueLineLimit > 1 ? 1 : 0.8)
+                .fixedSize(horizontal: false, vertical: valueLineLimit > 1)
+                .truncationMode(.tail)
                 .multilineTextAlignment(.trailing)
         }
         .padding(.horizontal, HMSettingsTokens.horizontalPadding)
@@ -363,21 +367,7 @@ struct HMSettingsStatusNotice: View {
     var onDismiss: (() -> Void)? = nil
 
     var body: some View {
-        HStack(alignment: .top, spacing: 8) {
-            HMNotice(text: text, tone: hmTone, icon: icon)
-            if let onDismiss {
-                Button(action: onDismiss) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 8, weight: .bold))
-                        .foregroundStyle(HMColor.textSecondary)
-                        .frame(width: 26, height: 26)
-                        .background(HMColor.fillSoft, in: Circle())
-                        .contentShape(Circle())
-                }
-                .buttonStyle(HMScaleButtonStyle())
-                .accessibilityLabel("关闭提示")
-            }
-        }
+        HMNotice(text: text, tone: hmTone, icon: icon, onClose: onDismiss)
     }
 
     private var hmTone: HMNotice.Tone {

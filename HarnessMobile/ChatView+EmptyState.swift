@@ -135,34 +135,10 @@ extension ChatView {
     }
 
     internal func errorBanner(_ text: String) -> some View {
-        return HStack(alignment: .top, spacing: 8) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(HMColor.warning)
-                .padding(.top, 1)
-            Text(text)
-                .font(.system(size: 12.5, weight: .regular))
-                .foregroundStyle(HMColor.danger)
-                .lineLimit(3)
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 0)
-            Button {
-                HMHaptics.tap()
-                store.dismissError()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(HMColor.textTertiary)
-                    .frame(width: 24, height: 24)
-                    .contentShape(Circle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("关闭错误提示")
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .background(HMColor.danger.opacity(0.07), in: RoundedRectangle(cornerRadius: HMMetrics.radiusS, style: .continuous))
+        return HMNotice(text: text, tone: .error, onClose: {
+            HMHaptics.tap()
+            store.dismissError()
+        })
         .padding(.horizontal, 14)
         .padding(.bottom, 4)
     }

@@ -288,7 +288,7 @@ struct HMRootHeaderView: View {
                         .font(.system(size: 17, weight: selected ? .semibold : .regular))
                         .foregroundStyle(HMColor.textPrimary.opacity(selected ? 1 : quietPrimaryOpacity))
                     Spacer(minLength: 6)
-                    // 尾部状态：就绪=运行中（绿）；未就绪无错误=启动中（tertiary）；未就绪有错误=异常（红）；
+                    // 尾部状态：就绪=运行中（绿）；未就绪无错误=启动中（secondary）；未就绪有错误=异常（红）；
                     // 真实错误文本保留在 accessibilityLabel 与「重试」按钮的 hint 中，不再挤在行尾。
                     if chat.isReady {
                         HStack(spacing: 5) {
@@ -303,7 +303,7 @@ struct HMRootHeaderView: View {
                     } else {
                         Text(failure == nil ? "启动中" : "异常")
                             .font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(failure == nil ? HMColor.textTertiary : HMColor.danger)
+                            .foregroundStyle(failure == nil ? HMColor.textSecondary : HMColor.danger)
                             .lineLimit(1)
                     }
                 }
@@ -385,7 +385,7 @@ struct HMRootHeaderView: View {
                 onOpenLines(profile.id)
             } label: {
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(HMColor.textTertiary)
                     .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
@@ -432,7 +432,7 @@ struct HMRootHeaderView: View {
         } else {
             Text(remoteStatusText(state))
                 .font(.system(size: 14, weight: .regular))
-                .foregroundStyle(state.status == .offline ? HMColor.warning : HMColor.textTertiary)
+                .foregroundStyle(state.status == .offline ? HMColor.warning : HMColor.textSecondary)
         }
     }
 

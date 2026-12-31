@@ -35,12 +35,10 @@ struct ComposerAttachmentSheet<Store: ConversationStoreProtocol>: View {
             .navigationTitle("添加内容")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        HMHaptics.tap()
+                ToolbarItem(placement: .topBarLeading) {
+                    HMSheetCloseButton(accessibilityLabel: "关闭添加内容") {
                         dismiss()
-                    } label: { Image(systemName: "xmark") }
-                    .accessibilityLabel("关闭添加内容")
+                    }
                 }
             }
         }
@@ -65,7 +63,6 @@ struct ComposerAttachmentSheet<Store: ConversationStoreProtocol>: View {
                 }
             }
         }
-        .padding(.horizontal, 4)
         .padding(.vertical, 8)
     }
 
@@ -102,7 +99,6 @@ struct ComposerAttachmentSheet<Store: ConversationStoreProtocol>: View {
                 .foregroundStyle(HMColor.textTertiary)
                 .lineSpacing(2)
         }
-        .padding(.horizontal, 4)
         .padding(.vertical, 8)
     }
 
@@ -156,7 +152,6 @@ struct ComposerAttachmentSheet<Store: ConversationStoreProtocol>: View {
             .background(HMColor.fillSoft.opacity(0.55), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(HMColor.hairline, lineWidth: 0.8))
         }
-        .padding(.horizontal, 4)
         .padding(.vertical, 8)
     }
 
