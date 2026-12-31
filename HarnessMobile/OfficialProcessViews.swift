@@ -20,10 +20,10 @@ struct OfficialIcon: View {
     }
 }
 
-/// 官方 design-platform.css 的 deep-diving 蓝色（亮/暗两套）：
-/// 亮色 base = deepseek-500 70% + blue-950 30%，shimmer = deepseek-500 30% + blue-950 70%；
-/// 暗色 base = deepseek-450 55% + neutral-bluish-400 45%，shimmer = blue-300 65% + deepseek-400 35%。
-private enum OfficialRunningPalette {
+/// 官方 design-platform.css 的 deep-diving base 蓝色（亮/暗两套）：
+/// 亮色 base = deepseek-500 70% + blue-950 30%；暗色 base = deepseek-450 55% + neutral-bluish-400 45%。
+/// 运行中图标与文字共用同一 base；文字为静态色普通 Text，不做异色或透明度扫光，避免「鱼尾和文字颜色不同」。
+enum OfficialRunningPalette {
     static let baseUIColor = UIColor { traits in
         if traits.userInterfaceStyle == .dark {
             return UIColor(red: 125.0 / 255.0, green: 154.0 / 255.0, blue: 223.0 / 255.0, alpha: 1)
@@ -31,15 +31,7 @@ private enum OfficialRunningPalette {
         return UIColor(red: 52.0 / 255.0, green: 94.0 / 255.0, blue: 186.0 / 255.0, alpha: 1)
     }
 
-    static let shimmerUIColor = UIColor { traits in
-        if traits.userInterfaceStyle == .dark {
-            return UIColor(red: 138.0 / 255.0, green: 188.0 / 255.0, blue: 254.0 / 255.0, alpha: 1)
-        }
-        return UIColor(red: 36.0 / 255.0, green: 61.0 / 255.0, blue: 128.0 / 255.0, alpha: 1)
-    }
-
     static let base = Color(uiColor: baseUIColor)
-    static let shimmer = Color(uiColor: shimmerUIColor)
 }
 
 /// 官方 TextShimmer：文字本体保持不动，一条 15° 斜向的半透明高光从左到右扫过；
@@ -184,84 +176,24 @@ struct OfficialTurnHeaderView: View {
 struct OfficialRunningStatusView: View {
     let startedAt: Date?
     @EnvironmentObject private var settings: AppSettings
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { context in
-            HStack(spacing: 6) {
-                OfficialRunningWhaleView(reduceMotion: reduceMotion,
-                                         tint: OfficialRunningPalette.baseUIColor)
-                    .frame(width: 16 * settings.chatFontScale, height: 16 * settings.chatFontScale)
-                    .accessibilityHidden(true)
-                OfficialShimmerText(text: OfficialTurnDisplay.runningIndicator(startedAt: startedAt, now: context.date),
-                                    running: true,
-                                    font: .system(size: 13 * settings.chatFontScale),
-                                    color: OfficialRunningPalette.base,
-                                    highlight: OfficialRunningPalette.shimmer,
-                                    monospacedDigits: true)
+        HStack(spacing: 6) {
+            HMRunningGlyphView(choice: settings.runningGlyph,
+                               customImage: settings.runningGlyphImage,
+                               tint: OfficialRunningPalette.base,
+                               size: 16 * settings.chatFontScale)
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                Text(OfficialTurnDisplay.runningIndicator(startedAt: startedAt, now: context.date))
+                    .font(.system(size: 13 * settings.chatFontScale))
+                    .monospacedDigit()
+                    .foregroundStyle(OfficialRunningPalette.base)
                     .lineLimit(1)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .frame(minHeight: 32)
-            .accessibilityElement(children: .combine)
         }
-    }
-}
-
-/// 官方 60 帧鱼尾精灵图（10×6，每格 28×28px @2x，3.0s 一轮）；资产缺失时回退静态 OfficialRunningWhale。
-private enum OfficialRunningWhaleFrames {
-    static let frames: [UIImage] = {
-        guard let sheet = UIImage(named: "OfficialRunningWhaleFrames")?.cgImage else { return [] }
-        let columns = 10
-        let rows = 6
-        let side = 28
-        guard sheet.width >= columns * side, sheet.height >= rows * side else { return [] }
-        var result: [UIImage] = []
-        result.reserveCapacity(columns * rows)
-        for row in 0..<rows {
-            for column in 0..<columns {
-                let rect = CGRect(x: column * side, y: row * side, width: side, height: side)
-                guard let cropped = sheet.cropping(to: rect) else { continue }
-                result.append(UIImage(cgImage: cropped, scale: 2, orientation: .up)
-                    .withRenderingMode(.alwaysTemplate))
-            }
-        }
-        return result
-    }()
-}
-
-/// 用 UIImageView 自身帧动画播放官方鱼尾，不引入定时器/DisplayLink；Reduce Motion 静止显示首帧。
-private struct OfficialRunningWhaleView: UIViewRepresentable {
-    let reduceMotion: Bool
-    let tint: UIColor
-
-    func makeUIView(context: Context) -> UIImageView {
-        let view = UIImageView()
-        view.contentMode = .scaleAspectFit
-        view.backgroundColor = .clear
-        view.isAccessibilityElement = false
-        return view
-    }
-
-    func updateUIView(_ view: UIImageView, context: Context) {
-        view.tintColor = tint
-        let frames = OfficialRunningWhaleFrames.frames
-        if !reduceMotion && !frames.isEmpty {
-            if view.animationImages == nil || !view.isAnimating {
-                view.animationImages = frames
-                view.animationDuration = 3.0
-                view.animationRepeatCount = 0
-                view.image = nil
-                view.startAnimating()
-            }
-        } else {
-            if view.isAnimating { view.stopAnimating() }
-            view.animationImages = nil
-            if view.image == nil {
-                view.image = frames.first
-                    ?? UIImage(named: "OfficialRunningWhale")?.withRenderingMode(.alwaysTemplate)
-            }
-        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(minHeight: 32)
+        .accessibilityElement(children: .combine)
     }
 }
 

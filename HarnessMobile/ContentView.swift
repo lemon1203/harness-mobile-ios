@@ -38,6 +38,9 @@ struct ContentView: View {
     @State private var localNavigationToken = 0
     @State private var localDraftInFlight = false
     @State private var drawerCloseToken = 0
+    /// 远程会话首屏内容就绪信号（P0-A）：RemoteChatView 完成 load/refresh 后写入当前 sessionID，
+    /// 抽屉关闭门控据此等待首帧内容，而非固定等待。
+    @State private var remoteReadySessionID: String?
     /// 自动选线按 profile 合并并发触发；周期 /health 探测 Task 句柄（切后台/切源/退出时取消）。
     @State private var autoSelectTasks: [UUID: AutoSelectRun] = [:]
     @State private var healthProbeTask: Task<Void, Never>?
@@ -441,6 +444,12 @@ struct ContentView: View {
                                    },
                                    onOpenRemoteSession: { child in
                                        selectRemoteSession(profile: profile, row: child)
+                                   },
+                                   onFirstContentReady: {
+                                       if case .some(.remote(let readyProfileID, let readySessionID)) = activeChat,
+                                          readyProfileID == profileID, readySessionID == sessionID {
+                                           remoteReadySessionID = sessionID
+                                       }
                                    })
                         .id("\(profile.id.uuidString)|\(sessionID)")
                 }
@@ -473,6 +482,7 @@ struct ContentView: View {
         if !localDraftInFlight { cancelScheduledDrawerClose() }
         activeChat = nil
         activeRemoteRow = nil
+        remoteReadySessionID = nil
         drawerPresented = false
         // token 已递增，单调的在途恢复标记，避免阻塞草稿会话补建。
         localRestoreInFlight = false
@@ -645,6 +655,7 @@ struct ContentView: View {
         }
         let target = HMActiveChat.remote(profileID: profile.id, sessionID: sessionID)
         activeRemoteRow = row
+        remoteReadySessionID = nil
         activeChat = target
         selectedSource = .remote(profileID: profile.id)
         HMRootLastChatStore.save(target)
@@ -785,22 +796,31 @@ struct ContentView: View {
 
     /// 新聊天页先在抽屉仍打开时挂载并完成首帧布局，再启动抽屉关闭弹簧；
     /// 避免 activeChat 切换 / RemoteChatView 首次重建与 spring 同帧争主线程。
+    /// 等待 isReady()（本机 follow snapshot 已应用 / 远程首屏 load/refresh 已返回）再放两帧；
+    /// 超时仍关抽屉（离线/报错不卡死）；token / activeChat / 抽屉态任一变化立即放弃。
     @MainActor
-    private func closeDrawerAfterMountedPage(expected: HMActiveChat) async {
+    private func closeDrawerAfterMountedPage(expected: HMActiveChat,
+                                             timeout: Duration,
+                                             isReady: @escaping @MainActor () -> Bool) async {
         drawerCloseToken &+= 1
         let token = drawerCloseToken
         guard drawerPresented else { return }
-        // 两次 yield + 主队列下一轮 + 约两帧，只做极短调度，不等待网络结果。
+        let clock = ContinuousClock()
+        let deadline = clock.now + timeout
+        while clock.now < deadline {
+            if Task.isCancelled || token != drawerCloseToken
+                || activeChat != expected || !drawerPresented { return }
+            if isReady() { break }
+            try? await Task.sleep(for: .milliseconds(16))
+        }
+        guard !Task.isCancelled, token == drawerCloseToken,
+              activeChat == expected, drawerPresented else { return }
+        // 内容就绪后让首帧布局先完成，再起抽屉关闭弹簧。
         await Task.yield()
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             DispatchQueue.main.async { continuation.resume() }
         }
-        await Task.yield()
-        do {
-            try await Task.sleep(for: .milliseconds(32))
-        } catch {
-            return
-        }
+        try? await Task.sleep(for: .milliseconds(16))
         guard !Task.isCancelled, token == drawerCloseToken,
               activeChat == expected, drawerPresented else { return }
         drawerPresented = false
@@ -829,7 +849,14 @@ struct ContentView: View {
                 activeChat = target
                 selectedSource = .local
                 HMRootLastChatStore.save(target)
-                await closeDrawerAfterMountedPage(expected: target)
+                await closeDrawerAfterMountedPage(
+                    expected: target,
+                    timeout: .milliseconds(450),
+                    isReady: {
+                        chat.activeFollowSessionID == id
+                            && chat.lastSnapshotAppliedSessionID == id
+                    }
+                )
             case .superseded:
                 // 被更新的导航抢占：安静退出，不弹抽屉。
                 return
@@ -844,12 +871,17 @@ struct ContentView: View {
         didAttemptRestore = true
         cancelScheduledDrawerClose()
         let target = HMActiveChat.remote(profileID: profile.id, sessionID: row.id)
+        if activeChat != target { remoteReadySessionID = nil }
         activeRemoteRow = row
         activeChat = target
         selectedSource = .remote(profileID: profile.id)
         HMRootLastChatStore.save(target)
         Task { @MainActor in
-            await closeDrawerAfterMountedPage(expected: target)
+            await closeDrawerAfterMountedPage(
+                expected: target,
+                timeout: .milliseconds(600),
+                isReady: { remoteReadySessionID == row.id }
+            )
         }
     }
 
@@ -862,6 +894,8 @@ struct ContentView: View {
         remoteDraftRequest = RemoteNewSessionDraftRequest(profileID: profileID,
                                                           workspaceID: workspaceID,
                                                           generation: UUID())
+        // 草稿页替换当前聊天页：旧的首屏就绪信号失效，返回会话时须等新挂载页 load 完成。
+        remoteReadySessionID = nil
         drawerPresented = false
     }
 }

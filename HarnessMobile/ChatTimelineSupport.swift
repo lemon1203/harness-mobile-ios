@@ -391,9 +391,51 @@ internal struct ChatWindowMoreTrigger: View {
     }
 }
 
+/// 时间线快照的引用缓存（P0-B）：同一消息版本内复用 O(n) 建好的行/轮次索引，避免每次 body 重建都全量重扫。
+/// 无 @Published，不驱动视图失效。键含 messagesRevision + 条数 + 首末条 id + 会话键；
+/// 流式 flush / 历史重建 / 切换会话 / 远程对账都会改键。
+@MainActor
+internal final class ChatTimelineSnapshotCache: ObservableObject {
+    /// 显式提供（类内无 @Published，不主动发送）：避免依赖默认合成的 objectWillChange。
+    let objectWillChange = ObservableObjectPublisher()
+
+    private struct Key: Equatable {
+        let session: String
+        let revision: Int
+        let count: Int
+        let firstID: UUID?
+        let lastID: UUID?
+    }
+
+    private var cachedKey: Key?
+    private var cachedSnapshot: AnyObject?
+
+    func snapshot<Store: ConversationStoreProtocol>(store: Store,
+                                                    sessionKey: String) -> ChatTimelineRenderSnapshot<Store> {
+        let messages = store.messages
+        let key = Key(session: sessionKey,
+                      revision: store.messagesRevision,
+                      count: messages.count,
+                      firstID: messages.first?.id,
+                      lastID: messages.last?.id)
+        if cachedKey == key, let cached = cachedSnapshot as? ChatTimelineRenderSnapshot<Store> {
+            // 每次视图求值重新开始记忆化：flow/header/segments/finalReply 只在该次求值内复用，
+            // 避免过程/实时状态变化（messages 未变）时读到旧 flow。
+            cached.beginEvaluation()
+            return cached
+        }
+        let snapshot = ChatTimelineRenderSnapshot<Store>(store: store)
+        cachedKey = key
+        cachedSnapshot = snapshot
+        snapshot.beginEvaluation()
+        return snapshot
+    }
+}
+
 /// 一次视图求值内的时间线轻量快照：只读一次 `store.messages`，随后用预计算的行/轮次索引驱动渲染，
-/// 避免每个可见行都再 `store.messages.filter` 全量扫描（O(n²)）。快照每次 store 发布都会重建，
-/// 因此不存在跨轮次失效；同一次求值内再按 turn 缓存官方过程 flow。
+/// 避免每个可见行都再 `store.messages.filter` 全量扫描（O(n²)）。实例由 `ChatTimelineSnapshotCache`
+/// 按消息版本复用；`beginEvaluation()` 每次求值清空 flow/header/segments/finalReply 记忆化，
+/// 同一次求值内按 turn（+ live/history 来源）只计算一次。
 @MainActor
 internal final class ChatTimelineRenderSnapshot<Store: ConversationStoreProtocol> {
     let messages: [ChatMessage]
@@ -407,6 +449,24 @@ internal final class ChatTimelineRenderSnapshot<Store: ConversationStoreProtocol
     private var flowCache: [Int: OfficialTurnFlow?] = [:]
     private var liveFlowLoaded = false
     private var liveFlowValue: OfficialTurnFlow?
+    /// 过程派生缓存键：同一 turn 可能同时存在历史 flow 与 live flow（turnStartedAt 未清时），
+    /// 用 isLive 区分来源，避免两种 flow 的结果互相串用。
+    private struct TurnFlowKey: Hashable {
+        let turn: Int
+        let isLive: Bool
+    }
+    private struct HeaderCacheEntry { let state: OfficialTurnHeaderState? }
+    private struct SegmentsCacheEntry {
+        let ids: [String]
+        let segments: [[OfficialFlowItem]]
+    }
+    private struct FinalReplyCacheEntry {
+        let ids: [String]
+        let replyID: String?
+    }
+    private var headerCache: [TurnFlowKey: HeaderCacheEntry] = [:]
+    private var segmentsCache: [TurnFlowKey: SegmentsCacheEntry] = [:]
+    private var finalReplyCache: [TurnFlowKey: FinalReplyCacheEntry] = [:]
 
     init(store: Store) {
         let all = store.messages
@@ -463,6 +523,43 @@ internal final class ChatTimelineRenderSnapshot<Store: ConversationStoreProtocol
             liveFlowLoaded = true
         }
         return liveFlowValue
+    }
+
+    /// 每次视图求值开始时调用：清空本次求值内的全部记忆化（保留已建好的消息索引）。
+    func beginEvaluation() {
+        flowCache.removeAll(keepingCapacity: true)
+        headerCache.removeAll(keepingCapacity: true)
+        segmentsCache.removeAll(keepingCapacity: true)
+        finalReplyCache.removeAll(keepingCapacity: true)
+        liveFlowLoaded = false
+        liveFlowValue = nil
+    }
+
+    /// 按 turn 记忆化官方头状态（纯函数，输入为 flow）。
+    func headerState(forTurn turn: Int, flow: OfficialTurnFlow, isLive: Bool) -> OfficialTurnHeaderState? {
+        let key = TurnFlowKey(turn: turn, isLive: isLive)
+        if let cached = headerCache[key] { return cached.state }
+        let state = OfficialTurnHeaderPresentation.state(for: flow)
+        headerCache[key] = HeaderCacheEntry(state: state)
+        return state
+    }
+
+    /// 按 turn 记忆化过程分段；ids 变化（同 turn 助手行集合变化）时重算。
+    func segments(forTurn turn: Int, flow: OfficialTurnFlow, ids: [String], isLive: Bool) -> [[OfficialFlowItem]] {
+        let key = TurnFlowKey(turn: turn, isLive: isLive)
+        if let cached = segmentsCache[key], cached.ids == ids { return cached.segments }
+        let segments = flow.processSegments(forReplyMessageIDs: ids)
+        segmentsCache[key] = SegmentsCacheEntry(ids: ids, segments: segments)
+        return segments
+    }
+
+    /// 按 turn 记忆化最终回复行 id（`flow.finalReplyMessageID() ?? ids.last`）。
+    func finalReplyID(forTurn turn: Int, flow: OfficialTurnFlow, ids: [String], isLive: Bool) -> String? {
+        let key = TurnFlowKey(turn: turn, isLive: isLive)
+        if let cached = finalReplyCache[key], cached.ids == ids { return cached.replyID }
+        let replyID = flow.finalReplyMessageID() ?? ids.last
+        finalReplyCache[key] = FinalReplyCacheEntry(ids: ids, replyID: replyID)
+        return replyID
     }
 }
 

@@ -9,8 +9,14 @@ final class ConversationStore: ObservableObject {
     var capabilities: AgentCapabilities { backend.capabilities }
 
     @Published internal(set) var messages: [ChatMessage] = [] {
-        didSet { liveFlowRevision &+= 1 }
+        didSet {
+            liveFlowRevision &+= 1
+            messagesRevision &+= 1
+        }
     }
+    /// messages 数组的内容版本（P0-B）：任何写入（append / 下标修改 / 整体赋值）都会经 didSet 递增；
+    /// 非 @Published，不额外触发视图失效，只用于 ChatView 时间线快照缓存命中判断。
+    internal private(set) var messagesRevision = 0
     @Published internal(set) var isSending = false {
         didSet { liveFlowRevision &+= 1 }
     }
@@ -143,6 +149,9 @@ final class ConversationStore: ObservableObject {
     internal var reasoningIndex: Int?
     /// 当前有效 follow 指向的会话 id；为空表示该次导航尚未提交或已回滚。
     internal var activeFollowSessionID: String?
+    /// 最近一次完整应用（含空会话）的 follow snapshot 所属会话 id（P0-A 首帧就绪信号）。
+    /// 非 @Published：由抽屉关闭门控按 16ms 轮询读取；resetHistoryState 时清 nil，旧流迟到快照不会误报就绪。
+    internal var lastSnapshotAppliedSessionID: String?
     internal var turnUsage: [Int: TurnUsageTotals] = [:]
     internal var lastAssistantByTurn: [Int: UUID] = [:]
     /// 当前快照窗口 + 已向更早翻页得到的完整原始事件（按 seq 升序）；只用于重建消息/活动等派生状态。

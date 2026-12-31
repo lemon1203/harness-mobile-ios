@@ -80,7 +80,7 @@ struct SlashCommandPanel: View {
                                 onSelect(command)
                             } label: {
                                 HStack(alignment: .top, spacing: 10) {
-                                    HMIconTile(systemName: slashCommandSymbol(command.name), tint: HMColor.accent, size: 30, iconSize: 12)
+                                    HMIconTile(systemName: slashCommandSymbol(command.name), tint: HMColor.accent, size: 32, iconSize: 14)
                                     VStack(alignment: .leading, spacing: 2) {
                                         HStack(spacing: 6) {
                                             Text("/\(command.name)")
@@ -142,7 +142,7 @@ struct PresetPickerSheet<Store: ConversationStoreProtocol>: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: HMSheetMetrics.sectionSpacing) {
                     HStack(spacing: 8) {
                         Image(systemName: "square.stack").font(.system(size: 14, weight: .medium)).foregroundStyle(HMColor.accent)
                         Text("选择后用该预设新建空白会话 · 当前：\(currentName)")
@@ -192,28 +192,24 @@ struct PresetPickerSheet<Store: ConversationStoreProtocol>: View {
 
                     Text("预设列表与名称、说明均由官方引擎返回，App 不硬编码、不改写任何预设的提示词或技能。选择某个预设会用它在后台新建一个空白会话（等价于官方「新建会话时指定 agentPreset」）；带「不可用」标记的预设无法组合，不会提供选择。")
                         .font(.system(size: 11.5))
-                        .foregroundStyle(HMColor.textTertiary)
+                        .foregroundStyle(HMColor.textSecondary)
                         .lineSpacing(2)
                         .padding(.horizontal, 4)
                         .padding(.bottom, 10)
                 }
-                .padding(.horizontal, HMMetrics.pagePadding)
-                .padding(.top, 10)
-                .padding(.bottom, 20)
-                .frame(maxWidth: 640)
+                .padding(.horizontal, HMSheetMetrics.pageHorizontalPadding)
+                .padding(.top, HMSheetMetrics.pageTopPadding)
+                .padding(.bottom, HMSheetMetrics.pageBottomPadding)
+                .frame(maxWidth: HMSheetMetrics.maxWidth)
                 .frame(maxWidth: .infinity)
             }
             .navigationTitle("Agent 预设")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        HMHaptics.tap()
+                ToolbarItem(placement: .topBarLeading) {
+                    HMSheetCloseButton(accessibilityLabel: "关闭 Agent 预设") {
                         dismiss()
-                    } label: {
-                        Image(systemName: "xmark")
                     }
-                    .accessibilityLabel("关闭 Agent 预设")
                 }
             }
         }
@@ -249,7 +245,7 @@ struct PresetPickerSheet<Store: ConversationStoreProtocol>: View {
             select(preset)
         } label: {
             HStack(alignment: .top, spacing: 11) {
-                HMIconTile(systemName: presetIcon(preset), tint: isBroken ? HMColor.warning : (isCurrent ? HMColor.accent : HMColor.textSecondary), size: 34, iconSize: 14)
+                HMIconTile(systemName: presetIcon(preset), tint: isBroken ? HMColor.warning : (isCurrent ? HMColor.accent : HMColor.textSecondary), size: 32, iconSize: 14)
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
                         Text(displayName)
@@ -290,13 +286,13 @@ struct PresetPickerSheet<Store: ConversationStoreProtocol>: View {
             }
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(isCurrent ? HMColor.accentSurface : HMColor.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .background(isCurrent ? HMColor.accentSurface : HMColor.surface, in: RoundedRectangle(cornerRadius: HMMetrics.radiusM, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                RoundedRectangle(cornerRadius: HMMetrics.radiusM, style: .continuous)
                     .strokeBorder(isCurrent ? HMColor.accent.opacity(0.28) : HMColor.hairline, lineWidth: 0.8)
             )
             .opacity(disabled && !isCurrent ? 0.55 : 1)
-            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: HMMetrics.radiusM, style: .continuous))
         }
         .buttonStyle(HMScaleButtonStyle())
         .disabled(disabled)
@@ -330,6 +326,7 @@ struct PresetPickerSheet<Store: ConversationStoreProtocol>: View {
 struct GoalActionSheet<Store: ConversationStoreProtocol>: View {
     @ObservedObject var store: Store
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var editing = false
     @State private var draftObjective = ""
     @State private var busyAction: String?
@@ -356,7 +353,7 @@ struct GoalActionSheet<Store: ConversationStoreProtocol>: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: HMSheetMetrics.sectionSpacing) {
                     HStack(spacing: 6) {
                         Image(systemName: "scope").font(.system(size: 13, weight: .medium)).foregroundStyle(phaseTint)
                         if store.goal != nil {
@@ -382,12 +379,12 @@ struct GoalActionSheet<Store: ConversationStoreProtocol>: View {
                         }
                         Text("目标由官方 goal 工具/命令持久化；这里的暂停、恢复、编辑、清除直接调用官方 goals 接口，成功后刷新投影，不做本地假更新。")
                             .font(.system(size: 11.5))
-                            .foregroundStyle(HMColor.textTertiary)
+                            .foregroundStyle(HMColor.textSecondary)
                             .lineSpacing(2)
                             .padding(.horizontal, 4)
                     } else {
                         VStack(spacing: 12) {
-                            HMIconTile(systemName: "scope", tint: HMColor.textSecondary, size: 52, iconSize: 22)
+                            HMIconTile(systemName: "scope", tint: HMColor.textSecondary, size: 58, iconSize: 24)
                             Text("当前会话没有进行中的目标")
                                 .font(.system(size: 15, weight: .semibold))
                                 .foregroundStyle(HMColor.textPrimary)
@@ -403,23 +400,19 @@ struct GoalActionSheet<Store: ConversationStoreProtocol>: View {
                         .hmCard(radius: 20, fill: HMColor.surface, shadow: false)
                     }
                 }
-                .padding(.horizontal, HMMetrics.pagePadding)
-                .padding(.top, 10)
-                .padding(.bottom, 20)
-                .frame(maxWidth: 640)
+                .padding(.horizontal, HMSheetMetrics.pageHorizontalPadding)
+                .padding(.top, HMSheetMetrics.pageTopPadding)
+                .padding(.bottom, HMSheetMetrics.pageBottomPadding)
+                .frame(maxWidth: HMSheetMetrics.maxWidth)
                 .frame(maxWidth: .infinity)
             }
             .navigationTitle("目标")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        HMHaptics.tap()
+                ToolbarItem(placement: .topBarLeading) {
+                    HMSheetCloseButton(accessibilityLabel: "关闭目标") {
                         dismiss()
-                    } label: {
-                        Image(systemName: "xmark")
                     }
-                    .accessibilityLabel("关闭目标")
                 }
             }
         }
@@ -495,7 +488,7 @@ struct GoalActionSheet<Store: ConversationStoreProtocol>: View {
                 HMHaptics.tap()
                 errorText = nil
                 draftObjective = goal.objective
-                withAnimation(.easeOut(duration: 0.18)) { editing = true }
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) { editing = true }
             }
             actionButton(title: "清除目标", subtitle: "移除当前目标，保留会话历史", icon: "xmark.circle", kind: .destructive, busyKey: "清除目标") {
                 HMHaptics.tap()
@@ -556,7 +549,7 @@ struct GoalActionSheet<Store: ConversationStoreProtocol>: View {
             HStack(spacing: 10) {
                 Button {
                     HMHaptics.tap()
-                    withAnimation(.easeOut(duration: 0.18)) { editing = false }
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) { editing = false }
                 } label: {
                     Text("取消")
                 }
@@ -591,13 +584,13 @@ struct GoalActionSheet<Store: ConversationStoreProtocol>: View {
             do {
                 try await action()
                 HMHaptics.success()
-                withAnimation(.easeOut(duration: 0.18)) {
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
                     editing = false
                 }
                 if dismissOnSuccess { dismiss() }
             } catch {
                 HMHaptics.error()
-                withAnimation(.easeOut(duration: 0.18)) {
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
                     errorText = error.localizedDescription
                 }
             }

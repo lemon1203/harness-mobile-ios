@@ -18,6 +18,9 @@ protocol ConversationStoreProtocol: ObservableObject {
     var isReady: Bool { get }
     var isSending: Bool { get }
     var messages: [ChatMessage] { get }
+    /// messages 的内容版本（P0-B）：任何写入（append / 下标修改 / 整体替换）都递增；非 @Published，
+    /// 视图不因它本身重绘，只作时间线快照缓存的失效依据；默认实现 0（如远程草稿 store）。
+    var messagesRevision: Int { get }
     var errorText: String? { get }
     /// 是否允许本机专属的聊天能力（例如工作台入口）；远程只读后端可为 false。
     var capabilities: AgentCapabilities { get }
@@ -164,6 +167,7 @@ protocol ConversationStoreProtocol: ObservableObject {
 
 /// 本地默认：本机 DSH 不实现远程提问卡，读为空态、作答为空操作；`ConversationStore` 无需覆写。
 extension ConversationStoreProtocol {
+    var messagesRevision: Int { 0 }
     var approvalErrorText: String? { nil }
     var pendingQuestion: PendingQuestionRequest? { nil }
     var isRespondingQuestion: Bool { false }

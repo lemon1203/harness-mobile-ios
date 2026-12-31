@@ -254,7 +254,9 @@ extension ConversationStore {
             guard localNavigationGeneration == generation else { return .superseded }
             markLocalNavigationCommitted(sessionID: id)
             isReady = true
-            await refreshSlashCommands()
+            // 命令目录是增强能力，且 refreshSlashCommands 自带 sessionId 防串写；
+            // 提交后异步拉取，不阻塞切会话返回 / activeChat 提交 / 抽屉关闭门控。
+            Task { await refreshSlashCommands() }
             return .completed
         } catch {
             if localNavigationGeneration == generation { rollbackLocalNavigation() }

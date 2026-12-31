@@ -15,12 +15,26 @@ struct WorkbenchView: View {
     @State private var errorText: String?
     @State private var selectedFile: WorkspaceFileEntry?
 
-    private var tabs: [(title: String, icon: String)] {
-        [
-            (title: "文件", icon: "folder.fill"),
-            (title: "上下文", icon: "rectangle.stack"),
-            (title: "改动", icon: "arrow.left.arrow.right")
-        ]
+    private enum TabOption: Int, CaseIterable, Identifiable, Hashable {
+        case files = 0
+        case context = 1
+        case changes = 2
+
+        var id: Int { rawValue }
+        var title: String {
+            switch self {
+            case .files: return "文件"
+            case .context: return "上下文"
+            case .changes: return "改动"
+            }
+        }
+        var icon: String {
+            switch self {
+            case .files: return "folder.fill"
+            case .context: return "rectangle.stack"
+            case .changes: return "arrow.left.arrow.right"
+            }
+        }
     }
 
     private var currentPath: String { pathStack.last ?? "" }
@@ -37,14 +51,10 @@ struct WorkbenchView: View {
             .navigationTitle("工作台")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        HMHaptics.tap()
+                ToolbarItem(placement: .topBarLeading) {
+                    HMSheetCloseButton(accessibilityLabel: "关闭工作台") {
                         dismiss()
-                    } label: {
-                        Image(systemName: "xmark")
                     }
-                    .accessibilityLabel("关闭工作台")
                 }
             }
             .task { await reload() }
@@ -57,35 +67,18 @@ struct WorkbenchView: View {
     }
 
     private var segmentedControl: some View {
-        HStack(spacing: 4) {
-            ForEach(tabs.indices, id: \.self) { index in
-                let item = tabs[index]
-                let active = tab == index
-                Button {
-                    HMHaptics.select()
-                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) { tab = index }
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: item.icon)
-                            .font(.system(size: 11.5, weight: .semibold))
-                        Text(item.title)
-                            .font(.system(size: 13.5, weight: .semibold))
-                    }
-                    .foregroundStyle(active ? HMColor.onInk : HMColor.textSecondary)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 36)
-                    .background(active ? AnyShapeStyle(HMColor.ink) : AnyShapeStyle(Color.clear), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                    .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(4)
-        .background(HMColor.surfaceMuted.opacity(0.85), in: RoundedRectangle(cornerRadius: 15, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 15, style: .continuous).strokeBorder(HMColor.hairline, lineWidth: 0.8))
-        .padding(.horizontal, 16)
-        .padding(.top, 8)
-        .padding(.bottom, 6)
+        HMSegmentedPicker(
+            options: TabOption.allCases,
+            selection: Binding<TabOption>(
+                get: { TabOption(rawValue: tab) ?? .files },
+                set: { tab = $0.rawValue }
+            ),
+            title: { $0.title },
+            icon: { $0.icon }
+        )
+        .padding(.horizontal, HMSheetMetrics.pageHorizontalPadding)
+        .padding(.top, HMSheetMetrics.pageTopPadding)
+        .padding(.bottom, HMSheetMetrics.pageTopPadding)
     }
 
     private var filesTab: some View {
@@ -153,9 +146,9 @@ struct WorkbenchView: View {
                             fileRow(entry)
                         }
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 24)
-                    .frame(maxWidth: 720)
+                    .padding(.horizontal, HMSheetMetrics.pageHorizontalPadding)
+                    .padding(.bottom, HMSheetMetrics.pageBottomPadding)
+                    .frame(maxWidth: HMSheetMetrics.maxWidth)
                     .frame(maxWidth: .infinity)
                 }
             }
@@ -173,7 +166,7 @@ struct WorkbenchView: View {
             }
         } label: {
             HStack(spacing: 11) {
-                HMIconTile(systemName: entry.isDirectory ? "folder.fill" : "doc.text.fill", tint: entry.isDirectory ? HMColor.accent : HMColor.textSecondary, size: 34, iconSize: 14)
+                HMIconTile(systemName: entry.isDirectory ? "folder.fill" : "doc.text.fill", tint: entry.isDirectory ? HMColor.accent : HMColor.textSecondary, size: 32, iconSize: 14)
                 Text(entry.name)
                     .font(.system(size: 14.5, weight: .medium))
                     .foregroundStyle(HMColor.textPrimary)
@@ -191,15 +184,15 @@ struct WorkbenchView: View {
             }
             .padding(.horizontal, 11)
             .padding(.vertical, 9)
-            .hmCard(radius: 15, fill: HMColor.surface, shadow: false)
-            .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+            .hmCard(radius: HMMetrics.radiusM, fill: HMColor.surface, shadow: false)
+            .contentShape(RoundedRectangle(cornerRadius: HMMetrics.radiusM, style: .continuous))
         }
         .buttonStyle(HMScaleButtonStyle())
     }
 
     private var contextTab: some View {
         ScrollView {
-            VStack(spacing: 10) {
+            VStack(spacing: HMSheetMetrics.sectionSpacing) {
                 if contextRows.isEmpty && !loading {
                     HMStateCard(icon: "rectangle.stack", title: "暂无上下文信息", message: "会话开始后，这里会显示模型、上下文占用、权限与团队状态。", tint: HMColor.textSecondary)
                         .padding(.top, 10)
@@ -220,14 +213,14 @@ struct WorkbenchView: View {
                         }
                         .padding(.horizontal, 13)
                         .padding(.vertical, 11)
-                        .hmCard(radius: 14, fill: HMColor.surface, shadow: false)
+                        .hmCard(radius: HMMetrics.radiusM, fill: HMColor.surface, shadow: false)
                     }
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 8)
-            .padding(.bottom, 24)
-            .frame(maxWidth: 720)
+            .padding(.horizontal, HMSheetMetrics.pageHorizontalPadding)
+            .padding(.top, HMSheetMetrics.pageTopPadding)
+            .padding(.bottom, HMSheetMetrics.pageBottomPadding)
+            .frame(maxWidth: HMSheetMetrics.maxWidth)
             .frame(maxWidth: .infinity)
         }
     }
@@ -247,7 +240,7 @@ struct WorkbenchView: View {
                     .padding(.horizontal, 32)
                 Text("本轮已编辑的文件与增删行数会显示在聊天回复下方。")
                     .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(HMColor.textTertiary)
+                    .foregroundStyle(HMColor.textSecondary)
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 32)
             }
@@ -330,7 +323,7 @@ struct FilePreviewView: View {
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(14)
                         }
-                        .background(HMColor.codeSurface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .background(HMColor.codeSurface, in: RoundedRectangle(cornerRadius: HMMetrics.radiusM, style: .continuous))
                         .padding(.horizontal, 12)
                         .padding(.bottom, 12)
                     }
@@ -339,26 +332,22 @@ struct FilePreviewView: View {
             .navigationTitle(entry.name)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    HMSheetCloseButton(accessibilityLabel: "关闭文件预览") {
+                        dismiss()
+                    }
+                }
                 ToolbarItem(placement: .topBarTrailing) {
-                    HStack(spacing: 0) {
-                        if let preview, !preview.text.isEmpty {
-                            Button {
-                                UIPasteboard.general.string = preview.text
-                                HMHaptics.success()
-                                copied = true
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
-                            } label: {
-                                Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                            }
-                            .accessibilityLabel(copied ? "已复制文件内容" : "复制文件内容")
-                        }
+                    if let preview, !preview.text.isEmpty {
                         Button {
-                            HMHaptics.tap()
-                            dismiss()
+                            UIPasteboard.general.string = preview.text
+                            HMHaptics.success()
+                            copied = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
                         } label: {
-                            Image(systemName: "xmark")
+                            Image(systemName: copied ? "checkmark" : "doc.on.doc")
                         }
-                        .accessibilityLabel("关闭文件预览")
+                        .accessibilityLabel(copied ? "已复制文件内容" : "复制文件内容")
                     }
                 }
             }

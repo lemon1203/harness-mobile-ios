@@ -130,7 +130,7 @@ struct StatsDetailSheet<Store: ConversationStoreProtocol>: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: HMSheetMetrics.sectionSpacing) {
                     HMSegmentedPicker(
                         options: StatsDetailSection.allCases,
                         selection: $section,
@@ -149,28 +149,24 @@ struct StatsDetailSheet<Store: ConversationStoreProtocol>: View {
                     }
                     Text("数据来自官方 session/projections，随会话自动刷新；底部统计条与这里的数值使用同一份解析结果。")
                         .font(.system(size: 11.5))
-                        .foregroundStyle(HMColor.textTertiary)
+                        .foregroundStyle(HMColor.textSecondary)
                         .lineSpacing(2)
                         .padding(.horizontal, 4)
                         .padding(.bottom, 8)
                 }
-                .padding(.horizontal, HMMetrics.pagePadding)
-                .padding(.top, 10)
-                .padding(.bottom, 20)
-                .frame(maxWidth: 640)
+                .padding(.horizontal, HMSheetMetrics.pageHorizontalPadding)
+                .padding(.top, HMSheetMetrics.pageTopPadding)
+                .padding(.bottom, HMSheetMetrics.pageBottomPadding)
+                .frame(maxWidth: HMSheetMetrics.maxWidth)
                 .frame(maxWidth: .infinity)
             }
             .navigationTitle("统计明细")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        HMHaptics.tap()
+                ToolbarItem(placement: .topBarLeading) {
+                    HMSheetCloseButton(accessibilityLabel: "关闭统计明细") {
                         dismiss()
-                    } label: {
-                        Image(systemName: "xmark")
                     }
-                    .accessibilityLabel("关闭统计明细")
                 }
             }
         }
@@ -210,7 +206,7 @@ struct StatsDetailSheet<Store: ConversationStoreProtocol>: View {
 
             Text("TTFT = ttftMs ÷ ttftSteps；TPS = decodeTokens ÷ (decodeMs ÷ 1000)。无对应步骤时显示「—」。")
                 .font(.system(size: 11.5))
-                .foregroundStyle(HMColor.textTertiary)
+                .foregroundStyle(HMColor.textSecondary)
                 .lineSpacing(2)
                 .padding(.horizontal, 4)
         }
@@ -227,7 +223,7 @@ struct StatsDetailSheet<Store: ConversationStoreProtocol>: View {
                         .font(.system(size: 20, weight: .bold))
                         .foregroundStyle(HMColor.textPrimary)
                     Text("\(HMStatsFormat.exactCount(stats.totalTokens)) tok")
-                        .font(.system(size: 25, weight: .bold).monospacedDigit())
+                        .font(.system(size: 20, weight: .bold).monospacedDigit())
                         .foregroundStyle(HMColor.textPrimary)
                         .lineLimit(1)
                         .minimumScaleFactor(0.6)
@@ -253,7 +249,7 @@ struct StatsDetailSheet<Store: ConversationStoreProtocol>: View {
 
             Text("总数 = 未缓存输入 + 缓存读取 + 缓存写入 + 输出；缓存命中 = 缓存读取 ÷（未缓存输入 + 缓存读取 + 缓存写入），四舍五入取整。")
                 .font(.system(size: 11.5))
-                .foregroundStyle(HMColor.textTertiary)
+                .foregroundStyle(HMColor.textSecondary)
                 .lineSpacing(2)
                 .padding(.horizontal, 4)
         }
@@ -305,8 +301,8 @@ struct StatsDetailSheet<Store: ConversationStoreProtocol>: View {
                     legendRow(color: HMColor.warning, label: "对话消息", value: "~\(HMStatsFormat.compact(stats.messageTokens))")
                 }
                 .padding(.vertical, 2)
-                .background(HMColor.fillSoft.opacity(0.55), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(HMColor.hairline, lineWidth: 0.8))
+                .background(HMColor.fillSoft.opacity(0.55), in: RoundedRectangle(cornerRadius: HMMetrics.radiusM, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: HMMetrics.radiusM, style: .continuous).strokeBorder(HMColor.hairline, lineWidth: 0.8))
             }
             .padding(13)
             .hmCard(radius: 18, fill: HMColor.surface, shadow: false)
@@ -315,7 +311,7 @@ struct StatsDetailSheet<Store: ConversationStoreProtocol>: View {
                  ? "百分比按官方口径：已用 ÷ 上下文窗口，四舍五入并封顶 100%。分段条按各段占上下文窗口的比例绘制（系统提示词 / 工具定义 / 对话消息）。"
                  : "已返回上下文占用总量，但暂未返回分段明细（系统提示词 / 工具定义 / 对话消息）；进度条先显示已用总量。")
                 .font(.system(size: 11.5))
-                .foregroundStyle(HMColor.textTertiary)
+                .foregroundStyle(HMColor.textSecondary)
                 .lineSpacing(2)
                 .padding(.horizontal, 4)
         }

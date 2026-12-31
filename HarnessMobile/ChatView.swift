@@ -45,6 +45,8 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
     @StateObject internal var imagePreview = ChatImagePreviewCoordinator()
     @StateObject internal var screenshotCoordinator = RecentScreenshotCoordinator()
     @StateObject internal var timeline = ChatTimelineViewport()
+    /// 时间线快照引用缓存（P0-B）：无 @Published，不触发视图失效；仅按消息版本复用 O(n) 索引。
+    @StateObject internal var snapshotCache = ChatTimelineSnapshotCache()
     @State internal var showModelPanel = false
     @State internal var photoItems: [PhotosPickerItem] = []
     @State private var showPhotoPicker = false

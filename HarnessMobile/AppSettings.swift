@@ -323,6 +323,17 @@ final class AppSettings: ObservableObject {
         didSet { defaults.set(imageSendQuality.rawValue, forKey: Self.imageQualityKey) }
     }
 
+    /// 运行中图案选择（持久化 "whale" / "symbol:<name>" / "custom"）；非法或资源缺失时内存回退 .whale，不改写原 UserDefaults。
+    @Published var runningGlyph: HMRunningGlyphChoice {
+        didSet {
+            defaults.set(runningGlyph.rawValue, forKey: HMRunningGlyphImage.defaultsKey)
+            syncRunningGlyphImage()
+        }
+    }
+
+    /// 预加载的自定义单色剪影（仅 runningGlyph == .custom 时非空）；视图直接读取，不在 body 内做磁盘解码。
+    @Published private(set) var runningGlyphImage: UIImage?
+
     /// 官方四档工作步骤展示 + 独立“显示工作过程”开关（承接旧 hidden）；统一配置基准值。
     @Published var showWorkProcess: Bool {
         didSet { defaults.set(showWorkProcess, forKey: Self.showWorkProcessKey) }
@@ -369,6 +380,11 @@ final class AppSettings: ObservableObject {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        self.runningGlyph = HMRunningGlyphImage.resolvedChoice(
+            rawValue: defaults.string(forKey: HMRunningGlyphImage.defaultsKey),
+            defaults: defaults
+        )
+        self.runningGlyphImage = nil
         self.appearance = AppAppearance(rawValue: defaults.string(forKey: Self.appearanceKey) ?? "") ?? .system
         self.chatTextSize = ChatTextSize(rawValue: defaults.string(forKey: Self.chatTextSizeKey) ?? "") ?? .standard
         let legacyVisibility = ActivityVisibility(rawValue: defaults.string(forKey: Self.activityVisibilityKey) ?? "") ?? .full
@@ -432,6 +448,7 @@ final class AppSettings: ObservableObject {
             .flatMap { OfficialFoldedReplies(rawValue: $0) }
         self.remoteFoldedRepliesOverride = defaults.string(forKey: Self.remoteFoldedRepliesKey)
             .flatMap { OfficialFoldedReplies(rawValue: $0) }
+        syncRunningGlyphImage()
     }
 
     private static func migrate(visibility: ActivityVisibility,
@@ -554,6 +571,53 @@ final class AppSettings: ObservableObject {
         switch backend {
         case .local: localUsageDetailOverride = value
         case .remote: remoteUsageDetailOverride = value
+        }
+    }
+}
+
+// MARK: - 运行中图案持久化与自定义文件
+
+extension AppSettings {
+    /// UserDefaults 中原始持久化字符串（用于检测「内存已回退 whale、磁盘仍是 custom」的不一致）。
+    var storedRunningGlyphRawValue: String? {
+        defaults.string(forKey: HMRunningGlyphImage.defaultsKey)
+    }
+
+    /// 设置首页入口显示的当前选择摘要（已考虑资源缺失回退）。
+    var runningGlyphSummary: String {
+        if runningGlyph == .custom { return runningGlyphImage != nil ? "自定义图片" : "官方鱼尾" }
+        return runningGlyph.displayTitle
+    }
+
+    func selectRunningGlyph(_ choice: HMRunningGlyphChoice) {
+        if choice == .custom {
+            guard HMRunningGlyphImage.loadCustomImage(defaults: defaults) != nil else {
+                runningGlyph = .whale
+                return
+            }
+            runningGlyph = .custom
+            return
+        }
+        // 切回内置图案即删除自定义图片文件，保护用户相册隐私并释放存储。
+        HMRunningGlyphImage.removeCustomImage(defaults: defaults)
+        runningGlyph = choice
+    }
+
+    func saveCustomRunningGlyph(_ image: UIImage) throws {
+        try HMRunningGlyphImage.writeCustomImage(image, defaults: defaults)
+        // 赋值触发 didSet 持久化 choice 并同步 runningGlyphImage（即使原本已是 .custom）。
+        runningGlyph = .custom
+    }
+
+    func removeCustomRunningGlyph() {
+        selectRunningGlyph(.whale)
+    }
+
+    private func syncRunningGlyphImage() {
+        if runningGlyph == .custom {
+            runningGlyphImage = HMRunningGlyphImage.loadCustomImage(defaults: defaults)
+        } else {
+            runningGlyphImage = nil
         }
     }
 }

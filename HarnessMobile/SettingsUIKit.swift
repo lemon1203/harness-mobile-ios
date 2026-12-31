@@ -21,34 +21,156 @@ struct HMSettingsBackButton: View {
     }
 }
 
-/// 设置首页入口行：单色图标列 + 标题 + 当前值 + chevron。
+/// 设置首页入口行：30pt 彩色 tile + 17pt 标题 + 15pt 当前值 + chevron。
 struct HMSettingsHubRow: View {
     let title: String
     let value: String
     let icon: String
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    init(title: String, value: String, icon: String) {
+        self.title = title
+        self.value = value
+        self.icon = icon
+    }
 
     var body: some View {
-        HStack(spacing: HMSettingsTokens.glyphSpacing) {
-            HMSettingGlyph(systemName: icon, tint: HMColor.textSecondary)
+        Group {
+            if dynamicTypeSize.isAccessibilitySize {
+                accessibilityContent
+            } else {
+                compactContent
+            }
+        }
+        .padding(.horizontal, HMSettingsTokens.horizontalPadding)
+        .frame(minHeight: 58)
+        .contentShape(Rectangle())
+        .accessibilityLabel("\(title)，当前\(value)")
+    }
+
+    private var compactContent: some View {
+        return HStack(spacing: HMSettingsTokens.hubIconSpacing) {
+            HMSettingsIconTile(symbol: icon,
+                               color: HMIconPalette.color(for: icon),
+                               size: HMSettingsTokens.hubIconSize)
             Text(title)
-                .font(.system(size: 15.5, weight: .regular))
+                .font(.system(size: 17, weight: .regular))
                 .foregroundStyle(HMColor.textPrimary)
                 .lineLimit(1)
+                .layoutPriority(1)
             Spacer(minLength: 10)
             Text(value)
-                .font(.system(size: 13, weight: .regular))
+                .font(.system(size: 15, weight: .regular))
                 .foregroundStyle(HMColor.textSecondary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
+                .truncationMode(.tail)
                 .multilineTextAlignment(.trailing)
             Image(systemName: "chevron.right")
-                .font(.system(size: 12.5, weight: .medium))
+                .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(HMColor.textTertiary)
         }
-        .padding(.horizontal, HMSettingsTokens.horizontalPadding)
-        .frame(minHeight: 52)
+    }
+
+    private var accessibilityContent: some View {
+        return HStack(alignment: .top, spacing: HMSettingsTokens.hubIconSpacing) {
+            HMSettingsIconTile(symbol: icon,
+                               color: HMIconPalette.color(for: icon),
+                               size: HMSettingsTokens.hubIconSize)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(.system(size: 17, weight: .regular))
+                    .foregroundStyle(HMColor.textPrimary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(value)
+                    .font(.system(size: 15, weight: .regular))
+                    .foregroundStyle(HMColor.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 10)
+            Image(systemName: "chevron.right")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(HMColor.textTertiary)
+                .padding(.top, 4)
+        }
+        .padding(.vertical, 12)
+    }
+}
+
+/// 入口 Hero 卡标签（配合外层 `NavigationLink` 使用）：大彩色 tile + 标题/摘要 + chevron，下方可接真实状态行。
+struct HMSettingsHeroCard: View {
+    struct Metric: Identifiable {
+        let title: String
+        let value: String
+        var isEnabled: Bool? = nil
+
+        var id: String { title }
+    }
+
+    let icon: String
+    var color: Color
+    let title: String
+    var subtitle: String? = nil
+    var metrics: [Metric] = []
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 14) {
+                HMSettingsIconTile(symbol: icon, color: color, size: 48, iconSize: 22, cornerRadius: 13)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(title)
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(HMColor.textPrimary)
+                    if let subtitle, !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(.system(size: 14, weight: .regular))
+                            .foregroundStyle(HMColor.textSecondary)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                Spacer(minLength: 8)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(HMColor.textTertiary)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 18)
+
+            ForEach(metrics) { metric in
+                VStack(alignment: .leading, spacing: 0) {
+                    HMDivider(leadingInset: 16)
+                    metricRow(metric)
+                }
+            }
+        }
         .contentShape(Rectangle())
-        .accessibilityLabel("\(title)，当前\(value)")
+    }
+
+    private func metricRow(_ metric: Metric) -> some View {
+        return HStack(spacing: 10) {
+            Text(metric.title)
+                .font(.system(size: 14.5, weight: .regular))
+                .foregroundStyle(HMColor.textSecondary)
+            Spacer(minLength: 10)
+            HStack(spacing: 6) {
+                if let isEnabled = metric.isEnabled {
+                    Circle()
+                        .fill(isEnabled ? HMColor.success : HMColor.textTertiary)
+                        .frame(width: 7, height: 7)
+                        .accessibilityHidden(true)
+                }
+                Text(metric.value)
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(HMColor.textPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 11)
+        .frame(minHeight: 46)
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -65,22 +187,22 @@ struct HMSettingsOptionRow: View {
     var body: some View {
         HStack(alignment: detailWraps ? .top : .center, spacing: HMSettingsTokens.glyphSpacing) {
             if let customIcon {
-                // 统一 22pt 图标列，避免 30pt 权限图标把文字起点推到 54pt、与 46pt 分隔线错位。
+                // 详情选项行保持 22pt 单色图标列，不放大图标底板。
                 customIcon.frame(width: HMSettingsTokens.glyphWidth, alignment: .center)
             } else {
                 HMSettingGlyph(systemName: icon,
                                tint: isSelected ? HMColor.accent : HMColor.textSecondary)
             }
-            VStack(alignment: .leading, spacing: 1) {
+            VStack(alignment: .leading, spacing: 2) {
                 Text(title)
-                    .font(.system(size: 15, weight: .medium))
+                    .font(.system(size: 16.5, weight: .medium))
                     .foregroundStyle(HMColor.textPrimary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
                 if let detail, !detail.isEmpty {
                     Text(detail)
-                        .font(.system(size: 11.5, weight: .regular))
-                        .foregroundStyle(HMColor.textTertiary)
+                        .font(.system(size: 13.5, weight: .regular))
+                        .foregroundStyle(HMColor.textSecondary)
                         .lineSpacing(detailWraps ? 2 : 1.5)
                         .multilineTextAlignment(.leading)
                         .fixedSize(horizontal: false, vertical: true)
@@ -104,8 +226,8 @@ struct HMSettingsOptionRow: View {
             }
         }
         .padding(.horizontal, HMSettingsTokens.horizontalPadding)
-        .padding(.vertical, detailWraps ? 11 : 0)
-        .frame(minHeight: 54)
+        .padding(.vertical, detailWraps ? 12 : 0)
+        .frame(minHeight: 58)
         .contentShape(Rectangle())
         .accessibilityAddTraits(isSelected ? [.isSelected] : [])
     }
@@ -119,13 +241,13 @@ struct HMSettingsToggleRow: View {
 
     var body: some View {
         HStack(alignment: .center, spacing: HMSettingsTokens.glyphSpacing) {
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 3) {
                 Text(title)
-                    .font(.system(size: 15, weight: .medium))
+                    .font(.system(size: 16.5, weight: .medium))
                     .foregroundStyle(HMColor.textPrimary)
                 if let subtitle, !subtitle.isEmpty {
                     Text(subtitle)
-                        .font(.system(size: 12, weight: .regular))
+                        .font(.system(size: 13.5, weight: .regular))
                         .foregroundStyle(HMColor.textSecondary)
                         .lineSpacing(1.5)
                         .fixedSize(horizontal: false, vertical: true)
@@ -138,8 +260,8 @@ struct HMSettingsToggleRow: View {
                 .accessibilityLabel(title)
         }
         .padding(.horizontal, HMSettingsTokens.horizontalPadding)
-        .padding(.vertical, 11)
-        .frame(minHeight: (subtitle?.isEmpty ?? true) ? 50 : 54)
+        .padding(.vertical, 12)
+        .frame(minHeight: (subtitle?.isEmpty ?? true) ? 54 : 64)
     }
 }
 
@@ -160,26 +282,26 @@ struct HMSettingsInfoRow: View {
             }
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
-                    .font(.system(size: 14.5, weight: .regular))
+                    .font(.system(size: 15.5, weight: .regular))
                     .foregroundStyle(HMColor.textPrimary)
                 if let subtitle, !subtitle.isEmpty {
                     Text(subtitle)
-                        .font(.system(size: 12, weight: .regular))
-                        .foregroundStyle(HMColor.textTertiary)
+                        .font(.system(size: 13.5, weight: .regular))
+                        .foregroundStyle(HMColor.textSecondary)
                 }
             }
             Spacer(minLength: 10)
             Text(value)
                 .font(monospacedValue
-                      ? Font.system(size: 12.5, weight: .regular).monospacedDigit()
-                      : Font.system(size: 12.5, weight: .regular))
+                      ? Font.system(size: 14, weight: .regular).monospacedDigit()
+                      : Font.system(size: 14, weight: .regular))
                 .foregroundStyle(valueTint ?? HMColor.textSecondary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
                 .multilineTextAlignment(.trailing)
         }
         .padding(.horizontal, HMSettingsTokens.horizontalPadding)
-        .frame(minHeight: subtitle == nil ? 48 : 56)
+        .frame(minHeight: subtitle == nil ? 52 : 62)
         .accessibilityElement(children: .combine)
     }
 }
@@ -194,7 +316,7 @@ struct HMSettingsNoteRow: View {
             HMSettingGlyph(systemName: icon, tint: HMColor.textSecondary)
                 .padding(.top, 1)
             Text(text)
-                .font(.system(size: 12.5, weight: .regular))
+                .font(.system(size: 14, weight: .regular))
                 .foregroundStyle(HMColor.textSecondary)
                 .lineSpacing(2)
                 .fixedSize(horizontal: false, vertical: true)
@@ -205,10 +327,11 @@ struct HMSettingsNoteRow: View {
     }
 }
 
-/// 分隔线：统一从 `HMSettingsTokens` 取缩进，替代散落的 46/14/0 魔数。
+/// 分隔线：默认 `.row` 对齐详情 22pt 图标列文字起点（46pt）；首页 hub 行之间用 `.hub`（56pt）；`.control` 为 14pt。
 struct HMSettingsDivider: View {
     enum Inset {
         case row
+        case hub
         case control
         case none
         case exact(CGFloat)
@@ -216,6 +339,7 @@ struct HMSettingsDivider: View {
         var points: CGFloat {
             switch self {
             case .row: return HMSettingsTokens.rowDividerInset
+            case .hub: return HMSettingsTokens.hubDividerInset
             case .control: return HMSettingsTokens.controlDividerInset
             case .none: return 0
             case .exact(let value): return value
@@ -290,10 +414,10 @@ struct HMSettingsStatusCard: View {
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(title)
-                        .font(.system(size: 15, weight: .semibold))
+                        .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(HMColor.textPrimary)
                     Text(detail)
-                        .font(.system(size: 12.5, weight: .regular))
+                        .font(.system(size: 13.5, weight: .regular))
                         .foregroundStyle(HMColor.textSecondary)
                         .lineLimit(4)
                         .multilineTextAlignment(.leading)
@@ -327,7 +451,7 @@ struct HMSettingsTextField: View {
 
     var body: some View {
         TextField(placeholder, text: $text)
-            .font(.system(size: 14, weight: .regular))
+            .font(.system(size: 16, weight: .regular))
             .padding(.horizontal, 12)
             .frame(minHeight: 44)
             .background(HMColor.field, in: RoundedRectangle(cornerRadius: HMMetrics.radiusS, style: .continuous))
@@ -341,7 +465,7 @@ struct HMSettingsSecureField: View {
 
     var body: some View {
         SecureField(placeholder, text: $text)
-            .font(.system(size: 14, weight: .regular))
+            .font(.system(size: 16, weight: .regular))
             .padding(.horizontal, 12)
             .frame(minHeight: 44)
             .background(HMColor.field, in: RoundedRectangle(cornerRadius: HMMetrics.radiusS, style: .continuous))
@@ -364,7 +488,7 @@ struct HMSettingsDangerSection<Content: View>: View {
         VStack(alignment: .leading, spacing: 6) {
             if let header, !header.isEmpty {
                 Text(header)
-                    .font(.system(size: 13, weight: .medium))
+                    .font(.system(size: 14, weight: .medium))
                     .foregroundStyle(HMColor.danger)
                     .padding(.horizontal, 18)
                     .accessibilityAddTraits(.isHeader)
@@ -379,8 +503,8 @@ struct HMSettingsDangerSection<Content: View>: View {
             )
             if let footer, !footer.isEmpty {
                 Text(footer)
-                    .font(.system(size: 12, weight: .regular))
-                    .foregroundStyle(HMColor.textTertiary)
+                    .font(.system(size: 13.5, weight: .regular))
+                    .foregroundStyle(HMColor.textSecondary)
                     .lineSpacing(2)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, 18)

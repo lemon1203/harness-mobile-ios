@@ -11,7 +11,8 @@ extension ChatView {
         GeometryReader { viewport in
             // 一次视图求值只取一次消息快照并预计算行/轮次索引；后续行渲染全部基于快照，
             // 不再每行回读 store.messages 做全量扫描。
-            let snapshot = ChatTimelineRenderSnapshot(store: store)
+            // P0-B：同消息版本复用快照（缓存未失效不再每次 body 重建 O(n) 索引）。
+            let snapshot = snapshotCache.snapshot(store: store, sessionKey: sessionKey)
             ScrollViewReader { proxy in
                 timelineScrollSurface(viewport: viewport, proxy: proxy, snapshot: snapshot)
             }
@@ -55,7 +56,7 @@ extension ChatView {
                 guard followBottom, !isJumpScrolling else { return }
                 scrollToBottom(proxy, animated: animated)
             })
-            .onGeometryChange(for: CGFloat.self, of: { $0.frame(in: .global).minY }, action: { timelineTop = $0 })
+            .onGeometryChange(for: CGFloat.self, of: { $0.frame(in: .global).minY }, action: { timelineTop = $0 }),
             // 用户手指一开始拖动时间线（任何方向，尤其上滑翻更早消息）即自动收起键盘，
             // 由 HMChatDragKeyboardDismissBridge 监听主 UIScrollView pan 的 .began；
             // 不再用 .scrollDismissesKeyboard(.interactively)（它只在朝键盘方向拖时才收）。
@@ -395,6 +396,7 @@ extension ChatView {
         let backend = store.activityDisplayBackend
         var resolvedTurn = message.turn
         var flow: OfficialTurnFlow?
+        var flowIsLive = false
         if let turn = resolvedTurn {
             flow = snapshot.flow(forTurn: turn, store: store)
         }
@@ -402,13 +404,14 @@ extension ChatView {
            snapshot.lastMessageID == message.id, let live = snapshot.liveFlow(store: store) {
             flow = live
             resolvedTurn = live.timeline.turn
+            flowIsLive = true
         }
         guard let flow, let turn = resolvedTurn ?? flow.timeline.turn else { return nil }
         let timeline = flow.timeline
         let switchOn = settings.showsWorkProcess(for: backend)
         let folded = settings.foldedReplies(for: backend)
         let mode = settings.workStepsMode(for: backend)
-        let rawHeader = OfficialTurnHeaderPresentation.state(for: flow)
+        let rawHeader = snapshot.headerState(forTurn: turn, flow: flow, isLive: flowIsLive)
         let header: OfficialTurnHeaderState? = rawHeader.map { state in
             guard mode == .verbose else { return state }
             return OfficialTurnHeaderState(title: state.title,
@@ -428,8 +431,8 @@ extension ChatView {
 
         // 快照按 turn 预计算的助手行 ID（原来每个可见行都 filter 全量消息）。
         let assistantIDs = snapshot.assistantIDsByTurn[turn] ?? []
-        let segments = flow.processSegments(forReplyMessageIDs: assistantIDs)
-        let finalReplyID = flow.finalReplyMessageID() ?? assistantIDs.last
+        let segments = snapshot.segments(forTurn: turn, flow: flow, ids: assistantIDs, isLive: flowIsLive)
+        let finalReplyID = snapshot.finalReplyID(forTurn: turn, flow: flow, ids: assistantIDs, isLive: flowIsLive)
         let collapsedCompleted = header != nil && timeline.terminalKind != nil && !processOpen
         let hideNonFinalReplies = collapsedCompleted && (!switchOn || folded == .final)
         let visibleAssistantIDs = assistantIDs.filter {

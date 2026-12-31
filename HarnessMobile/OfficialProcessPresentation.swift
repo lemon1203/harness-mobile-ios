@@ -731,6 +731,8 @@ enum OfficialFlowItem: Equatable, Identifiable {
 struct OfficialTurnFlow: Equatable {
     let timeline: OfficialTurnTimeline
     let items: [OfficialFlowItem]
+    /// 是否含可展示的过程内容（P0-B 预算）：init 构造完 items 后只遍历一次，避免每行 O(items) 重算。
+    let hasProcessContent: Bool
     /// 远程历史过程步骤分页（官方 chat.loadOlder/loadingOlder/retryOlder）；本机恒为 false/nil。
     var olderStepsHasMore: Bool = false
     var olderStepsLoading: Bool = false
@@ -779,17 +781,19 @@ struct OfficialTurnFlow: Equatable {
         }
         flush(closed: !timeline.isOpen)
         self.items = items
-    }
-
-    var hasProcessContent: Bool {
-        items.contains { item in
+        var hasContent = false
+        for item in items {
             switch item {
-            case .group(let group): return !group.members.isEmpty
-            case .retry: return true
-            case .notice: return true
-            case .reply: return false
+            case .group(let group):
+                if !group.members.isEmpty { hasContent = true }
+            case .retry, .notice:
+                hasContent = true
+            case .reply:
+                break
             }
+            if hasContent { break }
         }
+        self.hasProcessContent = hasContent
     }
 
     var alwaysOpen: Bool {

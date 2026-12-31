@@ -36,6 +36,7 @@ extension ConversationStore {
     /// 完整清理当前会话的历史缓存与在途翻页归属（切换/新建/清空时调用，下一次 snapshot 再填充）。
     internal func resetHistoryState() {
         discardLocalStreamBuffers()
+        lastSnapshotAppliedSessionID = nil
         historyGeneration &+= 1
         historyLoadToken = nil
         isLoadingOlderHistory = false

@@ -62,7 +62,7 @@ final class RecentScreenshotCoordinator: NSObject, ObservableObject, PHPhotoLibr
         switch status {
         case .authorized, .limited:
             ensureObservingPhotos()
-            fetchLatestScreenshot(token: token)
+            fetchLatestScreenshotInBackground(token: token)
         case .notDetermined:
             // 只在首次进入聊天页/回前台时请求一次；拒绝后不再自动弹窗。
             guard !hasRequestedAuthorization else { return }
@@ -71,8 +71,7 @@ final class RecentScreenshotCoordinator: NSObject, ObservableObject, PHPhotoLibr
                 DispatchQueue.main.async {
                     guard let self else { return }
                     if newStatus == .authorized || newStatus == .limited {
-                        self.ensureObservingPhotos()
-                        self.fetchLatestScreenshot(token: token)
+                        self.refresh()
                     }
                 }
             }
@@ -101,46 +100,52 @@ final class RecentScreenshotCoordinator: NSObject, ObservableObject, PHPhotoLibr
         }
     }
 
-    private func fetchLatestScreenshot(token: Int) {
-        let options = PHFetchOptions()
-        options.predicate = NSPredicate(
-            format: "(mediaSubtypes & %d) != 0",
-            Int(PHAssetMediaSubtype.photoScreenshot.rawValue)
-        )
-        options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
-        options.fetchLimit = 10
-        let assets = PHAsset.fetchAssets(with: .image, options: options)
-        guard let newest = assets.firstObject as? PHAsset else { return }
+    /// Photos 查询放后台队列；拿到 newest 后回主线程完成 token 校验、去重与 @Published 发布。
+    private func fetchLatestScreenshotInBackground(token: Int) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let options = PHFetchOptions()
+            options.predicate = NSPredicate(
+                format: "(mediaSubtypes & %d) != 0",
+                Int(PHAssetMediaSubtype.photoScreenshot.rawValue)
+            )
+            options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+            options.fetchLimit = 10
+            let assets = PHAsset.fetchAssets(with: .image, options: options)
+            guard let newest = assets.firstObject as? PHAsset else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.refreshToken == token else { return }
 
-        // 首次授权：把当前最新截屏记为基线，不弹旧截屏。
-        if lastSeenID == nil {
-            lastSeenID = newest.localIdentifier
-            candidate = nil
-            return
-        }
-        guard newest.localIdentifier != lastSeenID,
-              newest.localIdentifier != lastOfferedID else { return }
-        lastOfferedID = newest.localIdentifier
+                // 首次授权：把当前最新截屏记为基线，不弹旧截屏。
+                if lastSeenID == nil {
+                    lastSeenID = newest.localIdentifier
+                    candidate = nil
+                    return
+                }
+                guard newest.localIdentifier != lastSeenID,
+                      newest.localIdentifier != lastOfferedID else { return }
+                lastOfferedID = newest.localIdentifier
 
-        let request = PHImageRequestOptions()
-        request.deliveryMode = .opportunistic
-        request.resizeMode = .fast
-        request.isNetworkAccessAllowed = false
-        PHImageManager.default().requestImage(
-            for: newest,
-            targetSize: CGSize(width: 160, height: 160),
-            contentMode: .aspectFill,
-            options: request
-        ) { [weak self] image, _ in
-            DispatchQueue.main.async {
-                guard let self, self.refreshToken == token,
-                      self.lastOfferedID == newest.localIdentifier else { return }
-                self.candidate = RecentScreenshotCandidate(
-                    id: newest.localIdentifier,
-                    asset: newest,
-                    thumbnail: image,
-                    createdAt: newest.creationDate
-                )
+                let request = PHImageRequestOptions()
+                request.deliveryMode = .opportunistic
+                request.resizeMode = .fast
+                request.isNetworkAccessAllowed = false
+                PHImageManager.default().requestImage(
+                    for: newest,
+                    targetSize: CGSize(width: 160, height: 160),
+                    contentMode: .aspectFill,
+                    options: request
+                ) { [weak self] image, _ in
+                    DispatchQueue.main.async {
+                        guard let self, self.refreshToken == token,
+                              self.lastOfferedID == newest.localIdentifier else { return }
+                        self.candidate = RecentScreenshotCandidate(
+                            id: newest.localIdentifier,
+                            asset: newest,
+                            thumbnail: image,
+                            createdAt: newest.creationDate
+                        )
+                    }
+                }
             }
         }
     }

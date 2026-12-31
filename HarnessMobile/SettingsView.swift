@@ -81,7 +81,7 @@ struct SettingsView: View {
                                 icon: "cpu") {
                             SettingsModelProvidersPage(chat: chat)
                         }
-                        HMSettingsDivider()
+                        HMSettingsDivider(inset: .hub)
                         hubLink(title: "茶话间",
                                 value: teaRoomEnabled ? "已启用" : "未启用",
                                 icon: "cup.and.saucer") {
@@ -95,11 +95,17 @@ struct SettingsView: View {
                                 icon: "circle.lefthalf.filled") {
                             SettingsAppearancePage(chat: chat).environmentObject(settings)
                         }
-                        HMSettingsDivider()
+                        HMSettingsDivider(inset: .hub)
                         hubLink(title: "阅读与字号",
                                 value: settings.chatTextSize.title,
                                 icon: "textformat.size") {
                             SettingsReadingPage(chat: chat).environmentObject(settings)
+                        }
+                        HMSettingsDivider(inset: .hub)
+                        hubLink(title: "运行中图案",
+                                value: settings.runningGlyphSummary,
+                                icon: "sparkles") {
+                            SettingsRunningGlyphPage().environmentObject(settings)
                         }
                     }
 
@@ -109,13 +115,13 @@ struct SettingsView: View {
                                 icon: "list.bullet.rectangle") {
                             SettingsConversationDisplayPage(chat: chat).environmentObject(settings)
                         }
-                        HMSettingsDivider()
+                        HMSettingsDivider(inset: .hub)
                         hubLink(title: "发送行为",
                                 value: chat.busyEnterMode.title,
                                 icon: "paperplane") {
                             SettingsSendingPage(chat: chat).environmentObject(settings)
                         }
-                        HMSettingsDivider()
+                        HMSettingsDivider(inset: .hub)
                         hubLink(title: "默认权限",
                                 value: currentDefaultPermissionName,
                                 icon: "checkmark.shield") {
@@ -147,7 +153,7 @@ struct SettingsView: View {
                                 .environmentObject(taskNotificationPreferences)
                                 .environmentObject(taskNotifications)
                         }
-                        HMSettingsDivider()
+                        HMSettingsDivider(inset: .hub)
                         hubLink(title: "诊断与关于",
                                 value: versionText,
                                 icon: "info.circle") {

@@ -163,14 +163,18 @@ struct HMRootContentView: View {
     }
 
     private var modelSetupCard: some View {
-        HStack(alignment: .top, spacing: 10) {
-            HMIconTile(systemName: "sparkles", tint: HMColor.accent, size: 32, iconSize: 14)
+        HStack(alignment: .top, spacing: 12) {
+            HMSettingsIconTile(symbol: "sparkles",
+                               color: HMIconPalette.blue,
+                               size: 30,
+                               iconSize: 15,
+                               cornerRadius: 8)
             VStack(alignment: .leading, spacing: 5) {
                 Text("还没有可用模型")
-                    .font(.system(size: 15.5, weight: .semibold))
+                    .font(.system(size: 16.5, weight: .semibold))
                     .foregroundStyle(HMColor.textPrimary)
                 Text("引擎已启动；请添加 DeepSeek 官方 API Key 或自定义模型供应商后开始发送消息。")
-                    .font(.system(size: 12.5, weight: .regular))
+                    .font(.system(size: 13.5, weight: .regular))
                     .foregroundStyle(HMColor.textSecondary)
                     .lineSpacing(2)
                     .fixedSize(horizontal: false, vertical: true)

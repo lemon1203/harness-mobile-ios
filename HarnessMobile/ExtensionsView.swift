@@ -15,7 +15,7 @@ struct ExtensionsView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: HMSettingsTokens.sectionSpacing) {
                         Text("管理手机本机 Agent 的搜索、连接器与技能")
-                            .font(.system(size: 13, weight: .medium))
+                            .font(.system(size: 14, weight: .medium))
                             .foregroundStyle(HMColor.textSecondary)
                             .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -23,26 +23,11 @@ struct ExtensionsView: View {
                             NavigationLink {
                                 WebSearchSettingsView(chat: chat)
                             } label: {
-                                HStack(spacing: HMSettingsTokens.glyphSpacing) {
-                                    HMSettingGlyph(systemName: "magnifyingglass", tint: HMColor.textSecondary)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text("网页搜索与获取")
-                                            .font(.system(size: 15.5, weight: .regular))
-                                            .foregroundStyle(HMColor.textPrimary)
-                                        Text(summaryText)
-                                            .font(.system(size: 13, weight: .regular))
-                                            .foregroundStyle(HMColor.textSecondary)
-                                            .lineLimit(2)
-                                            .fixedSize(horizontal: false, vertical: true)
-                                    }
-                                    Spacer(minLength: 6)
-                                    Image(systemName: "chevron.right")
-                                        .font(.system(size: 12.5, weight: .medium))
-                                        .foregroundStyle(HMColor.textTertiary)
-                                }
-                                .padding(HMSettingsTokens.horizontalPadding)
-                                .frame(minHeight: 52)
-                                .contentShape(Rectangle())
+                                HMSettingsHeroCard(icon: "magnifyingglass",
+                                                   color: HMIconPalette.color(for: "magnifyingglass"),
+                                                   title: "网页搜索与获取",
+                                                   subtitle: summaryLoaded ? nil : summaryText,
+                                                   metrics: heroMetrics)
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel("网页搜索与获取，\(summaryText)")
@@ -67,6 +52,25 @@ struct ExtensionsView: View {
             .onAppear { Task { await refreshSummary() } }
         }
         .hmInteractiveDismissOnSwipe()
+    }
+
+    private var heroMetrics: [HMSettingsHeroCard.Metric] {
+        guard summaryLoaded else { return [] }
+        return [
+            HMSettingsHeroCard.Metric(
+                title: "搜索引擎",
+                value: WebSearchSettingsView.providerLabel(for: summary.searchProvider, kind: .search)
+            ),
+            HMSettingsHeroCard.Metric(
+                title: "自建引擎",
+                value: "\(summary.configuredEngineCount)/\(ConversationStore.WebSearchSettings.supportedEngineIDs.count) 已配置"
+            ),
+            HMSettingsHeroCard.Metric(
+                title: "网页抓取",
+                value: summary.enableFetch ? "已开启" : "已关闭",
+                isEnabled: summary.enableFetch
+            )
+        ]
     }
 
     private func closeUtility() {

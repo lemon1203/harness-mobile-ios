@@ -297,7 +297,7 @@ extension ConversationStore {
             do {
                 for try await frame in stream {
                     guard let self else { return }
-                    await self.handleFollowFrame(frame)
+                    await self.handleFollowFrame(frame, followSessionID: sessionId)
                 }
             } catch {
                 guard !Task.isCancelled else { return }
@@ -341,7 +341,7 @@ extension ConversationStore {
         }
     }
 
-    private func handleFollowFrame(_ frame: JSONObject) {
+    private func handleFollowFrame(_ frame: JSONObject, followSessionID: String) {
         let type = frame["type"] as? String ?? ""
         switch type {
         case "snapshot":
@@ -386,6 +386,11 @@ extension ConversationStore {
                     pendingBusySends.removeAll { $0.sessionID == sid && !$0.text.isEmpty && snapshotUserTexts.contains($0.text) }
                 }
                 loadMissingAttachments(sessionID: sid)
+            }
+            // 首帧就绪信号（P0-A）：快照完整应用（含空会话）后置位；仅当该流仍归属当前会话与当前活动 follow，
+            // 避免旧 follow 的迟到快照把新会话误标为就绪。切换/重置时 resetHistoryState 已清 nil。
+            if followSessionID == sessionId, followSessionID == activeFollowSessionID {
+                lastSnapshotAppliedSessionID = followSessionID
             }
             scheduleStatsRefresh()
         case "event":

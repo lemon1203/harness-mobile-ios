@@ -126,10 +126,14 @@ extension ConversationStore {
                 let value = try await client.call("session/projections", args: ["request": ["sessionId": sid]]) as? JSONObject
                 guard !Task.isCancelled, let self, self.sessionId == sid else { return }
                 if let values = value?["values"] as? JSONObject {
-                    self.sessionStats = ConversationStore.parseSessionStats(values)
-                    self.todos = ConversationStore.parseTodos(values)
-                    self.goal = ConversationStore.parseGoal(values)
-                    self.turnOutline = ConversationStore.parseTurnOutline(values)
+                    let newStats = ConversationStore.parseSessionStats(values)
+                    let newTodos = ConversationStore.parseTodos(values)
+                    let newGoal = ConversationStore.parseGoal(values)
+                    let newTurnOutline = ConversationStore.parseTurnOutline(values)
+                    if self.sessionStats != newStats { self.sessionStats = newStats }
+                    if self.todos != newTodos { self.todos = newTodos }
+                    if self.goal != newGoal { self.goal = newGoal }
+                    if self.turnOutline != newTurnOutline { self.turnOutline = newTurnOutline }
                 }
             } catch is CancellationError {
             } catch {
@@ -282,17 +286,18 @@ extension ConversationStore {
                                          isDefault: (item["isDefault"] as? Bool) ?? false,
                                          broken: item["broken"] as? String)
             }
-            agentPresets = rows
-            agentPresetError = nil
+            if agentPresets != rows { agentPresets = rows }
+            if agentPresetError != nil { agentPresetError = nil }
         } catch {
-            agentPresetError = "读取预设列表失败：\(error.localizedDescription)"
+            let message = "读取预设列表失败：\(error.localizedDescription)"
+            if agentPresetError != message { agentPresetError = message }
         }
     }
 
     /// 读取当前会话可用的官方命令（agent-scoped）。失败时保持静默（保留旧列表或空列表），不打扰聊天错误条。
     func refreshSlashCommands() async {
         guard let client, let sid = sessionId else {
-            slashCommands = []
+            if !slashCommands.isEmpty { slashCommands = [] }
             return
         }
         do {
@@ -307,7 +312,7 @@ extension ConversationStore {
                                           allowsAttachments: (input?["attachments"] as? Bool) ?? false)
             }
             guard sessionId == sid else { return }
-            slashCommands = parsed
+            if slashCommands != parsed { slashCommands = parsed }
         } catch {
             // 命令目录是增强能力；失败时保持现有列表。
         }

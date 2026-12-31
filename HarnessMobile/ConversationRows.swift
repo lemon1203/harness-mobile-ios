@@ -667,12 +667,10 @@ struct ConversationSystemRowView: View {
             .navigationTitle("上下文压缩")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        HMHaptics.tap()
+                ToolbarItem(placement: .topBarLeading) {
+                    HMSheetCloseButton(accessibilityLabel: "关闭压缩摘要") {
                         showingSummary = false
-                    } label: { Image(systemName: "xmark") }
-                    .accessibilityLabel("关闭压缩摘要")
+                    }
                 }
             }
         }

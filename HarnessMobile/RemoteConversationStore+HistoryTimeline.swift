@@ -3,8 +3,20 @@ import Combine
 import SwiftUI
 import UIKit
 
+/// 远程 messages 快照的进程内单调版本（P0-B）：`RemoteConversationStore.swift` 不在本席位改动范围，
+/// 无法在类内新增存储属性，故用进程级计数器实现 `messagesRevision`。
+/// 任一远程 store 重建 messages 快照都会推进版本 → 只会更保守地让快照缓存失效，绝不返回陈旧消息；
+/// 同一时刻只挂载一个远程聊天页，实际等价于按 store 版本。
+@MainActor
+internal enum RemoteTimelineRevision {
+    static var counter = 0
+}
+
 @MainActor
 extension RemoteConversationStore {
+
+    /// 协议要求 `messagesRevision`（P0-B 快照缓存失效）：见 `RemoteTimelineRevision` 说明。
+    var messagesRevision: Int { RemoteTimelineRevision.counter }
 
     // MARK: - 时间线派生缓存维护（仅在真实输入变更时调用）
 
@@ -330,6 +342,7 @@ extension RemoteConversationStore {
                                       turn: streamingDraftTurn ?? rawLiveActivityGroup?.turn))
         }
         messagesSnapshot = result
+        RemoteTimelineRevision.counter &+= 1
     }
 
     private func remapHistoryMessage(itemID: String) {

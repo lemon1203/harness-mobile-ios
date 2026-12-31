@@ -16,6 +16,8 @@ struct RemoteChatView: View {
     private let modelInputAllowedProvider: (() -> Bool)?
     private let onOpenRemoteSession: ((RemoteSessionRow) -> Void)?
     var onOpenDrawer: (() -> Void)? = nil
+    /// 首屏历史 load/refresh 返回并启动 SSE 之前回调一次（P0-A 内容就绪门控；默认 nil 兼容旧调用）。
+    var onFirstContentReady: (() -> Void)? = nil
     @EnvironmentObject private var taskNotifications: TaskNotificationCoordinator
     @EnvironmentObject private var taskNotificationPreferences: TaskNotificationPreferences
     @Environment(\.dismiss) private var dismiss
@@ -57,7 +59,8 @@ struct RemoteChatView: View {
          remoteStateProvider: (() -> RemoteConnectionState?)? = nil,
          workspaceLocationProvider: (() -> HMSessionInfoLocation?)? = nil,
          modelInputAllowedProvider: (() -> Bool)? = nil,
-         onOpenRemoteSession: ((RemoteSessionRow) -> Void)? = nil) {
+         onOpenRemoteSession: ((RemoteSessionRow) -> Void)? = nil,
+         onFirstContentReady: (() -> Void)? = nil) {
         // @StateObject 惰性创建；与 store 共享 input/在线/归档门控，避免 setPermission 协议入口绕过 RemoteChatView 动作检查。
         _store = StateObject(wrappedValue: {
             let createdStore = RemoteConversationStore(profile: profile, session: session, drafts: drafts)
@@ -89,6 +92,7 @@ struct RemoteChatView: View {
         self.modelInputAllowedProvider = modelInputAllowedProvider
         self.onOpenRemoteSession = onOpenRemoteSession
         self.onOpenDrawer = onOpenDrawer
+        self.onFirstContentReady = onFirstContentReady
     }
 
     private var remoteStatePublisher: AnyPublisher<Void, Never> {
@@ -131,6 +135,7 @@ struct RemoteChatView: View {
             Text(turnJumpError ?? "")
         }
         .task(id: store.sessionID) {
+            var didSignalReady = false
             if !store.isReady {
                 // 首次进入 / 重建：拉权威快照（也重置翻页游标）。
                 await store.load()
@@ -139,6 +144,10 @@ struct RemoteChatView: View {
                 await store.refreshRemote()
             }
             guard !Task.isCancelled else { return }
+            if !didSignalReady {
+                didSignalReady = true
+                onFirstContentReady?()
+            }
             store.startStreaming()
             // 仅首次会话 load 后自动尝试一次；失败后不随状态层变化重发，等用户打开信息卡再按需重试。
             if !didAttemptInitialPermissionLoad {
