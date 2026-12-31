@@ -263,7 +263,7 @@ final class ZoomingScrollView: UIScrollView {
     }
 }
 
-/// OpenCode 默认全屏查看器 chrome：左上 50pt 圆形玻璃关闭、顶部居中真实文件名、
+/// OpenCode 默认全屏查看器 chrome：左上 44pt 圆形玻璃关闭、顶部居中真实文件名、
 /// 右下 48pt 高玻璃胶囊（保存 → 分享两个 44×44 图标位）与顶部反馈横幅。
 /// 隐藏时不挂载 chrome（VoiceOver 强制可见）；下滑拖拽时淡出并禁用交互。
 private struct ImageViewerChrome: ViewModifier {
@@ -299,7 +299,7 @@ private struct ImageViewerChrome: ViewModifier {
         VStack(spacing: 0) {
             ZStack(alignment: .top) {
                 HStack {
-                    HMGlassChromeButton(systemName: "xmark", label: "关闭", size: 50) {
+                    HMGlassChromeButton(systemName: "xmark", label: "关闭", size: 44) {
                         HMHaptics.tap()
                         onClose()
                     }
@@ -529,14 +529,14 @@ struct ChatImagePreviewView: View {
     private func showFeedback(_ text: String, error: Bool) {
         feedbackToken &+= 1
         let token = feedbackToken
-        withAnimation(.easeOut(duration: 0.18)) {
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
             feedback = text
             feedbackIsError = error
         }
         if !error {
             DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) {
                 guard feedbackToken == token else { return }
-                withAnimation(.easeOut(duration: 0.18)) { feedback = nil }
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) { feedback = nil }
             }
         }
     }
@@ -733,14 +733,14 @@ struct ChatImageGalleryView<Store: ConversationStoreProtocol>: View {
     private func showFeedback(_ text: String, error: Bool) {
         feedbackToken &+= 1
         let token = feedbackToken
-        withAnimation(.easeOut(duration: 0.18)) {
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
             feedback = text
             feedbackIsError = error
         }
         if !error {
             DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) {
                 guard feedbackToken == token else { return }
-                withAnimation(.easeOut(duration: 0.18)) { feedback = nil }
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) { feedback = nil }
             }
         }
     }

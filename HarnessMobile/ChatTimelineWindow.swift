@@ -145,6 +145,17 @@ final class ChatTimelineViewport: ObservableObject {
     private var openedAt: TimeInterval = 0
     /// 锚点 inset 补偿序号：只让最近一次 scrollTo 的补偿生效，避免重试时累计扣减。
     var jumpAnchorToken = 0
+    /// 轮次跳转聚焦窗口的目标首行 ID：目标仍贴近视口顶部时不允许 trimHead 把它裁掉。
+    private var focusedFirst: String?
+
+    /// 当前窗口是否仍是轮次跳转刚聚焦的初始窗口（窗口首行仍是跳转目标、用户尚未上滑展开）。
+    /// 上行 `ChatLoadOlderTrigger` 据此开启手势闸门：跳转静止时不自动向上扩张。
+    /// 用户首次上滑展开后 `window.first` 前移，本值转 false，闸门关闭恢复自动续载；
+    /// `hold`（切会话/回尾窗）清空 `focusedFirst`，同样关闭。
+    var hasFocusAnchor: Bool {
+        guard let anchor = focusedFirst else { return false }
+        return window.first == anchor
+    }
 
     /// 首次布局是否已稳定（参考 Fish Pocket 的 0.6s；避免打开时底部锚点尚未生效就预取）。
     var settled: Bool {
@@ -166,6 +177,7 @@ final class ChatTimelineViewport: ObservableObject {
     }
 
     func hold(_ index: Int, in ids: [String], session: String) {
+        focusedFirst = nil
         if window.session != session {
             endWatch()
             openedAt = Date().timeIntervalSinceReferenceDate
@@ -179,6 +191,7 @@ final class ChatTimelineViewport: ObservableObject {
             openedAt = Date().timeIntervalSinceReferenceDate
         }
         window.focus(on: index, in: ids, session: session)
+        focusedFirst = window.first
     }
 
     /// 窗口是否已经顶到已加载历史的头部。
@@ -206,10 +219,18 @@ final class ChatTimelineViewport: ObservableObject {
     }
 
     /// 向下展开后上沿超过上限：从上方裁剪，并做一次负向补偿保持阅读位置。
+    /// 跳转聚焦窗口保护：首行仍是聚焦目标、且目标离开视口顶不足一屏时本轮不裁——
+    /// trimHead 裁掉的正是目标行与用户正在读的行，不能把定位目标裁走。
     func trimHeadIfNeeded(in ids: [String], session: String) {
         guard window.session == session else { return }
         let current = window.range(in: ids, session: session)
         guard current.count > ChatTimelineWindow.maxRows else { return }
+        if let anchor = focusedFirst, window.first == anchor, !window.followsTail,
+           current.count <= ChatTimelineWindow.maxRows + 96,
+           let scroll = scrollView {
+            let topSlack = scroll.contentOffset.y + scroll.adjustedContentInset.top
+            guard topSlack > scroll.bounds.height else { return }
+        }
         removeAbove { window.trimHead(in: ids, session: session) }
     }
 
@@ -219,8 +240,10 @@ final class ChatTimelineViewport: ObservableObject {
         hold(ChatTimelineWindow.back(from: ids.count), in: ids, session: session)
     }
 
-    /// 有界增长补偿：同一次展开/翻页允许最多 `cap` 次内容增长补偿，覆盖行撑高、图片懒加载
-    /// 后再长高的情形；超过即停止观察，避免退回轮询。只补偿 contentOffset，不调用 scrollTo。
+    /// 一次性增长补偿（Fish 同款）：每个观察周期只补第一次正值增长，补偿后立即 endWatch；
+    /// 1s 超时只用于「一直没长高」时收尾。多留一次补偿会把 1s 内尾部流式增量 / 新消息 / 图片
+    /// 可忽略的缓慢撑高也算进 offset，把视口无谓往下推；后续真实撑高由下一次布局/触发器重新 arm。
+    /// 只补偿 contentOffset，不调用 scrollTo。
     private func observeGrowth(from height: CGFloat, cap: Int, _ change: () -> Void) {
         guard let scroll = scrollView else {
             change()
@@ -249,13 +272,13 @@ final class ChatTimelineViewport: ObservableObject {
     }
 
     /// 在 rows 上方补一段时，用 UIKit 在内容高度变化的同一次布局里补偿 contentOffset.y，
-    /// 最多补偿两次（覆盖展开后图片懒加载再撑高），不调用 scrollTo，也不打断惯性滚动。
+    /// 只补一次（首次增长后即停），不调用 scrollTo，也不打断惯性滚动。
     func addAbove(force: Bool = false, _ change: () -> Void) {
         guard force || !short, let scroll = scrollView else {
             change()
             return
         }
-        observeGrowth(from: scroll.contentSize.height, cap: 2, change)
+        observeGrowth(from: scroll.contentSize.height, cap: 1, change)
     }
 
     /// 在 rows 上方裁剪一段时，用同一次内容高度变化做负向补偿，保持可见行位置不动。
@@ -283,14 +306,14 @@ final class ChatTimelineViewport: ObservableObject {
     }
 
     /// 一次性内容增长补偿：观察到的内容高度比 `expectedHeight` 高出多少，就补偿相应高度，
-    /// 保持阅读位置（远程翻页新页插入、跳目标后的轻微变化）。最多补偿两次（覆盖图片懒加载再撑高），
+    /// 保持阅读位置（远程翻页新页插入、跳目标后的轻微变化）。只补一次（首次增长后即停），
     /// 不做循环采样、不调用 scrollTo，不与手指/惯性滚动打架。
     func compensateGrowthFrom(_ expectedHeight: CGFloat, _ change: () -> Void) {
         guard let scroll = scrollView else {
             change()
             return
         }
-        observeGrowth(from: max(expectedHeight, 0), cap: 2, change)
+        observeGrowth(from: max(expectedHeight, 0), cap: 1, change)
     }
 
     private func endWatch() {

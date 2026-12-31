@@ -5,41 +5,78 @@ import Foundation
 // 背景与后续建议（把 XCTest 加入白名单）见 docs/xctest-plan.md。
 @preconcurrency import XCTest
 
-/// HMStreamRevealPolicy 纯逻辑状态机：前沿速度、最大落后、单调性、完成 / reduceMotion 对齐、
-/// 消息切换重置、received 回退、空 / 超长 delta、时钟跳跃。源码直接编入测试 target（unhosted），
-/// 不启动 app 进程、不依赖 UIKit 运行态。
+/// HMStreamRevealPolicy 纯逻辑状态机（build 121 修订）：
+/// 稳态打字节奏（baseRate 28 / maxRate 60，30fps 下每帧 ≤2 字；掉帧 dt≤0.1s 时单帧最多 6 字）、首帧从 0 逐字、中途 attach 只留尾部、
+/// 生成结束排水（不 snap，≤drainMaxRate 限速打完）、reduceMotion / 离屏 / 消息替换 snap、极端积压保护。
+/// 源码直接编入测试 target（unhosted），不启动 app 进程、不依赖 UIKit 运行态。
 final class HMStreamRevealPolicyTests: XCTestCase {
     private let step = 1.0 / 30.0
 
-    /// 建立一条「已对齐、无 backlog」的基线：首次 update 直接对齐，advance 记下 lastTick。
-    private func primed(_ received: Int = 0, messageID: String = "m1", now: TimeInterval = 100) -> HMStreamRevealPolicy {
+    /// 新建一条正在流式、首帧已建好时间基准的策略（首帧只建基准，revealed 仍为起点）。
+    private func primed(_ received: Int, messageID: String = "m1", now: TimeInterval = 100) -> HMStreamRevealPolicy {
         var policy = HMStreamRevealPolicy()
         policy.update(received: received, messageID: messageID, isStreaming: true, reduceMotion: false)
         _ = policy.advance(now: now)
         return policy
     }
 
+    /// 以 30fps 连续推进 n 帧，返回每次 advance 的 revealed。
+    private func run(_ policy: inout HMStreamRevealPolicy, frames: Int, now: inout TimeInterval) -> [Int] {
+        var values: [Int] = []
+        for _ in 0..<frames {
+            now += step
+            values.append(policy.advance(now: now))
+        }
+        return values
+    }
+
     // MARK: - 常量设计区间
 
     func testConstantsStayInDesignRange() {
-        XCTAssertTrue((30.0...40.0).contains(HMStreamRevealPolicy.baseRate))
-        XCTAssertTrue((0.25...0.30).contains(HMStreamRevealPolicy.maxLag))
-        XCTAssertGreaterThan(HMStreamRevealPolicy.maxStep, 0)
-        XCTAssertLessThanOrEqual(HMStreamRevealPolicy.maxStep, 0.25)
+        XCTAssertTrue((26.0...30.0).contains(HMStreamRevealPolicy.baseRate))
+        XCTAssertTrue((55.0...65.0).contains(HMStreamRevealPolicy.maxRate))
+        XCTAssertTrue((1.2...2.0).contains(HMStreamRevealPolicy.maxLag))
+        XCTAssertGreaterThan(HMStreamRevealPolicy.drainMaxRate, HMStreamRevealPolicy.maxRate)
+        XCTAssertLessThanOrEqual(HMStreamRevealPolicy.drainMaxRate, 160)
+        XCTAssertGreaterThanOrEqual(HMStreamRevealPolicy.attachThreshold, 120)
+        XCTAssertGreaterThanOrEqual(HMStreamRevealPolicy.hardBacklogLimit, 10_000)
+        XCTAssertGreaterThanOrEqual(HMStreamRevealPolicy.hardLag, 60)
     }
 
-    // MARK: - 首次 / 历史 / 非流式
+    // MARK: - 首帧 / 中途 attach
 
-    func testFirstUpdateSnapsToReceived() {
+    func testFirstObservationStreamingStartsFromZero() {
         var policy = HMStreamRevealPolicy()
-        let shown = policy.update(received: 120, messageID: "m1", isStreaming: true, reduceMotion: false)
-        XCTAssertEqual(shown, 120)
-        XCTAssertEqual(policy.revealed, 120)
-        XCTAssertEqual(policy.received, 120)
+        XCTAssertEqual(policy.update(received: 10, messageID: "m1", isStreaming: true, reduceMotion: false), 0)
+        XCTAssertEqual(policy.revealed, 0)
         XCTAssertTrue(policy.isActive)
+        XCTAssertFalse(policy.isDraining)
+        var now = 100.0
+        // 首帧只建时间基准，不吐字。
+        XCTAssertEqual(policy.advance(now: now), 0)
+        let values = run(&policy, frames: 6, now: &now)
+        // 第 2 帧出第 1 个字、逐帧 1 字（不是整段 10 字弹出）。
+        XCTAssertEqual(values[0], 0)
+        XCTAssertEqual(values[1], 1)
+        XCTAssertEqual(values[3], 3)
+        XCTAssertLessThan(values[5], 10)
     }
 
-    func testHistoryIsSnappedAndInactive() {
+    func testMidStreamAttachLeavesOnlyTail() {
+        var policy = HMStreamRevealPolicy()
+        // 首次观察就有 200 字（中途进入一个正在流式的消息）：不从头重播，只留尾部 attachTail 个字。
+        XCTAssertEqual(policy.update(received: 200, messageID: "m1", isStreaming: true, reduceMotion: false), 198)
+        var now = 100.0
+        XCTAssertEqual(policy.advance(now: now), 198)
+        let values = run(&policy, frames: 4, now: &now)
+        XCTAssertEqual(values[0], 198)
+        XCTAssertEqual(values[2], 200)
+        XCTAssertEqual(policy.revealed, 200)
+    }
+
+    // MARK: - 历史 / reduceMotion / 消息替换
+
+    func testHistorySnaps() {
         var policy = HMStreamRevealPolicy()
         policy.update(received: 50, messageID: "h1", isStreaming: false, reduceMotion: false)
         XCTAssertEqual(policy.revealed, 50)
@@ -49,140 +86,283 @@ final class HMStreamRevealPolicyTests: XCTestCase {
         XCTAssertEqual(policy.backlogSince, 0)
     }
 
-    func testReduceMotionSnapsImmediately() {
+    func testReduceMotionSnaps() {
         var policy = primed(10)
-        policy.update(received: 40, messageID: "m1", isStreaming: true, reduceMotion: false)
-        _ = policy.advance(now: 100 + step)
-        XCTAssertLessThan(policy.revealed, 40)
+        var now = 100.0
+        _ = run(&policy, frames: 3, now: &now)
+        XCTAssertGreaterThan(policy.revealed, 0)
+        XCTAssertLessThan(policy.revealed, 10)
         policy.update(received: 40, messageID: "m1", isStreaming: true, reduceMotion: true)
         XCTAssertEqual(policy.revealed, 40)
         XCTAssertFalse(policy.isActive)
-        XCTAssertEqual(policy.advance(now: 100 + 10 * step), 40)
+        XCTAssertEqual(policy.advance(now: now + step), 40)
     }
 
-    func testStopStreamingSnapsToFullText() {
-        var policy = primed(0)
-        policy.update(received: 80, messageID: "m1", isStreaming: true, reduceMotion: false)
-        _ = policy.advance(now: 100 + step)
-        XCTAssertLessThan(policy.revealed, 80)
-        policy.update(received: 80, messageID: "m1", isStreaming: false, reduceMotion: false)
-        XCTAssertEqual(policy.revealed, 80)
-        XCTAssertFalse(policy.isActive)
-        XCTAssertEqual(policy.advance(now: 100 + 2 * step), 80)
-    }
-
-    // MARK: - 前沿速度与最大落后
-
-    func testSmallBacklogRevealsAtBaseRate() {
-        var policy = primed(0)
-        policy.update(received: 5, messageID: "m1", isStreaming: true, reduceMotion: false)
+    func testMessageReplacementSnaps() {
+        var policy = primed(10)
         var now = 100.0
-        now += step
-        // 第一帧只放 1 个字符，不是整段弹出。
-        XCTAssertEqual(policy.advance(now: now), 1)
-        for _ in 0..<3 {
-            now += step
-            _ = policy.advance(now: now)
-        }
-        XCTAssertEqual(policy.revealed, 4)
-        XCTAssertLessThan(policy.revealed, 5)
-        for _ in 0..<4 {
-            now += step
-            _ = policy.advance(now: now)
-        }
+        _ = run(&policy, frames: 2, now: &now)
+        XCTAssertGreaterThan(policy.revealed, 0)
+        // 同一视图内换成另一条消息（非首次的 messageID 变化）→ 立即对齐，不重播。
+        policy.update(received: 30, messageID: "m2", isStreaming: true, reduceMotion: false)
+        XCTAssertEqual(policy.revealed, 30)
+        XCTAssertTrue(policy.isActive)
+        XCTAssertEqual(policy.advance(now: now + step), 30)
+    }
+
+    // MARK: - 新揭示目标从 0 重启
+
+    func testRestartStartsNewTargetFromZero() {
+        var policy = primed(10)
+        var now = 100.0
+        _ = run(&policy, frames: 4, now: &now)
+        XCTAssertGreaterThan(policy.revealed, 0)
+        // 同一消息内出现新的 prose 段 / 新的列表行：从 0 逐字，不 snap、不沿用旧前沿。
+        policy.restart(received: 30, messageID: "m1")
+        XCTAssertEqual(policy.revealed, 0)
+        XCTAssertTrue(policy.isActive)
+        XCTAssertFalse(policy.isDraining)
+        policy.update(received: 30, messageID: "m1", isStreaming: true, reduceMotion: false)
+        XCTAssertEqual(policy.revealed, 0)
+        XCTAssertEqual(policy.advance(now: now + step), 0)
+        let values = run(&policy, frames: 3, now: &now)
+        XCTAssertGreaterThan(values.last ?? 0, 0)
+        XCTAssertLessThan(policy.revealed, 30)
+    }
+
+    // MARK: - 稳态节奏 / 快流不爆发
+
+    func testSmallBacklogTypesAtBaseRate() {
+        var policy = primed(5)
+        var now = 100.0
+        let values = run(&policy, frames: 8, now: &now)
+        // 第 1 帧 0 字、第 2 帧 1 字，约每帧 1 字（28 cps），不是整段 5 字。
+        XCTAssertEqual(values[0], 0)
+        XCTAssertEqual(values[1], 1)
+        XCTAssertEqual(values[5], 5)
         XCTAssertEqual(policy.revealed, 5)
         XCTAssertEqual(policy.backlogSince, 0)
     }
 
-    func testBacklogDrainsWithinMaxLag() {
-        var policy = primed(0)
-        policy.update(received: 200, messageID: "m1", isStreaming: true, reduceMotion: false)
+    func testBurstNeverExceedsTwoCharsPerFrame() {
+        var policy = primed(5)
         var now = 100.0
-        now += step
-        _ = policy.advance(now: now) // 建立 backlog 起点
-        let start = now
+        _ = run(&policy, frames: 10, now: &now)
+        XCTAssertEqual(policy.revealed, 5)
+        // 一次 flush 来 200 字（快上游）：之后每帧（1/30s）最多 2 字，不整段倒。
+        policy.update(received: 205, messageID: "m1", isStreaming: true, reduceMotion: false)
         var last = policy.revealed
-        XCTAssertGreaterThan(last, 0)
-        XCTAssertLessThan(last, 200)
-        while now - start < HMStreamRevealPolicy.maxLag + step * 0.5 {
+        var worstDelta = 0
+        for _ in 0..<20 {
             now += step
             let value = policy.advance(now: now)
-            XCTAssertGreaterThanOrEqual(value, last)
-            XCTAssertLessThanOrEqual(value, policy.received)
+            worstDelta = max(worstDelta, value - last)
             last = value
         }
-        XCTAssertEqual(policy.revealed, 200)
+        XCTAssertLessThanOrEqual(worstDelta, 2)
+        XCTAssertGreaterThan(policy.revealed, 5)
+        XCTAssertLessThan(policy.revealed, 205)
     }
 
-    func testNewTextDoesNotResetBacklogClock() {
-        var policy = primed(0)
-        policy.update(received: 100, messageID: "m1", isStreaming: true, reduceMotion: false)
+    // MARK: - 生成结束：排水而不是 snap
+
+    func testFinishEntersDrainInsteadOfSnap() {
+        var policy = primed(5)
         var now = 100.0
-        now += step
-        _ = policy.advance(now: now)
-        let started = policy.backlogSince
-        XCTAssertGreaterThan(started, 0)
-        // 同一条消息的新文本到达：backlog 起点不能被刷新，否则会无限落后。
-        policy.update(received: 140, messageID: "m1", isStreaming: true, reduceMotion: false)
-        XCTAssertEqual(policy.backlogSince, started)
-        // 到截止时间直接对齐最新 received（包含中途新增的 40）。
-        XCTAssertEqual(policy.advance(now: started + HMStreamRevealPolicy.maxLag), 140)
+        _ = run(&policy, frames: 10, now: &now)
+        policy.update(received: 205, messageID: "m1", isStreaming: true, reduceMotion: false)
+        _ = run(&policy, frames: 3, now: &now)
+        let beforeFinish = policy.revealed
+        XCTAssertGreaterThan(beforeFinish, 5)
+        XCTAssertLessThan(beforeFinish, 205)
+        // 生成结束：不立即对齐全文，进入排水。
+        policy.finish(received: 205, messageID: "m1", reduceMotion: false)
+        XCTAssertTrue(policy.isDraining)
+        XCTAssertTrue(policy.isActive)
+        XCTAssertEqual(policy.revealed, beforeFinish)
+        XCTAssertGreaterThan(policy.drainRate, 0)
+        // 排水期间 30fps 下每帧 ≤ 4 字（drainMaxRate 120；掉帧 dt≤0.1s 时单帧最多 12 字），单调，约 2s 内排完。
+        var last = beforeFinish
+        var worstDelta = 0
+        var drainFrames = 0
+        while policy.revealed < 205, drainFrames < 200 {
+            now += step
+            let value = policy.advance(now: now)
+            worstDelta = max(worstDelta, value - last)
+            last = value
+            drainFrames += 1
+        }
+        XCTAssertEqual(policy.revealed, 205)
+        XCTAssertLessThanOrEqual(worstDelta, 4)
+        XCTAssertLessThanOrEqual(drainFrames, 66)
+        XCTAssertFalse(policy.isActive)
+        XCTAssertEqual(policy.advance(now: now + step), 205)
     }
 
-    func testContinuousArrivalsKeepLagBounded() {
+    func testDrainRateBoundedByDrainMaxRate() {
         var policy = primed(0)
-        policy.update(received: 100, messageID: "m1", isStreaming: true, reduceMotion: false)
+        policy.update(received: 800, messageID: "m1", isStreaming: true, reduceMotion: false)
         var now = 100.0
+        _ = run(&policy, frames: 3, now: &now)
+        let before = policy.revealed
+        policy.finish(received: 800, messageID: "m1", reduceMotion: false)
+        XCTAssertEqual(policy.drainRate, HMStreamRevealPolicy.drainMaxRate, accuracy: 0.0001)
+        var last = before
+        var worstDelta = 0
+        for _ in 0..<30 {
+            now += step
+            let value = policy.advance(now: now)
+            worstDelta = max(worstDelta, value - last)
+            last = value
+        }
+        XCTAssertLessThanOrEqual(worstDelta, 4)
+        XCTAssertLessThan(policy.revealed, 800)
+    }
+
+    func testFinishWithZeroBacklogGoesIdle() {
+        var policy = primed(5)
+        var now = 100.0
+        _ = run(&policy, frames: 8, now: &now)
+        XCTAssertEqual(policy.revealed, 5)
+        policy.finish(received: 5, messageID: "m1", reduceMotion: false)
+        XCTAssertFalse(policy.isActive)
+        XCTAssertFalse(policy.isDraining)
+        XCTAssertEqual(policy.revealed, 5)
+        XCTAssertEqual(policy.advance(now: now + step), 5)
+    }
+
+    func testFinishWithReduceMotionSnaps() {
+        var policy = primed(10)
+        var now = 100.0
+        _ = run(&policy, frames: 3, now: &now)
+        XCTAssertLessThan(policy.revealed, 10)
+        policy.finish(received: 10, messageID: "m1", reduceMotion: true)
+        XCTAssertEqual(policy.revealed, 10)
+        XCTAssertFalse(policy.isActive)
+    }
+
+    func testFinishWithNewMessageIDSnaps() {
+        var policy = primed(10)
+        var now = 100.0
+        _ = run(&policy, frames: 3, now: &now)
+        policy.finish(received: 50, messageID: "m2", reduceMotion: false)
+        XCTAssertEqual(policy.revealed, 50)
+        XCTAssertFalse(policy.isActive)
+    }
+
+    // MARK: - snap / 极端保护
+
+    func testSnapStopsImmediatelyAndDoesNotReplay() {
+        var policy = primed(10)
+        var now = 100.0
+        _ = run(&policy, frames: 3, now: &now)
+        XCTAssertLessThan(policy.revealed, 10)
+        policy.snap(received: 80, messageID: "m1")
+        XCTAssertEqual(policy.revealed, 80)
+        XCTAssertFalse(policy.isActive)
+        XCTAssertEqual(policy.advance(now: now + step), 80)
+        // snap 之后同一消息继续增长：只揭示新到的部分，不重播 0..<80。
+        policy.update(received: 90, messageID: "m1", isStreaming: true, reduceMotion: false)
+        XCTAssertEqual(policy.revealed, 80)
+        now += step
+        XCTAssertGreaterThanOrEqual(policy.advance(now: now), 80)
+        let values = run(&policy, frames: 6, now: &now)
+        XCTAssertGreaterThanOrEqual(values.last ?? 80, 80)
+        XCTAssertLessThan(policy.revealed, 90)
+    }
+
+    func testExtremeBacklogGuardSnaps() {
+        var policy = primed(0)
+        policy.update(received: 25_000, messageID: "m1", isStreaming: true, reduceMotion: false)
+        XCTAssertEqual(policy.revealed, 0)
+        // 积压超过 hardBacklogLimit（20,000 字）才允许强制对齐。
+        XCTAssertEqual(policy.advance(now: 100 + step), 25_000)
+        XCTAssertFalse(policy.isActive)
+    }
+
+    func testHardLagDoesNotSnapWhileStreaming() {
+        var policy = primed(10)
+        var now = 100.0
+        XCTAssertEqual(policy.advance(now: now), 0)
+        // 屏幕内流式：等待超过 hardLag（120s）也不硬截，只保持限速继续打（不整块跳出）。
+        now += HMStreamRevealPolicy.hardLag + 1
+        let afterLongWait = policy.advance(now: now)
+        XCTAssertLessThan(afterLongWait, 10)
+        XCTAssertTrue(policy.isActive)
+        XCTAssertEqual(policy.phase, .streaming)
+        // 之后按 30fps 正常推进，逐帧打完（不是一帧整段）。
+        var frames = 0
+        while policy.revealed < 10, frames < 200 {
+            now += step
+            _ = policy.advance(now: now)
+            frames += 1
+        }
+        XCTAssertEqual(policy.revealed, 10)
+        XCTAssertGreaterThan(frames, 2)
+    }
+
+    func testHardLagGuardSnapsDuringDrain() {
+        var policy = primed(10)
+        var now = 100.0
+        XCTAssertEqual(policy.advance(now: now), 0)
+        policy.finish(received: 10, messageID: "m1", reduceMotion: false)
+        XCTAssertTrue(policy.isDraining)
+        // 先跑一帧排水（记下进入排水的时刻），再等超过 hardLag（120s）→ 极端保护才强制对齐。
         now += step
         _ = policy.advance(now: now)
-        var received = 100
-        var worstLag = 0
-        // 每帧 +20 字符（600 字符/秒），持续 3 秒：落后必须有上界，不能随时间线性增长。
-        for _ in 0..<90 {
-            received += 20
+        XCTAssertTrue(policy.isDraining)
+        XCTAssertEqual(policy.advance(now: now + HMStreamRevealPolicy.hardLag + 1), 10)
+        XCTAssertFalse(policy.isActive)
+    }
+
+    func testLongFastStreamNeverHardSnapsInStreaming() {
+        var policy = HMStreamRevealPolicy()
+        policy.update(received: 0, messageID: "m1", isStreaming: true, reduceMotion: false)
+        var now = 100.0
+        _ = policy.advance(now: now)
+        var received = 0
+        var last = 0
+        var worstDelta = 0
+        // 约 100 字符/秒 × 130 秒（超过 hardLag 120s）：30fps 下每帧 +3/+3/+4 字，流式期间不得硬截。
+        for frame in 0..<(130 * 30) {
+            received += (frame % 3 == 2 ? 4 : 3)
             policy.update(received: received, messageID: "m1", isStreaming: true, reduceMotion: false)
             now += step
             let value = policy.advance(now: now)
-            XCTAssertLessThanOrEqual(value, received)
-            worstLag = max(worstLag, received - value)
+            worstDelta = max(worstDelta, value - last)
+            last = value
         }
-        // 上界 ≈ 到达速度 × maxLag + 一帧量化（600 × 0.28 + 20 ≈ 188）。
-        XCTAssertLessThanOrEqual(worstLag, 200)
-        // 停止到达后，最多 maxLag 内对齐全文。
-        let settleStart = now
-        while now - settleStart < HMStreamRevealPolicy.maxLag + step * 0.5 {
-            now += step
-            _ = policy.advance(now: now)
-        }
-        XCTAssertEqual(policy.revealed, received)
-    }
-
-    func testOversizedDeltaIsBoundedAndSettlesWithinMaxLag() {
-        var policy = primed(0)
-        let huge = 1_000_000
-        policy.update(received: huge, messageID: "m1", isStreaming: true, reduceMotion: false)
-        var now = 100.0
-        now += step
-        _ = policy.advance(now: now)
-        let start = now
-        XCTAssertGreaterThan(policy.revealed, 0)
-        XCTAssertLessThan(policy.revealed, huge)
-        while now - start < HMStreamRevealPolicy.maxLag + step * 0.5 {
+        XCTAssertLessThanOrEqual(worstDelta, 2, "流式期间 30fps 下每帧最多 2 字")
+        XCTAssertTrue(policy.isActive)
+        XCTAssertEqual(policy.phase, .streaming)
+        XCTAssertLessThan(policy.revealed, received, "130s 快流仍在流式，不因 hardLag 整块对齐")
+        XCTAssertGreaterThan(received - policy.revealed, 1_000)
+        // 生成结束：进入排水，按 ≤4 字/帧（30fps）继续打完，而不是 snap。
+        policy.finish(received: received, messageID: "m1", reduceMotion: false)
+        XCTAssertTrue(policy.isDraining)
+        let beforeDrain = policy.revealed
+        XCTAssertEqual(policy.revealed, beforeDrain)
+        var drainDelta = 0
+        var frames = 0
+        while policy.revealed < received, frames < 4000 {
             now += step
             let value = policy.advance(now: now)
-            XCTAssertGreaterThanOrEqual(value, 0)
-            XCTAssertLessThanOrEqual(value, huge)
+            drainDelta = max(drainDelta, value - last)
+            last = value
+            frames += 1
         }
-        XCTAssertEqual(policy.revealed, huge)
-        XCTAssertEqual(policy.backlogSince, 0)
+        XCTAssertEqual(policy.revealed, received)
+        XCTAssertLessThanOrEqual(drainDelta, 4, "排水 30fps 下每帧最多 4 字")
+        XCTAssertFalse(policy.isActive)
     }
 
-    func testMonotonicAndNeverExceedsReceivedWhileStreaming() {
+    // MARK: - 单调 / 不超 received / 快流 + 排水全流程
+
+    func testMonotonicAndNeverExceedsReceivedDuringStreamAndDrain() {
         var policy = primed(0)
         var now = 100.0
         var last = 0
         var received = 0
-        // 混合小增量 / 空增量 / 大增量，模拟 75ms 批窗 + 首包整段。
         let increments = [3, 0, 7, 1, 25, 0, 2, 40, 5, 0, 12, 60, 1, 0, 0, 33, 9, 120, 4, 2]
         for (index, delta) in increments.enumerated() {
             received += delta
@@ -195,121 +375,108 @@ final class HMStreamRevealPolicyTests: XCTestCase {
                 last = value
             }
         }
-        let settleStart = now
-        while now - settleStart < HMStreamRevealPolicy.maxLag + step * 0.5 {
+        policy.finish(received: received, messageID: "m1", reduceMotion: false)
+        var guardFrames = 0
+        while policy.revealed < received, guardFrames < 600 {
             now += step
-            _ = policy.advance(now: now)
+            let value = policy.advance(now: now)
+            XCTAssertGreaterThanOrEqual(value, last, "排水回退了")
+            XCTAssertLessThanOrEqual(value, received, "排水超过 received")
+            last = value
+            guardFrames += 1
         }
         XCTAssertEqual(policy.revealed, received)
+        XCTAssertFalse(policy.isActive)
     }
 
-    // MARK: - 消息切换 / received 变化 / 空 delta
-
-    func testMessageChangeResetsAndSnaps() {
-        var policy = primed(10, messageID: "m1")
-        policy.update(received: 80, messageID: "m1", isStreaming: true, reduceMotion: false)
-        _ = policy.advance(now: 100 + step)
-        XCTAssertGreaterThan(policy.revealed, 10)
-        XCTAssertLessThan(policy.revealed, 80)
-        policy.update(received: 30, messageID: "m2", isStreaming: true, reduceMotion: false)
-        XCTAssertEqual(policy.messageID, "m2")
-        XCTAssertEqual(policy.received, 30)
-        XCTAssertEqual(policy.revealed, 30)
-        XCTAssertEqual(policy.backlogSince, 0)
-        XCTAssertEqual(policy.advance(now: 100 + 5 * step), 30)
-    }
-
-    func testEmptyDeltaIsNoOp() {
-        var policy = primed(42)
-        XCTAssertEqual(policy.update(received: 42, messageID: "m1", isStreaming: true, reduceMotion: false), 42)
-        XCTAssertEqual(policy.advance(now: 100 + step), 42)
-        XCTAssertEqual(policy.backlogSince, 0)
-        XCTAssertEqual(policy.revealed, 42)
-    }
-
-    func testReceivedShrinkClampsRevealed() {
-        var policy = primed(100)
-        policy.update(received: 140, messageID: "m1", isStreaming: true, reduceMotion: false)
-        _ = policy.advance(now: 100 + step)
-        XCTAssertLessThan(policy.revealed, 140)
-        policy.update(received: 90, messageID: "m1", isStreaming: true, reduceMotion: false)
-        XCTAssertEqual(policy.received, 90)
-        XCTAssertEqual(policy.revealed, 90)
-        XCTAssertEqual(policy.advance(now: 100 + 2 * step), 90)
-    }
-
-    func testNegativeReceivedClampsToZero() {
+    func testFastStreamStaysTypingThenDrainsWithinBudget() {
         var policy = HMStreamRevealPolicy()
-        policy.update(received: -12, messageID: "m1", isStreaming: true, reduceMotion: false)
-        XCTAssertEqual(policy.received, 0)
-        XCTAssertEqual(policy.revealed, 0)
-        XCTAssertEqual(policy.advance(now: 100), 0)
+        policy.update(received: 0, messageID: "m1", isStreaming: true, reduceMotion: false)
+        var now = 100.0
+        _ = policy.advance(now: now)
+        var received = 0
+        var last = 0
+        var worstStreamDelta = 0
+        // 快上游：约 100 字符/秒，每 75ms flush 7–8 字，30fps 时钟每 flush 2–3 帧，持续约 5 秒。
+        for flush in 0..<66 {
+            received += (flush % 2 == 0 ? 8 : 7)
+            policy.update(received: received, messageID: "m1", isStreaming: true, reduceMotion: false)
+            for _ in 0..<(flush % 2 == 0 ? 3 : 2) {
+                now += step
+                let value = policy.advance(now: now)
+                worstStreamDelta = max(worstStreamDelta, value - last)
+                last = value
+            }
+        }
+        XCTAssertLessThanOrEqual(worstStreamDelta, 2, "流式期间 30fps 下每帧最多 2 字")
+        XCTAssertLessThan(policy.revealed, received, "快上游必然有积压，交给排水")
+        policy.finish(received: received, messageID: "m1", reduceMotion: false)
+        XCTAssertTrue(policy.isDraining)
+        var worstDrainDelta = 0
+        var drainFrames = 0
+        while policy.revealed < received, drainFrames < 400 {
+            now += step
+            let value = policy.advance(now: now)
+            worstDrainDelta = max(worstDrainDelta, value - last)
+            last = value
+            drainFrames += 1
+        }
+        XCTAssertEqual(policy.revealed, received)
+        XCTAssertLessThanOrEqual(worstDrainDelta, 4, "排水 30fps 下每帧最多 4 字")
+        XCTAssertLessThanOrEqual(drainFrames, 66, "排水约 2s 内完成")
+        XCTAssertFalse(policy.isActive)
     }
 
-    // MARK: - 时钟异常
+    // MARK: - 低帧率 / 离屏恢复
 
-    func testClockJumpSnapsInsteadOfReplaying() {
-        var policy = primed(0)
-        policy.update(received: 300, messageID: "m1", isStreaming: true, reduceMotion: false)
-        _ = policy.advance(now: 100 + step)
-        XCTAssertLessThan(policy.revealed, 300)
-        // 后台回来 / 大跳帧：直接对齐，不慢慢补播。
-        XCTAssertEqual(policy.advance(now: 105), 300)
-        XCTAssertEqual(policy.backlogSince, 0)
-    }
-
-    func testClockGoingBackwardsDoesNotRegress() {
-        var policy = primed(0)
-        policy.update(received: 60, messageID: "m1", isStreaming: true, reduceMotion: false)
-        let forward = policy.advance(now: 100 + step)
-        let back = policy.advance(now: 100)
-        XCTAssertGreaterThanOrEqual(back, forward)
-        XCTAssertLessThanOrEqual(back, 60)
-    }
-
-    // MARK: - 离屏恢复（settle 后回来）
-
-    func testResumeAfterSettleDoesNotBurstFirstFrame() {
-        var policy = primed(0)
-        policy.update(received: 40, messageID: "m1", isStreaming: true, reduceMotion: false)
-        _ = policy.advance(now: 100 + step)
-        XCTAssertLessThan(policy.revealed, 40)
-        // 离屏：settle（对齐全文、停表）；随后文本大幅增长，10 秒后回到屏幕。
-        policy.update(received: 40, messageID: "m1", isStreaming: false, reduceMotion: false)
-        XCTAssertEqual(policy.revealed, 40)
-        policy.update(received: 2000, messageID: "m1", isStreaming: true, reduceMotion: false)
-        // 回来首帧只建时间基准：不能因为 lastTick 是 10 秒前就一次放掉 0.1s × 提速速率 的一大段。
-        XCTAssertEqual(policy.advance(now: 110), 40)
-        // 下一帧起才按 30fps 正常推进（仍远小于整段，随后在 maxLag 内收敛）。
-        let second = policy.advance(now: 110 + step)
-        XCTAssertGreaterThan(second, 40)
-        XCTAssertLessThan(second, 2000)
-    }
-
-    func testLowFrameRateStillAdvancesBeforeDeadline() {
-        var policy = primed(0)
-        policy.update(received: 200, messageID: "m1", isStreaming: true, reduceMotion: false)
-        let slowStep = 0.12 // ≈8.3fps：gap > maxStep(0.1) 但 ≤ maxLag(0.28)
+    func testLowFrameRateStillAdvances() {
+        var policy = primed(10)
         var now = 100.0
         var values: [Int] = []
-        for _ in 0..<3 {
-            now += slowStep
+        for _ in 0..<4 {
+            now += 0.12 // ≈8.3fps：gap > maxStep(0.1) 但 ≤ resumeGap(0.5)
             values.append(policy.advance(now: now))
         }
-        // 低帧率下每帧仍推进（单帧步长封顶 maxStep=0.1s），不能退化成 0,0,0,200 的整段跳字。
         XCTAssertGreaterThan(values[0], 0)
-        XCTAssertLessThan(values[0], 200)
+        XCTAssertLessThan(values[0], 10)
         XCTAssertGreaterThan(values[1], values[0])
-        XCTAssertEqual(policy.revealed, 200)
+        XCTAssertEqual(policy.revealed, 10)
+    }
+
+    func testResumeAfterSnapDoesNotBurstFirstFrame() {
+        var policy = primed(0)
+        var now = 100.0
+        policy.snap(received: 40, messageID: "m1")
+        policy.update(received: 2000, messageID: "m1", isStreaming: true, reduceMotion: false)
+        XCTAssertEqual(policy.revealed, 40)
+        // 10 秒后回来：首帧只建时间基准，不把停顿算进推进。
+        XCTAssertEqual(policy.advance(now: 110), 40)
+        let second = policy.advance(now: 110 + step)
+        XCTAssertGreaterThan(second, 40)
+        XCTAssertLessThanOrEqual(second - 40, 2)
+        XCTAssertLessThan(second, 2000)
     }
 
     // MARK: - 引用盒（每帧状态盒）
 
-    func testBoxPrimesSnapsAndSettles() {
+    func testBoxLifecycle() {
         let box = HMStreamRevealBox()
-        XCTAssertEqual(box.advance(received: 20, messageID: "m", now: 100, reduceMotion: false), 20)
-        XCTAssertEqual(box.advance(received: 24, messageID: "m", now: 100 + step, reduceMotion: false), 21)
-        box.settle(received: 24, messageID: "m")
-        XCTAssertEqual(box.advance(received: 24, messageID: "m", now: 100 + 2 * step, reduceMotion: false), 24)
+        XCTAssertEqual(box.advance(proseKey: "p-0", received: 10, messageID: "m1", now: 100, reduceMotion: false), 0)
+        XCTAssertTrue(box.isRevealing)
+        var now = 100.0
+        for _ in 0..<6 {
+            now += step
+            _ = box.advance(proseKey: "p-0", received: 10, messageID: "m1", now: now, reduceMotion: false)
+        }
+        // 新的揭示目标（新 prose 段 / 新列表行）→ 同一消息内从 0 重启。
+        XCTAssertEqual(box.advance(proseKey: "p-4", received: 30, messageID: "m1", now: now + step, reduceMotion: false), 0)
+        // 生成结束 → 排水打完 → isRevealing = false（父视图据此切回普通 Text）。
+        var value = 0
+        for _ in 0..<80 where value < 30 {
+            now += step
+            value = box.drain(proseKey: "p-4", received: 30, messageID: "m1", now: now, reduceMotion: false)
+        }
+        XCTAssertEqual(value, 30)
+        XCTAssertFalse(box.isRevealing)
     }
 }

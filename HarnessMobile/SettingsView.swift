@@ -117,7 +117,7 @@ struct SettingsView: View {
                         }
                         HMSettingsDivider(inset: .hub)
                         hubLink(title: "发送行为",
-                                value: chat.busyEnterMode.title,
+                                value: sendingBehaviorSummary,
                                 icon: "paperplane") {
                             SettingsSendingPage(chat: chat).environmentObject(settings)
                         }
@@ -189,6 +189,14 @@ struct SettingsView: View {
     private func closeUtility() {
         HMHaptics.tap()
         if let dismissScreen { dismissScreen() } else { dismiss() }
+    }
+
+    /// 设置首页「发送行为」摘要：统一显示本机引擎值；分开显示「本机 排队 · 远程 插话」（短标题避免长值被截断）。
+    private var sendingBehaviorSummary: String {
+        if settings.sendingBehaviorScope == .unified {
+            return chat.busyEnterMode.title
+        }
+        return "本机 \(chat.busyEnterMode.shortTitle) · 远程 \(settings.effectiveRemoteBusyEnterMode.shortTitle)"
     }
 
     private func hubLink<Destination: View>(title: String,

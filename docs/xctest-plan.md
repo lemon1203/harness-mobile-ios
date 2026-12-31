@@ -1,6 +1,6 @@
 # XCTest 基建与第一批纯逻辑单测（task-51）
 
-状态：已落地 `HarnessMobileTests` unhosted 测试 target + 9 个测试文件（155 个用例）+
+状态：已落地 `HarnessMobileTests` unhosted 测试 target + 9 个测试文件（159 个用例）+
 CI 独立 `test` job。本机（Windows）无 swiftc/Xcode，未实际编译；首次编译验证在 CI。
 
 ## 1. 架构决策：unhosted 逻辑测试 target（不依赖 app target）
@@ -49,14 +49,14 @@ arm64/x86_64 runner 均可（测试代码本身不含 NodeMobile 引用）。
 | `AIHubDirectError.swift` | `RemoteHistoryPage.parse` 抛 `.invalidResponse`。依赖 `AIHubSessionActivity` |
 | `AIHubDirectModels.swift` | `AIHubSessionActivity`。依赖 `KeychainStore`（凭据存取，只编译不运行） |
 | `KeychainStore.swift` | 闭包末端（Foundation+Security，自洽） |
-| `HMStreamReveal.swift` | 被测：流式揭示纯逻辑 `HMStreamRevealPolicy` 与引用盒 `HMStreamRevealBox`（只用 Foundation 类型，无 UIKit 依赖）。该文件 `import SwiftUI`，同文件还含 `HMStreamFrontierRenderer`（`TextRenderer`）/`HMStreamRevealProse`（`TimelineView`）/`HMBlockArrivalFade` 等 SwiftUI 视图：随测试 bundle 一起编译但不执行（unhosted 测试只触碰 policy/box）；文件依赖仅 SwiftUI，自洽 |
+| `HMStreamReveal.swift` | 被测：流式揭示纯逻辑 `HMStreamRevealPolicy` 与引用盒 `HMStreamRevealBox`（policy/box 为 Foundation 语义、无 UIKit 依赖）。该文件 `import SwiftUI`（含 `@Entry` 环境值 `hmStreamTailMessageID`），同文件还含 `HMStreamFrontierRenderer`（`TextRenderer`）/`HMStreamRevealProse`（`TimelineView`）/`HMBlockArrivalFade` 等 SwiftUI 视图：随测试 bundle 一起编译但不执行（unhosted 测试只触碰 policy/box）；文件依赖仅 SwiftUI，自洽 |
 
 注意：`ChatTimelineViewport`/`ChatScrollViewFinder`（UIKit）随
 `ChatTimelineWindow.swift` 一起编译但**不被测试执行**；测试只触碰纯 struct
 `ChatTimelineWindow`（非 `@MainActor`）。全部测试方法均非隔离上下文，无需
 `@MainActor`；未使用 `@testable import`（同 module 直接编译，internal 可见）。
 
-## 3. 测试清单（9 文件 / 155 用例）
+## 3. 测试清单（9 文件 / 159 用例）
 
 | 文件 | 用例数 | 覆盖点 |
 | --- | --- | --- |
@@ -68,7 +68,7 @@ arm64/x86_64 runner 均可（测试代码本身不含 NodeMobile 引用）。
 | `RemoteHistoryModelsTests.swift` | 26 | JSON 助手（NSNumber 桥接/ rounding/非有限/NSNull/sortedKeys）；会话详情；历史行必填字段/text 回退拼接/未知块保留/tool-call 结构化与字符串 phase/内联图片 base64；页解析跳过坏行/缺 items 抛错/默认值；merge preferIncoming/mergeOlder 终态不回退/seq+id 稳定排序/幂等；toolPatches 更新 blocks 与 process steps/changedIDs/幂等/空补丁/未知 callId；metadataRowIDs 每轮最后正文助手行 |
 | `ModelProviderSupportTests.swift` | 15 | 容量 K/M 格式化；parse 空/合法/非法（0/负/小数/科学计数/超 Int64）；positiveInt JSON 容错；档位 canonical 排序+未知字母序；schema 不可得兜底；Gemini 协议收窄/回退/保序；reasoningError 全分支（禁用跳过/空档位/重复/缺 wire/仅 off/Gemini 锁定） |
 | `WebSearchEngineSpecsTests.swift` | 8 | 目录与默认顺序一致；normalizedOrder nil/空补齐、保序补缺、丢未知、去重、全反转保留、幂等；spec/title/keyField/badge/placeholder 文案 |
-| `HMStreamRevealTests.swift` | 20 | 揭示前沿：常量设计区间（30–40 字符/秒、0.25–0.30s）；首次 update / 消息切换 / 历史 / 完成 / reduceMotion 立即对齐全文；小 backlog 按基础速度逐字推进（首帧只放 1 字）；大 backlog 在 `maxLag` 内收敛、新文本不重置 backlog 时钟；持续 600 字符/秒到达 3 秒时落后有上界（≤200 字符）、停止后 `maxLag` 内对齐；超长 delta（1,000,000）不溢出、不越界；混合增量流式全程单调不回退、不超过 received；received 回退/负数收敛；空 delta 幂等；时钟大跳帧直接对齐、时钟倒退不回退；settle 后 10 秒带 2000 字增长回来时首帧只建时间基准（不一次放掉一大段）、下一帧起正常推进；8.3fps 低帧率（gap=0.12s）下 200 字积压逐帧推进（71→152→200，单帧步长封顶 `maxStep`），不靠截止整段跳字；`HMStreamRevealBox` 首帧对齐 / 增长 / settle 不重播 |
+| `HMStreamRevealTests.swift` | 24 | 揭示前沿（build 121 节奏修订）：常量区间（baseRate 26–30 字符/秒、maxRate 55–65、maxLag 1.2–2.0s、drainMaxRate ≤160、attachThreshold ≥120、hardBacklog ≥10,000、hardLag ≥60s）；首帧从 0 逐字（首帧只建基准，第 2 帧出第 1 字、约 1 字/帧）；中途 attach（首次观察 200 字）只留尾部 2 字；历史 / reduceMotion / 消息替换（非首次 messageID 变化）立即对齐；同一消息新揭示目标 restart 从 0；小 backlog 按 baseRate 逐字；200 字突发每帧 ≤2 字；生成结束 finish 进入排水（不 snap），排水每帧 ≤4 字、约 2s 内排完、完成后 idle；排水速率封顶 drainMaxRate；零积压 finish 直接 idle；finish + reduceMotion / 新 messageID 对齐；snap 立即停表且不重播旧字；极端积压（25,000 字）与 hardLag（120s）才强制对齐；混合增量流式+排水全程单调、不超 received；快上游（约 100 字符/秒 × 5s）流式每帧 ≤2 字、排水每帧 ≤4 字且 ≤66 帧；8.3fps 低帧率仍逐帧推进；snap 后 10s 回来首帧只建基准；`HMStreamRevealBox` 首帧 / 增长 / 新目标 restart / 排水完成 isRevealing=false；hardLag 120s 在屏幕内流式不触发（等待 121s 不硬截，之后逐帧打完）；hardLag 只在排水阶段从进入排水起算、超 120s 才对齐；约 100 字符/秒 × 130 秒长高速流流式全程每帧 ≤2 字（30fps）不硬截，结束进入排水每帧 ≤4 字（30fps）打完 |
 
 断言口径：边界值、空输入、非法输入、幂等/等价、精确错误枚举；固定密码学向量
 （SHA256("x)、base64url(0xAB×32)）已用本地 Python hashlib/base64 复核。

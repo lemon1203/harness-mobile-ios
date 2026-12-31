@@ -2,6 +2,22 @@ import Foundation
 import SwiftUI
 import UIKit
 
+/// 一次远程忙时发送（queue/steer）的本地快照：只属于本次请求，不共享 activeRestore* / pendingRetry 等普通发送状态。
+private struct RemoteBusySendContext {
+    let clientMessageId: String
+    let text: String
+    let mode: BusyEnterMode
+    let draftKey: String
+    let draftTextSnapshot: String
+    let draftImageSnapshot: [PendingImageAttachment]
+    let restoreText: String
+    let restoreImages: [PendingImageAttachment]
+    let files: [PendingFileAttachment]
+    let localImages: [ChatImageAttachment]
+    /// 发送开始前已知的最大 seq：对账时只认基线之后到达的新用户消息（避免同文旧消息误删待发条）。
+    let baselineSeq: Int
+}
+
 @MainActor
 extension RemoteConversationStore {
 
@@ -114,6 +130,19 @@ extension RemoteConversationStore {
         guard !text.isEmpty || !images.isEmpty || !draftFileSnapshot.isEmpty else { return }
         guard isReady, currentSessionID != nil else {
             setActionError("远程会话尚未准备好，请稍后再试。")
+            return
+        }
+        if isSending || activeSendClientMessageID != nil {
+            // 生成中：仅带 busyMode 且能力位允许时走远程忙时发送；否则保持原语义（直接忽略）。
+            if let mode = busyMode, capabilities.supportsBusySend {
+                sendWhileBusy(text: text, images: images, files: draftFileSnapshot, draftKey: draftKey, mode: mode)
+            }
+            return
+        }
+        // 忙时发送请求仍在途（上传/等回执）时，即使当前回复已结束也不得走普通发送：
+        // 否则同一份草稿会被普通发送与随后落定的忙时发送重复消费/删除暂存副本。
+        guard !busySendInFlight else {
+            setActionError("上一条发送仍在处理中，请稍候。")
             return
         }
         guard !isSending, activeSendClientMessageID == nil else { return }
@@ -593,6 +622,292 @@ extension RemoteConversationStore {
             restoreDraftIfEmpty(restoreText, images: restoreImages)
         }
         setActionError(errorMessage)
+    }
+
+    // MARK: - 生成中发送（远程 queue / steer：与当前回复的流式状态完全隔离）
+
+    /// 由 RemoteChatView 跟随 `AppSettings.effectiveRemoteBusyEnterMode`（统一=引擎镜像，分开=独立偏好）同步远程默认模式（不改本机引擎设置）。
+    internal func setRemoteBusyEnterMode(_ mode: BusyEnterMode) {
+        guard busyEnterMode != mode else { return }
+        busyEnterMode = mode
+    }
+
+    /// 忙碌时发送：不清当前回复的 isSending / streamingDraft* / activity / activeSend*；
+    /// 草稿在官方 accepted=true 前保留，受理后按快照精确移除，失败按快照恢复（不覆盖用户新输入）。
+    private func sendWhileBusy(text: String,
+                               images: [Data],
+                               files: [PendingFileAttachment],
+                               draftKey: String,
+                               mode: BusyEnterMode) {
+        guard capabilities.canSend else {
+            setActionError("当前为远程只读模式，无法发送消息。")
+            return
+        }
+        guard !busySendInFlight else { return }
+        // 对齐本机输入栏：生成中不执行斜杠命令（远程命令同样不支持）。
+        guard !text.hasPrefix("/") else {
+            setActionError("生成中暂不能执行斜杠命令，请先停止或等当前回复完成后再发送。")
+            return
+        }
+        busySendInFlight = true
+        let draftTextSnapshot = draftStore.text(for: draftKey)
+        let draftImageSnapshot = draftStore.images(for: draftKey)
+        let restoreText = draftTextSnapshot.isEmpty ? text : draftTextSnapshot
+        let restoreImages = draftImageSnapshot.isEmpty
+            ? images.enumerated().map { index, data in
+                PendingImageAttachment(data: data,
+                                       mediaType: "image/jpeg",
+                                       name: "photo-\(index + 1).jpg")
+            }
+            : draftImageSnapshot
+        let localImages = restoreImages.map {
+            ChatImageAttachment.local(data: $0.data, name: $0.name, mediaType: $0.mediaType)
+        }
+        let context = RemoteBusySendContext(clientMessageId: UUID().uuidString.lowercased(),
+                                            text: text,
+                                            mode: mode,
+                                            draftKey: draftKey,
+                                            draftTextSnapshot: draftTextSnapshot,
+                                            draftImageSnapshot: draftImageSnapshot,
+                                            restoreText: restoreText,
+                                            restoreImages: restoreImages,
+                                            files: files,
+                                            localImages: localImages,
+                                            baselineSeq: max(history.lastSeq, liveMessages.compactMap(\.sourceSeq).max() ?? 0))
+        // 强持有 self 直到回执落定：页面 pop 后仍能按 accepted 正确消费/失败恢复草稿。
+        Task { @MainActor in
+            await self.performBusySend(context, images: images)
+            self.busySendInFlight = false
+        }
+    }
+
+    private func performBusySend(_ context: RemoteBusySendContext, images: [Data]) async {
+        do {
+            let client = try makeClient()
+            let outboundImages = try await prepareOutboundImages(images,
+                                                                 client: client,
+                                                                 sessionID: sessionID,
+                                                                 restoreImages: context.restoreImages)
+            let uploadedFiles = try await prepareOutboundFiles(context.files,
+                                                               client: client,
+                                                               sessionID: sessionID)
+            let sendText = composedRemotePromptText(context.text, files: uploadedFiles)
+            // 仅忙时发送显式下发 mode；普通发送仍由 performSend 走 mode: nil。
+            let reply = try await client.sendMessage(sessionId: sessionID,
+                                                     text: sendText,
+                                                     mode: context.mode.rawValue,
+                                                     clientMessageId: context.clientMessageId,
+                                                     images: outboundImages)
+            if (reply["handledAs"] as? String) == "command" {
+                failBusySend(message: "生成中暂不能执行斜杠命令，请先停止或等当前回复完成后再发送。", context: context)
+                return
+            }
+            guard (reply["accepted"] as? Bool) == true else { throw AIHubDirectError.invalidResponse }
+            acceptBusySend(context)
+        } catch {
+            await handleBusySendFailure(error, context: context)
+        }
+    }
+
+    /// 官方已受理：精确移除本次发送的草稿部分、缓存本地图片、记录基线；消息若已落位（极快回显/送达核对）则不挂待发条。
+    private func acceptBusySend(_ context: RemoteBusySendContext) {
+        consumeAcceptedBusyDraft(context)
+        cleanupStagedFiles(context.files)
+        localSentImagesByClientID[context.clientMessageId] = context.localImages
+        busySendBaselineSeq[context.clientMessageId] = context.baselineSeq
+        if context.mode == .steer {
+            let currentTurn = [rawLiveActivityGroup?.turn, streamingDraftTurn].compactMap { $0 }.max()
+            steerInterruptBaselineTurn = max(steerInterruptBaselineTurn ?? 0, currentTurn ?? Int.max)
+        }
+        let pending = PendingBusySend(id: context.clientMessageId,
+                                      sessionID: sessionID,
+                                      text: context.text,
+                                      images: context.localImages,
+                                      mode: context.mode,
+                                      createdAt: Date())
+        if isBusySendAlreadyLanded(pending) {
+            busySendBaselineSeq.removeValue(forKey: context.clientMessageId)
+        } else {
+            pendingBusySends.append(pending)
+        }
+        if transientErrorText != nil { transientErrorText = nil }
+    }
+
+    /// 受理后回执可能晚于 SSE `user/message`：落位检查避免追加一条永远不会被清掉的待发条。
+    private func isBusySendAlreadyLanded(_ pending: PendingBusySend) -> Bool {
+        let baseline = busySendBaselineSeq[pending.id] ?? 0
+        for item in history.items where item.role == "user" {
+            if let cid = normalizedClientMessageID(item.clientMessageId), cid == pending.id { return true }
+            if item.seq > baseline, Self.busySendTextMatches(pending.text, item.text) { return true }
+        }
+        for live in liveMessages where live.role == .user {
+            if let seq = live.sourceSeq, seq <= baseline { continue }
+            if Self.busySendTextMatches(pending.text, live.text) { return true }
+        }
+        return false
+    }
+
+    /// 把已受理的发送内容从草稿移除：只移除快照里的正文前缀与附件；保留等待回执期间用户新输入/新附件。
+    private func consumeAcceptedBusyDraft(_ context: RemoteBusySendContext) {
+        objectWillChange.send()
+        let key = context.draftKey
+        var currentText = draftStore.text(for: key)
+        if currentText == context.draftTextSnapshot {
+            currentText = ""
+        } else if !context.draftTextSnapshot.isEmpty, currentText.hasPrefix(context.draftTextSnapshot) {
+            currentText = String(currentText.dropFirst(context.draftTextSnapshot.count))
+        }
+        if currentText != draftStore.text(for: key) {
+            draftStore.setText(currentText, for: key)
+        }
+        let sentImageIDs = Set(context.draftImageSnapshot.map(\.id))
+        if !sentImageIDs.isEmpty {
+            for image in draftStore.images(for: key) where sentImageIDs.contains(image.id) {
+                draftStore.removeImage(id: image.id, for: key)
+            }
+        }
+        let sentFileIDs = Set(context.files.map(\.id))
+        if !sentFileIDs.isEmpty {
+            for file in draftStore.files(for: key) where sentFileIDs.contains(file.id) {
+                draftStore.removeFile(id: file.id, for: key)
+            }
+        }
+    }
+
+    /// 失败/拒绝后回填草稿：只补缺失内容，不覆盖用户等待回执期间新输入的文字与附件（对齐本机 restoreFailedDraft）。
+    private func restoreFailedBusyDraft(_ context: RemoteBusySendContext) {
+        guard !context.restoreText.isEmpty || !context.restoreImages.isEmpty || !context.files.isEmpty else { return }
+        objectWillChange.send()
+        let key = context.draftKey
+        if !context.restoreText.isEmpty {
+            let currentText = draftStore.text(for: key)
+            if currentText.isEmpty {
+                draftStore.setText(context.restoreText, for: key)
+            } else if !currentText.hasPrefix(context.restoreText) {
+                let separator = context.restoreText.hasSuffix("\n") ? "" : "\n"
+                draftStore.setText(context.restoreText + separator + currentText, for: key)
+            }
+        }
+        let currentImageIDs = Set(draftStore.images(for: key).map(\.id))
+        let missingImages = context.restoreImages.filter { !currentImageIDs.contains($0.id) }
+        if !missingImages.isEmpty {
+            draftStore.appendImages(missingImages, for: key)
+        }
+        let currentFileIDs = Set(draftStore.files(for: key).map(\.id))
+        let missingFiles = context.files.filter { !currentFileIDs.contains($0.id) }
+        if !missingFiles.isEmpty {
+            draftStore.appendFiles(missingFiles, for: key)
+        }
+    }
+
+    /// 忙时发送失败：只撤本次快照/缓存并报真实错误；不动当前回复的 isSending / 流式草稿 / 活动 / activeSend*。
+    private func failBusySend(message: String, context: RemoteBusySendContext) {
+        busySendBaselineSeq.removeValue(forKey: context.clientMessageId)
+        localSentImagesByClientID.removeValue(forKey: context.clientMessageId)
+        // 暂存文件副本仍被恢复后的草稿引用：此处不清理 localFileURL。
+        restoreFailedBusyDraft(context)
+        setActionError(message)
+    }
+
+    private func handleBusySendFailure(_ error: Error, context: RemoteBusySendContext) async {
+        guard let hub = error as? AIHubDirectError else {
+            await resolveBusySendUncertainty(error, context: context)
+            return
+        }
+        switch hub {
+        case .http(let status, let code, _, _):
+            if status == 403 {
+                downgradeToReadOnly()
+                failBusySend(message: "发送被拒绝：\(hub.localizedDescription)", context: context)
+            } else if status == 404 || code == "session-not-found" {
+                failBusySend(message: "会话不存在或已在电脑端删除，无法发送。", context: context)
+            } else if status >= 500 {
+                await resolveBusySendUncertainty(hub, context: context)
+            } else {
+                failBusySend(message: "发送失败：\(hub.localizedDescription)", context: context)
+            }
+        case .permissionDenied:
+            downgradeToReadOnly()
+            failBusySend(message: "发送被拒绝：\(hub.localizedDescription)", context: context)
+        case .outsideAllowed, .sessionActive, .rateLimited,
+             .unauthorized, .invalidCredentials, .invalidBaseURL, .invalidRequest:
+            failBusySend(message: "发送失败：\(hub.localizedDescription)", context: context)
+        case .network, .invalidResponse, .invalidTicket, .decryptionFailed, .unsupportedCompression:
+            await resolveBusySendUncertainty(hub, context: context)
+        }
+    }
+
+    /// 结果不明（网络/5xx/响应不可解码）：按同一 clientMessageId 核对投递；已送达按受理处理，否则恢复草稿。
+    private func resolveBusySendUncertainty(_ error: Error, context: RemoteBusySendContext) async {
+        do {
+            let client = try makeClient()
+            let reply = try await client.getDelivery(sessionId: sessionID, clientMessageId: context.clientMessageId)
+            if (reply["delivered"] as? Bool) == true {
+                acceptBusySend(context)
+                return
+            }
+            failBusySend(message: "消息未送达电脑端，已恢复草稿。", context: context)
+        } catch {
+            failBusySend(message: "发送结果尚未确认（\(errorMessage(of: error))），已恢复草稿；请先核对电脑端对话再重试。", context: context)
+        }
+    }
+
+    // MARK: - 忙时发送对账（历史/SSE 到达后移除已落位的待发条）
+
+    /// 历史用户项匹配：优先 clientMessageId 精确匹配；文本兜底要求 seq 在受理基线之后，并容忍远程文件附带的 `@路径` 说明。
+    private static func busySendTextMatches(_ pendingText: String, _ itemText: String) -> Bool {
+        let expected = pendingText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !expected.isEmpty else { return false }
+        let actual = itemText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if actual == expected { return true }
+        return actual.hasPrefix(expected + "\n\n已上传文件（电脑端收件箱")
+    }
+
+    /// 权威历史更新后对账（historyItemsDidChange → 首屏/刷新/resync/翻页/turn 结束后的 refreshRemote）。
+    internal func reconcilePendingBusySendsWithHistory(_ items: [RemoteHistoryItem]) {
+        guard !pendingBusySends.isEmpty else { return }
+        let sid = sessionID
+        var removedIDs: [String] = []
+        let kept = pendingBusySends.filter { pending in
+            guard pending.sessionID == sid else { return true }
+            let baseline = busySendBaselineSeq[pending.id] ?? 0
+            let matched = items.contains { item in
+                guard item.role == "user" else { return false }
+                if let cid = normalizedClientMessageID(item.clientMessageId), cid == pending.id { return true }
+                return item.seq > baseline && Self.busySendTextMatches(pending.text, item.text)
+            }
+            if matched { removedIDs.append(pending.id) }
+            return !matched
+        }
+        guard !removedIDs.isEmpty else { return }
+        pendingBusySends = kept
+        for id in removedIDs { busySendBaselineSeq.removeValue(forKey: id) }
+    }
+
+    /// SSE `user/message` 到达：按 clientMessageId（含 `mobile:` rpcId）精确移除；
+    /// 无精确命中时才用文本兜底，且要求事件 seq 严格大于该条待发条的受理基线（与历史侧一致）；
+    /// 事件无 seq（重连/乱序）时保守地不靠文本删除，等 cid 精确命中或历史刷新对账。
+    internal func reconcilePendingBusySendOnLiveUserMessage(clientMessageId: String?, text: String, seq: Int?) {
+        guard !pendingBusySends.isEmpty else { return }
+        let exactHit = clientMessageId.map { cid in
+            pendingBusySends.contains { $0.sessionID == sessionID && $0.id == cid }
+        } ?? false
+        var removedIDs: [String] = []
+        for pending in pendingBusySends where pending.sessionID == sessionID {
+            if let cid = clientMessageId, cid == pending.id {
+                removedIDs.append(pending.id)
+            } else if !exactHit, let seq {
+                // 文本兜底：仅在无精确命中、事件带 seq 且严格晚于该条受理基线时使用，避免同文旧消息/回放提前删待发条。
+                let baseline = busySendBaselineSeq[pending.id] ?? 0
+                if seq > baseline, Self.busySendTextMatches(pending.text, text) {
+                    removedIDs.append(pending.id)
+                }
+            }
+        }
+        guard !removedIDs.isEmpty else { return }
+        let removedSet = Set(removedIDs)
+        pendingBusySends.removeAll { removedSet.contains($0.id) }
+        for id in removedIDs { busySendBaselineSeq.removeValue(forKey: id) }
     }
 
     // MARK: - 停止（仅请求取消；等 turn/end 决定状态）

@@ -329,35 +329,137 @@ struct SettingsSendingPage: View {
         })
     }
 
+    private var scopeSelection: Binding<SendingBehaviorScope> {
+        Binding(get: { settings.sendingBehaviorScope }, set: { scope in
+            guard scope != settings.sendingBehaviorScope else { return }
+            settings.sendingBehaviorScope = scope
+            if scope == .unified {
+                // separate → unified：统一以本机 DSH 引擎值为准；分开态远程偏好（separateRemoteBusyEnterMode）原样保留，不写入。
+                settings.remoteBusyEnterMode = chat.busyEnterMode
+                busyNotice = nil
+                busyError = nil
+            } else {
+                // unified → separate：恢复用户之前分开态保存的远程偏好（不沿用统一态镜像值）。
+                settings.remoteBusyEnterMode = settings.separateRemoteBusyEnterMode
+                busyNotice = nil
+                busyError = nil
+            }
+        })
+    }
+
+    private var remoteBusySelection: Binding<BusyEnterMode> {
+        Binding(get: { settings.separateRemoteBusyEnterMode }, set: { mode in
+            guard mode != settings.separateRemoteBusyEnterMode else { return }
+            // 分开态偏好单独持久化；同时同步有效值，供 RemoteChatView / 设置首页摘要读取。
+            settings.separateRemoteBusyEnterMode = mode
+            if settings.remoteBusyEnterMode != mode { settings.remoteBusyEnterMode = mode }
+            busyNotice = nil
+            busyError = nil
+        })
+    }
+
     var body: some View {
         SettingsDetailScaffold(title: "发送行为") {
             VStack(alignment: .leading, spacing: HMSettingsTokens.sectionSpacing) {
-                HMSettingsGroup(
-                    header: "生成中发送",
-                    footer: "保存时写入官方 ui-conversation.busyEnter，并回读 settings/describe 确认；失败保留旧值。发送时作为 session/prompt 的 mode 字段。"
-                ) {
-                    HMSettingControlBlock(title: "默认方式") {
-                        HMSegmentedPicker(
-                            options: BusyEnterMode.allCases,
-                            selection: busySelection,
-                            title: { $0.title },
-                            icon: { $0.icon }
-                        )
-                        .disabled(chat.busyEnterSaving)
-                        .opacity(chat.busyEnterSaving ? 0.55 : 1)
-                    }
-                    HMSettingsDivider(inset: .control)
-                    statusArea
+                scopeGroup
+                if settings.sendingBehaviorScope == .unified {
+                    busyEnterGroup(
+                        header: "生成中发送",
+                        footer: "保存时写入官方 ui-conversation.busyEnter，并回读 settings/describe 确认；失败保留旧值。发送时作为 mode 字段（本机 session/prompt、远程 session/send）；本机与远程会话共用这一设置（远程宿主需支持忙时发送，宿主不支持时按其默认语义处理）。",
+                        selection: busySelection
+                    )
+                } else {
+                    busyEnterGroup(
+                        header: "本机",
+                        footer: "只影响本机手机上的 DSH 对话：保存时写入官方 ui-conversation.busyEnter，并回读 settings/describe 确认；失败保留旧值。远程电脑使用下方自己的设置。",
+                        selection: busySelection
+                    )
+                    remoteBusyGroup
                 }
-
-                HMSettingsGroup(header: "两种方式的区别", footer: "生成中且草稿非空时，输入栏会并排显示本次模式胶囊、发送按钮与停止按钮。默认跟随这里的设置；点胶囊可临时改为相反模式，仅对本次发送生效。") {
-                    modeExplainRow(mode: .queue)
-                    HMSettingsDivider()
-                    modeExplainRow(mode: .steer)
-                }
+                differenceGroup
             }
         }
-        .task { await chat.refreshBusyEnterSetting() }
+        .task {
+            await chat.refreshBusyEnterSetting()
+            if settings.sendingBehaviorScope == .unified {
+                if settings.remoteBusyEnterMode != chat.busyEnterMode {
+                    settings.remoteBusyEnterMode = chat.busyEnterMode
+                }
+            } else if settings.remoteBusyEnterMode != settings.separateRemoteBusyEnterMode {
+                // 分开态：有效值与独立偏好保持一致（只修有效值，不改分开态偏好）。
+                settings.remoteBusyEnterMode = settings.separateRemoteBusyEnterMode
+            }
+        }
+    }
+
+    private var scopeGroup: some View {
+        HMSettingsGroup(
+            header: "作用范围",
+            footer: "统一设置：本机与远程共用同一套生成中发送方式，远程默认跟随本机 DSH 引擎的 ui-conversation.busyEnter。分开设置：本机仍用 DSH 引擎设置，远程单独保存一套；分开态的远程偏好独立保存，切回统一再切到分开仍会恢复。远程偏好保存在本机 App、随每次远程发送下发，不修改电脑端 DSH 设置。仅对支持忙时发送（queue/steer）的远程宿主生效：宿主不支持时不会自动隐藏入口，可能提示发送失败，或由宿主按自己的默认方式（通常为排队）处理。"
+        ) {
+            HMSettingControlBlock(title: "发送行为作用域", subtitle: settings.sendingBehaviorScope.detail) {
+                HMSegmentedPicker(
+                    options: SendingBehaviorScope.allCases,
+                    selection: scopeSelection,
+                    title: { $0.title }
+                )
+            }
+        }
+    }
+
+    private func busyEnterGroup(header: String,
+                                footer: String,
+                                selection: Binding<BusyEnterMode>) -> some View {
+        return HMSettingsGroup(header: header, footer: footer) {
+            HMSettingControlBlock(title: "默认方式") {
+                HMSegmentedPicker(
+                    options: BusyEnterMode.allCases,
+                    selection: selection,
+                    title: { $0.title },
+                    icon: { $0.icon }
+                )
+                .disabled(chat.busyEnterSaving)
+                .opacity(chat.busyEnterSaving ? 0.55 : 1)
+            }
+            HMSettingsDivider(inset: .control)
+            statusArea
+        }
+    }
+
+    private var remoteBusyGroup: some View {
+        HMSettingsGroup(
+            header: "远程",
+            footer: "远程偏好保存在本机 App，每次远端生成中发送以 mode 下发；不修改电脑端 DSH 设置。仅对支持忙时发送（queue/steer）的远程宿主生效：宿主不支持时不会自动隐藏入口，可能提示发送失败，或由宿主按自己的默认方式（通常为排队）处理。"
+        ) {
+            HMSettingControlBlock(title: "默认方式") {
+                HMSegmentedPicker(
+                    options: BusyEnterMode.allCases,
+                    selection: remoteBusySelection,
+                    title: { $0.title },
+                    icon: { $0.icon }
+                )
+            }
+            HMSettingsDivider(inset: .control)
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(HMColor.success)
+                    .frame(width: 6, height: 6)
+                Text("当前生效：远程默认「\(settings.separateRemoteBusyEnterMode.title)」")
+                Spacer(minLength: 0)
+            }
+            .font(.system(size: 14, weight: .regular))
+            .foregroundStyle(HMColor.textSecondary)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+        }
+    }
+
+    private var differenceGroup: some View {
+        HMSettingsGroup(header: "两种方式的区别", footer: "生成中且草稿非空时，输入栏会并排显示本次模式胶囊、发送按钮与停止按钮。默认跟随这里的设置；点胶囊可临时改为相反模式，仅对本次发送生效。") {
+            modeExplainRow(mode: .queue)
+            HMSettingsDivider()
+            modeExplainRow(mode: .steer)
+        }
     }
 
     /// 单槽位状态反馈：错误优先于成功，无终态反馈时显示当前生效行（含保存中进度）。
@@ -421,6 +523,10 @@ struct SettingsSendingPage: View {
         HMHaptics.select()
         do {
             try await chat.setBusyEnterMode(mode)
+            if settings.sendingBehaviorScope == .unified {
+                // 统一作用域：保存成功后把已回读确认的引擎值镜像为远程默认。
+                settings.remoteBusyEnterMode = chat.busyEnterMode
+            }
             HMHaptics.success()
             withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
                 busyNotice = "已保存并回读官方设置：生成中默认「\(mode.title)」"

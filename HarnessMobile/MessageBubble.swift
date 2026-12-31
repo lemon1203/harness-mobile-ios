@@ -58,7 +58,10 @@ struct MessageBubble: View {
                                               onLoadStepDetail: onLoadStepDetail)
             }
             if !message.text.isEmpty {
-                HMMarkdownText(text: message.text, isStreaming: isStreaming)
+                HMMarkdownText(text: message.text,
+                               isStreaming: isStreaming,
+                               revealID: message.id.uuidString,
+                               trackedTailID: message.id)
             }
             if message.isTurnTail, let footer = message.footer {
                 usageFooter(footer)

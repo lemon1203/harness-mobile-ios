@@ -67,6 +67,17 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     @Published internal(set) var isSending = false {
         didSet { if oldValue != isSending { rebuildMessagesSnapshot() } }
     }
+    /// 生成中已受理（`session/send` 回执 accepted，mode=queue/steer）、尚未在对话流中落位的发送。
+    /// 仅用于底部待发条展示与对账；不改当前回复的 isSending / streamingDraft* / activeSend 状态。
+    @Published internal(set) var pendingBusySends: [PendingBusySend] = []
+    /// 远程忙时发送请求在途（上传/等待回执）；与当前回复的 isSending 相互独立。
+    @Published internal(set) var busySendInFlight = false
+    /// 远程会话默认的生成中发送方式（由 RemoteChatView 跟随 AppSettings.effectiveRemoteBusyEnterMode 同步；输入栏胶囊可临时覆盖本次）。
+    @Published var busyEnterMode: BusyEnterMode = .queue
+    /// 繁忙发送对账基线：clientMessageId → 受理时已知最大 seq（文本兜底匹配只认基线之后的新消息）。
+    internal var busySendBaselineSeq: [String: Int] = [:]
+    /// steer 打断的旧 turn 基线：旧轮迟到的 turn/end 不得关闭已开始的新轮流式状态。
+    internal var steerInterruptBaselineTurn: Int?
     @Published internal(set) var optimisticSends: [OptimisticSend] = [] {
         didSet { if oldValue != optimisticSends { rebuildMessagesSnapshot() } }
     }

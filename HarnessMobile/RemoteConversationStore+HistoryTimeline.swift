@@ -60,6 +60,7 @@ extension RemoteConversationStore {
             startMissingRemoteAttachmentLoads(for: delta.changedItems)
         }
         rebuildMessagesSnapshot()
+        reconcilePendingBusySendsWithHistory(items)
     }
 
     private func deltaFlipsTimelineVisibility(_ delta: RemoteHistoryStore.ItemsDelta) -> Bool {
@@ -562,9 +563,6 @@ extension RemoteConversationStore {
     var hasMoreHistory: Bool { history.hasMore }
     var isLoadingOlderHistory: Bool { history.isLoadingOlder || olderLoadInFlight }
     var olderHistoryError: String? { history.olderErrorMessage }
-    var pendingBusySends: [PendingBusySend] { [] }
-    var busySendInFlight: Bool { false }
-    var busyEnterMode: BusyEnterMode { .queue }
     var usesExplicitOlderHistoryLoading: Bool { true }
     var showsLiveActivityBlock: Bool {
         guard let group = rawLiveActivityGroup else { return false }

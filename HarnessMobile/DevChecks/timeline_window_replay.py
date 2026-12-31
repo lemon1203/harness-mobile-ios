@@ -195,6 +195,20 @@ def main() -> None:
     assert simulate_jump_scroll(400, 800, scroll_to_succeeds=False) == 1
     print("PASS jump scroll retry stops on success or short content")
 
+    # 10) 有界窗口延迟裁剪的「下方余量」让路门（镜像 ChatView+Timeline.expandOlderWindow）：
+    #     视口下方不足一屏且窗口未超硬上限（MAX_ROWS + 96 = 144 行）时先不裁，避免短行时
+    #     trim 把 contentOffset 夹回新底边；超硬上限后强制裁剪保证有界。
+    def can_trim_tail(below: float, bounds: float, count: int) -> bool:
+        if below > bounds:
+            return True
+        return count > MAX_ROWS + 96
+
+    assert can_trim_tail(800.0, 850.0, 96) is False, "短行窗口 96 行且下方不足一屏应让路"
+    assert can_trim_tail(900.0, 850.0, 64) is True, "下方余量足应立即裁剪"
+    assert can_trim_tail(10.0, 850.0, 144) is False, "到硬上限这一轮仍让路"
+    assert can_trim_tail(10.0, 850.0, 145) is True, "超过硬上限强制裁剪保证有界"
+    print("PASS bounded-window tail-trim defer gate (below slack + hard cap)")
+
     print("ALL TIMELINE WINDOW REPLAY CHECKS PASSED")
 
 

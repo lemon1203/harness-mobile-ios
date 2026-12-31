@@ -20,6 +20,7 @@ struct RemoteChatView: View {
     var onFirstContentReady: (() -> Void)? = nil
     @EnvironmentObject private var taskNotifications: TaskNotificationCoordinator
     @EnvironmentObject private var taskNotificationPreferences: TaskNotificationPreferences
+    @EnvironmentObject private var settings: AppSettings
     @Environment(\.dismiss) private var dismiss
     @State private var activeSheet: RemoteChatSheet?
     @State private var infoSheetFocus: HMSessionInfoFocus? = nil
@@ -157,6 +158,13 @@ struct RemoteChatView: View {
         }
         .onChange(of: store.isSending) { oldValue, newValue in
             handleRemoteSendingChange(from: oldValue, to: newValue)
+        }
+        .onAppear {
+            // 远程默认生成中发送方式跟随本机 App 偏好（统一作用域下由本机引擎值镜像而来；不改电脑端 DSH 设置）。
+            store.setRemoteBusyEnterMode(settings.effectiveRemoteBusyEnterMode)
+        }
+        .onChange(of: settings.effectiveRemoteBusyEnterMode) { _, newValue in
+            store.setRemoteBusyEnterMode(newValue)
         }
         .onReceive(remoteStatePublisher) { _ in
             // objectWillChange 在 @Published willSet 发出；异步读变更后的派生摘要，仅影响本页的字段变化才重算 body。

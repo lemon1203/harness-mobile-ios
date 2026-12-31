@@ -53,14 +53,16 @@ struct AgentCapabilities: Equatable {
     /// 远程只读历史首版能力：仅读取/分页/手动刷新，所有写入口关闭。
     static let aiHubReadOnly = AgentCapabilities()
 
-    /// AI Hub 直连可写档：可发送文本/图片/文件附件、可停止、可作答审批与提问；不支持本地专属 UI 与排队/插话。
+    /// AI Hub 直连可写档：可发送文本/图片/文件附件、可停止、可作答审批与提问；
+    /// 插件 `session/send` 已支持 `mode=queue|steer`，故生成中排队/插话同样可用（不支持本地专属 UI）。
     static let aiHubWritable = AgentCapabilities(
         canSend: true,
         canStop: true,
         canRespondApproval: true,
         canRespondQuestion: true,
         supportsComposerAttachments: true,
-        supportsFileAttachments: true
+        supportsFileAttachments: true,
+        supportsBusySend: true
     )
 }
 

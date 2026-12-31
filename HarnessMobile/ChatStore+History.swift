@@ -121,10 +121,20 @@ extension ConversationStore {
     private func rebuildMessagesFromHistory() {
         let savedErrorText = errorText
         let savedPendingApproval = pendingApproval
+        // 重放 historyEvents 里的旧轮 turn/end 会把 isSending 置 false，旧轮 turn/end 也会覆盖
+        // 当前 turn 的结束态；重建前保存、重放后无条件恢复，保证生成中翻页不会让流式态"假结束"。
+        let savedIsSending = isSending
+        let savedTurnStartedAt = turnStartedAt
+        let savedTurnEndedAt = turnEndedAt
+        let savedLastTurnFailed = lastTurnFailed
         resetMessageDerivedStateForHistory()
         for event in historyEvents {
             applyEvent(event, fromSnapshot: true)
         }
+        isSending = savedIsSending
+        turnStartedAt = savedTurnStartedAt
+        turnEndedAt = savedTurnEndedAt
+        lastTurnFailed = savedLastTurnFailed
         errorText = savedErrorText
         pendingApproval = savedPendingApproval
     }
@@ -162,10 +172,12 @@ extension ConversationStore {
 
 
     /// 向更早翻一页官方 `session/page`（冷读安全、消息对齐）；成功后按 seq 升序去重 prepend 并重建派生时间线。
-    /// 生成中 / 有在途繁忙发送时不翻页；新 snapshot、切换/新建会话或清空后旧请求结果按 generation 丢弃。
+    /// 生成长回复期间也允许翻页（read-only 分页与流式互不阻塞；重建前暂存 live 流式态、重建后接回）；
+    /// 有在途繁忙发送（pendingBusySends / busySendInFlight）时不翻页；新 snapshot、切换/新建会话或清空后
+    /// 旧请求结果按 generation 丢弃；请求期间首条 seq 变化则不拼接（防并发 prepend 错位）。
     @discardableResult
     func loadOlderHistory() async -> Bool {
-        guard !isSending, pendingBusySends.isEmpty, !busySendInFlight else { return false }
+        guard pendingBusySends.isEmpty, !busySendInFlight else { return false }
         guard hasMoreHistory, !isLoadingOlderHistory else { return false }
         guard let client, let sid = sessionId else {
             olderHistoryError = "当前没有可加载历史的会话。"
@@ -203,7 +215,7 @@ extension ConversationStore {
             ]
             let reply = try await client.call("session/page", args: ["request": request]) as? JSONObject
             guard !Task.isCancelled, generation == historyGeneration, sessionId == sid else { return false }
-            guard !isSending, pendingBusySends.isEmpty, !busySendInFlight else { return false }
+            guard pendingBusySends.isEmpty, !busySendInFlight else { return false }
             guard let reply,
                   let records = reply["records"] as? [JSONObject],
                   let more = reply["hasMore"] as? Bool else {
@@ -233,11 +245,17 @@ extension ConversationStore {
             }
             added.sort { $0.seq < $1.seq }
             historyEvents.insert(contentsOf: added.map { $0.event }, at: 0)
+            // 生成中翻页：rebuildMessagesFromHistory() 会清空 messages 并只重放 historyEvents，而进行中的
+            // 助手正文 / 推理 / 工具参数来自 assistant-stream 增量（不在 historyEvents 里）。先落定 75ms 缓冲、
+            // 暂存 live 流式态，重建后接回——流式气泡与过程块不中断，最终 assistant/message 落定时仍按
+            // liveAssistantId 原地替换正文，不产生重复气泡。
+            let liveSnapshot: LocalLiveStreamSnapshot? = isSending ? captureLocalLiveStreamSnapshot() : nil
             // 更早页拼入后全量重建分桶并整表失效缓存（头部无 turn 事件的归属可能改变）。
             rebuildHistoryEventIndexes()
             hasMoreHistory = more
             olderHistoryError = nil
             rebuildMessagesFromHistory()
+            if let liveSnapshot { restoreLocalLiveStreamSnapshot(liveSnapshot) }
             loadMissingAttachments(sessionID: sid)
             return true
         } catch is CancellationError {
@@ -247,6 +265,90 @@ extension ConversationStore {
             olderHistoryError = "加载更早的消息失败：\(error.localizedDescription)"
             return false
         }
+    }
+
+    /// 生成中翻页重建时暂存的 live 流式状态（见 `loadOlderHistory`）。
+    private struct LocalLiveStreamSnapshot {
+        let liveMessage: ChatMessage?
+        let wasSending: Bool
+        let liveAssistantId: UUID?
+        let activeProcessTurn: Int?
+        let turnStartedAt: Date?
+        let turnEndedAt: Date?
+        let lastTurnFailed: Bool
+        let liveThinkStepIDsByBlockIndex: [Int: String]
+        let liveThinkRawByID: [String: String]
+        let liveChunkToolCallIDByIndex: [Int: String]
+        let liveChunkActiveToolCallID: String?
+        let officialLiveOrderByStepID: [String: Int]
+        let officialLiveOrderByReplyID: [String: Int]
+        let officialLiveOrderCounter: Int
+        let liveProcessGroup: ConversationActivityGroup?
+        let activityItems: [ActivityItem]
+        let activityIndexByCallId: [String: Int]
+        let toolCalls: [String: (name: String, detail: String)]
+        let reasoningIndex: Int?
+    }
+
+    private func captureLocalLiveStreamSnapshot() -> LocalLiveStreamSnapshot {
+        // 先把 75ms 合并缓冲落定进 live 气泡，避免重建丢掉最后一批增量。
+        flushLocalStreamBuffers()
+        let liveMessage = liveAssistantId.flatMap { id in messages.first(where: { $0.id == id }) }
+        return LocalLiveStreamSnapshot(
+            liveMessage: liveMessage,
+            wasSending: isSending,
+            liveAssistantId: liveAssistantId,
+            activeProcessTurn: activeProcessTurn,
+            turnStartedAt: turnStartedAt,
+            turnEndedAt: turnEndedAt,
+            lastTurnFailed: lastTurnFailed,
+            liveThinkStepIDsByBlockIndex: liveThinkStepIDsByBlockIndex,
+            liveThinkRawByID: liveThinkRawByID,
+            liveChunkToolCallIDByIndex: liveChunkToolCallIDByIndex,
+            liveChunkActiveToolCallID: liveChunkActiveToolCallID,
+            officialLiveOrderByStepID: officialLiveOrderByStepID,
+            officialLiveOrderByReplyID: officialLiveOrderByReplyID,
+            officialLiveOrderCounter: officialLiveOrderCounter,
+            liveProcessGroup: activeProcessTurn.flatMap { processGroupsByTurn[$0] },
+            activityItems: activityItems,
+            activityIndexByCallId: activityIndexByCallId,
+            toolCalls: toolCalls,
+            reasoningIndex: reasoningIndex
+        )
+    }
+
+    private func restoreLocalLiveStreamSnapshot(_ snapshot: LocalLiveStreamSnapshot) {
+        // 重建已按历史事件恢复既有轮次与消息；live 轮次的正文 / 过程态以快照为准接回。
+        // 若最终 assistant/message 已落定并在重建中复用了同一 live ID，则不重复追加。
+        // 进行中状态（isSending / turnEndedAt / lastTurnFailed / turnStartedAt）无条件按快照恢复：
+        // 重建重放的旧页旧轮 turn/end 不得覆盖当前活动轮的运行态。
+        isSending = snapshot.wasSending
+        turnEndedAt = snapshot.turnEndedAt
+        lastTurnFailed = snapshot.lastTurnFailed
+        if let started = snapshot.turnStartedAt { turnStartedAt = started }
+        if let liveMessage = snapshot.liveMessage, !messages.contains(where: { $0.id == liveMessage.id }) {
+            messages.append(liveMessage)
+        }
+        if let liveID = snapshot.liveAssistantId,
+           messages.contains(where: { $0.id == liveID }),
+           liveAssistantId == nil {
+            liveAssistantId = liveID
+        }
+        if let turn = snapshot.activeProcessTurn {
+            activeProcessTurn = turn
+            if let group = snapshot.liveProcessGroup { processGroupsByTurn[turn] = group }
+        }
+        liveThinkStepIDsByBlockIndex = snapshot.liveThinkStepIDsByBlockIndex
+        liveThinkRawByID = snapshot.liveThinkRawByID
+        liveChunkToolCallIDByIndex = snapshot.liveChunkToolCallIDByIndex
+        liveChunkActiveToolCallID = snapshot.liveChunkActiveToolCallID
+        officialLiveOrderByStepID = snapshot.officialLiveOrderByStepID
+        officialLiveOrderByReplyID = snapshot.officialLiveOrderByReplyID
+        officialLiveOrderCounter = snapshot.officialLiveOrderCounter
+        activityItems = snapshot.activityItems
+        activityIndexByCallId = snapshot.activityIndexByCallId
+        toolCalls = snapshot.toolCalls
+        reasoningIndex = snapshot.reasoningIndex
     }
 
     /// 在当前已加载的可见消息中定位该轮第一条用户/助手消息（按 `turnOutline` 的 seq 区间上界与稳定 sourceSeq/UUID）。

@@ -58,6 +58,7 @@ struct NewSessionWelcome: View {
     }
 
     @State private var activePicker: WelcomePicker?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var controlsDisabled: Bool { config.controlsDisabled }
 
@@ -101,7 +102,7 @@ struct NewSessionWelcome: View {
 
                 if config.isChatMode, let description = config.chatModeDescription {
                     Text(description)
-                        .font(.system(size: 13, weight: .regular))
+                        .font(.system(size: 14, weight: .regular))
                         .foregroundStyle(HMColor.textSecondary)
                         .multilineTextAlignment(.center)
                         .padding(.top, 4)
@@ -109,7 +110,7 @@ struct NewSessionWelcome: View {
 
                 if let reason = config.disabledReason {
                     Text(reason)
-                        .font(.system(size: 12.5, weight: .regular))
+                        .font(.system(size: 13.5, weight: .medium))
                         .foregroundStyle(HMColor.warning)
                         .multilineTextAlignment(.center)
                         .fixedSize(horizontal: false, vertical: true)
@@ -128,16 +129,16 @@ struct NewSessionWelcome: View {
                                 config.onSuggestion?(suggestion.prompt)
                             } label: {
                                 Text(suggestion.title)
-                                    .font(.system(size: 14, weight: .regular))
+                                    .font(.system(size: 14, weight: .medium))
                                     .foregroundStyle(HMColor.textPrimary)
                                     .padding(.horizontal, 16)
-                                    .frame(height: 40)
-                                    .background(HMColor.control.opacity(0.45), in: Capsule())
-                                    .overlay(Capsule().strokeBorder(HMColor.control, lineWidth: 1))
+                                    .frame(height: 44)
+                                    .modifier(HMGlassCapsuleModifier(interactive: true))
                                     .contentShape(Capsule())
                             }
                             .buttonStyle(HMScaleButtonStyle())
                             .disabled(config.controlsDisabled || config.workspaceChoicesDisabled)
+                            .opacity(config.controlsDisabled || config.workspaceChoicesDisabled ? 0.4 : 1)
                             .accessibilityLabel("建议任务：\(suggestion.title)")
                         }
                     }
@@ -149,7 +150,7 @@ struct NewSessionWelcome: View {
 
             if let hint = config.footerHint {
                 Text(hint)
-                    .font(.system(size: 12.5, weight: .regular))
+                    .font(.system(size: 13.5, weight: .regular))
                     .foregroundStyle(HMColor.textSecondary)
                     .multilineTextAlignment(.center)
                     .padding(.top, 12)
@@ -168,18 +169,18 @@ struct NewSessionWelcome: View {
             if let label = config.presetLabel {
                 Button {
                     HMHaptics.tap()
-                    withAnimation(.easeOut(duration: 0.16)) {
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
                         activePicker = activePicker == .preset ? nil : .preset
                     }
                 } label: {
                     HStack(spacing: 5) {
-                        Text(label).font(.system(size: 13.5, weight: .medium)).lineLimit(1)
+                        Text(label).font(.system(size: 14, weight: .medium)).lineLimit(1)
                         Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
                     }
                     .foregroundStyle(HMColor.textPrimary)
                     .padding(.horizontal, 14)
-                    .frame(height: 36)
-                    .modifier(HMGlassCapsuleModifier())
+                    .frame(height: 44)
+                    .modifier(HMGlassCapsuleModifier(interactive: true))
                     .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
@@ -189,19 +190,19 @@ struct NewSessionWelcome: View {
 
             Button {
                 HMHaptics.tap()
-                withAnimation(.easeOut(duration: 0.16)) {
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
                     activePicker = activePicker == .workspace ? nil : .workspace
                 }
             } label: {
                 HStack(spacing: 5) {
-                    Image(systemName: "folder").font(.system(size: 12, weight: .medium))
-                    Text(config.workspaceLabel).font(.system(size: 13.5, weight: .medium)).lineLimit(1)
+                    Image(systemName: "folder").font(.system(size: 13, weight: .medium))
+                    Text(config.workspaceLabel).font(.system(size: 14, weight: .medium)).lineLimit(1)
                     Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
                 }
                 .foregroundStyle(HMColor.textPrimary)
                 .padding(.horizontal, 14)
-                .frame(height: 36)
-                .modifier(HMGlassCapsuleModifier())
+                .frame(height: 44)
+                .modifier(HMGlassCapsuleModifier(interactive: true))
                 .contentShape(Capsule())
             }
             .buttonStyle(.plain)
@@ -217,15 +218,15 @@ struct NewSessionWelcome: View {
             VStack(alignment: .leading, spacing: 0) {
                 if picker == .preset {
                     Text("模式 / 预设")
-                        .font(.system(size: 12, weight: .medium))
+                        .font(.system(size: 15, weight: .medium))
                         .foregroundStyle(HMColor.textSecondary)
                         .padding(.horizontal, 16)
                         .padding(.top, 10)
                         .padding(.bottom, 4)
                     if config.presets.isEmpty {
                         Text("当前电脑未返回可用预设")
-                            .font(.system(size: 13))
-                            .foregroundStyle(HMColor.textTertiary)
+                            .font(.system(size: 14))
+                            .foregroundStyle(HMColor.textSecondary)
                             .padding(.horizontal, 16)
                             .padding(.vertical, 10)
                     } else {
@@ -238,18 +239,18 @@ struct NewSessionWelcome: View {
                             } label: {
                                 HStack(spacing: 10) {
                                     Text(HMPresetDisplay.name(for: preset.id, officialName: preset.name))
-                                        .font(.system(size: 14, weight: .regular))
+                                        .font(.system(size: 16.5, weight: .medium))
                                         .foregroundStyle(HMColor.textPrimary)
                                         .lineLimit(1)
                                     Spacer(minLength: 6)
                                     if active {
                                         Image(systemName: "checkmark")
-                                            .font(.system(size: 13, weight: .semibold))
+                                            .font(.system(size: 14, weight: .semibold))
                                             .foregroundStyle(HMColor.accent)
                                     }
                                 }
                                 .padding(.horizontal, 16)
-                                .frame(height: 42)
+                                .frame(height: 44)
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
@@ -266,10 +267,10 @@ struct NewSessionWelcome: View {
                         } label: {
                             HStack(spacing: 10) {
                                 Image(systemName: "folder.badge.plus")
-                                    .font(.system(size: 14, weight: .medium))
+                                    .font(.system(size: 16, weight: .medium))
                                     .frame(width: 20)
                                 Text("添加工作区")
-                                    .font(.system(size: 14, weight: .medium))
+                                    .font(.system(size: 16.5, weight: .medium))
                                     .foregroundStyle(HMColor.textPrimary)
                                 Spacer(minLength: 0)
                             }
@@ -284,7 +285,7 @@ struct NewSessionWelcome: View {
                         HMDivider(leadingInset: 16)
                     }
                     Text("工作区")
-                        .font(.system(size: 12, weight: .medium))
+                        .font(.system(size: 15, weight: .medium))
                         .foregroundStyle(HMColor.textSecondary)
                         .padding(.horizontal, 16)
                         .padding(.top, 8)
@@ -292,8 +293,8 @@ struct NewSessionWelcome: View {
 
                     if config.workspaces.isEmpty {
                         Text(config.onAddWorkspace == nil ? "暂无工作区" : "暂无工作区，点上方添加")
-                            .font(.system(size: 13))
-                            .foregroundStyle(HMColor.textTertiary)
+                            .font(.system(size: 14))
+                            .foregroundStyle(HMColor.textSecondary)
                             .padding(.horizontal, 16)
                             .padding(.vertical, 10)
                     } else {
@@ -307,18 +308,18 @@ struct NewSessionWelcome: View {
                             } label: {
                                 HStack(spacing: 10) {
                                     Text(ws.title)
-                                        .font(.system(size: 14, weight: .regular))
+                                        .font(.system(size: 16.5, weight: .medium))
                                         .foregroundStyle(HMColor.textPrimary)
                                         .lineLimit(1)
                                     Spacer(minLength: 6)
                                     if active {
                                         Image(systemName: "checkmark")
-                                            .font(.system(size: 13, weight: .semibold))
+                                            .font(.system(size: 14, weight: .semibold))
                                             .foregroundStyle(HMColor.accent)
                                     }
                                 }
                                 .padding(.horizontal, 16)
-                                .frame(height: 42)
+                                .frame(height: 44)
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
@@ -330,8 +331,8 @@ struct NewSessionWelcome: View {
             }
             .padding(.vertical, 8)
             .padding(.bottom, 4)
-            .frame(maxWidth: 280)
-            .modifier(HMGlassContainerModifier(cornerRadius: 20))
+            .frame(maxWidth: 300)
+            .modifier(HMGlassContainerModifier(cornerRadius: HMMetrics.radiusL))
             .shadow(color: HMColor.shadow, radius: 12, x: 0, y: 8)
             .padding(.top, 8)
         }

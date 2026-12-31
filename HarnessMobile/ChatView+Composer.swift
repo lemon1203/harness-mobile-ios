@@ -663,10 +663,13 @@ extension ChatView {
 
     @ViewBuilder
     private var sendOrStopButton: some View {
-        // 仅当确实有草稿可忙发送或忙发送在途时才占用主按钮；否则空闲生成要让位给 Stop。
-        if store.isSending && store.capabilities.supportsBusySend && !isRunningCommand
-            && (canSendBusy || store.busySendInFlight) {
-            if store.busySendInFlight {
+        // 忙时发送在途（含当前回复已结束、回执未落定的窗口）优先占用主按钮：Stop（当前回复仍在生成）或进度占位，
+        // 不落到普通发送按钮，避免回执落定前重复发送同一份草稿。
+        if !isRunningCommand && store.busySendInFlight {
+            if store.isSending && store.capabilities.canStop {
+                // 忙时发送上传/等待回执期间仍保留“停止生成”按钮：大图/文件上传时也能停止当前回复。
+                stopButton
+            } else {
                 ZStack {
                     Circle()
                         .fill(HMColor.ink)
@@ -677,19 +680,15 @@ extension ChatView {
                 }
                 .frame(width: 44, height: 44)
                 .accessibilityLabel("正在发送当前草稿")
-            } else if canSendBusy {
-                Button {
-                    sendBusyDraft()
-                } label: {
-                    sendCircle(enabled: true)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("以\(effectiveBusyMode.title)方式发送当前草稿")
-            } else {
-                sendCircle(enabled: false)
-                    .accessibilityLabel("当前不可发送")
-                    .accessibilityAddTraits(.isButton)
             }
+        } else if store.isSending && store.capabilities.supportsBusySend && !isRunningCommand && canSendBusy {
+            Button {
+                sendBusyDraft()
+            } label: {
+                sendCircle(enabled: true)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("以\(effectiveBusyMode.title)方式发送当前草稿")
         } else if store.isSending && store.capabilities.canStop {
             stopButton
         } else if isRunningCommand {

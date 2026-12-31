@@ -339,6 +339,10 @@ extension RemoteConversationStore {
                 officialLiveTimeline?.hasInterleavedInput = true
             }
             let clientID = clientMessageIdentity(message: messageObject, source: source)
+            // 忙时发送（queue/steer）落位：移除对应待发条；不改 optimistic / activeSend 等普通发送状态。
+            reconcilePendingBusySendOnLiveUserMessage(clientMessageId: clientID.flatMap { normalizedClientMessageID($0) },
+                                                      text: text,
+                                                      seq: seq)
             if let cid = clientID,
                let normalizedCID = normalizedClientMessageID(cid),
                let index = optimisticSends.firstIndex(where: { $0.clientMessageId == normalizedCID }) {
@@ -402,6 +406,17 @@ extension RemoteConversationStore {
             let reason = data["reason"] as? JSONObject
             let kind = stringValue(reason?["kind"]) ?? "completed"
             let endedTurn = intValue(data["turn"]) ?? rawLiveActivityGroup?.turn ?? streamingDraftTurn
+            let currentLiveTurn = [rawLiveActivityGroup?.turn, streamingDraftTurn].compactMap { $0 }.max()
+            if let endedTurn, let currentLiveTurn, currentLiveTurn > endedTurn,
+               let steerBaseline = steerInterruptBaselineTurn, endedTurn <= steerBaseline {
+                // steer 插话打断的旧轮迟到收口：只登记旧轮终态；新轮（turn > endedTurn）的流式状态/草稿/活动不受影响。
+                markTurnTerminal(turn: endedTurn, kind: kind, endedAt: eventTime)
+                if var raw = rawLiveActivityGroup, raw.turn == nil {
+                    raw.turn = endedTurn
+                    rawLiveActivityGroup = raw
+                }
+                break
+            }
             if let endedTurn {
                 markTurnTerminal(turn: endedTurn, kind: kind, endedAt: eventTime)
                 if var raw = rawLiveActivityGroup, raw.turn == nil {
@@ -460,6 +475,10 @@ extension RemoteConversationStore {
             didHandOffActiveSend = false
             activeRestoreSnapshot = nil
             sendTask = nil
+            // steer 后的新一轮（编号大于被打断旧轮）正常收口：退出旧轮迟到保护窗口。
+            if let steerBaseline = steerInterruptBaselineTurn, let endedTurn, endedTurn > steerBaseline {
+                steerInterruptBaselineTurn = nil
+            }
 
         case "session/live-steps":
             guard let sid = ConversationActivitySupport.stringValue(payload["sessionId"]),

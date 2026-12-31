@@ -1,12 +1,16 @@
 import SwiftUI
 
-// MARK: - 流式揭示（B2）
+// MARK: - 流式揭示（B2 修订：稳态打字节奏 + 首帧逐字 + 生成结束排水）
 //
 // 机制借自 OpenCode iOS ArrivingText / TranscriptTextReveal 的「完整文本先布局、只改绘制」：
 // - 已收到的全文照常解析与布局，未揭示的 glyph 只是不绘制（仍参与排版），因此不重排、不跳行；
-// - 只有当前流式消息的最后一段 prose 挂一个 30fps 的 TimelineView 时钟，按字符前沿推进；
-// - 新到达的块（代码 / 表格 / 列表 / 引用 / 后续段落）只做一次性 opacity 淡入，已存在的块不动；
-// - 完成 / reduceMotion / 离屏 / 消息身份变化 → 立即对齐全文并停表；历史消息不挂任何时钟。
+// - 只有当前流式消息「最后一个可揭示块」（prose / 列表末行 / 引用）挂 30fps TimelineView 时钟，按字符前沿推进；
+// - 新到达的块（代码 / 表格 / 分隔线）只做一次性 opacity 淡入，已存在的块不动；
+// - 生成中：稳态 baseRate=28 字符/秒，追赶封顶 maxRate=60 字符/秒（30fps 下每帧 ≤2 字；掉帧时 dt 封顶 0.1s，单帧最多 6 字），
+//   不再按 backlog/0.28s 无限提速，也不再到点硬截；
+// - 生成结束：未打完的剩余字符进入排水（drain）阶段，按 ≤drainMaxRate 继续打完再切普通 Text；
+// - reduceMotion / 离屏 / 消息替换 / 新消息到达 → 立即对齐全文并切普通 Text（不排水）；
+// - 历史消息不挂任何时钟、零额外开销。
 //
 // 注意：不改 `message.text` 真值、不改 SSE / 75ms 批窗、不做每帧 Markdown 重解析（解析仍只在
 // `HMMarkdownText.onChange(of: text)` 触发一次；本文件只读已解析好的 AttributedString）。
@@ -15,28 +19,66 @@ import SwiftUI
 
 /// 流式揭示前沿策略：`update` 在文本 / 状态变化时调用，`advance(now:)` 每帧调用并返回应显示字符数。
 ///
-/// 规则：
-/// - 消息身份变化（含首次 update）：重置并立即对齐 `revealed = received`，不重播旧动画；
-/// - `isStreaming == false` 或 `reduceMotion`：立即对齐全文并停表（active = false，advance 零开销）；
-/// - 正常流式：前沿以 `baseRate`（34 字符/秒）推进；backlog 超过 `maxLag`（0.28s）时按截止时间提速，
-///   保证任何字符最多落后 `maxLag`，不会无限落后，也不会整段突然弹出；
-/// - 单调不回退、永远不超过 received；received 回退（文本被重写）时同步收敛。
+/// 节奏参数：
+/// - `baseRate` 28 字符/秒：稳态打字速度（30fps 下每帧约 0.9 字，均匀一字一字）；
+/// - `maxRate` 60 字符/秒：流式追赶上限（30fps 下每帧 ≤2 字；掉帧时 dt 封顶 0.1s，单帧最多 6 字），不按 backlog 无限提速；
+/// - `maxLag` 1.5s：追赶窗口（软目标），到点不再硬截，只保持 maxRate 继续打；
+/// - 排水（drain）：生成结束后按 `drainRate`（finish 时按 backlog / drainTarget 定速，封顶 drainMaxRate）
+///   把剩余字符稳定打完；
+/// - 极端保护：积压 > `hardBacklogLimit`（20,000 字）或最老未揭示字符等待 > `hardLag`（120s）才强制对齐。
+///
+/// 首帧 / attach：
+/// - 首次观察（messageID nil → id）且正在流式：received ≤ `attachThreshold`（120）→ 从 0 开始逐字；
+///   received 更大（中途进入一个正在流式的消息）→ 只留尾部 `attachTail`（2）个字从当前位置打完，不重播整段；
+/// - 消息替换（非首次的 messageID 变化）、历史（isStreaming == false）、reduceMotion → 立即对齐全文；
+/// - 同一消息内换新的揭示目标（新 prose 段 / 新列表行）→ `restart` 从 0 开始。
 struct HMStreamRevealPolicy {
-    /// 正常揭示速度（字符/秒），落在 30–40 的设计区间内。
-    static let baseRate: Double = 34
-    /// 单个未揭示字符的最大停留时间（秒）：250–300ms 区间取 0.28。
-    static let maxLag: Double = 0.28
-    /// 单帧最大时间步长（秒）：暂停 / 后台恢复后不会一帧吞掉整段。
+    enum Phase {
+        case idle
+        case streaming
+        case draining
+    }
+
+    /// 稳态打字速度（字符/秒）。
+    static let baseRate: Double = 28
+    /// 流式追赶上限（字符/秒）：30fps 下每帧 ≤2 字；掉帧时单帧步长封顶 maxStep=0.1s（单帧最多 6 字）。
+    static let maxRate: Double = 60
+    /// 追赶窗口（秒，软目标）：超过后保持 maxRate，不硬截。
+    static let maxLag: Double = 1.5
+    /// 单帧最大时间步长（秒）。
     static let maxStep: Double = 0.1
+    /// 距上一帧超过该间隔（秒）视为离屏 / 暂停回来：首帧只建时间基准（dt = 0）。
+    static let resumeGap: Double = 0.5
+    /// 首次观察时 received 超过该值视为「中途 attach」，不从头重播。
+    static let attachThreshold: Int = 120
+    /// 中途 attach 时只留尾部这几个字从当前位置打完。
+    static let attachTail: Int = 2
+    /// 生成结束后排水剩余字符的目标时长（秒）。
+    static let drainTarget: Double = 2.0
+    /// 排水速率上限（字符/秒）：30fps 下每帧 ≤4 字；掉帧时单帧步长封顶 maxStep=0.1s（单帧最多 12 字）。
+    static let drainMaxRate: Double = 120
+    /// 极端积压保护：积压超过该字符数才强制对齐（远大于正常回复）。
+    static let hardBacklogLimit: Int = 20_000
+    /// 极端积压保护：最老未揭示字符等待超过该秒数才强制对齐。
+    static let hardLag: Double = 120
 
     private(set) var messageID: String?
     private(set) var received: Int = 0
     private(set) var revealed: Int = 0
-    private(set) var isActive: Bool = false
+    private(set) var phase: Phase = .idle
     /// 当前 backlog 开始的时间（调用方时钟，秒）；0 表示无 backlog。
     private(set) var backlogSince: TimeInterval = 0
     private(set) var lastTick: TimeInterval = 0
+    /// 排水阶段的固定速率（进入排水时按 backlog / drainTarget 定速）。
+    private(set) var drainRate: Double = 0
+    /// 进入排水阶段的时刻（调用方时钟）；0 = 尚未开始。hardLag 在排水阶段从此刻起算，
+    /// 而不是从最老未揭示字符的到达时间起算（长高速流下后者天然 >120s，会在排水首帧整块对齐）。
+    private(set) var drainSince: TimeInterval = 0
     private var carry: Double = 0
+
+    var isActive: Bool { phase != .idle }
+    var isDraining: Bool { phase == .draining }
+    var hasBacklog: Bool { revealed < received }
 
     /// 记录收到的字符数与运行状态；返回当前应显示的字符数。
     @discardableResult
@@ -44,63 +86,169 @@ struct HMStreamRevealPolicy {
                          isStreaming: Bool, reduceMotion: Bool) -> Int {
         let clamped = max(0, newReceived)
         if newMessageID != messageID {
-            // 新消息（含首次 update）：重置并直接对齐，不重播旧动画。
+            let firstObservation = messageID == nil
             messageID = newMessageID
             received = clamped
-            revealed = clamped
-            isActive = false
+            phase = .idle
             backlogSince = 0
             lastTick = 0
             carry = 0
-        }
-        received = clamped
-        if revealed > clamped { revealed = clamped }
-        if !isStreaming || reduceMotion {
-            isActive = false
+            drainRate = 0
+            drainSince = 0
+            if firstObservation && isStreaming && !reduceMotion {
+                // 正常新消息从 0 逐字；首次观察就有大段文本（中途进入正在流式的消息）→
+                // 只留尾部少量字从当前位置打完，不重播整段。
+                revealed = clamped > Self.attachThreshold ? max(0, clamped - Self.attachTail) : 0
+                phase = .streaming
+                return revealed
+            }
             revealed = clamped
+        } else {
+            received = clamped
+            if revealed > clamped { revealed = clamped }
+        }
+        if reduceMotion {
+            revealed = clamped
+            phase = .idle
             backlogSince = 0
             carry = 0
+            drainRate = 0
+            drainSince = 0
             return revealed
         }
-        isActive = true
+        if isStreaming {
+            phase = .streaming
+            return revealed
+        }
+        // 非流式（历史 / 已完成且未走排水）：立即对齐全文。
+        revealed = clamped
+        phase = .idle
+        backlogSince = 0
+        carry = 0
+        drainRate = 0
+        drainSince = 0
         return revealed
     }
 
+    /// 同一消息内出现新的揭示目标（新 prose 段 / 新列表行）：从 0 开始逐字，不套用中途 attach 启发式。
+    mutating func restart(received newReceived: Int, messageID newMessageID: String) {
+        messageID = newMessageID
+        received = max(0, newReceived)
+        revealed = 0
+        phase = .streaming
+        backlogSince = 0
+        lastTick = 0
+        carry = 0
+        drainRate = 0
+        drainSince = 0
+    }
+
+    /// 生成结束：还有未揭示字符 → 进入排水（限速打完，约 drainTarget 秒）；
+    /// reduceMotion / 已对齐 / 消息替换 → 立即对齐并停表。
+    @discardableResult
+    mutating func finish(received newReceived: Int, messageID newMessageID: String, reduceMotion: Bool) -> Int {
+        let clamped = max(0, newReceived)
+        if newMessageID != messageID {
+            messageID = newMessageID
+            received = clamped
+            revealed = clamped
+            phase = .idle
+            backlogSince = 0
+            lastTick = 0
+            carry = 0
+            drainRate = 0
+            drainSince = 0
+            return revealed
+        }
+        received = clamped
+        if revealed > clamped { revealed = clamped }
+        if reduceMotion || revealed >= clamped {
+            revealed = clamped
+            phase = .idle
+            backlogSince = 0
+            carry = 0
+            drainRate = 0
+            drainSince = 0
+            return revealed
+        }
+        if phase != .draining {
+            phase = .draining
+            drainSince = 0
+            // 进入排水时定速：剩余积压 / drainTarget，下限 baseRate、上限 drainMaxRate。
+            // 之后不再按积压重算（线性打完，不会因分母变小而指数拖尾）。
+            drainRate = min(Self.drainMaxRate,
+                            max(Self.baseRate, Double(clamped - revealed) / Self.drainTarget))
+        }
+        return revealed
+    }
+
+    /// 立即对齐全文并停表（离屏 / reduceMotion / 切会话 / 新消息 / 消息替换）。
+    mutating func snap(received newReceived: Int, messageID newMessageID: String) {
+        messageID = newMessageID
+        received = max(0, newReceived)
+        revealed = received
+        phase = .idle
+        backlogSince = 0
+        lastTick = 0
+        carry = 0
+        drainRate = 0
+        drainSince = 0
+    }
+
     /// 每帧推进。`now` 为单调递增的墙钟秒（TimelineView 的 `context.date.timeIntervalSinceReferenceDate`）。
-    /// 距上一帧超过 `maxLag` 的首帧只建时间基准（dt = 0），不把停顿时间算进推进；
-    /// 其余帧按 `min(gap, maxStep)` 推进（低帧率也逐帧前进，单帧步长封顶 `maxStep`）。
+    /// 距上一帧超过 `resumeGap` 的首帧只建时间基准（dt = 0）；其余帧按 min(gap, maxStep) 推进。
     /// 返回值单调不减、不超过 received。
     @discardableResult
     mutating func advance(now: TimeInterval) -> Int {
-        guard isActive else { return revealed }
+        guard phase != .idle else { return revealed }
         guard received > revealed else {
             backlogSince = 0
             carry = 0
             lastTick = now
+            if phase == .draining {
+                phase = .idle
+                drainRate = 0
+                drainSince = 0
+            }
             return revealed
         }
         let previous = lastTick
         lastTick = now
         if backlogSince == 0 || now < backlogSince { backlogSince = now }
+        if phase == .draining && drainSince == 0 { drainSince = now }
         let elapsed = now - backlogSince
-        if elapsed >= Self.maxLag {
-            // 截止时间到：直接对齐（只在跳帧 / 时钟跳跃时触发；正常帧内由下面的提速在截止前收敛）。
+        let backlog = received - revealed
+        // 极端保护：
+        // - 积压超过 hardBacklogLimit（20,000 字）→ 任何阶段都强制对齐；
+        // - hardLag（120s）只在排水阶段、从进入排水的时刻起算：屏幕内流式（streaming）不因等待时间硬截 ——
+        //   上游再快也只是保持 maxRate 限速打字，剩余积压交给生成结束后的排水，不在第 120 秒整块跳出。
+        if backlog > Self.hardBacklogLimit
+            || (phase == .draining && drainSince > 0 && now - drainSince > Self.hardLag) {
             revealed = received
             backlogSince = 0
             carry = 0
+            drainRate = 0
+            drainSince = 0
+            phase = .idle
             return revealed
         }
-        // 首帧只建时间基准：previous == 0（刚对齐 / 刚 settle）或距上一帧超过 maxLag（离屏回来、
-        // 追平暂停后恢复、大跳帧）时 dt = 0 —— 不把整段停顿算进第一帧，避免一次放掉一大段积压
-        // （例如 settle 后 10 秒回来、2000 字积压：旧写法首帧 0.1s × 提速速率 ≈ 714 字）。
-        // 其余帧按 min(gap, maxStep) 推进：10–30fps 正常逐帧，低帧率（如 8.3fps，gap≈0.12s）也每帧
-        // 推进且单帧步长封顶 maxStep，不会退化成每帧 dt=0、只能靠 0.28s 截止整段跳字。
+        // 首帧只建时间基准：previous == 0（刚对齐 / 刚 snap / 新目标 restart）或距上一帧超过 resumeGap
+        // （离屏回来、暂停后恢复、大跳帧）时 dt = 0 —— 不把整段停顿算进第一帧。
+        // 其余帧按 min(gap, maxStep) 推进：低帧率（如 8.3fps，gap≈0.12s）也每帧推进且单帧步长封顶。
         let gap = now - previous
-        let dt: Double = previous > 0 && gap > 0 ? (gap > Self.maxLag ? 0 : min(gap, Self.maxStep)) : 0
-        let backlog = received - revealed
-        let remaining = max(Self.maxLag - elapsed, 0.016)
-        // 截止时间内需要的最小速度；与基础速度取大 → 正常匀速、积压时平滑提速。
-        let rate = max(Self.baseRate, Double(backlog) / remaining)
+        let dt: Double = previous > 0 && gap > 0 ? (gap > Self.resumeGap ? 0 : min(gap, Self.maxStep)) : 0
+        let rate: Double
+        switch phase {
+        case .streaming:
+            // 追赶窗口内按积压平滑提速到上限；超过窗口后保持 maxRate（不硬截、不再提速）。
+            let remaining = max(Self.maxLag - elapsed, 0.25)
+            rate = min(Self.maxRate, max(Self.baseRate, Double(backlog) / remaining))
+        case .draining:
+            // 排水：进入排水时已定速（见 finish），仍限速，不一帧倒完整段。
+            rate = drainRate > 0 ? drainRate : Self.baseRate
+        case .idle:
+            rate = Self.baseRate
+        }
         let amount = dt * rate + carry
         let whole = Int(amount)
         carry = amount - Double(whole)
@@ -110,6 +258,11 @@ struct HMStreamRevealPolicy {
         if revealed >= received {
             backlogSince = 0
             carry = 0
+            if phase == .draining {
+                phase = .idle
+                drainRate = 0
+                drainSince = 0
+            }
         }
         return revealed
     }
@@ -117,21 +270,62 @@ struct HMStreamRevealPolicy {
 
 // MARK: - 每帧状态盒（引用语义）
 
-/// TimelineView 的闭包在 body 求值期间推进 policy：用引用盒承接可变状态，
-/// 不写 SwiftUI `@State`（避免 "Modifying state during view update"），也不触发额外视图失效。
-/// 只被主线程上的单个 `HMStreamRevealProse` 持有，无全局单例、无定时器。
+/// 每帧状态盒（引用语义）：由 `HMMarkdownText` 以 @State 持有，跨「流式 → 排水 → 普通 Text」存活。
+/// TimelineView 闭包在 body 求值期间推进 policy，不写 SwiftUI `@State`（避免
+/// "Modifying state during view update"），也不触发额外视图失效。无全局单例、无定时器。
 final class HMStreamRevealBox {
     private var policy = HMStreamRevealPolicy()
+    private var key: String?
+    private var revealing = false
+    private var finishedNotified = false
 
-    /// 推进一帧并返回应显示的字符数；首次 / 换消息 / reduceMotion 由 policy 对齐全文。
-    func advance(received: Int, messageID: String, now: TimeInterval, reduceMotion: Bool) -> Int {
+    /// 是否仍需挂载揭示视图：流式期间由 isStreaming 保证；生成结束后靠它把排水继续挂到 revealed == received。
+    var isRevealing: Bool { revealing }
+
+    /// 流式推进。`proseKey` 变化（新的 prose 段 / 新的列表行）→ 同一消息内新目标从 0 逐字重启。
+    func advance(proseKey: String, received: Int, messageID: String, now: TimeInterval, reduceMotion: Bool) -> Int {
+        switchKey(proseKey, received: received, messageID: messageID)
+        revealing = !reduceMotion
+        finishedNotified = false
         policy.update(received: received, messageID: messageID, isStreaming: true, reduceMotion: reduceMotion)
         return policy.advance(now: now)
     }
 
-    /// 立即对齐全文并停表（离屏 / 视图消失）；回到屏幕后只揭示新到的增长，不重播旧动画。
-    func settle(received: Int, messageID: String) {
-        policy.update(received: received, messageID: messageID, isStreaming: false, reduceMotion: false)
+    /// 生成结束后的排水：按限速把剩余字符打完；revealed >= received（或 reduceMotion）时结束揭示。
+    func drain(proseKey: String, received: Int, messageID: String, now: TimeInterval, reduceMotion: Bool) -> Int {
+        switchKey(proseKey, received: received, messageID: messageID)
+        policy.finish(received: received, messageID: messageID, reduceMotion: reduceMotion)
+        let value = policy.advance(now: now)
+        if value >= received || reduceMotion { revealing = false }
+        return value
+    }
+
+    /// 立即对齐全文并停表（离屏 / 新消息 / 消息替换）。只作用于状态盒当前服务的目标；
+    /// 旧目标的延迟 onDisappear 不会把已切到新目标的盒子打回。
+    func snap(proseKey: String, received: Int, messageID: String) {
+        guard key == nil || key == proseKey else { return }
+        key = proseKey
+        policy.snap(received: received, messageID: messageID)
+        revealing = false
+        finishedNotified = false
+    }
+
+    /// 排水完成通知（异步、仅一次）：父视图据此把该段切回普通 Text。
+    func notifyFinishedOnce(_ handler: @escaping () -> Void) {
+        guard !finishedNotified else { return }
+        finishedNotified = true
+        DispatchQueue.main.async(execute: handler)
+    }
+
+    private func switchKey(_ newKey: String, received: Int, messageID: String) {
+        guard key != newKey else { return }
+        let isContinuation = key != nil
+        key = newKey
+        finishedNotified = false
+        // 同一消息内换目标才从 0 重启；消息本身被替换（revealID 变了）不重启，交给 update / finish 走「替换 → 对齐全文」。
+        if isContinuation, policy.messageID == nil || policy.messageID == messageID {
+            policy.restart(received: received, messageID: messageID)
+        }
     }
 }
 
@@ -147,9 +341,8 @@ nonisolated struct HMStreamRevealChunk: TextAttribute {
 /// 布局仍由完整文本决定（未揭示的 glyph 不绘制但占位），每帧只换 `revealed` 一个 Int：
 /// 不重建 AttributedString、不重排、不触发 Markdown 重解析。
 /// 已完全揭示的 run 走 `draw(run)` 快路径；只有前沿所在的单个 run 逐 slice 绘制。
-/// 调用方（`HMMarkdownText.streamingChunkedText`）把流式文本按 ≤32 字符切块并打上
-/// `HMStreamRevealChunk` 标签，因此前沿 run 很小：每帧绘制调用数 ≈ 已揭示块数 + ≤32，
-/// 不会随长段落退化成 O(已揭示字符数) 次逐字绘制。
+/// 调用方（`HMStreamChunkedText`）把流式文本按 ≤32 字符切块并打上 `HMStreamRevealChunk` 标签，
+/// 因此前沿 run 很小：每帧绘制调用数 ≈ 已揭示块数 + ≤32，不会随长段落退化成 O(已揭示字符数) 次逐字绘制。
 nonisolated struct HMStreamFrontierRenderer: TextRenderer {
     var revealed: Int
 
@@ -177,47 +370,168 @@ nonisolated struct HMStreamFrontierRenderer: TextRenderer {
     }
 }
 
-// MARK: - 最后一段 prose 的揭示视图
+// MARK: - 公共输入 / 文本渲染
 
-/// 最后一段 prose 的流式揭示视图：完整 AttributedString 照常布局，只按字符前沿绘制。
-/// 仅在 `HMMarkdownText` 的「流式最后 prose」分支挂载；完成即切回普通 Text（全文、可选中）。
+/// 流式揭示的公共输入：由 `HMMarkdownText` 组装，正文 / 列表行 / 引用共用。
+struct HMStreamRevealParams {
+    let box: HMStreamRevealBox
+    let revealID: String
+    /// 该条 ChatMessage 的 UUID（仅 MessageBubble 路径提供）：用于「新消息到达 → 立即结束排水」判定。
+    let trackedTailID: UUID?
+    /// 揭示目标身份：prose / 引用用渲染项 id，列表用 "渲染项 id#行号"；变化即从 0 重新开始。
+    let key: String
+    let isStreaming: Bool
+    let reduceMotion: Bool
+    let onFinished: () -> Void
+}
+
+/// 尾行 hold：6 组 ZWSP + WORD JOINER（零宽）。只追加在渲染串尾部，不改写 `text` 原文与缓存键。
+enum HMStreamLineHold {
+    static let text = String(repeating: "\u{200B}\u{2060}", count: 6)
+    /// 由 `text` 推导的 grapheme 数（6 组 × 2 = 12），用于从可见字符数里扣减。
+    static let characterCount = HMStreamLineHold.text.count
+}
+
+/// 把 AttributedString 按 chunkSize 个字符切成带 `HMStreamRevealChunk` 标签的片段，再平衡拼接成一个 Text。
+/// 目的：让 `TextRenderer` 看到的 run 以 ≤ chunkSize 字符为界 —— 已揭示的 run 一次 `draw(run)`，
+/// 只有前沿所在的小 run 逐 slice 绘制，避免长段落每帧 O(已揭示字符数) 次逐字绘制。
+/// 文本内容与排版属性（字体 / 颜色 / 行内代码底 / 链接）原样保留。
+enum HMStreamChunkedText {
+    static func make(_ attributed: AttributedString, chunkSize: Int = 32) -> Text {
+        let characters = attributed.characters
+        guard !characters.isEmpty else { return Text(verbatim: "") }
+        var parts: [Text] = []
+        parts.reserveCapacity(characters.count / chunkSize + 1)
+        var cursor = characters.startIndex
+        var chunk = 0
+        while cursor < characters.endIndex {
+            let next = characters.index(cursor, offsetBy: chunkSize, limitedBy: characters.endIndex) ?? characters.endIndex
+            parts.append(Text(AttributedString(attributed[cursor..<next]))
+                .customAttribute(HMStreamRevealChunk(index: chunk)))
+            cursor = next
+            chunk += 1
+        }
+        return concatenated(parts)
+    }
+
+    /// 平衡拼接（两两合并）。SwiftUI 的 Text 拼接是嵌套解析的：逐个折叠会形成与片段数同深的链，
+    /// 长回复可能压爆主线程 1MB 栈（对齐 OpenCode `Text.concatenated` 的修复）；两两合并深度 log2(n)。
+    static func concatenated(_ parts: [Text]) -> Text {
+        guard !parts.isEmpty else { return Text(verbatim: "") }
+        var level = parts
+        while level.count > 1 {
+            var next: [Text] = []
+            next.reserveCapacity((level.count + 1) / 2)
+            var index = level.startIndex
+            while index < level.endIndex {
+                let after = level.index(after: index)
+                if after < level.endIndex {
+                    next.append(Text("\(level[index])\(level[after])"))
+                } else {
+                    next.append(level[index])
+                }
+                index = level.index(index, offsetBy: 2, limitedBy: level.endIndex) ?? level.endIndex
+            }
+            level = next
+        }
+        return level[0]
+    }
+}
+
+/// 一段可揭示文本：`reveal == nil` 时走普通 Text（历史 / 完成 / 非揭示目标）；否则走 glyph 前沿揭示。
+/// 揭示时在渲染串尾部追加零宽 hold（字体与正文一致，只稳定尾行折行、不改布局度量）。
+struct HMStreamRevealText: View {
+    let attributed: AttributedString
+    let lineSpacing: CGFloat
+    let holdFont: Font
+    let reveal: HMStreamRevealParams?
+
+    var body: some View {
+        if let reveal {
+            HMStreamRevealProse(text: HMStreamChunkedText.make(held()),
+                                visibleCount: attributed.characters.count,
+                                revealID: reveal.revealID,
+                                trackedTailID: reveal.trackedTailID,
+                                proseKey: reveal.key,
+                                lineSpacing: lineSpacing,
+                                reduceMotion: reveal.reduceMotion,
+                                isStreaming: reveal.isStreaming,
+                                box: reveal.box,
+                                onFinished: reveal.onFinished)
+        } else {
+            Text(attributed)
+                .lineSpacing(lineSpacing)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    /// 尾部追加零宽 hold：必须显式用正文同一字体，否则 Text 会退回环境默认 `.body`
+    /// （17pt 且随 Dynamic Type 缩放），小号字号或大号 Dynamic Type 下会把尾行撑高、完成帧回落。
+    private func held() -> AttributedString {
+        var result = attributed
+        var hold = AttributedString(HMStreamLineHold.text)
+        hold.font = holdFont
+        result.append(hold)
+        return result
+    }
+}
+
+// MARK: - 揭示视图（最后一段可揭示文本）
+
+/// 可揭示文本的流式视图：完整 Text 照常布局，只按字符前沿绘制。
+/// 仅在 `HMMarkdownText` 的「流式揭示目标」分支挂载；生成结束后保持挂载做排水，排完由父视图切回普通 Text。
 /// 时钟只属于这一个 Text：`.animation(minimumInterval: 1/30, paused:)`，不驱动整条时间线。
 struct HMStreamRevealProse: View {
     /// 已按 ≤32 字符切块、带 `HMStreamRevealChunk` 标签的完整文本（含尾部 lineHold）。
-    /// 完整文本由调用方一次构造（每次 flush 一次）；每帧只换 renderer 的 revealed，不重建 Text。
+    /// 完整文本由调用方每次 flush 构造一次；每帧只换 renderer 的 revealed，不重建 Text。
     let text: Text
     /// 可见字符数（不含尾部 lineHold 的零宽字符）：policy 的 received。
     let visibleCount: Int
     let revealID: String
+    let trackedTailID: UUID?
+    let proseKey: String
     let lineSpacing: CGFloat
     let reduceMotion: Bool
-    @State private var box = HMStreamRevealBox()
+    /// true：生成中（流式推进）；false：生成已结束（排水剩余字符，完成后回调 onFinished）。
+    let isStreaming: Bool
+    let box: HMStreamRevealBox
+    let onFinished: () -> Void
+    /// 时间线最后一条消息 id（ChatView 注入）：不是尾条（新消息到达）时立即对齐、结束排水。
+    @Environment(\.hmStreamTailMessageID) private var streamTailMessageID
     @State private var onScreen = true
     /// 已追平的 `visibleCount`：与当前 `visibleCount` 相等时暂停 30fps 时钟，避免等待下一批 token /
     /// 工具调用期间空转重绘。文本再增长时 `visibleCount` 变化 → 立即恢复时钟；
     /// 追平翻转只异步写一次 @State（不是每帧），不参与逐帧逻辑。
     @State private var settledCount = -1
 
-    private var running: Bool { onScreen && !reduceMotion && settledCount != visibleCount }
+    /// 时钟是否运行：追平后暂停（不空转）；但生成结束（`isStreaming == false`）时即使已追平也要跑，
+    /// 保证完成帧至少执行一次 `box.drain`（零积压时立即完成并通知父视图切回普通 Text）。
+    private var running: Bool {
+        onScreen && !reduceMotion && (settledCount != visibleCount || !isStreaming)
+    }
 
     /// 显式 internal init：`@State private` 存储属性会让合成的 memberwise init 变成 private，
-    /// 这里只暴露渲染所需的输入（box / onScreen / settledCount 走默认值）。
-    init(text: Text, visibleCount: Int, revealID: String,
-         lineSpacing: CGFloat, reduceMotion: Bool) {
+    /// 这里只暴露渲染所需的输入（onScreen / settledCount 走默认值）。
+    init(text: Text, visibleCount: Int, revealID: String, trackedTailID: UUID?, proseKey: String,
+         lineSpacing: CGFloat, reduceMotion: Bool, isStreaming: Bool, box: HMStreamRevealBox,
+         onFinished: @escaping () -> Void) {
         self.text = text
         self.visibleCount = visibleCount
         self.revealID = revealID
+        self.trackedTailID = trackedTailID
+        self.proseKey = proseKey
         self.lineSpacing = lineSpacing
         self.reduceMotion = reduceMotion
+        self.isStreaming = isStreaming
+        self.box = box
+        self.onFinished = onFinished
     }
 
     var body: some View {
         TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !running)) { context in
             let now = context.date.timeIntervalSinceReferenceDate
-            let revealed = box.advance(received: visibleCount,
-                                       messageID: revealID,
-                                       now: now,
-                                       reduceMotion: reduceMotion)
+            let revealed = revealValue(now: now)
             let _ = scheduleSettledIfNeeded(revealed: revealed)
             text
                 .lineSpacing(lineSpacing)
@@ -225,16 +539,53 @@ struct HMStreamRevealProse: View {
         }
         .fixedSize(horizontal: false, vertical: true)
         .frame(maxWidth: .infinity, alignment: .leading)
-        // 流式期间这一段不可选中（避免选中尚未绘制的 glyph）；完成切回普通 Text 后随外层恢复可选中。
+        // 流式 / 排水期间这一段不可选中（避免选中尚未绘制的 glyph）；切回普通 Text 后恢复可选中。
         .textSelection(.disabled)
         .onAppear { onScreen = true }
         .onDisappear {
             onScreen = false
-            box.settle(received: visibleCount, messageID: revealID)
+            box.snap(proseKey: proseKey, received: visibleCount, messageID: revealID)
         }
         .onChange(of: revealID) { _, newValue in
-            box.settle(received: visibleCount, messageID: newValue)
+            box.snap(proseKey: proseKey, received: visibleCount, messageID: newValue)
         }
+        .onChange(of: isStreaming) { _, streaming in
+            guard !streaming else { return }
+            // 生成结束：不等暂停中的 TimelineView 是否重算内容闭包，立刻走一次排水；
+            // 零积压时这次调用直接完成并通知父视图切普通 Text，有积压则交由 30fps 时钟继续打完。
+            let value = box.drain(proseKey: proseKey,
+                                  received: visibleCount,
+                                  messageID: revealID,
+                                  now: Date().timeIntervalSinceReferenceDate,
+                                  reduceMotion: reduceMotion)
+            if value >= visibleCount {
+                box.notifyFinishedOnce(onFinished)
+            }
+        }
+    }
+
+    /// 每帧取值：流式推进 / 生成结束排水；reduceMotion 或新消息到达（本消息不再是尾条）→ 立即对齐。
+    private func revealValue(now: TimeInterval) -> Int {
+        if reduceMotion {
+            box.snap(proseKey: proseKey, received: visibleCount, messageID: revealID)
+            if !isStreaming { box.notifyFinishedOnce(onFinished) }
+            return visibleCount
+        }
+        if let tail = streamTailMessageID, let tracked = trackedTailID, tail != tracked {
+            box.snap(proseKey: proseKey, received: visibleCount, messageID: revealID)
+            if !isStreaming { box.notifyFinishedOnce(onFinished) }
+            return visibleCount
+        }
+        let value: Int
+        if isStreaming {
+            value = box.advance(proseKey: proseKey, received: visibleCount, messageID: revealID, now: now, reduceMotion: false)
+        } else {
+            value = box.drain(proseKey: proseKey, received: visibleCount, messageID: revealID, now: now, reduceMotion: false)
+        }
+        if value >= visibleCount, !isStreaming {
+            box.notifyFinishedOnce(onFinished)
+        }
+        return value
     }
 
     /// 追平翻转时异步写一次 `settledCount`（不是每帧、不在 body 求值期写状态），让时钟暂停。
@@ -288,4 +639,12 @@ struct HMBlockArrivalFade<Content: View>: View {
                 withAnimation(.easeOut(duration: 0.18)) { settled = true }
             }
     }
+}
+
+// MARK: - 时间线尾条（环境值）
+
+extension EnvironmentValues {
+    /// 时间线最后一条消息 id（ChatMessage UUID）：已结束的排水在新消息到达时立即 snap 切普通 Text。
+    /// 仅 MessageBubble 路径提供 `trackedTailID`；其它调用点（reasoning / 表单）不读取，保持 nil。
+    @Entry var hmStreamTailMessageID: UUID? = nil
 }

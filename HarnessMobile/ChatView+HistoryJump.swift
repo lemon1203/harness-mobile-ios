@@ -119,6 +119,12 @@ extension ChatView {
         defer {
             if token == jumpScrollToken {
                 isJumpScrolling = false
+                // 跳转期间（isJumping 短路）用户若把列表拖回真底并停稳，那一次 `.idle` 被丢弃；
+                // 结束后补一次等价判定：只有窗口真贴尾且当前确实在底部才恢复跟随，
+                // 跳到历史中部（!followsTail 或不在底）不受影响，不会把定位抢回底部。
+                if timeline.window.followsTail, timeline.atEnd {
+                    followBottom = true
+                }
                 if !Task.isCancelled, let binding = jumpMessageID, binding.wrappedValue == target {
                     binding.wrappedValue = nil
                 }

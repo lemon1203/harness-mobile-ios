@@ -135,7 +135,8 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
 
     internal var canSend: Bool {
         store.capabilities.canSend
-            && hasDraftContent && hasSessionBinding && !store.isSending && !isRunningCommand && store.isReady
+            && hasDraftContent && hasSessionBinding && !store.isSending && !store.busySendInFlight
+            && !isRunningCommand && store.isReady
             && (store.selectedModel != nil || !store.capabilities.canSelectModel)
             && store.welcomeDisabledReason == nil
     }
@@ -314,6 +315,9 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
         .onChange(of: store.pendingBusySends.count) { _, _ in
             busyModeOverride = nil
         }
+        .onAppear { mirrorUnifiedSendingBehaviorIfNeeded() }
+        .onChange(of: store.busyEnterMode) { _, _ in mirrorUnifiedSendingBehaviorIfNeeded() }
+        .onChange(of: settings.sendingBehaviorScope) { _, _ in mirrorUnifiedSendingBehaviorIfNeeded() }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.userDidTakeScreenshotNotification)) { _ in
             // 本 App 内截屏后等系统写入相册再查；其它 App 的截屏在回到前台时由 scenePhase 触发。
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
@@ -402,6 +406,16 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
     private var hasAvailableSessionStats: Bool {
         store.sessionStats.hasVisibleStats
             && !SessionStatsBar.groups(for: store.sessionStats, detail: effectiveUsageDetail).isEmpty
+    }
+
+    /// 统一作用域：本机 DSH 引擎的 `busyEnterMode` 是唯一真源，变化时镜像到远程默认。
+    /// 仅本机 `ConversationStore` 执行（远程 store 的 busyEnterMode 本身来自 settings；草稿 store 无引擎值）。
+    private func mirrorUnifiedSendingBehaviorIfNeeded() {
+        guard settings.sendingBehaviorScope == .unified else { return }
+        guard (type(of: store) as Any.Type) == (ConversationStore.self as Any.Type) else { return }
+        let engineMode = store.busyEnterMode
+        guard settings.remoteBusyEnterMode != engineMode else { return }
+        settings.remoteBusyEnterMode = engineMode
     }
 
     /// 实际显示统计条：键盘可见时按无统计条处理，composer 用最小底部间距、模型浮层用无统计条基准。

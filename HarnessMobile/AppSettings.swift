@@ -155,6 +155,30 @@ enum ActivityDisplayScope: String, CaseIterable, Identifiable, Hashable {
     }
 }
 
+/// 发送行为设置的作用范围：统一（远程默认跟随本机 DSH 引擎的 busyEnter）或分开（本机引擎值 + 远程 App 偏好各一套）。
+enum SendingBehaviorScope: String, CaseIterable, Identifiable, Hashable {
+    case unified
+    case separate
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .unified: return "统一设置"
+        case .separate: return "本机、远程分开"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .unified:
+            return "本机与远程共用同一套生成中发送方式：远程默认跟随本机 DSH 引擎的繁忙发送设置。"
+        case .separate:
+            return "本机沿用 DSH 引擎设置，远程单独保存一套；远程偏好只保存在本机 App，随每次远程发送下发，不改电脑端 DSH 设置。"
+        }
+    }
+}
+
 /// 会话显示设置的消费端：本机手机 / 远程电脑。
 enum ActivityDisplayBackend: String, CaseIterable, Identifiable, Hashable {
     case local
@@ -265,6 +289,9 @@ final class AppSettings: ObservableObject {
     static let foldedRepliesKey = "harness-mobile.settings.folded-replies.v1"
     static let localFoldedRepliesKey = "harness-mobile.settings.folded-replies-local.v1"
     static let remoteFoldedRepliesKey = "harness-mobile.settings.folded-replies-remote.v1"
+    static let sendingBehaviorScopeKey = "harness-mobile.settings.sending-behavior-scope.v1"
+    static let remoteBusyEnterModeKey = "harness-mobile.settings.remote-busy-enter.v1"
+    static let separateRemoteBusyEnterModeKey = "harness-mobile.settings.remote-busy-enter-separate.v1"
 
     private let defaults: UserDefaults
 
@@ -378,6 +405,29 @@ final class AppSettings: ObservableObject {
         didSet { persistOptional(remoteFoldedRepliesOverride?.rawValue, key: Self.remoteFoldedRepliesKey) }
     }
 
+    /// 发送行为作用范围：默认统一；切换只写 scope key，不清除已保存的本机引擎设置或远程偏好。
+    @Published var sendingBehaviorScope: SendingBehaviorScope {
+        didSet { defaults.set(sendingBehaviorScope.rawValue, forKey: Self.sendingBehaviorScopeKey) }
+    }
+
+    /// 远程默认生成中发送方式的有效值（queue / steer）：保存在本机 App，随每次远程忙时发送以 mode 下发。
+    /// 统一作用域下由本机引擎 `busyEnterMode` 镜像（ChatView / 发送行为页同步）；分开作用域下由
+    /// `separateRemoteBusyEnterMode` 同步而来（仅作有效值与设置首页摘要，不是分开态偏好的存储）。
+    @Published var remoteBusyEnterMode: BusyEnterMode {
+        didSet { defaults.set(remoteBusyEnterMode.rawValue, forKey: Self.remoteBusyEnterModeKey) }
+    }
+
+    /// 分开作用域下远程的独立偏好：只有分开态「远程」组读写；统一态镜像引擎 / 切回统一都只写
+    /// `remoteBusyEnterMode`，绝不动这里，因此「统一 → 再切分开」能恢复之前保存的远程偏好。
+    @Published var separateRemoteBusyEnterMode: BusyEnterMode {
+        didSet { defaults.set(separateRemoteBusyEnterMode.rawValue, forKey: Self.separateRemoteBusyEnterModeKey) }
+    }
+
+    /// 远程发送实际使用的默认生成中发送方式（RemoteChatView 监听它）：统一态取引擎镜像值，分开态取独立偏好。
+    var effectiveRemoteBusyEnterMode: BusyEnterMode {
+        sendingBehaviorScope == .separate ? separateRemoteBusyEnterMode : remoteBusyEnterMode
+    }
+
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         self.runningGlyph = HMRunningGlyphImage.resolvedChoice(
@@ -448,6 +498,21 @@ final class AppSettings: ObservableObject {
             .flatMap { OfficialFoldedReplies(rawValue: $0) }
         self.remoteFoldedRepliesOverride = defaults.string(forKey: Self.remoteFoldedRepliesKey)
             .flatMap { OfficialFoldedReplies(rawValue: $0) }
+        self.sendingBehaviorScope = SendingBehaviorScope(rawValue: defaults.string(forKey: Self.sendingBehaviorScopeKey) ?? "") ?? .unified
+        let storedRemoteBusyRaw = defaults.string(forKey: Self.remoteBusyEnterModeKey)
+        self.remoteBusyEnterMode = storedRemoteBusyRaw.flatMap { BusyEnterMode(rawValue: $0) } ?? .queue
+        // 分开态远程偏好：新键存在则只认新键（非法→queue）；新键缺失（旧版本升级）时迁移旧共享键的合法值，否则默认 queue。
+        // 迁移只在内存中生效，不主动写盘；只有用户下次在分开态修改远程偏好时才写入新键（切到分开态不写）。
+        let storedSeparateRaw = defaults.string(forKey: Self.separateRemoteBusyEnterModeKey)
+        let resolvedSeparateRemote: BusyEnterMode
+        if let storedSeparateRaw {
+            resolvedSeparateRemote = BusyEnterMode(rawValue: storedSeparateRaw) ?? .queue
+        } else if let legacyRemote = storedRemoteBusyRaw.flatMap({ BusyEnterMode(rawValue: $0) }) {
+            resolvedSeparateRemote = legacyRemote
+        } else {
+            resolvedSeparateRemote = .queue
+        }
+        self.separateRemoteBusyEnterMode = resolvedSeparateRemote
         syncRunningGlyphImage()
     }
 

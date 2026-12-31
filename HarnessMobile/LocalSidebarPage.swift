@@ -210,8 +210,18 @@ struct LocalSidebarPage: View {
             HMBackdrop()
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
-                    if let deleteNotice {
-                        deleteNoticeBanner(deleteNotice)
+                    if let notice = deleteNotice {
+                        HMNotice(
+                            text: notice.text,
+                            tone: notice.isError ? .warning : .success,
+                            icon: notice.isError ? "exclamationmark.triangle.fill" : "trash.circle.fill",
+                            onClose: {
+                                HMHaptics.tap()
+                                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) { deleteNotice = nil }
+                            }
+                        )
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                        .accessibilityElement(children: .contain)
                     }
 
                     if !pinnedRows.isEmpty {
@@ -814,44 +824,5 @@ struct LocalSidebarPage: View {
                 withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) { deleteNotice = nil }
             }
         }
-    }
-
-    @ViewBuilder
-    private func deleteNoticeBanner(_ notice: SidebarNotice) -> some View {
-        let tint = notice.isError ? HMColor.warning : HMColor.success
-        HStack(alignment: .top, spacing: 9) {
-            Image(systemName: notice.isError ? "exclamationmark.triangle.fill" : "trash.circle.fill")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(tint)
-                .padding(.top, 1)
-            Text(notice.text)
-                .font(.system(size: 13, weight: .regular))
-                .foregroundStyle(HMColor.textPrimary)
-                .lineSpacing(2)
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 4)
-            Button {
-                HMHaptics.tap()
-                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) { deleteNotice = nil }
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 8.5, weight: .bold))
-                    .foregroundStyle(HMColor.textSecondary)
-                    .frame(width: 24, height: 24)
-                    .background(HMColor.fillSoft, in: Circle())
-                    .contentShape(Circle())
-            }
-            .buttonStyle(HMScaleButtonStyle())
-            .accessibilityLabel("关闭提示")
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .background(HMColor.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(tint.opacity(0.25), lineWidth: 0.9)
-        )
-        .transition(.opacity.combined(with: .move(edge: .top)))
-        .accessibilityElement(children: .contain)
     }
 }

@@ -57,11 +57,14 @@ extension ChatView {
                 timelineRows(viewport: viewport, snapshot: snapshot)
             }
             .id(sessionKey)
-            .modifier(ChatTimelineAnchor(isEmpty: snapshot.messages.isEmpty && !store.isSending,
-                                         followBottom: $followBottom))
-            .modifier(ChatBottomFollow(atBottom: $followBottom) { animated in
-                guard followBottom, !isJumpScrolling else { return }
-                scrollToBottom(proxy, animated: animated)
+            .modifier(ChatTimelineAnchor(isEmpty: snapshot.messages.isEmpty && !store.isSending))
+            .modifier(ChatBottomFollow(atBottom: $followBottom,
+                                       followsTail: timeline.window.followsTail,
+                                       isJumping: isJumpScrolling) { animated in
+                guard followBottom, !isJumpScrolling, timeline.window.followsTail else { return }
+                // 跟随时（animated == false 的增长/让路补滚）跳过 atEnd 早退：已移除系统 sizeChanges
+                // 底部锚点，单次内容增高可能小于 25pt，timeline.atEnd 仍为 true，不 force 会漏滚、尾部被盖住。
+                scrollToBottom(proxy, animated: animated, force: !animated)
             })
             .onGeometryChange(for: CGFloat.self, of: { $0.frame(in: .global).minY }, action: { timelineTop = $0 })
             // 只在滚动相位切换（开始拖动/惯性/程序化滚动 ↔ 停稳）时写一次状态，不随滚动帧触发重绘。
@@ -106,7 +109,9 @@ extension ChatView {
                                       contexts: contexts,
                                       runningStatus: runningStatus)
         let framed = timelineRowsFrame(stack, viewport: viewport, start: start, ids: ids)
+        // 时间线尾条 id：流式揭示在「新消息到达」（本消息不再是尾条）时立即对齐全文、结束排水，不继续打旧消息。
         return timelineRowsBackgrounds(framed, start: start, ids: ids, drawnKey: drawnKey)
+            .environment(\.hmStreamTailMessageID, snapshot.lastMessageID)
     }
 
     /// 时间线 VStack 本体：三块内容按原顺序排列，间距/对齐与原实现一致。
@@ -158,17 +163,29 @@ extension ChatView {
                 ChatRemoteOlderHistoryBar(store: store,
                                           pullArmed: remoteOlderPullArmed,
                                           onLoad: { beginRemoteOlderLoad() })
+                    // 到已加载头部后继续靠近顶部：自动翻下一页（一次一页；按钮/下拉 UI 与错误重试不变）。
+                    .background(alignment: .top) {
+                        if store.hasMoreHistory,
+                           !store.isLoadingOlderHistory,
+                           (store.olderHistoryError?.isEmpty ?? true) {
+                            ChatAutoOlderPageTrigger(timelineTop: timelineTop,
+                                                     taskKey: [sessionKey, firstDrawnID, ids.first],
+                                                     load: { beginRemoteOlderLoad() })
+                        }
+                    }
             } else {
                 ChatLoadOlderTrigger(
                     timelineTop: timelineTop,
                     settled: true,
                     taskKey: [sessionKey, firstDrawnID, ids.first],
-                    scrollSettled: olderScrollSettled,
                     isLoading: false,
                     errorMessage: nil,
                     hiddenCount: start,
                     load: { await loadOlderPart(start: start, ids: ids) },
-                    lead: 1
+                    lead: 1,
+                    scrollSettled: olderScrollSettled,
+                    isJumping: isJumpScrolling,
+                    gate: timeline.hasFocusAnchor
                 )
             }
         } else if start > 0 {
@@ -176,22 +193,26 @@ extension ChatView {
                 timelineTop: timelineTop,
                 settled: timeline.settled,
                 taskKey: [sessionKey, firstDrawnID, ids.first],
-                scrollSettled: olderScrollSettled,
                 isLoading: false,
                 errorMessage: nil,
                 hiddenCount: start,
-                load: { await loadOlderPart(start: start, ids: ids) }
+                load: { await loadOlderPart(start: start, ids: ids) },
+                scrollSettled: olderScrollSettled,
+                isJumping: isJumpScrolling,
+                gate: timeline.hasFocusAnchor
             )
         } else if store.hasMoreHistory {
             ChatLoadOlderTrigger(
                 timelineTop: timelineTop,
                 settled: timeline.settled,
                 taskKey: [sessionKey, ids.first, ids.first],
-                scrollSettled: olderScrollSettled,
                 isLoading: store.isLoadingOlderHistory,
                 errorMessage: store.olderHistoryError,
                 hiddenCount: 0,
-                load: { await loadOlderPage() }
+                load: { await loadOlderPage() },
+                scrollSettled: olderScrollSettled,
+                isJumping: isJumpScrolling,
+                gate: timeline.hasFocusAnchor
             )
         }
     }
@@ -227,6 +248,7 @@ extension ChatView {
                 timelineTop: timelineTop,
                 taskKey: [sessionKey, firstDrawnID, lastDrawnID, ids.last],
                 scrollSettled: olderScrollSettled,
+                isJumping: isJumpScrolling,
                 load: { await loadNewerPart(in: ids) }
             )
         }
@@ -333,13 +355,13 @@ extension ChatView {
     /// 远程非尾部窗口向下展开一段；展开后若上沿超出上限，隔帧再从上方裁剪（避免两端补偿互相抵消）。
     @MainActor
     private func loadNewerPart(in ids: [String]) async {
-        guard !Task.isCancelled, !ids.isEmpty else { return }
+        guard !Task.isCancelled, !isJumpScrolling, !ids.isEmpty else { return }
         guard timeline.window.session == sessionKey,
               timeline.window.first == ids[timeline.window.start(in: ids, session: sessionKey)] else { return }
         timeline.expandDown(in: ids, session: sessionKey)
         Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(60))
-            guard !Task.isCancelled, timeline.window.session == sessionKey else { return }
+            guard !Task.isCancelled, !isJumpScrolling, timeline.window.session == sessionKey else { return }
             // 延迟裁剪用最新快照：并发 prepend 时旧 ids 会让 last/tail 写错。
             let fresh = ChatTimelineRenderSnapshot(store: store)
             guard !fresh.ids.isEmpty,
@@ -361,6 +383,19 @@ extension ChatView {
             let fresh = ChatTimelineRenderSnapshot(store: store)
             guard !fresh.ids.isEmpty,
                   let first = timeline.window.first, fresh.ids.contains(first) else { return }
+            // 下沿裁剪前先确认视口下方还有足够余量：短问答行时 48 行窗口可能只有 1–2 屏，
+            // 裁掉的下沿会让 UIKit 把 contentOffset 夹回新底边（读历史时每段都向下跳，
+            // 甚至把「距底≤25」重新误判成到底）。下方不足一屏且窗口未到硬上限时本轮先不裁；
+            // 让路门阈值为 maxRows + 96 = 144 行；expandUp 后才检查，count=144 让路后下一次
+            // 展开到 160 才强制裁剪回 48 行 → 瞬时上界 ≤160 行（仍远小于全量历史）。
+            if let scroll = timeline.scrollView,
+               timeline.window.range(in: fresh.ids, session: sessionKey).count <= ChatTimelineWindow.maxRows + 96 {
+                let inset = scroll.adjustedContentInset
+                let below = scroll.contentSize.height + inset.bottom
+                    - (scroll.contentOffset.y + scroll.bounds.height)
+                // 窗口超过 144 行后不再让路，下一次检查（≤160）强制裁剪回 48 行保证有界。
+                guard below > scroll.bounds.height else { return }
+            }
             timeline.trimTailIfNeeded(in: fresh.ids, session: sessionKey)
         }
     }
@@ -734,30 +769,22 @@ extension ChatView {
                     Task { await store.loadActivityStepDetail(step, turn: group.turn) }
                 }
             }
-            Group {
-                if showActions {
-                    MessageBubble(
-                        message: message,
-                        isStreaming: false,
-                        showsCopyAction: true,
-                        copied: copiedMessageID == message.id,
-                        onCopy: { copyMessageText(message) },
-                        onOpenImage: openSessionImage,
-                        activityGroup: historyActivity,
-                        activityBackend: store.activityDisplayBackend,
-                        onLoadOlderSteps: loadOlderSteps,
-                        onLoadStepDetail: loadStepDetail
-                    )
-                } else {
-                    MessageBubble(message: message,
-                                  isStreaming: isStreamingMessage,
-                                  onOpenImage: openSessionImage,
-                                  activityGroup: historyActivity,
-                                  activityBackend: store.activityDisplayBackend,
-                                  onLoadOlderSteps: loadOlderSteps,
-                                  onLoadStepDetail: loadStepDetail)
-                }
-            }
+            // 单个 MessageBubble（不再 if/else 两个分支）：流式 → 完成时 isStreaming 由 true→false 必须
+            // 是同一个视图身份，否则 MessageBubble / HMMarkdownText 被重建、@State revealBox 丢失，
+            // 结束排水（drain）不执行、剩余积压整块弹出。showActions 只改参数（复制行由 MessageBubble
+            // 内部 `showsCopyAction && !isStreaming` 门控），不改变结构身份。
+            MessageBubble(
+                message: message,
+                isStreaming: isStreamingMessage,
+                showsCopyAction: showActions,
+                copied: showActions && copiedMessageID == message.id,
+                onCopy: showActions ? { copyMessageText(message) } : nil,
+                onOpenImage: openSessionImage,
+                activityGroup: historyActivity,
+                activityBackend: store.activityDisplayBackend,
+                onLoadOlderSteps: loadOlderSteps,
+                onLoadStepDetail: loadStepDetail
+            )
             .id(message.id)
         }
     }
@@ -799,6 +826,9 @@ extension ChatView {
             .onChange(of: store.currentSessionID) { _, _ in
                 clearRunningStatusHold()
                 isTimelineScrolling = false
+                // 切会话后 ScrollView 由 .id(sessionKey) 重建并按 initialOffset 落底；
+                // 旧会话若在上滑读历史（followBottom=false），不重置会让新会话回底钮常显、生成中不跟随。
+                followBottom = true
                 Task { await store.refreshSlashCommands() }
             }
             .onChange(of: store.selectedPreset) { _ in
@@ -889,17 +919,6 @@ extension ChatView {
 
     private func timelineStatsAndSceneEvents<Base: View>(_ base: Base, proxy: ScrollViewProxy) -> some View {
         return base
-            .onChange(of: followBottom) { _, now in
-                guard !now else { return }
-                // 250ms 兜底只用于布局抖动/回弹：若期间用户又完成了一次真实拖动手势
-                // （olderScrollSettled 在拖拽结束 90ms 后递增），说明是主动上滑读历史，不恢复跟随。
-                let settled = olderScrollSettled
-                Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(250))
-                    guard !isJumpScrolling else { return }
-                    if !followBottom, olderScrollSettled == settled, timeline.atEnd { followBottom = true }
-                }
-            }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .background {
                     isKeyboardVisible = false
@@ -911,7 +930,8 @@ extension ChatView {
 
     @MainActor
     private func loadOlderPage() async {
-        guard !Task.isCancelled, !isJumpScrolling, !store.isSending, store.pendingBusySends.isEmpty,
+        // 生成长回复期间也允许翻更早历史（rebuild 在 store 内保留进行中的 live 流式态）。
+        guard !Task.isCancelled, !isJumpScrolling, store.pendingBusySends.isEmpty,
               store.hasMoreHistory, !store.isLoadingOlderHistory else { return }
         _ = await store.loadOlderHistory()
     }
@@ -1028,6 +1048,12 @@ extension ChatView {
         let reset = ensureTailWindow()
         Task { @MainActor in
             await Task.yield()
+            // yield 期间用户可能已按下拖动（.interacting 暂停跟随）、上滑或开始轮次跳转：
+            // 放弃这次排队的贴底滚动，绝不把用户已经接管的位置抢回去。
+            // 同时复核 followsTail：follow(false) 入队后 yield 期间 trimTailIfNeeded 可能把窗口
+            // 翻成非尾窗口（!followsTail），此时排队中的 scrollTo 会滚到非尾窗口底哨兵而不是最新消息。
+            // resumeFollow 的 animated 路径已在 ensureTailWindow 同步重置为尾窗并置 true，不受影响。
+            guard followBottom, !isJumpScrolling, timeline.window.followsTail else { return }
             let scroll = timeline.scrollView
             // resetTail 后新尾窗尚未提交时，旧聚焦窗口的 atEnd 不代表真正到底；
             // 观察到内容/偏移变化，或至少已对新尾窗提交一次 scrollTo 后才允许 atEnd 早退。
