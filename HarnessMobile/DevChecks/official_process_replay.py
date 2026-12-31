@@ -11,6 +11,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 PROCESS_TIMELINE = ROOT / "HarnessMobile" / "RemoteConversationStore+ProcessTimeline.swift"
+LIVE_HISTORY_FLOW = ROOT / "HarnessMobile" / "RemoteConversationStore+LiveHistoryFlow.swift"
 
 DONE = {
     "thinking": "已完成分析", "read": "已读取文件", "readImage": "已读取图片",
@@ -285,6 +286,181 @@ def order_process_entries(items, steps):
                 emit_step(index)
     flush_before(None)
     return entries
+
+
+# ---- build 133：冷启动/中途 attach 历史 flow + live 叠加（镜像 RemoteConversationStore+LiveHistoryFlow.swift） ----
+
+def _norm_state(raw):
+    if raw is None:
+        return None
+    value = str(raw).strip().lower()
+    if not value:
+        return None
+    if value in ("running", "started", "scheduled", "in_progress"):
+        return "running"
+    if value in ("ok", "done", "completed", "success", "succeeded"):
+        return "ok"
+    if value in ("error", "failed", "failure"):
+        return "error"
+    if value in ("stopped", "aborted", "interrupted", "forked", "cancelled", "canceled"):
+        return "stopped"
+    return "max-tokens" if value == "max-tokens" else value
+
+
+def merge_activity_step(history, live):
+    """镜像 officialMergedActivityStep：已完成的步骤不被 live 的 running 摘要降回 running。"""
+    merged = dict(history)
+    history_state = _norm_state(history.get("state"))
+    live_state = _norm_state(live.get("state"))
+    if live_state is not None:
+        if live_state == "running" and history_state is not None and history_state != "running":
+            effective = history.get("state")
+        else:
+            effective = live.get("state")
+    else:
+        effective = history.get("state")
+    merged["state"] = effective
+    merged["live"] = _norm_state(effective) == "running"
+    if live.get("name") and (not history.get("name") or history_state == "running"):
+        merged["name"] = live["name"]
+    if live.get("callId"):
+        merged["callId"] = live["callId"]
+    for key in ("seq", "resultSeq", "index"):
+        if merged.get(key) is None and live.get(key) is not None:
+            merged[key] = live[key]
+    if not merged.get("detailAvailable"):
+        merged["detailAvailable"] = bool(live.get("detailAvailable"))
+    if not merged.get("canLoadDetail"):
+        merged["canLoadDetail"] = bool(live.get("canLoadDetail"))
+    if live.get("argsRaw") and len(live["argsRaw"]) >= len(history.get("argsRaw") or ""):
+        merged["argsRaw"] = live["argsRaw"]
+    if live.get("output") and len(live["output"]) >= len(history.get("output") or ""):
+        merged["output"] = live["output"]
+    if live.get("errorText") and len(live["errorText"]) >= len(history.get("errorText") or ""):
+        merged["errorText"] = live["errorText"]
+    if live.get("reasoningText") and len(live["reasoningText"]) >= len(history.get("reasoningText") or ""):
+        merged["reasoningText"] = live["reasoningText"]
+    if (history_state == "running" or not history.get("summary")) and live.get("summary"):
+        merged["summary"] = live["summary"]
+    if not history.get("diffs") and live.get("diffs"):
+        merged["diffs"] = live["diffs"]
+    if live.get("truncated"):
+        merged["truncated"] = True
+    return merged
+
+
+def match_live_entry(live, history, used_think):
+    kind = live.get("kind")
+    if kind == "reply":
+        for index, entry in enumerate(history):
+            if entry.get("kind") == "reply" and entry.get("messageID") == live.get("messageID"):
+                return index
+        return None
+    if kind == "tool":
+        call_id = live.get("callId") or ""
+        if call_id:
+            for index, entry in enumerate(history):
+                if entry.get("kind") == "tool" and entry.get("callId") == call_id:
+                    return index
+        for index, entry in enumerate(history):
+            if entry.get("kind") == "tool" and entry.get("id") == live.get("id"):
+                return index
+        if live.get("seq") is not None and live.get("index") is not None:
+            for index, entry in enumerate(history):
+                if (entry.get("kind") == "tool" and entry.get("seq") == live.get("seq")
+                        and entry.get("index") == live.get("index")):
+                    return index
+        return None
+    if kind == "reasoning":
+        for index, entry in enumerate(history):
+            if entry.get("kind") == "reasoning" and entry.get("id") == live.get("id"):
+                return index
+        if live.get("seq") is not None and live.get("index") is not None:
+            for index, entry in enumerate(history):
+                if index in used_think:
+                    continue
+                if (entry.get("kind") == "reasoning" and entry.get("seq") == live.get("seq")
+                        and entry.get("index") == live.get("index")):
+                    return index
+        summary = (live.get("summary") or "").strip()
+        # running 的 live 思考是当前流式块：历史同摘要思考都已落定，不能把当前块吞并进旧思考。
+        if summary and _norm_state(live.get("state")) != "running":
+            for index, entry in enumerate(history):
+                if index in used_think:
+                    continue
+                if entry.get("kind") == "reasoning" and (entry.get("summary") or "").strip() == summary:
+                    return index
+        return None
+    if kind == "retry":
+        for index, entry in enumerate(history):
+            if entry.get("kind") == "retry" and entry.get("retryId") == live.get("retryId"):
+                return index
+        return None
+    if kind == "notice":
+        for index, entry in enumerate(history):
+            if entry.get("kind") == "notice" and entry.get("id") == live.get("id"):
+                return index
+        for index, entry in enumerate(history):
+            if (entry.get("kind") == "notice" and entry.get("noticeKind") == live.get("noticeKind")
+                    and entry.get("code") == live.get("code") and entry.get("title") == live.get("title")):
+                return index
+        return None
+    if kind == "context":
+        for index, entry in enumerate(history):
+            if entry.get("kind") == "context" and entry.get("id") == live.get("id"):
+                return index
+        return None
+    return None
+
+
+def merge_matched_entry(history, live):
+    kind = history.get("kind")
+    if kind in ("tool", "reasoning") and live.get("kind") == kind:
+        return merge_activity_step(history, live)
+    if kind == "retry" and live.get("kind") == "retry":
+        merged = dict(history)
+        for key in ("retry", "step", "maxRetries", "mode", "delayMs", "phase",
+                    "failureCode", "failureMessage", "scheduledAt", "updatedAt", "inFlight"):
+            if live.get(key) is not None:
+                merged[key] = live[key]
+        if live.get("confirmedFailed") is not None:
+            merged["confirmedFailed"] = live["confirmedFailed"]
+        return merged
+    return dict(history)
+
+
+def merge_live_history_entries(history, live):
+    """镜像 officialMergeLiveHistoryEntries：历史作底 + live 叠加，live-only 插到后一个锚点前/末尾。"""
+    if not history:
+        return [dict(entry) for entry in live]
+    if not live:
+        return [dict(entry) for entry in history]
+    merged = [dict(entry) for entry in history]
+    matches, used_think = {}, set()
+    for live_index, live_entry in enumerate(live):
+        history_index = match_live_entry(live_entry, history, used_think)
+        if history_index is None:
+            continue
+        matches[live_index] = history_index
+        if live_entry.get("kind") == "reasoning":
+            used_think.add(history_index)
+        merged[history_index] = merge_matched_entry(merged[history_index], live_entry)
+    insertions = {}
+    for live_index, live_entry in enumerate(live):
+        if live_index in matches:
+            continue
+        slot = len(history)
+        for nxt in range(live_index + 1, len(live)):
+            if nxt in matches:
+                slot = matches[nxt]
+                break
+        insertions.setdefault(slot, []).append(dict(live_entry))
+    result = []
+    for index in range(len(history)):
+        result.extend(insertions.get(index, []))
+        result.append(merged[index])
+    result.extend(insertions.get(len(history), []))
+    return result
 
 
 # ---- build 127：官方 presentation-policy / step-process / ReasoningRow 纯逻辑镜像 ----
@@ -833,6 +1009,180 @@ def main():
           and 'usageGroup(header: "性能与用量 · 远程电脑"' in detail_src
           and 'subtitle: "选择性能与用量信息展示的详细程度"' in detail_src
           and "用量与性能" not in detail_src)
+
+    # ---- build 133：冷启动/中途 attach 运行中轮次 = 历史 flow 作底 + live 叠加 ----
+    def h_tool(cid, state="ok", **kw):
+        return {"kind": "tool", "id": "tool:" + cid, "callId": cid,
+                "name": kw.get("name", "bash"), "summary": kw.get("summary", "已运行命令"),
+                "state": state, "index": kw.get("index", 0), "seq": kw.get("seq", 10)}
+
+    def h_think(tid, summary, state="ok", **kw):
+        return {"kind": "reasoning", "id": tid, "summary": summary, "state": state,
+                "seq": kw.get("seq"), "index": kw.get("index", 0),
+                "reasoningText": kw.get("reasoningText")}
+
+    def h_reply(rid, message_id, text):
+        return {"kind": "reply", "id": rid, "messageID": message_id, "text": text, "isFinal": False}
+
+    # A) 冷启动 attach：历史含子智能体/已完成分析/已完结回复；live 含 live-steps 重复思考 + 当前工具 + 流式回复。
+    hist = [
+        h_tool("sub-1", name="subagent", summary="已完成子智能体任务"),
+        h_think("think:7:11:0", "已完成分析", seq=11, index=0, reasoningText="分析正文"),
+        h_reply("m-reply-0", "m-reply", "Kimi 那份复核已返回…"),
+    ]
+    live = [
+        {"kind": "tool", "id": "tool:sub-1", "callId": "sub-1", "state": "ok",
+         "summary": "已完成子智能体任务"},
+        {"kind": "reasoning", "id": "think:7:0", "seq": None, "index": 0,
+         "summary": "已完成分析", "state": "ok"},
+        {"kind": "tool", "id": "tool:bash-2", "callId": "bash-2", "name": "bash",
+         "summary": "正在运行命令", "state": "running"},
+        {"kind": "reply", "id": "draft-1", "messageID": "draft-1", "text": "继续输出", "isFinal": False},
+    ]
+    merged = merge_live_history_entries(hist, live)
+    check("attach merge: history base keeps subagent/think/reply, live-steps think dedupes by summary, new live tool/reply append in order",
+          [e["kind"] for e in merged] == ["tool", "reasoning", "reply", "tool", "reply"]
+          and [e.get("id") for e in merged[:3]] == ["tool:sub-1", "think:7:11:0", "m-reply-0"]
+          and merged[0]["state"] == "ok" and merged[1]["state"] == "ok"
+          and merged[3]["callId"] == "bash-2" and merged[3]["state"] == "running"
+          and merged[4]["messageID"] == "draft-1")
+
+    # B) 状态：历史已完成不被 live 的 running 摘要降级；历史 running 接受 live 终态。
+    hist = [
+        h_tool("a", state="ok", summary="已读取文件"),
+        h_tool("b", state="running", summary="正在读取文件"),
+        h_think("think:7:21:0", "已完成分析", state="running", seq=21, index=0),
+        h_think("think:7:22:0", "已完成分析二", state="ok", seq=22, index=0),
+        h_tool("c", state="running", summary="正在运行命令"),
+    ]
+    live = [
+        {"kind": "tool", "id": "tool:a", "callId": "a", "state": "running", "summary": "已读取文件"},
+        {"kind": "tool", "id": "tool:b", "callId": "b", "state": "ok", "summary": "已读取文件"},
+        {"kind": "reasoning", "id": "think:7:0", "seq": None, "index": 0,
+         "summary": "已完成分析", "state": "ok"},
+        {"kind": "reasoning", "id": "think:7:1", "seq": None, "index": 1,
+         "summary": "已完成分析二", "state": "ok"},
+        {"kind": "tool", "id": "tool:c", "callId": "c", "state": "error", "summary": "命令失败"},
+    ]
+    merged = merge_live_history_entries(hist, live)
+    check("attach merge state: open-turn history think running adopts live ok; completed step not downgraded to running",
+          [e["state"] for e in merged] == ["ok", "ok", "ok", "ok", "error"]
+          and [e["live"] for e in merged] == [False, False, False, False, False]
+          and len(merged) == 5)
+    # B2) 同 id/seq 的 running live 是同一思考的旧帧：历史 ok 不降级；同摘要但无 id/seq 的 running live 是新思考，不吞并。
+    hist = [h_think("think:7:41:0", "分析三", state="ok", seq=41, index=0)]
+    live = [{"kind": "reasoning", "id": "think:7:41:0", "seq": 41, "index": 0,
+             "summary": "分析三", "state": "running"}]
+    merged = merge_live_history_entries(hist, live)
+    check("attach merge think: same id/seq live running cannot downgrade history ok",
+          len(merged) == 1 and merged[0]["state"] == "ok" and merged[0]["live"] is False)
+    hist = [h_think("think:7:51:0", "已完成分析", state="ok", seq=51, index=0)]
+    live = [{"kind": "reasoning", "id": "think:7:0", "seq": None, "index": 0,
+             "summary": "已完成分析", "state": "running"}]
+    merged = merge_live_history_entries(hist, live)
+    check("attach merge think: running live with same summary as completed history is a new think, not swallowed",
+          len(merged) == 2 and merged[0]["id"] == "think:7:51:0" and merged[0]["state"] == "ok"
+          and merged[1]["state"] == "running" and merged[1]["id"] == "think:7:0")
+
+    # C) 历史刷新超前：历史 [R1, T2]，live [R1, N, T2] → 新条目 N 插到后一个锚点 T2 之前。
+    hist = [h_reply("m1-0", "m1", "第一段"), h_tool("t2", state="running", summary="正在运行命令")]
+    live = [
+        {"kind": "reply", "id": "m1", "messageID": "m1", "text": "第一段", "isFinal": False},
+        {"kind": "reply", "id": "draft-n", "messageID": "draft-n", "text": "实时新增", "isFinal": False},
+        {"kind": "tool", "id": "tool:t2", "callId": "t2", "state": "running", "summary": "正在运行命令"},
+    ]
+    merged = merge_live_history_entries(hist, live)
+    check("attach merge order: live-only entry inserts before its next live anchor, not after all history",
+          [e["kind"] for e in merged] == ["reply", "reply", "tool"]
+          and merged[0]["messageID"] == "m1" and merged[1]["messageID"] == "draft-n"
+          and merged[2]["callId"] == "t2")
+
+    # D) 多步历史 think 共享块 index 0：live think 无 seq/index ordinal 只能按摘要配对，不能按 index 撞。
+    hist = [
+        h_think("think:7:11:0", "分析一", seq=11, index=0),
+        h_think("think:7:12:0", "分析二", seq=12, index=0),
+    ]
+    live = [{"kind": "reasoning", "id": "think:7:0", "seq": None, "index": 0,
+             "summary": "分析一", "state": "ok"}]
+    merged = merge_live_history_entries(hist, live)
+    check("attach merge think: multiple history thinks sharing index 0 stay distinct; live think maps by summary",
+          len(merged) == 2 and [e["id"] for e in merged] == ["think:7:11:0", "think:7:12:0"]
+          and [e["summary"] for e in merged] == ["分析一", "分析二"])
+
+    # E) 两条同摘要 live think 与两条同摘要 history think 一对一配对，不重复追加。
+    hist = [
+        h_think("think:7:31:0", "已完成分析", seq=31, index=0),
+        h_think("think:7:32:0", "已完成分析", seq=32, index=0),
+    ]
+    live = [
+        {"kind": "reasoning", "id": "think:7:0", "seq": None, "index": 0,
+         "summary": "已完成分析", "state": "ok"},
+        {"kind": "reasoning", "id": "think:7:1", "seq": None, "index": 1,
+         "summary": "已完成分析", "state": "ok"},
+    ]
+    merged = merge_live_history_entries(hist, live)
+    check("attach merge think: same-summary live/history thinks pair one-to-one (no duplicate append)",
+          len(merged) == 2 and [e["id"] for e in merged] == ["think:7:31:0", "think:7:32:0"])
+
+    # F) 多块历史 reply（同 messageID）遇到 live 完整 reply：保留历史块序、不追加完整重复。
+    hist = [h_reply("m1-0", "m1", "甲"), h_reply("m1-1", "m1", "乙")]
+    live = [{"kind": "reply", "id": "m1", "messageID": "m1", "text": "甲乙", "isFinal": False}]
+    merged = merge_live_history_entries(hist, live)
+    check("attach merge reply: multi-block history replies kept; live duplicate by messageID dropped",
+          len(merged) == 2 and [e["text"] for e in merged] == ["甲", "乙"]
+          and [e["id"] for e in merged] == ["m1-0", "m1-1"])
+
+    # G) retry 状态 live 最新；空边直接返回另一侧。
+    hist = [{"kind": "retry", "retryId": "r1", "phase": "scheduled", "inFlight": False}]
+    live = [{"kind": "retry", "retryId": "r1", "phase": "started", "inFlight": True}]
+    merged = merge_live_history_entries(hist, live)
+    check("attach merge retry: live phase/inFlight latest; empty sides pass through",
+          len(merged) == 1 and merged[0]["phase"] == "started" and merged[0]["inFlight"] is True
+          and merge_live_history_entries([], live) == live
+          and merge_live_history_entries(hist, []) == hist)
+
+    live_src = LIVE_HISTORY_FLOW.read_text(encoding="utf-8")
+    check("source: officialTurnFlow uses history+live merge while sending and for stale-history terminal",
+          "if let historyFlow = buildOfficialRemoteHistoryFlow(turn: turn) {" in process_src
+          and process_src.count("return officialMergedLiveHistoryFlow(history: historyFlow, live: live)") >= 2)
+    check("source: merged flow = history base + live overlay with anchor insertion",
+          "func officialMergedLiveHistoryFlow(history: OfficialTurnFlow, live: OfficialTurnFlow) -> OfficialTurnFlow" in live_src
+          and "timeline.entries = officialMergeLiveHistoryEntries(history: history.timeline.entries," in live_src
+          and "var slot = history.count" in live_src
+          and "for next in (liveIndex + 1)..<live.count {" in live_src
+          and "timeline.entries = officialMergeLiveHistoryEntries(history: history.timeline.entries," in live_src)
+    check("source: merge dedupe keys messageID/callID/think seq+index/summary; no completed->running downgrade",
+          "reply.messageID == liveReply.messageID" in live_src
+          and "record.step.callID == callID" in live_src
+          and "step.summary?.trimmingCharacters(in: .whitespacesAndNewlines) == summary" in live_src
+          and 'if liveState == "running", let historyState, historyState != "running"' in live_src
+          and 'preferLiveSummary = historyState == "running" || (merged.summary ?? "").isEmpty' in live_src)
+    check("source: live think uses active streaming id / streaming-id cleanup, not index-only merge",
+          "officialLiveActiveReasoningID" in process_src
+          and "officialLiveStreamingReasoningIDs" in process_src
+          and "let activeIndex: Int? = officialLiveActiveReasoningID.flatMap" in process_src
+          and "return existing.index == step.index" not in process_src
+          and "matchedThinkIDs" in process_src
+          and "let streamingIDs = officialLiveStreamingReasoningIDs" in process_src
+          and "officialLiveStreamingReasoningIDs.removeAll()" in process_src)
+    check("source: historical think defaults to ok (open turn does not mark attached completed thoughts running)",
+          'if isThink, state == nil { state = "ok" }' in process_src
+          and 'if isThink, state == nil { state = open ? "running" : "ok" }' not in process_src)
+    asm_idx = process_src.find("func officialLiveApplyAssistantMessage")
+    asm_body = process_src[asm_idx:] if asm_idx >= 0 else ""
+    asm_end = asm_body.find("internal func officialLiveApplyToolCall")
+    if asm_end > 0:
+        asm_body = asm_body[:asm_end]
+    check("source: assistant/message removes streaming reasoning only when blocks carry reasoning (wire-cut strips it)",
+          'hasReasoningBlocks' in asm_body
+          and 'entries.removeAll { entry in' in asm_body
+          and asm_body.find('if hasReasoningBlocks {') >= 0
+          and asm_body.find('if hasReasoningBlocks {') < asm_body.find('entries.removeAll { entry in'))
+    check("source: assistant/message without reasoning blocks keeps streaming think and settles it ok",
+          'preservedTailReasoning' in asm_body
+          and 'guard case .reasoning(var step) = entries[index], streamingIDs.contains(step.id)' in asm_body
+          and 'entries.append(contentsOf: preservedTailReasoning)' in asm_body
+          and 'step.live = false' in asm_body)
     print("ALL OFFICIAL PROCESS REPLAY CHECKS PASSED")
 
 

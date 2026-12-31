@@ -32,7 +32,9 @@ extension RemoteConversationStore {
                                     inline: RemoteToolCall?) -> ConversationActivityStep {
         let isThink = raw.kind == "think"
         var state = raw.state ?? inline?.state
-        if isThink, state == nil { state = open ? "running" : "ok" }
+        // build 133：历史里的思考都来自已落定的 assistant/message（当前流式思考只在 live timeline），
+        // 不能因本轮仍 open 就把 attach 前已完成的思考标成 running。
+        if isThink, state == nil { state = "ok" }
         if !isThink, state == nil { state = open ? "running" : "ok" }
         let name = raw.name ?? inline?.name
         let argsRaw = isThink ? nil : inline?.argsRaw
@@ -456,13 +458,27 @@ extension RemoteConversationStore {
     func officialTurnFlow(forTurn turn: Int) -> OfficialTurnFlow? {
         let live = officialLiveTurnFlow
         if isSending, let live, live.timeline.turn == turn || live.timeline.turn == nil {
+            // build 133：冷启动/中途 attach 的运行中轮次 = 历史 flow 作底 + live 条目/最新状态叠加。
+            // 历史 flow 带完整 turnProcess（含 attach 前已完成步骤）、已完结回复与块序；只对当前轮合并。
+            if let historyFlow = buildOfficialRemoteHistoryFlow(turn: turn) {
+                let historyMissingLifecycle = historyFlow.timeline.degradationNotes.contains {
+                    $0.hasPrefix("远程历史缺少 turnLifecycle")
+                }
+                if historyFlow.timeline.terminalKind == nil || historyMissingLifecycle {
+                    return officialMergedLiveHistoryFlow(history: historyFlow, live: live)
+                }
+            }
             return live
         }
         if let historyFlow = buildOfficialRemoteHistoryFlow(turn: turn) {
+            let historyMissingLifecycle = historyFlow.timeline.degradationNotes.contains {
+                $0.hasPrefix("远程历史缺少 turnLifecycle")
+            }
             if let live, live.timeline.turn == turn,
                live.timeline.terminalKind != nil,
-               historyFlow.timeline.terminalKind == nil || historyFlow.timeline.isOpen {
-                return live
+               historyFlow.timeline.terminalKind == nil || historyFlow.timeline.isOpen || historyMissingLifecycle {
+                // 刚收口、历史尚未刷新：live 带终态，历史带前半段；合并后直到历史刷新都不丢前半段。
+                return officialMergedLiveHistoryFlow(history: historyFlow, live: live)
             }
             if historyFlow.timeline.terminalKind != nil || historyFlow.timeline.isOpen {
                 return historyFlow
@@ -529,6 +545,8 @@ extension RemoteConversationStore {
         officialLivePendingStartIndex = nil
         officialLiveToolArgsByCallID.removeAll()
         officialLiveLastStepNumber = nil
+        officialLiveActiveReasoningID = nil
+        officialLiveStreamingReasoningIDs.removeAll()
     }
 
     @discardableResult
@@ -561,11 +579,16 @@ extension RemoteConversationStore {
         let resolvedTurn = officialLiveTimeline?.turn
         let id = ConversationActivityStep.stableID(kind: "think", callId: nil,
                                                     turn: resolvedTurn, seq: nil, index: index)
+        // build 133：优先续写当前活跃思考（可能来自 live-steps 先行条目，index 是轮内 ordinal）；
+        // 不按块 index 直接找，避免新一轮思考共享 index 0 撞进已完成思考。
+        let activeIndex: Int? = officialLiveActiveReasoningID.flatMap { active -> Int? in
+            officialLiveTimeline?.entries.firstIndex { entry in
+                guard case .reasoning(let step) = entry, step.id == active else { return false }
+                return step.live || ConversationActivitySupport.normalizedState(step.state) == "running"
+            }
+        }
         if var entries = officialLiveTimeline?.entries,
-           let entryIndex = entries.firstIndex(where: {
-               if case .reasoning(let step) = $0 { return step.id == id }
-               return false
-           }), case .reasoning(var step) = entries[entryIndex] {
+           let entryIndex = activeIndex, case .reasoning(var step) = entries[entryIndex] {
             let text = (step.reasoningText ?? "") + delta
             step.reasoningText = text
             step.summary = ConversationActivitySupport.reasoningSummary(text)
@@ -573,8 +596,18 @@ extension RemoteConversationStore {
             step.live = true
             entries[entryIndex] = .reasoning(step)
             officialLiveTimeline?.entries = entries
+            officialLiveActiveReasoningID = step.id
+            officialLiveStreamingReasoningIDs.insert(step.id)
         } else {
-            let step = ConversationActivityStep(kind: "think",
+            var newID = id
+            if officialLiveTimeline?.entries.contains(where: {
+                if case .reasoning(let step) = $0 { return step.id == newID }
+                return false
+            }) == true {
+                newID = "\(id):\(officialLiveTimeline?.entries.count ?? 0)"
+            }
+            let step = ConversationActivityStep(id: newID,
+                                                kind: "think",
                                                 summary: ConversationActivitySupport.reasoningSummary(delta),
                                                 state: "running",
                                                 turn: resolvedTurn,
@@ -584,6 +617,8 @@ extension RemoteConversationStore {
                                                 reasoningText: delta,
                                                 live: true)
             officialLiveTimeline?.entries.append(.reasoning(step))
+            officialLiveActiveReasoningID = step.id
+            officialLiveStreamingReasoningIDs.insert(step.id)
         }
         notifyReasoningDisplayChanged()
     }
@@ -680,11 +715,53 @@ extension RemoteConversationStore {
         var entries = officialLiveTimeline?.entries ?? []
         let pendingStart = officialLivePendingStartIndex
         let blocks = messageObject["content"] as? [JSONObject] ?? data["content"] as? [JSONObject] ?? []
+        // 远端插件 wire-cut 会把 assistant/message 里的 reasoning 块整块裁掉、stream.js 也丢 reasoning-delta：
+        // 流式思考只存在于 live-steps / delta 条目。只有本条 message 真带 reasoning 块时才删旧并按块序重建；
+        // 否则保留并在原地收口为 ok（不能先删，否则 attach 后刚完成的「分析」步骤会消失，直到历史刷新）。
+        let hasReasoningBlocks = blocks.contains { block in
+            let type = block["type"] as? String ?? ""
+            guard type == "reasoning" || type == "thinking" else { return false }
+            let reasoning = block["text"] as? String ?? ""
+            return !reasoning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        var preservedTailReasoning: [OfficialTurnEntry] = []
         if let pendingStart, pendingStart <= entries.count {
-            // 流式草稿/增量被本条完整 assistant/message 原子替换；保留此前已落定步骤。
+            // 流式草稿/增量被本条完整 assistant/message 原子替换；保留此前已落定步骤与（无 reasoning 块时的）思考条目。
+            if !hasReasoningBlocks {
+                for entry in entries[pendingStart..<entries.count] {
+                    if case .reasoning(var step) = entry {
+                        if ConversationActivitySupport.normalizedState(step.state) == "running" { step.state = "ok" }
+                        step.live = false
+                        preservedTailReasoning.append(.reasoning(step))
+                    }
+                }
+            }
             entries.removeSubrange(pendingStart..<entries.count)
         }
         officialLivePendingStartIndex = nil
+        if hasReasoningBlocks {
+            if !officialLiveStreamingReasoningIDs.isEmpty {
+                // build 133：本轮流式思考（delta / live-steps 先行条目）由本条完整消息的 reasoning 块按块序重建。
+                let streamingIDs = officialLiveStreamingReasoningIDs
+                entries.removeAll { entry in
+                    if case .reasoning(let step) = entry { return streamingIDs.contains(step.id) }
+                    return false
+                }
+            }
+        } else {
+            if !officialLiveStreamingReasoningIDs.isEmpty {
+                let streamingIDs = officialLiveStreamingReasoningIDs
+                for index in entries.indices {
+                    guard case .reasoning(var step) = entries[index], streamingIDs.contains(step.id) else { continue }
+                    if ConversationActivitySupport.normalizedState(step.state) == "running" { step.state = "ok" }
+                    step.live = false
+                    entries[index] = .reasoning(step)
+                }
+            }
+            entries.append(contentsOf: preservedTailReasoning)
+        }
+        officialLiveStreamingReasoningIDs.removeAll()
+        officialLiveActiveReasoningID = nil
         let resolvedTurn = officialLiveTimeline?.turn
         let text = blocks.filter { ($0["type"] as? String) == "text" }
             .compactMap { $0["text"] as? String }.joined()
@@ -935,6 +1012,8 @@ extension RemoteConversationStore {
         }
         officialLiveTimeline?.entries = entries
         officialLivePendingStartIndex = nil
+        officialLiveActiveReasoningID = nil
+        officialLiveStreamingReasoningIDs.removeAll()
     }
 
     internal func officialLiveCloseStep(_ step: Int) {
@@ -962,30 +1041,104 @@ extension RemoteConversationStore {
             guard officialLiveEnsure(turn: group.turn, at: turnStartedAt) else { return }
         }
         var entries = officialLiveTimeline?.entries ?? []
+        var matchedThinkIDs = Set<String>()
         for step in group.steps {
             if step.isThink {
-                if let entryIndex = entries.firstIndex(where: {
-                    if case .reasoning(let existing) = $0 { return existing.index == step.index }
+                let state = ConversationActivitySupport.normalizedState(step.state)
+                let summary = step.summary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                var matchIndex: Int?
+                // 1) 同 id：live-steps 同一条目状态更新。
+                matchIndex = entries.firstIndex { entry in
+                    if case .reasoning(let existing) = entry { return existing.id == step.id }
                     return false
-                }), case .reasoning(var existing) = entries[entryIndex] {
-                    if let summary = step.summary, !summary.isEmpty { existing.summary = summary }
-                    if let state = step.state, !state.isEmpty {
-                        existing.state = state
-                        if state != "running" { existing.live = false }
+                }
+                // 2) 同 seq+index：两边都有真实 seq 时；不能只按 index（历史块 index 0 会与 live ordinal 相撞）。
+                if matchIndex == nil, let seq = step.seq, let stepIndex = step.index {
+                    matchIndex = entries.firstIndex { entry in
+                        guard case .reasoning(let existing) = entry,
+                              !matchedThinkIDs.contains(existing.id) else { return false }
+                        return existing.seq == seq && existing.index == stepIndex
                     }
-                    if existing.seq == nil { existing.seq = step.seq }
-                    if existing.resultSeq == nil { existing.resultSeq = step.resultSeq }
-                    entries[entryIndex] = .reasoning(existing)
-                } else {
-                    entries.append(.reasoning(step))
+                }
+                // 3) 运行中思考 / 空摘要 settle：先归并到当前流式 active（delta 已建或 live-steps 先行条目）。
+                if matchIndex == nil, state == "running" || summary.isEmpty,
+                   let active = officialLiveActiveReasoningID,
+                   let index = entries.firstIndex(where: {
+                       if case .reasoning(let existing) = $0 { return existing.id == active }
+                       return false
+                   }),
+                   case .reasoning(let existing) = entries[index],
+                   state != "running" || existing.live
+                    || ConversationActivitySupport.normalizedState(existing.state) == "running"
+                    || officialLiveStreamingReasoningIDs.contains(existing.id) {
+                    matchIndex = index
+                }
+                // 4) 无 seq 的 live-steps 思考（index 是轮内 ordinal）：按最终摘要一对一配对；
+                //    running 步只与同类 running/live 条目配对，绝不并入已完成的同摘要旧思考。
+                if matchIndex == nil, !summary.isEmpty {
+                    matchIndex = entries.firstIndex { entry in
+                        guard case .reasoning(let existing) = entry,
+                              !matchedThinkIDs.contains(existing.id) else { return false }
+                        guard existing.summary?.trimmingCharacters(in: .whitespacesAndNewlines) == summary else {
+                            return false
+                        }
+                        if state == "running" {
+                            return existing.live || ConversationActivitySupport.normalizedState(existing.state) == "running"
+                        }
+                        return true
+                    }
+                }
+                // 5) 迟到 settle：delta 思考已被文本起始收成 ok（live=false），其最终摘要可能不同于流式摘要；
+                //    仅当 active 条目属于本轮流式思考且已收成非 running 时，才认领这个 settle，避免误吞旧思考。
+                if matchIndex == nil, !summary.isEmpty,
+                   let active = officialLiveActiveReasoningID,
+                   let index = entries.firstIndex(where: {
+                       if case .reasoning(let existing) = $0 { return existing.id == active }
+                       return false
+                   }),
+                   case .reasoning(let existing) = entries[index],
+                   officialLiveStreamingReasoningIDs.contains(existing.id),
+                   !existing.live,
+                   ConversationActivitySupport.normalizedState(existing.state) != "running" {
+                    matchIndex = index
+                }
+                if let matchIndex, case .reasoning(let existing) = entries[matchIndex] {
+                    var merged = officialMergedActivityStep(history: existing, live: step)
+                    if merged.index == nil { merged.index = step.index }
+                    if merged.seq == nil { merged.seq = step.seq }
+                    if merged.resultSeq == nil { merged.resultSeq = step.resultSeq }
+                    let mergedState = ConversationActivitySupport.normalizedState(merged.state)
+                    if state == "running" || officialLiveStreamingReasoningIDs.contains(existing.id) {
+                        officialLiveStreamingReasoningIDs.insert(existing.id)
+                    }
+                    if mergedState == "running" {
+                        officialLiveActiveReasoningID = existing.id
+                    } else if officialLiveActiveReasoningID == existing.id {
+                        officialLiveActiveReasoningID = nil
+                    }
+                    entries[matchIndex] = .reasoning(merged)
+                    matchedThinkIDs.insert(existing.id)
+                } else if !summary.isEmpty || state == "running" {
+                    var appended = step
+                    appended.live = state == "running"
+                    entries.append(.reasoning(appended))
+                    matchedThinkIDs.insert(appended.id)
+                    if state == "running" {
+                        officialLiveStreamingReasoningIDs.insert(appended.id)
+                    }
+                    if state == "running" { officialLiveActiveReasoningID = appended.id }
                 }
             } else if let callID = step.callID, !callID.isEmpty {
-                let exists = entries.contains {
+                if let index = entries.firstIndex(where: {
                     if case .tool(let existing) = $0 { return existing.step.callID == callID }
                     return false
-                }
-                if !exists {
-                    entries.append(.tool(OfficialToolRecord(step: step, startedAt: nil, order: entries.count)))
+                }), case .tool(var record) = entries[index] {
+                    record.step = officialMergedActivityStep(history: record.step, live: step)
+                    entries[index] = .tool(record)
+                } else {
+                    var appended = step
+                    appended.live = ConversationActivitySupport.normalizedState(appended.state) == "running"
+                    entries.append(.tool(OfficialToolRecord(step: appended, startedAt: nil, order: entries.count)))
                 }
             }
         }

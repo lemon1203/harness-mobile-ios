@@ -829,13 +829,15 @@ struct HMStreamRevealProse: View {
     }
 }
 
-// MARK: - 新到达块的淡入
+// MARK: - 原子块到达的淡入（code/table/rule；逐字揭示类块不淡入）
 
-/// 流式期间记录已出现过的渲染项 id（引用语义，避免 body 求值写 SwiftUI 状态）。
+/// 流式期间记录已出现过的**原子块**渲染项 id（引用语义，避免 body 求值写 SwiftUI 状态）。
+/// 调用方（HMMarkdownText.renderedBlocks）只对 `.table/.code/.rule` 调用 `arrive`；
+/// `.prose/.list/.quote` 逐字揭示块直接显示，不进入 tracker。
 final class HMStreamArrivalTracker {
     private var seen: Set<String> = []
 
-    /// 返回 true 表示该渲染项首次出现（仅流式期间）；非流式 / 已见过返回 false。
+    /// 返回 true 表示该原子块首次出现（仅流式期间）；非流式 / 已见过返回 false。
     func arrive(_ id: String, streaming: Bool) -> Bool {
         guard streaming else { return false }
         return seen.insert(id).inserted
@@ -844,7 +846,7 @@ final class HMStreamArrivalTracker {
     func reset() { seen.removeAll() }
 }
 
-/// 新到达块的一次性淡入：仅 opacity（0→1，0.18s）与 2pt 视觉偏移，不改布局；
+/// 新到达**原子块**的一次性淡入：仅 opacity（0→1，0.18s）与 2pt 视觉偏移，不改布局；
 /// 已存在块（arriving == false）不触发任何动画；reduceMotion 时直接显示。
 struct HMBlockArrivalFade<Content: View>: View {
     let arriving: Bool

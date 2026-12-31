@@ -70,12 +70,23 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     /// 生成中已受理（`session/send` 回执 accepted，mode=queue/steer）、尚未在对话流中落位的发送。
     /// 仅用于底部待发条展示与对账；不改当前回复的 isSending / streamingDraft* / activeSend 状态。
     @Published internal(set) var pendingBusySends: [PendingBusySend] = []
+    /// 远程 `session/queue` 帧的权威待发项（仅 `placement == queued`；steering 只是回执不进行）。
+    /// 与本地乐观 `pendingBusySends` 按 clientMessageId 对账：命中后本地项被消费，队列项取代它显示/操作。
+    @Published internal(set) var queuedBusyItems: [AIHubQueuedMessage] = []
+    /// 队列动作（编辑/撤回/提前插话）在途项 id；同一时间只允许一个，nil 表示空闲。
+    @Published internal(set) var busyQueueActionItemID: String?
+    /// 当前连接已收到权威 `session/queue` 帧（队列基线就绪）：未连接/重连/异常/resync 窗口为 false，队列动作区据此隐藏。
+    @Published internal(set) var isQueueFeedReady = false
     /// 远程忙时发送请求在途（上传/等待回执）；与当前回复的 isSending 相互独立。
     @Published internal(set) var busySendInFlight = false
     /// 远程会话默认的生成中发送方式（由 RemoteChatView 跟随 AppSettings.effectiveRemoteBusyEnterMode 同步；输入栏胶囊可临时覆盖本次）。
     @Published var busyEnterMode: BusyEnterMode = .queue
     /// 繁忙发送对账基线：clientMessageId → 受理时已知最大 seq（文本兜底匹配只认基线之后的新消息）。
     internal var busySendBaselineSeq: [String: Int] = [:]
+    /// 队列动作（queue/update）在途令牌：resync/取消后作废，旧 Task 返回不得改写新队列状态或错误。
+    internal var busyQueueActionToken: UUID?
+    /// 最近一次队列动作写入 `transientErrorText` 的文案：下一次成功/新动作只清自己写的错误，不误清其他错误。
+    internal var lastBusyQueueErrorText: String?
     /// steer 打断的旧 turn 基线：旧轮迟到的 turn/end 不得关闭已开始的新轮流式状态。
     internal var steerInterruptBaselineTurn: Int?
     @Published internal(set) var optimisticSends: [OptimisticSend] = [] {
@@ -206,6 +217,11 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     internal var officialLivePendingStartIndex: Int?
     internal var officialLiveToolArgsByCallID: [String: String] = [:]
     internal var officialLiveLastStepNumber: Int?
+    /// 当前流式思考的条目 id（live-steps 先行条目或 reasoning-delta 创建）：续写 delta / settle 合并按它定位，
+    /// 不再用可重复的块 index 直接匹配，避免多步 think index 0 相撞。
+    internal var officialLiveActiveReasoningID: String?
+    /// 当前 assistant/message 流式期间出现过的 think 条目 id；assistant/message 全量块到达时先按 id 移除再重建。
+    internal var officialLiveStreamingReasoningIDs: Set<String> = []
     internal struct OfficialHistoryFlowCacheEntry {
         let flow: OfficialTurnFlow?
         let historyRevision: Int

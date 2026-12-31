@@ -152,6 +152,7 @@ struct SettingsConversationDisplayPage: View {
                     )
                 }
                 usageGroups
+                linkGroup
             }
         }
     }
@@ -331,6 +332,23 @@ struct SettingsConversationDisplayPage: View {
                 HMSegmentedPicker(
                     options: UsageDetail.allCases,
                     selection: selection,
+                    title: { $0.title }
+                )
+            }
+        }
+    }
+
+    /// 官方「网页链接默认打开方式」（位于性能与用量之后）：只影响本机 App 内 Markdown 对话链接的点击去向。
+    private var linkGroup: some View {
+        HMSettingsGroup(
+            header: "网页链接",
+            footer: "仅影响对话内 Markdown 网页链接（本机与远程共用，不改电脑端 DSH 设置）：应用内侧边栏在应用内打开网页、可随时关闭返回对话；默认浏览器交给系统默认浏览器打开。"
+        ) {
+            HMSettingControlBlock(title: "网页链接默认打开方式",
+                                  subtitle: "对话中网页链接的打开位置") {
+                HMSegmentedPicker(
+                    options: LinkOpenMode.allCases,
+                    selection: $settings.linkOpenMode,
                     title: { $0.title }
                 )
             }

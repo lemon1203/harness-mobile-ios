@@ -554,36 +554,15 @@ extension ChatView {
 
     @ViewBuilder
     internal var pendingBusyStrip: some View {
-        if store.capabilities.supportsBusySend && !pendingForCurrentSession.isEmpty {
-            VStack(alignment: .leading, spacing: 6) {
-                ForEach(pendingForCurrentSession) { item in
-                    HStack(spacing: 10) {
-                        HMSettingGlyph(
-                            systemName: item.mode == .steer ? "bolt.fill" : "hourglass",
-                            tint: HMColor.textSecondary
-                        )
-                        .frame(width: 22, height: 22)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(item.mode == .steer ? "已请求立即插话 · 等待引擎中断当前回复" : "已排队 · 当前回复结束后发送")
-                                .font(.system(size: 14, weight: .medium))
-                                .foregroundStyle(HMColor.textPrimary)
-                            Text(item.previewText)
-                                .font(.system(size: 14, weight: .regular))
-                                .foregroundStyle(HMColor.textSecondary)
-                                .lineLimit(1)
-                        }
-                        Spacer(minLength: 0)
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .frame(maxWidth: .infinity, minHeight: 54, alignment: .leading)
-                    .background(HMColor.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                    .accessibilityElement(children: .combine)
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.bottom, 4)
+        if showsPendingBusyStrip {
+            HMBusyQueueStrip(store: store, localItems: pendingForCurrentSession)
         }
+    }
+
+    /// bottomColumn 第 6 槽门控（ChatView.swift 唯一调用点）：能力位 + 真实数据（本地乐观项或权威排队项）。
+    internal var showsPendingBusyStrip: Bool {
+        guard store.capabilities.supportsBusySend else { return false }
+        return !pendingForCurrentSession.isEmpty || !store.queuedBusyItems.isEmpty
     }
 
     private var busyModeChip: some View {

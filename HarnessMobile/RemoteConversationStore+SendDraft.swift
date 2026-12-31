@@ -632,6 +632,13 @@ extension RemoteConversationStore {
         busyEnterMode = mode
     }
 
+    /// steer 打断旧轮基线：只在已知当前 turn 时登记，避免 `Int.max` 基线永久残留；旧轮迟到 turn/end 据此保护新轮。
+    internal func recordSteerInterruptBaseline() {
+        let currentTurn = [rawLiveActivityGroup?.turn, streamingDraftTurn].compactMap { $0 }.max()
+        guard let currentTurn else { return }
+        steerInterruptBaselineTurn = max(steerInterruptBaselineTurn ?? 0, currentTurn)
+    }
+
     /// 忙碌时发送：不清当前回复的 isSending / streamingDraft* / activity / activeSend*；
     /// 草稿在官方 accepted=true 前保留，受理后按快照精确移除，失败按快照恢复（不覆盖用户新输入）。
     private func sendWhileBusy(text: String,
@@ -715,17 +722,16 @@ extension RemoteConversationStore {
         cleanupStagedFiles(context.files)
         localSentImagesByClientID[context.clientMessageId] = context.localImages
         busySendBaselineSeq[context.clientMessageId] = context.baselineSeq
-        if context.mode == .steer {
-            let currentTurn = [rawLiveActivityGroup?.turn, streamingDraftTurn].compactMap { $0 }.max()
-            steerInterruptBaselineTurn = max(steerInterruptBaselineTurn ?? 0, currentTurn ?? Int.max)
-        }
+        if context.mode == .steer { recordSteerInterruptBaseline() }
         let pending = PendingBusySend(id: context.clientMessageId,
                                       sessionID: sessionID,
                                       text: context.text,
                                       images: context.localImages,
                                       mode: context.mode,
                                       createdAt: Date())
-        if isBusySendAlreadyLanded(pending) {
+        // 队列帧可能早于本次 HTTP 回执到达并已展示同一条；此时不再追加本地乐观项，避免同句两条。
+        let alreadyInQueue = queuedBusyItems.contains { $0.clientMessageID == pending.id }
+        if isBusySendAlreadyLanded(pending) || alreadyInQueue {
             busySendBaselineSeq.removeValue(forKey: context.clientMessageId)
         } else {
             pendingBusySends.append(pending)

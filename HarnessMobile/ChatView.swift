@@ -361,7 +361,7 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
                 .padding(.top, 6)
                 .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
-            if !pendingForCurrentSession.isEmpty {
+            if showsPendingBusyStrip {
                 pendingBusyStrip
             }
             composer

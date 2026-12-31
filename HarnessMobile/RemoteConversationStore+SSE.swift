@@ -14,6 +14,7 @@ extension RemoteConversationStore {
             var needsResync = false
             var severeFailure = false
             var endedCleanly = false
+            isQueueFeedReady = false
             do {
                 let client = try makeClient()
                 let cursor = streamCursor > 0 ? streamCursor : nil
@@ -38,6 +39,7 @@ extension RemoteConversationStore {
                 if Task.isCancelled || streamTaskToken != token { return }
                 appendDiagnostic("stream EOF endedCleanly=\(endedCleanly ? 1 : 0) needsResync=\(needsResync ? 1 : 0) received=\(receivedAny ? 1 : 0) cursor=\(streamCursor)")
                 if needsResync {
+                    isQueueFeedReady = false
                     await recoverFromResync(token: token)
                     if Task.isCancelled || streamTaskToken != token { return }
                     attempt = 0
@@ -54,6 +56,7 @@ extension RemoteConversationStore {
                 severeFailure = handleStreamFailure(error)
             }
             if Task.isCancelled || streamTaskToken != token { return }
+            isQueueFeedReady = false
             let retryAttempt = receivedAny ? 0 : attempt
             let delayMs = reconnectDelayMs(attempt: retryAttempt,
                                            serverRetryMs: serverRetryMs,
@@ -109,6 +112,8 @@ extension RemoteConversationStore {
         liveMessages.removeAll()
         rawLiveActivityGroup = nil
         officialLiveTimeline = nil
+        officialLiveActiveReasoningID = nil
+        officialLiveStreamingReasoningIDs.removeAll()
         resetReasoningDisplayRefresh()
         officialLivePendingStartIndex = nil
         officialLiveToolArgsByCallID.removeAll()
@@ -124,6 +129,13 @@ extension RemoteConversationStore {
         questionErrorText = nil
         questionRespondToken = nil
         isRespondingQuestion = false
+        // 队列是实时投影：resync 清空旧队列并作废在途动作令牌；重连后由最新 `session/queue` 帧权威重建。
+        busyQueueActionToken = nil
+        busyQueueActionItemID = nil
+        queuedBusyItems = []
+        clearBusyQueueActionError()
+        isQueueFeedReady = false
+        steerInterruptBaselineTurn = nil
         bumpActivityRevision()
         resetStreamingDraftText()
         streamingDraftMessageID = nil
@@ -488,6 +500,11 @@ extension RemoteConversationStore {
             let rawSteps = payload["steps"] as? [JSONObject] ?? []
             applyLiveStepsFrame(full: full, turn: turn, rawSteps: rawSteps)
 
+        case "session/queue":
+            // 插件整帧转发 `{type, sessionId, items}`（无 seq、非会话事件）：只认本会话，权威重建排队项。
+            guard let sid = stringValue(payload["sessionId"]), sid == sessionID else { break }
+            applyBusyQueueFrame(payload["items"])
+
         case "tool/result":
             applyLiveToolResult(data)
 
@@ -575,12 +592,210 @@ extension RemoteConversationStore {
             }
 
         default:
-            // heartbeat / 工具调用/结果 / 投影/队列/工作流/未知事件：M2a 安全忽略。
+            // heartbeat / 投影/工作流/未知事件：M2a 安全忽略（session/queue 已在上面处理）。
             break
         }
         return .applied
     }
 
+
+    // MARK: - 权威排队项（session/queue）对账
+
+    /// 应用一帧 `session/queue`：只展示 `placement == queued`；命中 clientMessageId 的本地乐观待发项被消费
+    /// （队列项取代它显示/操作，避免同一句话两条）。steering 仅回执，不进排队条。
+    internal func applyBusyQueueFrame(_ rawItems: Any?) {
+        let items = AIHubQueueRules.parseItems(rawItems)
+        let localIDs = pendingBusySends.filter { $0.sessionID == sessionID }.map(\.id)
+        let reconciled = AIHubQueueRules.reconcile(items: items, localPendingIDs: localIDs)
+        queuedBusyItems = reconciled.queued
+        isQueueFeedReady = true
+        guard !reconciled.consumedLocalIDs.isEmpty else { return }
+        let consumed = reconciled.consumedLocalIDs
+        pendingBusySends.removeAll { consumed.contains($0.id) }
+        for id in consumed { busySendBaselineSeq.removeValue(forKey: id) }
+    }
+
+    // MARK: - 排队项动作（session/queue/update：编辑 / 撤回 / 提前插话）
+
+    /// 队列动作是否可用：实时流在线（无重连/异常提示）且能力位/会话就绪；不支持或未连接时 UI 隐藏按钮。
+    var busyQueueActionsAvailable: Bool {
+        capabilities.supportsBusySend
+            && (capabilities.supportsBusyQueueCancel || capabilities.supportsBusyQueueEdit)
+            && streamNoticeText == nil
+            && streamTask != nil
+            && isQueueFeedReady
+            && !sessionID.isEmpty
+    }
+
+    @discardableResult
+    func editQueuedBusyItem(id: String, text: String) async -> Bool {
+        guard text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false else {
+            setBusyQueueError("编辑排队消息失败：内容不能为空。")
+            return false
+        }
+        return await performBusyQueueAction(itemID: id, action: .edit(text: text))
+    }
+
+    @discardableResult
+    func removeQueuedBusyItem(id: String) async -> Bool {
+        await performBusyQueueAction(itemID: id, action: .remove)
+    }
+
+    @discardableResult
+    func steerQueuedBusyItem(id: String) async -> Bool {
+        guard isSending else {
+            setBusyQueueError("提前插话失败：当前没有正在生成的回复；可撤回后重新发送。")
+            return false
+        }
+        return await performBusyQueueAction(itemID: id, action: .steer)
+    }
+
+    private func performBusyQueueAction(itemID: String, action: AIHubQueueUpdateAction) async -> Bool {
+        let name = action.displayName
+        switch action {
+        case .edit:
+            guard capabilities.supportsBusyQueueEdit else {
+                setBusyQueueError("当前连接不支持编辑排队消息。")
+                return false
+            }
+            guard let item = queuedBusyItems.first(where: { $0.id == itemID }), item.canEditText else {
+                setBusyQueueError("编辑排队消息失败：这条消息含图片或已不在队列中，请以最新队列为准。")
+                return false
+            }
+        case .steer:
+            guard capabilities.supportsBusyQueueEdit else {
+                setBusyQueueError("当前连接不支持提前插话。")
+                return false
+            }
+            guard let item = queuedBusyItems.first(where: { $0.id == itemID }), item.isQueued else {
+                setBusyQueueError("提前插话失败：这条消息已不在队列中，请以最新队列为准。")
+                return false
+            }
+        case .remove:
+            guard capabilities.supportsBusyQueueCancel else {
+                setBusyQueueError("当前连接不支持撤回排队消息。")
+                return false
+            }
+            guard queuedBusyItems.contains(where: { $0.id == itemID }) else {
+                setBusyQueueError("撤回排队消息失败：这条消息已不在队列中，请以最新队列为准。")
+                return false
+            }
+        }
+        guard busyQueueActionItemID == nil else { return false }
+        let sid = sessionID
+        guard !sid.isEmpty else {
+            setBusyQueueError("\(name)失败：会话尚未就绪。")
+            return false
+        }
+        let token = UUID()
+        busyQueueActionToken = token
+        busyQueueActionItemID = itemID
+        clearBusyQueueActionError()
+        do {
+            let client = try makeClient()
+            let reply = try await client.queueUpdate(sessionId: sid, itemId: itemID, action: action)
+            guard busyQueueActionToken == token, sessionID == sid else { return false }
+            guard (reply["ok"] as? Bool) != false, (reply["accepted"] as? Bool) == true else {
+                throw AIHubDirectError.invalidResponse
+            }
+            applyAcceptedBusyQueueAction(action, itemID: itemID)
+            busyQueueActionToken = nil
+            busyQueueActionItemID = nil
+            clearBusyQueueActionError()
+            return true
+        } catch is CancellationError {
+            if busyQueueActionToken == token {
+                busyQueueActionToken = nil
+                busyQueueActionItemID = nil
+            }
+            return false
+        } catch {
+            guard busyQueueActionToken == token, sessionID == sid else { return false }
+            busyQueueActionToken = nil
+            busyQueueActionItemID = nil
+            handleBusyQueueActionFailure(error, action: action, itemID: itemID)
+            return false
+        }
+    }
+
+    /// 宿主已回执 accepted：先按回执本地生效（真实确认，非猜测）；随后的 `session/queue` 帧再权威校正。
+    private func applyAcceptedBusyQueueAction(_ action: AIHubQueueUpdateAction, itemID: String) {
+        switch action {
+        case .edit(let text):
+            guard let index = queuedBusyItems.firstIndex(where: { $0.id == itemID }) else { return }
+            let old = queuedBusyItems[index]
+            queuedBusyItems[index] = AIHubQueuedMessage(id: old.id,
+                                                        text: text,
+                                                        placement: old.placement,
+                                                        clientMessageID: old.clientMessageID,
+                                                        imageCount: 0,
+                                                        hasOtherBlocks: false)
+        case .steer:
+            // 与忙时插话发送（acceptBusySend）同一保护：旧轮迟到的 turn/end 不得关闭已开始的新轮流式状态。
+            let currentTurn = [rawLiveActivityGroup?.turn, streamingDraftTurn].compactMap { $0 }.max()
+            // 无轮号时不设基线：原 `?? Int.max` 会让保护永久残留（后续重叠轮次收口被误判旧轮迟到）。
+            if let currentTurn {
+                steerInterruptBaselineTurn = max(steerInterruptBaselineTurn ?? 0, currentTurn)
+            }
+            queuedBusyItems.removeAll { $0.id == itemID }
+        case .remove:
+            queuedBusyItems.removeAll { $0.id == itemID }
+        }
+    }
+
+    /// 队列动作失败：保留真实错误（宿主 400+`error.code` / 403 / 网络 / 5xx·408 结果未确认等），不静默成功；仅宿主明确 item 已不在队列时才移除该行。
+    private func handleBusyQueueActionFailure(_ error: Error, action: AIHubQueueUpdateAction, itemID: String) {
+        let name = action.displayName
+        guard let hub = error as? AIHubDirectError else {
+            setBusyQueueError("\(name)失败：\(errorMessage(of: error))")
+            return
+        }
+        switch hub {
+        case .permissionDenied:
+            downgradeToReadOnly()
+            setBusyQueueError("\(name)被拒绝：\(hub.localizedDescription)")
+        case .http(let status, let code, _, _):
+            // 5xx / 408：结果不明（保行、不判成功、不丢项），与网络/不可解码同口径；后续以权威队列帧为准。
+            if status >= 500 || status == 408 {
+                setBusyQueueError("\(name)结果尚未确认（\(errorMessage(of: error))）；请以最新队列状态为准。")
+                return
+            }
+            if status == 403 { downgradeToReadOnly() }
+            switch code {
+            case "session/queue-item-not-found":
+                queuedBusyItems.removeAll { $0.id == itemID }
+                setBusyQueueError("\(name)失败：这条排队消息已不在队列中（可能已发送、已撤回或已在电脑端处理）。")
+            case "session/steer-unavailable":
+                setBusyQueueError("提前插话失败：当前回复已结束或不接受插话；这条消息仍在队列中。")
+            case "session/attachment-invalid":
+                setBusyQueueError("编辑排队消息失败：编辑仅支持纯文本内容。")
+            default:
+                if status == 404 {
+                    setBusyQueueError("\(name)失败：会话或排队消息已不存在（\(hub.localizedDescription)）。")
+                } else {
+                    setBusyQueueError("\(name)失败（HTTP \(status)）：\(hub.localizedDescription)")
+                }
+            }
+        case .network, .invalidResponse, .invalidTicket, .decryptionFailed, .unsupportedCompression:
+            // 结果不明（网络/响应不可解码）：不猜成功也不丢项；真实队列以后续 session/queue 帧为准。
+            setBusyQueueError("\(name)结果尚未确认（\(errorMessage(of: error))）；请以最新队列状态为准。")
+        default:
+            setBusyQueueError("\(name)失败：\(hub.localizedDescription)")
+        }
+    }
+
+    /// 写队列动作错误到统一错误横幅；记录自己写入的文案，成功后只清自己写的。
+    private func setBusyQueueError(_ message: String) {
+        lastBusyQueueErrorText = message
+        setActionError(message)
+    }
+
+    internal func clearBusyQueueActionError() {
+        if let last = lastBusyQueueErrorText {
+            if transientErrorText == last { transientErrorText = nil }
+            lastBusyQueueErrorText = nil
+        }
+    }
 
     func respondApproval(allow: Bool) {
         guard !isRespondingApproval else { return }

@@ -66,6 +66,12 @@ protocol ConversationStoreProtocol: ObservableObject {
     var pendingBusySends: [PendingBusySend] { get }
     var busySendInFlight: Bool { get }
     var busyEnterMode: BusyEnterMode { get }
+    /// 远程 `session/queue` 权威待发队列项（仅 `placement == queued`）；本机/草稿默认空。
+    var queuedBusyItems: [AIHubQueuedMessage] { get }
+    /// 队列动作（编辑/撤回/提前插话）在途项 id；同一时间一个，nil 表示空闲。
+    var busyQueueActionItemID: String? { get }
+    /// 队列动作是否可用：远程需实时流已连接（`session/queue` 在线）且能力位允许；本机/草稿默认 false。
+    var busyQueueActionsAvailable: Bool { get }
 
     // MARK: - 权限 / 模型 / 预设 / 团队（只读）
 
@@ -138,6 +144,15 @@ protocol ConversationStoreProtocol: ObservableObject {
 
     func send(_ rawText: String, images: [Data], busyMode: BusyEnterMode?)
     func cancelCurrentTurn()
+    /// 编辑一条已排队消息（`session/queue/update` kind=edit）；返回是否已受理，失败保留真实错误。
+    @discardableResult
+    func editQueuedBusyItem(id: String, text: String) async -> Bool
+    /// 撤回一条已排队消息（kind=remove）；返回是否已受理，失败保留真实错误。
+    @discardableResult
+    func removeQueuedBusyItem(id: String) async -> Bool
+    /// 把一条已排队消息提前插话（kind=steer）；仅运行中可用，失败保留真实错误。
+    @discardableResult
+    func steerQueuedBusyItem(id: String) async -> Bool
     func executeSlashCommand(_ line: String, images: [Data]) async -> SlashCommandResult
     func respondApproval(allow: Bool)
     func respondQuestion(_ answers: [UserQuestionAnswerItem])
@@ -181,6 +196,15 @@ extension ConversationStoreProtocol {
     var welcomeSelectionLocked: Bool { false }
     var hidesAgentChip: Bool { false }
     var hidesPermissionChip: Bool { false }
+    var queuedBusyItems: [AIHubQueuedMessage] { [] }
+    var busyQueueActionItemID: String? { nil }
+    var busyQueueActionsAvailable: Bool { false }
+    @discardableResult
+    func editQueuedBusyItem(id: String, text: String) async -> Bool { false }
+    @discardableResult
+    func removeQueuedBusyItem(id: String) async -> Bool { false }
+    @discardableResult
+    func steerQueuedBusyItem(id: String) async -> Bool { false }
 }
 
 /// 本机 DSH 实现显式遵循统一聊天界面协议（零行为改动；原有 `ConversationStore` 成员全部保留）。

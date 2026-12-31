@@ -301,6 +301,12 @@ extension RemoteConversationStore {
         streamTaskToken = UUID()
         streamTask?.cancel()
         streamTask = nil
+        // build 133：停流即未连接：队列权威就绪标记/在途动作令牌清空，旧队列项一并清掉（重连后由新 session/queue 帧重建）。
+        isQueueFeedReady = false
+        busyQueueActionToken = nil
+        busyQueueActionItemID = nil
+        queuedBusyItems = []
+        clearBusyQueueActionError()
     }
 
     func cancel() {
@@ -331,6 +337,8 @@ extension RemoteConversationStore {
         }
         pendingAuthoritativeRefreshAfterOlderLoad = false
         officialLiveTimeline = nil
+        officialLiveActiveReasoningID = nil
+        officialLiveStreamingReasoningIDs.removeAll()
         resetReasoningDisplayRefresh()
         for task in remoteAttachmentTasks.values { task.cancel() }
         remoteAttachmentTasks.removeAll()
@@ -350,6 +358,8 @@ extension RemoteConversationStore {
         resetCaps.canManageTeam = false
         capabilities = resetCaps
         stopStreaming()
+        // stopStreaming() 已清空 queuedBusyItems/在途队列动作并置 isQueueFeedReady=false；此处显式兜底，避免旧队列残留。
+        queuedBusyItems = []
         history.cancel()
         invalidateActivityRequests()
     }

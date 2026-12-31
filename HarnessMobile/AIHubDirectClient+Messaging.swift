@@ -211,6 +211,30 @@ extension AIHubDirectClient {
         return try await send(method: "POST", path: "session/stop", jsonBody: ["sessionId": trimmed])
     }
 
+    /// POST `/api/mobile/v1/session/queue/update`（input）：对一条会话排队项执行编辑 / 撤回 / 提前插话。
+    /// body `{sessionId, itemId, action}`；`action` 形状见 `AIHubQueueUpdateAction.body`
+    /// （`edit` 只发 text 块；`steer` 仅运行中、仅 next-turn 排队项）。
+    /// 宿主错误统一 HTTP 400 + `error.code`（如 `session/queue-item-not-found`、`session/steer-unavailable`、`gateway/bad-request`；
+    /// 403 只读）由 `send` 原样抛出 `AIHubDirectError`，调用方保留真实原因，不静默成功。
+    func queueUpdate(sessionId: String,
+                     itemId: String,
+                     action: AIHubQueueUpdateAction) async throws -> JSONObject {
+        let sid = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !sid.isEmpty else { throw AIHubDirectError.invalidRequest("缺少 sessionId。") }
+        let iid = itemId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !iid.isEmpty else { throw AIHubDirectError.invalidRequest("缺少排队项 itemId。") }
+        if case .edit(let text) = action,
+           text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            throw AIHubDirectError.invalidRequest("编辑内容不能为空。")
+        }
+        let body: JSONObject = [
+            "sessionId": sid,
+            "itemId": iid,
+            "action": action.body,
+        ]
+        return try await send(method: "POST", path: "session/queue/update", jsonBody: body)
+    }
+
     /// POST `/api/mobile/v1/approval/respond`：把手机侧的审批结论交回电脑端。
     /// body `{rpcId, sessionId, approvalId, outcome, reason?}`；`outcome` 仅 `allowed-once` / `rejected`（本地 guard）。
     /// `reason` 去空白后非空才携带。409 `not-pending` / 403 等错误由调用方保留卡片并显示真实错误。

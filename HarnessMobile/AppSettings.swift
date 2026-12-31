@@ -215,6 +215,21 @@ enum UsageDetail: String, CaseIterable, Identifiable, Hashable {
     }
 }
 
+/// 对话中网页链接的默认打开位置（对齐官方 Chat `linkOpening`：sidebar / new-tab；默认应用内侧边栏）。
+enum LinkOpenMode: String, CaseIterable, Identifiable, Hashable {
+    case inAppSidebar
+    case defaultBrowser
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .inAppSidebar: return "应用内侧边栏"
+        case .defaultBrowser: return "默认浏览器"
+        }
+    }
+}
+
 /// 发送图片前的本地预处理档位（都留在官方单图预算内：≤2000px、≤720KiB；不提供“原图直传”）。
 enum ImageSendQuality: String, CaseIterable, Identifiable, Hashable {
     case standard
@@ -292,6 +307,7 @@ final class AppSettings: ObservableObject {
     static let collapseTimingKey = "harness-mobile.settings.collapse-timing.v1"
     static let localCollapseTimingKey = "harness-mobile.settings.collapse-timing-local.v1"
     static let remoteCollapseTimingKey = "harness-mobile.settings.collapse-timing-remote.v1"
+    static let linkOpenModeKey = "harness-mobile.settings.link-open-mode.v1"
     static let sendingBehaviorScopeKey = "harness-mobile.settings.sending-behavior-scope.v1"
     static let remoteBusyEnterModeKey = "harness-mobile.settings.remote-busy-enter.v1"
     static let separateRemoteBusyEnterModeKey = "harness-mobile.settings.remote-busy-enter-separate.v1"
@@ -421,6 +437,11 @@ final class AppSettings: ObservableObject {
         didSet { persistOptional(remoteCollapseTimingOverride?.rawValue, key: Self.remoteCollapseTimingKey) }
     }
 
+    /// 对话中网页链接默认打开方式：默认官方 `sidebar` = 应用内侧边栏（应用内 SFSafariViewController）；可切默认浏览器。
+    @Published var linkOpenMode: LinkOpenMode {
+        didSet { defaults.set(linkOpenMode.rawValue, forKey: Self.linkOpenModeKey) }
+    }
+
     /// 发送行为作用范围：默认统一；切换只写 scope key，不清除已保存的本机引擎设置或远程偏好。
     @Published var sendingBehaviorScope: SendingBehaviorScope {
         didSet { defaults.set(sendingBehaviorScope.rawValue, forKey: Self.sendingBehaviorScopeKey) }
@@ -525,6 +546,8 @@ final class AppSettings: ObservableObject {
             .flatMap { OfficialCollapseTiming(rawValue: $0) }
         self.remoteCollapseTimingOverride = defaults.string(forKey: Self.remoteCollapseTimingKey)
             .flatMap { OfficialCollapseTiming(rawValue: $0) }
+        self.linkOpenMode = defaults.string(forKey: Self.linkOpenModeKey)
+            .flatMap { LinkOpenMode(rawValue: $0) } ?? .inAppSidebar
         self.sendingBehaviorScope = SendingBehaviorScope(rawValue: defaults.string(forKey: Self.sendingBehaviorScopeKey) ?? "") ?? .unified
         let storedRemoteBusyRaw = defaults.string(forKey: Self.remoteBusyEnterModeKey)
         self.remoteBusyEnterMode = storedRemoteBusyRaw.flatMap { BusyEnterMode(rawValue: $0) } ?? .queue

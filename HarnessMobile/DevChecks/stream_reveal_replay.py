@@ -862,6 +862,19 @@ def main() -> None:
     assert "let plan = Self.makePlan(from: blocks)" in render_block
     assert "let snapshot = revealSnapshot(plan)" in render_block
     assert "HMBlockArrivalFade(arriving: arrivals.arrive(entry.id, streaming: arrivalStreaming)," in render_block
+    # build 133：只有原子块（!isRevealable：table/code/rule）走 arrival fade；
+    # prose/list/quote 逐字揭示类块直接 itemView、不调用 arrivals.arrive（不淡入/不 +2pt 下移，不进 tracker）。
+    reveal_branch = render_block.index("if entry.item.isRevealable {")
+    fade_branch = render_block.index("HMBlockArrivalFade(arriving: arrivals.arrive(entry.id, streaming: arrivalStreaming),")
+    assert reveal_branch < fade_branch, "逐字揭示块必须走不淡入的直出分支（位于原子块 arrival 分支之前）"
+    assert render_block.count("arrivals.arrive(") == 1, "只有原子块分支调用 arrivals.arrive"
+    assert render_block[reveal_branch:fade_branch].count(
+        "itemView(entry, plan: plan, progress: snapshot.progress)") == 1, \
+        "prose/list/quote 直出分支必须直接渲染 itemView（不套 HMBlockArrivalFade）"
+    assert "var isRevealable: Bool {" in view_src
+    assert "case .prose, .list, .quote: return true" in view_src
+    assert "case .table, .code, .rule: return false" in view_src
+    assert "只对 `.table/.code/.rule` 调用 `arrive`" in reveal_src, "tracker 文档/接线需明确只跟踪原子块"
     assert "revealSnapshot(plan)" not in placeholder_block
     # build 130 P2-1（Kimi 复核）：占位期不得派发 onRevealSettled（footer 不会在骨架上提前显形）；
     # blocks 落地后的渲染首拍补发一次（renderedBlocks 在 revealSnapshot 之后调 notifySettledIfNeeded），

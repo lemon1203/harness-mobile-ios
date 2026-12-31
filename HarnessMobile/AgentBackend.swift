@@ -28,6 +28,10 @@ struct AgentCapabilities: Equatable {
     /// 输入栏是否提供任意文件附件能力；本机复制到工作区 uploads/，远程上传到电脑端会话收件箱。
     var supportsFileAttachments: Bool = false
     var supportsBusySend: Bool = false
+    /// 远程排队条动作（插件 `session/queue/update`）：撤回（remove）。
+    var supportsBusyQueueCancel: Bool = false
+    /// 远程排队条动作（插件 `session/queue/update`）：编辑（edit）与提前插话（steer）。
+    var supportsBusyQueueEdit: Bool = false
 
     /// 本机 DSH 的完整能力预设（当前本机入口全部可用）。
     static let localDSH = AgentCapabilities(
@@ -62,7 +66,9 @@ struct AgentCapabilities: Equatable {
         canRespondQuestion: true,
         supportsComposerAttachments: true,
         supportsFileAttachments: true,
-        supportsBusySend: true
+        supportsBusySend: true,
+        supportsBusyQueueCancel: true,
+        supportsBusyQueueEdit: true
     )
 }
 

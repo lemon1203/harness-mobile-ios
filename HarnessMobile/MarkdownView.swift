@@ -288,7 +288,8 @@ struct HMMarkdownText: View {
     @Environment(\.hmStreamTailMessageID) private var streamTailMessageID
     let text: String
     /// 流式参数：整条流式消息按最终渲染顺序全局揭示（prose / 列表每行 / 引用逐字；代码 / 表格 /
-    /// 分隔线原子块轮到才出现）；新到达块做一次性淡入；生成结束后跨块排水打完再切普通 Text。
+    /// 分隔线原子块轮到才出现，只有原子块做一次性淡入）；逐字揭示类块直接显示（build 133，不淡入/不下移）；
+    /// 生成结束后跨块排水打完再切普通 Text。
     /// 历史消息完全走原路径，零额外时钟与渲染开销。
     var isStreaming: Bool = false
     /// 消息 / 文本身份：变化时揭示队列立即对齐全文（不重播旧动画）。缺省空串由视图身份保证隔离。
@@ -297,7 +298,8 @@ struct HMMarkdownText: View {
     var trackedTailID: UUID? = nil
     /// 揭示全部落定（切回普通 Text）时异步回调：MessageBubble 据此再显示尾部 / 复制按钮。
     var onRevealSettled: (() -> Void)? = nil
-    /// 流式块级到达记录（引用语义）：只在揭示期间把首次出现的渲染项标为「到达」。
+    /// 流式块级到达记录（引用语义）：只在揭示期间记录首次出现的原子块（code/table/rule）；
+    /// 逐字揭示类块（prose/list/quote）不登记（不套 arrival 淡入，避免刚露出 1–2 字时先淡入再落位跳动）。
     @State private var arrivals = HMStreamArrivalTracker()
     /// 揭示状态盒（引用语义）：跨「流式 → 排水 → 普通 Text」存活；队列 / 游标在盒内，跨块不重建。
     @State private var revealBox = HMStreamRevealBox()
@@ -307,6 +309,8 @@ struct HMMarkdownText: View {
     @State private var asyncBlocks: AsyncBlocks?
     /// 落定通知门控（P2-1）：占位期不回调 onRevealSettled；blocks 落地首拍补发、同一就绪态去重。
     @State private var settleGate = HMMarkdownSettleGate()
+    /// 应用内侧边栏：当前弹出的应用内 Safari sheet 链接（关闭后置 nil 恢复对话页）。
+    @State private var browserLink: HMLinkBrowserItem?
 
     init(text: String, isStreaming: Bool = false, revealID: String = "", trackedTailID: UUID? = nil,
          onRevealSettled: (() -> Void)? = nil) {
@@ -512,6 +516,12 @@ struct HMMarkdownText: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .tint(HMMarkdownStyle.accent)
             .textSelection(.enabled)
+            // 链接点击按「网页链接默认打开方式」分流（官方 linkOpening）；只接管本视图子树内的 Text/Markdown 链接。
+            .environment(\.openURL, OpenURLAction { url in openLink(url) })
+            .sheet(item: $browserLink) { item in
+                HMInAppBrowserView(url: item.url) { browserLink = nil }
+                    .ignoresSafeArea()
+            }
             .onAppear { notifySettledIfNeeded() }
             .onChange(of: isStreaming) { _, streaming in
                 if !streaming { arrivals.reset() }
@@ -523,6 +533,23 @@ struct HMMarkdownText: View {
             .onChange(of: revealTick) { _, _ in
                 notifySettledIfNeeded()
             }
+    }
+
+    /// 链接点击分流：应用内侧边栏 → 应用内 SFSafariViewController sheet；默认浏览器 → 系统浏览器；
+    /// 非 HTTP(S) 链接交回系统默认处理，非法网页链接直接忽略（不崩溃）。
+    private func openLink(_ url: URL) -> OpenURLAction.Result {
+        switch HMLinkOpenPolicy.route(for: url, mode: settings.linkOpenMode) {
+        case .inAppSidebar(let target):
+            browserLink = HMLinkBrowserItem(url: target)
+            return .handled
+        case .defaultBrowser(let target):
+            UIApplication.shared.open(target)
+            return .handled
+        case .system:
+            return .systemAction
+        case .reject:
+            return .discarded
+        }
     }
 
     /// 当期内容：blocks 已确定 → 原渲染路径（同步，流式与缓存命中零变化）；未确定 → 轻量占位。
@@ -628,9 +655,16 @@ struct HMMarkdownText: View {
         let arrivalStreaming = isStreaming || snapshot.revealing
         VStack(alignment: .leading, spacing: HMChatMetrics.paragraphGap) {
             ForEach(visibleItems) { entry in
-                HMBlockArrivalFade(arriving: arrivals.arrive(entry.id, streaming: arrivalStreaming),
-                                   reduceMotion: reduceMotion) {
+                if entry.item.isRevealable {
+                    // build 133：prose / list / quote 由前缀揭示逐字出现，直接显示——不套 arrival 淡入与 +2pt 下移，
+                    // 也不调用 arrivals.arrive（tracker 不记非原子块）。
                     itemView(entry, plan: plan, progress: snapshot.progress)
+                } else {
+                    // 只有原子块（code/table/rule，charCount=0 轮到才整块出现）做一次性 arrival 淡入。
+                    HMBlockArrivalFade(arriving: arrivals.arrive(entry.id, streaming: arrivalStreaming),
+                                       reduceMotion: reduceMotion) {
+                        itemView(entry, plan: plan, progress: snapshot.progress)
+                    }
                 }
             }
         }
