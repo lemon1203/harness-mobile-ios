@@ -16,6 +16,15 @@ struct ContentView: View {
         init(task: Task<Void, Never>) { self.task = task }
     }
 
+    /// 根页运行期句柄：周期 /health 探测 Task + 按 profile 合并的自动选线 Task 表。
+    /// 由不被观察的引用盒持有，取消/重建/合并只改盒内属性，不写任何 @State →
+    /// 根页 Sheet 下滑关闭判定帧与 onDismiss（停探测 / 重启探测 / 补自动选线）都不会触发 ContentView body 重算
+    /// （否则会连带重设抽屉/会话两个 hosting rootView，关闭动画期间整树重排）。
+    private final class RootRuntimeHandle {
+        var healthProbeTask: Task<Void, Never>?
+        var autoSelectTasks: [UUID: AutoSelectRun] = [:]
+    }
+
     @StateObject private var node = NodeHost.shared
     @StateObject private var chat = ConversationStore()
     @StateObject private var registry = ConnectionRegistry()
@@ -28,12 +37,15 @@ struct ContentView: View {
     @State private var activeRemoteRow: RemoteSessionRow?
     /// 远程新建会话草稿展示态：打开共享欢迎页，首次发送成功再转真实 remoteChat。
     @State private var remoteDraftRequest: RemoteNewSessionDraftRequest?
-    @State private var addWorkspacePresentation: HMRootAddWorkspacePresentation?
-    @State private var linesProfileID: UUID?
+    /// 根页两个原生 Sheet 的呈现状态独立持有（ContentView 不观察它）：开合/下滑关闭只重算轻量宿主，
+    /// 不连带重排抽屉与会话页两个 UIHostingController 的整棵 rootView。
+    @State private var rootSheets = HMRootSheetState()
     @State private var utilitySheet: HMRootUtilitySheet?
     @State private var didAttemptRestore = false
     @State private var localRestoreInFlight = false
     @State private var remoteRestoreInFlight = false
+    /// 通知点击直达会话（冷启动/前台）的在途导航：恢复完成前同样不先画欢迎草稿页。
+    @State private var destinationRestoreInFlight = false
     @State private var localNavigationInFlight = false
     @State private var localNavigationToken = 0
     @State private var localDraftInFlight = false
@@ -41,9 +53,9 @@ struct ContentView: View {
     /// 远程会话首屏内容就绪信号（P0-A）：RemoteChatView 完成 load/refresh 后写入当前 sessionID，
     /// 抽屉关闭门控据此等待首帧内容，而非固定等待。
     @State private var remoteReadySessionID: String?
-    /// 自动选线按 profile 合并并发触发；周期 /health 探测 Task 句柄（切后台/切源/退出时取消）。
-    @State private var autoSelectTasks: [UUID: AutoSelectRun] = [:]
-    @State private var healthProbeTask: Task<Void, Never>?
+    /// 根页运行期句柄（非观察引用盒）：自动选线按 profile 合并的 Task 表 + 周期 /health 探测 Task；
+    /// 读写只改盒内属性，不触发 body 重算（切后台/切源/退出取消探测）。
+    @State private var rootRuntime = RootRuntimeHandle()
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @EnvironmentObject private var taskNotifications: TaskNotificationCoordinator
@@ -53,6 +65,14 @@ struct ContentView: View {
             return true
         }
         return false
+    }
+
+    /// 上次会话恢复判定完成前（等本机 store 就绪、恢复本机/远程会话、通知目的地导航在途）保持启动页，
+    /// 绝不先渲染新建会话欢迎页再被真实会话替换造成闪屏；判定完成（恢复成功或无上次会话/失败落草稿）后为 false。
+    private var isRestoringLastChat: Bool {
+        guard activeChat == nil else { return false }
+        if !didAttemptRestore { return true }
+        return localRestoreInFlight || remoteRestoreInFlight || destinationRestoreInFlight
     }
 
     /// 当前抽屉应高亮的远程会话：仅当活动会话与所选远程档案一致时返回其 sessionID，
@@ -86,8 +106,7 @@ struct ContentView: View {
         guard scenePhase == .active,
               !drawerPresented,
               utilitySheet == nil,
-              addWorkspacePresentation == nil,
-              linesProfileID == nil,
+              !rootSheets.hasPresentedSheet,
               // 草稿页铺在原会话之上：原会话并不可见，不抑制它的通知。
               remoteDraftRequest == nil else { return nil }
         switch activeChat {
@@ -112,6 +131,7 @@ struct ContentView: View {
     private func handlePendingNotificationTapIfNeeded() -> Bool {
         guard engineReady, let request = taskNotifications.consumePendingTapRequest() else { return false }
         didAttemptRestore = true
+        destinationRestoreInFlight = true
         switch request.destination {
         case .local(let sessionID):
             openLocalNotificationDestination(sessionID)
@@ -131,22 +151,33 @@ struct ContentView: View {
             if !chat.isReady {
                 for _ in 0..<50 {
                     try? await Task.sleep(for: .milliseconds(100))
-                    if Task.isCancelled { endLocalNavigation(navToken); return }
+                    if Task.isCancelled {
+                        endLocalNavigation(navToken)
+                        destinationRestoreInFlight = false
+                        return
+                    }
                     if chat.isReady { break }
                 }
             }
             guard chat.isReady else {
                 HMRootLastChatStore.save(nil)
                 showLocalDraft(navigationToken: navToken)
+                destinationRestoreInFlight = false
                 return
             }
             await chat.loadSessions()
-            guard !Task.isCancelled else { endLocalNavigation(navToken); return }
+            guard !Task.isCancelled else {
+                endLocalNavigation(navToken)
+                destinationRestoreInFlight = false
+                return
+            }
             guard chat.sessions.contains(where: { $0.id == sessionID && !chat.archivedSessionIDs.contains($0.id) }) else {
                 HMRootLastChatStore.save(nil)
                 showLocalDraft(navigationToken: navToken)
+                destinationRestoreInFlight = false
                 return
             }
+            // 交棒给 selectLocalSession：恢复门控由它的 Task 结束时一并清除（activeChat 已落定）。
             selectLocalSession(sessionID)
         }
     }
@@ -160,11 +191,13 @@ struct ContentView: View {
             selectedSource = .local
             HMRootLastChatStore.save(nil)
             showLocalDraft(navigationToken: navToken)
+            destinationRestoreInFlight = false
             return
         }
         selectedSource = .remote(profileID: profileID)
         let state = registry.state(for: profileID)
         Task { @MainActor in
+            defer { destinationRestoreInFlight = false }
             await ensureLoaded(profile: profile)
             await autoSelectHandled(profileID: profile.id)
             guard !Task.isCancelled else { endLocalNavigation(navToken); return }
@@ -269,14 +302,17 @@ struct ContentView: View {
             HMRootLastChatStore.save(nil)
             showLocalDraft()
         }
-        if case .some(.remote(let profileID)) = addWorkspacePresentation, !ids.contains(profileID) {
-            addWorkspacePresentation = nil
+        if case .some(.remote(let profileID)) = rootSheets.addWorkspacePresentation, !ids.contains(profileID) {
+            rootSheets.addWorkspacePresentation = nil
+        }
+        if let lineProfileID = rootSheets.linesProfileID, !ids.contains(lineProfileID) {
+            rootSheets.linesProfileID = nil
         }
     }
 
     var body: some View {
         Group {
-            if engineReady {
+            if engineReady && !isRestoringLastChat {
                 HMHalfDrawerContainer(isPresented: $drawerPresented, reducedMotion: reduceMotion) {
                     baseSessionPage
                 } drawer: {
@@ -285,7 +321,7 @@ struct ContentView: View {
                                          registry: registry,
                                          selectedSource: $selectedSource,
                                          search: rootSearch,
-                                         onOpenLines: { linesProfileID = $0 },
+                                         onOpenLines: { rootSheets.linesProfileID = $0 },
                                          onRetryLocal: { retryLocalConnection() })
                         HMRootContentView(chat: chat,
                                           registry: registry,
@@ -308,7 +344,8 @@ struct ContentView: View {
                     }
                 }
             } else {
-                LaunchStatusView(phase: node.phase)
+                LaunchStatusView(phase: node.phase,
+                                 restoringLastSession: engineReady && isRestoringLastChat)
             }
         }
         .onAppear {
@@ -318,6 +355,9 @@ struct ContentView: View {
             syncVisibleNotificationDestination()
             if taskNotifications.hasPendingTapRequest {
                 didAttemptRestore = true
+                // 与恢复门控同拍：引擎未就绪时 handlePending... 会直接返回，先置在途标记，
+                // 避免 engineReady 变 true 前的那一帧被判定为「无恢复」而先挂容器/草稿页。
+                destinationRestoreInFlight = true
                 _ = handlePendingNotificationTapIfNeeded()
             } else {
                 prepareRestoreIfNeeded()
@@ -369,6 +409,8 @@ struct ContentView: View {
         .onChange(of: taskNotifications.pendingTapRequest) { _, request in
             guard request != nil else { return }
             didAttemptRestore = true
+            // 同上：先置在途标记再交给 handlePendingNotificationTapIfNeeded（engineReady 未就绪时保留到就绪后消费）。
+            destinationRestoreInFlight = true
             _ = handlePendingNotificationTapIfNeeded()
         }
         .onChange(of: selectedSource) { _, source in
@@ -377,28 +419,43 @@ struct ContentView: View {
         .onChange(of: registry.profiles.map(\.id)) { oldIDs, ids in
             handleProfileIDsChange(oldIDs, ids)
         }
-        .onChange(of: linesProfileID) { oldID, newID in
-            guard let id = oldID, newID == nil else { return }
-            // 线路页关闭后若仍是自动模式，补一次自动选线（手动固定会被 coordinator 直接忽略）。
-            Task { @MainActor in await autoSelectHandled(profileID: id) }
-        }
         .onDisappear {
             stopHealthProbe()
         }
-        .sheet(item: $addWorkspacePresentation) { presentation in
-            addWorkspaceSheetContent(presentation)
-        }
-        .sheet(isPresented: Binding(get: { linesProfileID != nil },
-                                   set: { if !$0 { linesProfileID = nil } })) {
-            if let id = linesProfileID,
-               let profile = registry.profiles.first(where: { $0.id == id }) {
-                RemoteNetworkLinesSheet(profile: profile,
-                                        registry: registry,
-                                        state: registry.state(for: profile.id))
-            }
-        }
         .overlay {
             HMRootUtilityOverlay(selection: $utilitySheet, chat: chat, registry: registry)
+        }
+        .overlay {
+            HMRootSheetHost(sheets: rootSheets,
+                            registry: registry,
+                            chat: chat,
+                            onPresenceChanged: { presented in
+                                handleRootSheetPresenceChange(presented: presented)
+                            },
+                            onDismissed: { linesProfileID in
+                                handleRootSheetDismissed(linesProfileID: linesProfileID)
+                            })
+        }
+    }
+
+    /// 根页 Sheet 开合：打开即停止可见通知抑制（Sheet 盖在会话之上）；
+    /// 关闭一开始（下滑已判定关闭）先停掉 2s /health 探测，避免关闭动画期间后台列表/状态重算抢主线程。
+    @MainActor
+    private func handleRootSheetPresenceChange(presented: Bool) {
+        if presented {
+            taskNotifications.updateVisibleDestination(nil)
+        } else {
+            stopHealthProbe()
+        }
+    }
+
+    /// Sheet 完全关闭（动画结束）后再恢复：重启根页探测；线路页补一次自动选线（手动固定会被协调器直接忽略）。
+    @MainActor
+    private func handleRootSheetDismissed(linesProfileID: UUID?) {
+        syncVisibleNotificationDestination()
+        startHealthProbeIfNeeded(source: selectedSource, phase: scenePhase)
+        if let linesProfileID {
+            Task { @MainActor in await autoSelectHandled(profileID: linesProfileID) }
         }
     }
 
@@ -418,7 +475,7 @@ struct ContentView: View {
                                           selectRemoteSession(profile: profile, row: row)
                                       },
                                       onOpenAddWorkspace: {
-                                          addWorkspacePresentation = .remote(profileID: profile.id)
+                                          rootSheets.addWorkspacePresentation = .remote(profileID: profile.id)
                                       })
                 .id("\(profile.id.uuidString)|\(draft.workspaceID)|\(draft.generation.uuidString)")
         } else if case .some(.remote(let profileID, let sessionID)) = activeChat {
@@ -486,6 +543,7 @@ struct ContentView: View {
         // token 已递增，单调的在途恢复标记，避免阻塞草稿会话补建。
         localRestoreInFlight = false
         remoteRestoreInFlight = false
+        destinationRestoreInFlight = false
         ensureLocalDraftSession(forceFresh: chat.sessionId != nil, persistDraft: persistDraft)
     }
 
@@ -683,7 +741,7 @@ struct ContentView: View {
     private func autoSelectHandled(profileID: UUID) async -> Bool {
         guard let latest = registry.profiles.first(where: { $0.id == profileID }),
               latest.lineMode == .automatic else { return false }
-        if let existing = autoSelectTasks[profileID] {
+        if let existing = rootRuntime.autoSelectTasks[profileID] {
             await existing.task.value
             return true
         }
@@ -698,7 +756,7 @@ struct ContentView: View {
         guard !state.isLoading, !state.isAutoSelecting,
               let current = registry.profiles.first(where: { $0.id == profileID }),
               current.lineMode == .automatic else { return true }
-        if let existing = autoSelectTasks[profileID] {
+        if let existing = rootRuntime.autoSelectTasks[profileID] {
             await existing.task.value
             return true
         }
@@ -707,16 +765,17 @@ struct ContentView: View {
             await state.autoSelectBestLine(profile: current, registry: registryRef)
         }
         let run = AutoSelectRun(task: task)
-        autoSelectTasks[profileID] = run
+        rootRuntime.autoSelectTasks[profileID] = run
         await task.value
-        if autoSelectTasks[profileID] === run { autoSelectTasks[profileID] = nil }
+        if rootRuntime.autoSelectTasks[profileID] === run { rootRuntime.autoSelectTasks[profileID] = nil }
         return true
     }
 
     @MainActor
     private func stopHealthProbe() {
-        healthProbeTask?.cancel()
-        healthProbeTask = nil
+        // 只改引用盒（非 @State），关闭判定帧取消探测不会让 ContentView 重算。
+        rootRuntime.healthProbeTask?.cancel()
+        rootRuntime.healthProbeTask = nil
     }
 
     /// 前台选中的远程电脑每 ~2s 轻量 /health 探测：仅更新 currentLineProbe / recentLatencies，
@@ -741,7 +800,7 @@ struct ContentView: View {
                 await state.probeCurrentLine(profile: latest)
             }
         }
-        healthProbeTask = task
+        rootRuntime.healthProbeTask = task
     }
 
     @MainActor
@@ -766,25 +825,10 @@ struct ContentView: View {
     private func openAddWorkspaceForSelectedSource() {
         switch selectedSource {
         case .local:
-            addWorkspacePresentation = .local
+            rootSheets.addWorkspacePresentation = .local
         case .remote(let profileID):
             guard registry.profiles.contains(where: { $0.id == profileID }) else { return }
-            addWorkspacePresentation = .remote(profileID: profileID)
-        }
-    }
-
-    @ViewBuilder
-    private func addWorkspaceSheetContent(_ presentation: HMRootAddWorkspacePresentation) -> some View {
-        switch presentation {
-        case .local:
-            AddWorkspaceView(chat: chat)
-        case .remote(let profileID):
-            if let profile = registry.profiles.first(where: { $0.id == profileID }) {
-                RemoteAddWorkspaceSheet(profile: profile,
-                                        state: registry.state(for: profile.id))
-            } else {
-                Color.clear
-            }
+            rootSheets.addWorkspacePresentation = .remote(profileID: profileID)
         }
     }
 
@@ -826,13 +870,19 @@ struct ContentView: View {
     }
 
     private func selectLocalSession(_ id: String) {
-        guard !id.isEmpty else { return }
+        guard !id.isEmpty else {
+            destinationRestoreInFlight = false
+            return
+        }
         remoteDraftRequest = nil
         didAttemptRestore = true
         let navToken = beginLocalNavigation()
         cancelScheduledDrawerClose()
         Task { @MainActor in
-            defer { endLocalNavigation(navToken) }
+            defer {
+                endLocalNavigation(navToken)
+                destinationRestoreInFlight = false
+            }
             let result = await chat.switchSession(id)
             guard !Task.isCancelled, chat.currentSessionID == id else {
                 // 取消或被更新导航取代：安静退出，不弹抽屉。

@@ -2,6 +2,8 @@ import SwiftUI
 
 struct LaunchStatusView: View {
     let phase: NodeHost.Phase
+    /// 引擎已就绪、正在等上次会话恢复判定：同一启动页切到恢复态，避免先闪新建会话欢迎页。
+    var restoringLastSession: Bool = false
 
     private var versionText: String {
         let info = Bundle.main.infoDictionary
@@ -63,25 +65,41 @@ struct LaunchStatusView: View {
                             Spacer(minLength: 0)
                         }
                     case .running(let record):
-                        HStack(spacing: 9) {
-                            Image(systemName: "checkmark.circle.fill")
-                                .font(.system(size: 16, weight: .semibold))
-                                .foregroundStyle(HMColor.success)
-                            Text("引擎已启动")
-                                .font(.system(size: 14, weight: .medium))
-                                .foregroundStyle(HMColor.textPrimary)
-                            Spacer(minLength: 0)
-                        }
-                        if let engine = record.engine {
-                            Text("profile \(engine.profile ?? "web") · \(engine.provider ?? "—")/\(engine.model ?? "—")")
-                                .font(.system(size: 11.5, design: .monospaced))
-                                .foregroundStyle(HMColor.textSecondary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 6)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(HMColor.fillSoft, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        if restoringLastSession {
+                            HStack(spacing: 12) {
+                                ProgressView()
+                                    .tint(HMColor.accent)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("正在恢复上次会话…")
+                                        .font(.system(size: 14, weight: .medium))
+                                        .foregroundStyle(HMColor.textPrimary)
+                                    Text("马上回到上次离开的会话")
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .foregroundStyle(HMColor.textTertiary)
+                                }
+                                Spacer(minLength: 0)
+                            }
+                        } else {
+                            HStack(spacing: 9) {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundStyle(HMColor.success)
+                                Text("引擎已启动")
+                                    .font(.system(size: 14, weight: .medium))
+                                    .foregroundStyle(HMColor.textPrimary)
+                                Spacer(minLength: 0)
+                            }
+                            if let engine = record.engine {
+                                Text("profile \(engine.profile ?? "web") · \(engine.provider ?? "—")/\(engine.model ?? "—")")
+                                    .font(.system(size: 11.5, design: .monospaced))
+                                    .foregroundStyle(HMColor.textSecondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 6)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(HMColor.fillSoft, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            }
                         }
                     case .failed(let message):
                         HStack(spacing: 8) {

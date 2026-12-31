@@ -88,6 +88,8 @@ struct PermissionPickerSheet: View {
     let onChoose: (PermissionOption) -> Void
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    /// 已被判定关闭、关闭动画进行中：冻结内容高度 → detent 回写。
+    @Environment(\.hmSheetDismissing) private var sheetDismissing
     @State private var contentHeight: CGFloat = 320
 
     var body: some View {
@@ -130,7 +132,11 @@ struct PermissionPickerSheet: View {
             .padding(.bottom, HMSheetMetrics.bottomPadding)
             .frame(maxWidth: HMSheetMetrics.maxWidth)
             .frame(maxWidth: .infinity)
-            .onGeometryChange(for: CGFloat.self) { $0.size.height.rounded() } action: { contentHeight = $0 }
+            .onGeometryChange(for: CGFloat.self) { $0.size.height.rounded() } action: { height in
+                // 关闭动画期间不再改 detent：避免对已判定关闭的 sheet 再次改高度造成回弹/卡顿。
+                guard !sheetDismissing else { return }
+                contentHeight = height
+            }
         }
         .scrollBounceBehavior(.basedOnSize)
         .scrollIndicators(.hidden)

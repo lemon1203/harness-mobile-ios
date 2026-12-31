@@ -114,6 +114,8 @@ struct HMSessionInfoSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// 信息页自身已被判定关闭、关闭动画进行中：冻结 detent 回写并暂停运行中环。
+    @Environment(\.hmSheetDismissing) private var sheetDismissing
     @ScaledMetric(relativeTo: .title2) private var orbSize: CGFloat = 22
     @ScaledMetric(relativeTo: .title2) private var orbToBaseline: CGFloat = 8
 
@@ -202,6 +204,7 @@ struct HMSessionInfoSheet: View {
                     }
                     .sheet(isPresented: $showPermissionPicker, onDismiss: handlePermissionPickerDismiss) {
                         permissionPickerSheet
+                            .environment(\.hmSheetDismissing, !showPermissionPicker)
                     }
                     .id("hm-permission-row")
 
@@ -218,7 +221,11 @@ struct HMSessionInfoSheet: View {
             .frame(maxWidth: HMSheetMetrics.maxWidth)
             .frame(maxWidth: .infinity)
             // 内容高度实时回传：detent 贴合内容（错误/成功提示/占位提示出现或消失时跟随），不再用固定屏高比例。
-            .onGeometryChange(for: CGFloat.self) { $0.size.height.rounded() } action: { contentHeight = $0 }
+            .onGeometryChange(for: CGFloat.self) { $0.size.height.rounded() } action: { height in
+                // 关闭动画期间不再改 detent：流式状态/权限数据等在关闭瞬间变化时也不会重建 detent。
+                guard !sheetDismissing else { return }
+                contentHeight = height
+            }
         }
         .scrollBounceBehavior(.basedOnSize)
         .scrollIndicators(.hidden)
@@ -258,6 +265,7 @@ struct HMSessionInfoSheet: View {
         .sheet(isPresented: $showModelPanel) {
             if let modelPanel {
                 modelPanel
+                    .environment(\.hmSheetDismissing, !showModelPanel)
             }
         }
         }
@@ -321,7 +329,9 @@ struct HMSessionInfoSheet: View {
                 .accessibilityLabel("状态")
                 .accessibilityValue(model.status.label)
         case .running:
-            HMSessionInfoRunningRing(reduceMotion: reduceMotion, size: orbSize)
+            HMSessionInfoRunningRing(reduceMotion: reduceMotion,
+                                     size: orbSize,
+                                     paused: sheetDismissing)
                 .accessibilityLabel("状态")
                 .accessibilityValue(model.status.label)
         case .idle:
@@ -849,10 +859,12 @@ private struct SessionSheetTile: View {
 private struct HMSessionInfoRunningRing: View {
     let reduceMotion: Bool
     var size: CGFloat = 18
+    /// 所在 Sheet 已判定关闭、关闭动画进行中：暂停 30fps 时钟。
+    var paused: Bool = false
 
     var body: some View {
         let scale = size / 18
-        return TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: reduceMotion)) { context in
+        return TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: reduceMotion || paused)) { context in
             let angle = reduceMotion
                 ? Angle.degrees(0)
                 : Angle(radians: context.date.timeIntervalSinceReferenceDate * 2.4)

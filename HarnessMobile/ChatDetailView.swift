@@ -74,11 +74,14 @@ struct ChatDetailView: View {
         }
         .sheet(item: $activeSheet, onDismiss: { handleSheetDismiss() }) { sheet in
             chatDetailSheetContent(sheet)
+                // 交互下滑判定关闭后 activeSheet 先变 nil：信息页据此冻结 detent 回写/暂停运行中环。
+                .environment(\.hmSheetDismissing, activeSheet == nil)
         }
         .sheet(isPresented: $showModelSheet) {
             ModelPanelView(store: chat) {
                 showModelSheet = false
             }
+            .environment(\.hmSheetDismissing, !showModelSheet)
         }
         .alert("无法跳转到该轮", isPresented: Binding(get: { turnJumpError != nil }, set: { if !$0 { turnJumpError = nil } })) {
             Button("好", role: .cancel) { turnJumpError = nil }

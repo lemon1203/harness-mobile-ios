@@ -8,6 +8,8 @@ struct RemoteNetworkLinesSheet: View {
     let profile: ConnectionProfile
     let registry: ConnectionRegistry
     @ObservedObject var state: RemoteConnectionState
+    /// 下滑关闭已判定、关闭动画进行中：暂停 EKG 时钟并停止测速结果回写，避免动画期间重排。
+    var isDismissing: Bool = false
     @Environment(\.dismiss) private var dismiss
     @State private var probes: [String: RemoteLineProbeState] = [:]
     @State private var isMeasuring = false
@@ -77,6 +79,11 @@ struct RemoteNetworkLinesSheet: View {
         }
         .presentationDragIndicator(.visible)
         .task { await measureAll() }
+        .onChange(of: isDismissing) { _, dismissing in
+            guard dismissing else { return }
+            measureTask?.cancel()
+            isMeasuring = false
+        }
         .onDisappear {
             measureTask?.cancel()
             isScrolling = false
@@ -96,7 +103,7 @@ struct RemoteNetworkLinesSheet: View {
             baselineLatencyMS: state.rollingLatencyMS,
             statusSymbol: heroStatusSymbol,
             isMeasuring: isMeasuring,
-            isScrolling: isScrolling,
+            isScrolling: isScrolling || isDismissing,
             onMeasure: {
                 Task { await measureAll() }
             }

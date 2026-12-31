@@ -210,6 +210,7 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
             ModelPanelView(store: store) {
                 showModelPanel = false
             }
+            .environment(\.hmSheetDismissing, !showModelPanel)
         }
         .sheet(item: approvalBinding) { approval in
             ApprovalSheet(approval: approval, isBusy: store.isRespondingApproval, errorText: store.approvalErrorText) { allow in
@@ -240,6 +241,7 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
         .sheet(isPresented: $showPermissionPicker, onDismiss: { handlePendingPermissionChoice() }) {
             permissionPickerSheet
             .environmentObject(settings)
+            .environment(\.hmSheetDismissing, !showPermissionPicker)
         }
         .sheet(isPresented: $showAttachmentMenu) {
             ComposerAttachmentSheet(

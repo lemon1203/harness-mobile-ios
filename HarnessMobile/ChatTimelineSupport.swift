@@ -626,6 +626,12 @@ internal final class ChatTimelineRenderSnapshot<Store: ConversationStoreProtocol
     let assistantIDsByTurn: [Int: [String]]
     let lastUserIDByTurn: [Int: UUID]
     let untypedLastUserID: UUID?
+    /// 与 `messages`/`ids` 同序的 turn 归属与 user 标记：渲染范围按 turn 收尾（含 interleaved user）
+    /// 时 O(1) 读取，不再每次视图求值重新 map 全量消息。
+    let turns: [Int?]
+    let isUserRow: [Bool]
+    /// 每轮带 footer 的 turn-tail 助手行（复制/用量/时间）：折叠时优先保留它，保证正文与 footer 一起可见。
+    let footerRowIDByTurn: [Int: String]
     let lastMessageID: UUID?
     let lastAssistantID: UUID?
     private var flowCache: [Int: OfficialTurnFlow?] = [:]
@@ -682,6 +688,15 @@ internal final class ChatTimelineRenderSnapshot<Store: ConversationStoreProtocol
         lastUserIDByTurn = users
         untypedLastUserID = untyped
 
+        turns = all.map(\.turn)
+        isUserRow = all.map { $0.role == .user }
+        var footers: [Int: String] = [:]
+        for message in all where message.role == .assistant && message.isTurnTail && message.footer != nil {
+            guard let turn = message.turn else { continue }
+            footers[turn] = message.id.uuidString
+        }
+        footerRowIDByTurn = footers
+
         lastMessageID = all.last?.id
         lastAssistantID = all.last(where: { $0.role == .assistant })?.id
     }
@@ -689,6 +704,8 @@ internal final class ChatTimelineRenderSnapshot<Store: ConversationStoreProtocol
     func index(of id: UUID) -> Int? { indexByID[id] }
 
     func lastUserID(forTurn turn: Int) -> UUID? { lastUserIDByTurn[turn] ?? untypedLastUserID }
+
+    func footerRowID(forTurn turn: Int) -> String? { footerRowIDByTurn[turn] }
 
     /// 按 turn 取官方过程 flow：同一 turn 在本次求值内只请求一次 store。
     func flow(forTurn turn: Int, store: Store) -> OfficialTurnFlow? {

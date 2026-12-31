@@ -124,11 +124,14 @@ struct RemoteChatView: View {
         .toolbar(.hidden, for: .navigationBar)
         .sheet(item: $activeSheet, onDismiss: { handleRemoteSheetDismiss() }) { sheet in
             remoteSheetContent(sheet)
+                // 交互下滑判定关闭后 activeSheet 先变 nil：信息页据此冻结 detent 回写/暂停运行中环。
+                .environment(\.hmSheetDismissing, activeSheet == nil)
         }
         .sheet(isPresented: $showModelPanel) {
             ModelPanelView(store: store) {
                 showModelPanel = false
             }
+            .environment(\.hmSheetDismissing, !showModelPanel)
         }
         .alert("无法跳转到该轮", isPresented: Binding(get: { turnJumpError != nil }, set: { if !$0 { turnJumpError = nil } })) {
             Button("好", role: .cancel) { turnJumpError = nil }
