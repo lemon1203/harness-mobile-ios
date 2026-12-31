@@ -1,4 +1,93 @@
 import SwiftUI
+import Foundation
+import Combine
+
+// MARK: - 共享「日切令牌」（单一时钟源）
+
+/// 日切令牌环境值：当前本地日的起点（`Calendar.startOfDay(for:)`），只在跨天时变化。
+/// 由 ChatView 唯一的 `HMDayChangeClock` 写入；HMAssistantTurnFooter 读取它重算时间文案，
+/// 因此 MessageBubble（本机）与 ConversationRows 富行（远程/历史）共用同一个时钟源，不在每条消息上挂时钟。
+/// 默认 nil：未注入（预览 / 独立使用）时退回 `Date()` 的旧行为。
+private struct HMDayStartKey: EnvironmentKey {
+    static let defaultValue: Date? = nil
+}
+
+extension EnvironmentValues {
+    /// 当前本地日零点（共享日切令牌）。跨天时变化一次，footer 随之立刻重算「今天 / M月d日 / yyyy年M月d日」。
+    var hmDayStart: Date? {
+        get { self[HMDayStartKey.self] }
+        set { self[HMDayStartKey.self] = newValue }
+    }
+}
+
+/// 共享日切时钟：每个聊天页只创建一个（ChatView `@StateObject`），用**单个非重复 Timer** 排到下一个本地午夜；
+/// 触发后发布新的 `dayStart` 并重排下一次。不做秒级/帧级轮询，令牌不变时不发送 `objectWillChange`。
+/// 后台挂起期间 Timer 不触发，回前台由 ChatView 的 `scenePhase == .active` 调 `refresh()` 对齐。
+final class HMDayChangeClock: ObservableObject {
+    /// 当前本地日的起点；只有跨天（或时区变化后 `refresh()`）才会变。
+    @Published private(set) var dayStart: Date
+    private var timer: Timer?
+    private var cancellables = Set<AnyCancellable>()
+    private let calendar: Calendar
+
+    init(calendar: Calendar = .autoupdatingCurrent) {
+        self.calendar = calendar
+        self.dayStart = calendar.startOfDay(for: Date())
+        // 系统日切 / 时区变化通知：Timer 之外的兜底（Timer 被推迟或跨时区时不漏日切）。
+        for name in [Notification.Name.NSCalendarDayChanged, Notification.Name.NSSystemTimeZoneDidChange] {
+            NotificationCenter.default.publisher(for: name)
+                .receive(on: RunLoop.main)
+                .sink { [weak self] _ in self?.refresh() }
+                .store(in: &cancellables)
+        }
+        scheduleNextBoundary()
+    }
+
+    deinit {
+        timer?.invalidate()
+    }
+
+    /// 回前台 / 手动兜底：立刻对齐当前本地日（变了才发布），并重排下一次午夜。
+    func refresh() {
+        syncDayStart()
+        scheduleNextBoundary()
+    }
+
+    private func scheduleNextBoundary() {
+        timer?.invalidate()
+        timer = nil
+        let now = Date()
+        guard let boundary = nextMidnight(after: now) else { return }
+        let timer = Timer(timeInterval: max(0.05, boundary.timeIntervalSince(now)),
+                          repeats: false) { [weak self] _ in
+            self?.dayBoundaryFired()
+        }
+        timer.tolerance = 0
+        // .common：滚动追踪等 RunLoop 模式下也按时换日（午夜瞬间用户在滑动也不延迟）。
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+    }
+
+    /// 下一次本地午夜（00:00:00，按 `autoupdatingCurrent` 日历，时区/夏令时自动跟随）。
+    private func nextMidnight(after date: Date) -> Date? {
+        calendar.nextDate(after: date,
+                          matching: DateComponents(hour: 0, minute: 0, second: 0),
+                          matchingPolicy: .nextTime)
+    }
+
+    private func dayBoundaryFired() {
+        syncDayStart()
+        scheduleNextBoundary()
+    }
+
+    /// 只有本地日真的变了才写 `@Published`（令牌不变不触发任何视图刷新）。
+    private func syncDayStart() {
+        let current = calendar.startOfDay(for: Date())
+        if current != dayStart {
+            dayStart = current
+        }
+    }
+}
 
 /// 助手回合尾部配置：本机 MessageBubble 与远程富行共用同一组真实 footer / 复制入口。
 struct HMAssistantTurnFooterConfig {
@@ -16,6 +105,8 @@ struct HMAssistantTurnFooter: View {
     private let copied: Bool
     private let onCopy: (() -> Void)?
     private let usageDetail: UsageDetail
+    /// 共享日切令牌（ChatView 唯一时钟写入）：跨天时环境值变化 → footer 重算时间文案。
+    @Environment(\.hmDayStart) private var dayStart
     @State private var usageDetailItem: TurnUsageDetailSnapshot? = nil
     @State private var footerRowWidth: CGFloat = 0
 
@@ -73,7 +164,7 @@ struct HMAssistantTurnFooter: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("本轮用量 \(HMStatsFormat.exactCount(footer.totalTokens)) tok，轻点查看详情")
             }
-            Text(hmFormatMessageClock(footer.time))
+            Text(hmFormatMessageClock(footer.time, now: dayStart ?? Date()))
                 .font(.system(size: 12, weight: .medium).monospacedDigit())
                 .foregroundStyle(HMColor.textTertiary)
                 .allowsHitTesting(false)
@@ -124,6 +215,8 @@ struct TurnUsageDetailSnapshot: Identifiable {
 struct TurnUsageDetailSheet: View {
     let totalTokens: Int
     let time: Date
+    /// sheet 继承呈现方（HMAssistantTurnFooter）的环境：保持打开跨天也会重算。
+    @Environment(\.hmDayStart) private var dayStart
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -146,7 +239,7 @@ struct TurnUsageDetailSheet: View {
                     .font(.system(size: 14, weight: .regular))
                     .foregroundStyle(HMColor.textSecondary)
                 Spacer(minLength: 8)
-                Text(hmFormatMessageClock(time))
+                Text(hmFormatMessageClock(time, now: dayStart ?? Date()))
                     .font(.system(size: 14, weight: .regular).monospacedDigit())
                     .foregroundStyle(HMColor.textPrimary)
             }
@@ -163,9 +256,10 @@ struct TurnUsageDetailSheet: View {
 }
 
 /// 官方 `formatMessageClock`：今天 `HH:mm`（24h 补零），同年非今天 `M月d日 HH:mm`，跨年 `yyyy年M月d日 HH:mm`。
-func hmFormatMessageClock(_ date: Date) -> String {
+/// `now` 由调用方传入共享日切令牌（当天本地零点）；未注入时退回当前时刻。
+/// 「今天 / 同年 / 跨年」只看 `now` 所在的本地日与年，令牌跨天变化时 footer 立刻重算。
+func hmFormatMessageClock(_ date: Date, now: Date = Date()) -> String {
     let calendar = Calendar.current
-    let now = Date()
     let hour = calendar.component(.hour, from: date)
     let minute = calendar.component(.minute, from: date)
     let clock = String(format: "%02d:%02d", hour, minute)

@@ -8,7 +8,10 @@
 - 生成结束进入排水，drainRate 按全部未揭示字符总量定速并跨块保持线性；
 - reduceMotion / 非尾条 / 历史 / 消息身份变化 / 极端积压 → 全文立即对齐。
 
-并静态核对 MarkdownView / HMStreamReveal / MessageBubble 三处接入与行数硬上限。
+build 130 起另核对 P0-C：首帧解析时机（缓存 / 增量 / 短文本同步，冷长文本占位 + 后台解析）
+与揭示队列的协调——流式追加只要可增量就同步续解析、当期进入 reveal plan（不等后台）；
+后台结果只写 asyncBlocks（text 完全一致才用），body 的 reveal sync 仍与当期 blocks 同拍；
+并静态核对 MarkdownView / HMStreamReveal / MessageBubble / HMMarkdownParser / HMMarkdownBlockCache 接入与行数硬上限。
 """
 from __future__ import annotations
 
@@ -771,6 +774,105 @@ def main() -> None:
     print("PASS prefix layout invariants: reveal branch slices revealed prefix Text; "
           "no full-text TextRenderer/hold layout; three shared call sites")
     print("PASS reveal rhythm invariants: first observation types from 0; finish-with-new-text drains (no snap)")
+
+    # 10) build 130 P0-C：首帧解析时机策略镜像 + 与揭示队列协调的源码不变量
+    #     （缓存命中 / 可增量 → 同步；冷长文本 → 轻量占位 + .task(id: text) 后台解析；
+    #      流式追加只要可增量就同步续解析 → 当期进入 reveal plan，不等后台）
+    SYNC_LIMIT = 3000
+
+    def parse_mode(is_cached, has_incremental, utf8_count):
+        if is_cached:
+            return "cached"
+        if has_incremental:
+            return "incremental"
+        return "synchronousFull" if utf8_count <= SYNC_LIMIT else "background"
+
+    assert parse_mode(True, False, 10 ** 6) == "cached"
+    assert parse_mode(True, True, 10) == "cached"
+    assert parse_mode(False, True, 10 ** 6) == "incremental"
+    assert parse_mode(False, False, 0) == "synchronousFull"
+    assert parse_mode(False, False, SYNC_LIMIT) == "synchronousFull"
+    assert parse_mode(False, False, SYNC_LIMIT + 1) == "background"
+
+    parser_src = open(os.path.join(HM, "HMMarkdownParser.swift"), encoding="utf-8").read()
+    cache_src = open(os.path.join(HM, "HMMarkdownBlockCache.swift"), encoding="utf-8").read()
+    assert "static let synchronousColdParseLimit = 3_000" in parser_src
+    assert "static func parseMode(isCached: Bool, hasIncrementalPredecessor: Bool, utf8Count: Int) -> ParseMode" in parser_src
+    assert "return allowsSynchronousColdParse(utf8Count: utf8Count) ? .synchronousFull : .background" in parser_src
+    # 缓存：追加增长（最近记录是本文本前缀）才增量续解析；结果写回全文缓存 + 增量环；后台同类请求共享在途任务。
+    assert "normalized.hasPrefix(record.source)" in cache_src
+    assert "HMMarkdownParser.parseResult(normalized: normalized, resuming: record.checkpoint)" in cache_src
+    assert "Task.detached(priority: .userInitiated)" in cache_src
+    assert "inFlight[text] = BackgroundParse(token: token, task: task)" in cache_src
+    # 视图：body 不再同步整段 parse；冷长文本 → 轻量占位（不挂揭示视图）→ .task(id: text) 后台解析 → 回主线程写 @State。
+    assert "HMMarkdownBlockCache.shared.blocks(for: text)" not in view_src, \
+        "body 不得再直接同步整段解析（build 130 P0-C：缓存 / 增量 / 同步上限分流）"
+    for token in ("@State private var asyncBlocks: AsyncBlocks?",
+                  "@State private var settleGate = HMMarkdownSettleGate()",
+                  "if let ready = asyncBlocks, ready.text == text { return }",
+                  "let mode = HMMarkdownTextPolicy.parseMode(",
+                  "isCached: cached != nil,",
+                  "hasIncrementalPredecessor: cached == nil && cache.canResumeIncrementally(for: text),",
+                  "blocks = cache.incrementalBlocks(for: text) ?? cache.fullBlocks(for: text)",
+                  "blocks = cache.fullBlocks(for: text)",
+                  "case .background:",
+                          ".task(id: text) {",
+                  "let result = await HMMarkdownBlockCache.shared.parseInBackground(for: text)",
+                  "if Task.isCancelled { return }",
+                  "asyncBlocks = AsyncBlocks(text: text, blocks: result.blocks)",
+                  "private func resolveBlocks() -> [HMMarkdownBlock]?",
+                  "private var skeletonPlaceholder: some View",
+                  "private func renderedBlocks(_ blocks: [HMMarkdownBlock]) -> some View"):
+        assert token in view_src, f"MarkdownView.swift 缺少 build 130 接入 {token}"
+    placeholder_block = view_src[view_src.index("private var skeletonPlaceholder"):
+                                 view_src.index("private func skeletonBar")]
+    assert "HMStreamReveal" not in placeholder_block and "Text(" not in placeholder_block, \
+        "冷解析占位不得挂揭示视图 / 不得渲染文本（不显示旧文本块、不提前进 reveal plan）"
+    render_block = view_src[view_src.index("private func renderedBlocks"):
+                            view_src.index("private func notifySettledIfNeeded")]
+    assert "let plan = Self.makePlan(from: blocks)" in render_block
+    assert "let snapshot = revealSnapshot(plan)" in render_block
+    assert "HMBlockArrivalFade(arriving: arrivals.arrive(entry.id, streaming: arrivalStreaming)," in render_block
+    assert "revealSnapshot(plan)" not in placeholder_block
+    # build 130 P2-1（Kimi 复核）：占位期不得派发 onRevealSettled（footer 不会在骨架上提前显形）；
+    # blocks 落地后的渲染首拍补发一次（renderedBlocks 在 revealSnapshot 之后调 notifySettledIfNeeded），
+    # 同一 (revealID, text) 去重，流式 / 排水期间清空标记以在下一轮落定重新派发。
+    assert "final class HMMarkdownSettleGate" in view_src
+    assert "notifySettledIfNeeded" not in placeholder_block and "settleGate" not in placeholder_block, \
+        "占位分支不得触发落定通知（settleGate 门控只在 resolveBlocks / 渲染 / 回调里）"
+    assert "guard let onRevealSettled, !isStreaming, !revealBox.isRevealing else { return }" not in view_src, \
+        "旧的落定 guard 必须替换为 settleGate.blocksReady 门控"
+    settle_block = view_src[view_src.index("private func notifySettledIfNeeded"):
+                            view_src.index("private func combinedAttributed")]
+    for token in ("if isStreaming || revealBox.isRevealing {",
+                  "settleGate.noteUnsettled()",
+                  "guard let onRevealSettled, settleGate.blocksReady else { return }",
+                  "if settleGate.notifiedRevealID == revealID, settleGate.notifiedText == text { return }",
+                  "settleGate.notifiedRevealID = revealID",
+                  "settleGate.notifiedText = text",
+                  "DispatchQueue.main.async(execute: onRevealSettled)"):
+        assert token in settle_block, f"notifySettledIfNeeded 缺少 P2-1 门控 {token}"
+    assert settle_block.index("settleGate.noteUnsettled()") < \
+        settle_block.index("guard let onRevealSettled, settleGate.blocksReady else { return }") < \
+        settle_block.index("DispatchQueue.main.async(execute: onRevealSettled)"), \
+        "通知顺序：先处理流式/排水（清标记）→ 占位门控 → 去重 → 派发"
+    assert "let snapshot = revealSnapshot(plan)" in render_block
+    assert render_block.index("let snapshot = revealSnapshot(plan)") < \
+        render_block.index("let _ = notifySettledIfNeeded()"), \
+        "blocks 落地首拍：渲染路径必须在 revealSnapshot 之后补发落定通知"
+    # build 130 P2-2：占位任务先让出 ~12ms 合并连发 chunk，再查缓存 / 启动 detached 解析（不并发多个过期整段解析）。
+    assert "try? await Task.sleep(for: .milliseconds(12))" in placeholder_block
+    assert placeholder_block.count("asyncBlocks = AsyncBlocks(text: text, blocks: hit)") == 2, \
+        "合并等待前后各查一次缓存（等待期间别的视图/在途解析可能已写完）"
+    assert placeholder_block.index("try? await Task.sleep(for: .milliseconds(12))") < \
+        placeholder_block.index("parseInBackground(for: text)"), "先合并等待，再启动后台解析"
+    assert view_src[view_src.index("private func resolveBlocks"):view_src.index("private func renderedBlocks")].count(
+        "settleGate.notePlaceholder()") == 1, "占位判定只在 resolveBlocks 一处"
+    # 揭示队列只在渲染路径 body 级同步（同一拍）：后台结果不直接改 revealBox / plan。
+    assert view_src.count("revealBox.sync(") == 1, "revealBox.sync 只应在 revealSnapshot 内调用一次"
+    assert view_src.count("HMStreamRevealText(attributed:") == 3
+    print("PASS build 130 P0-C wiring: cached/incremental/short cold parse synchronous; long cold text shows "
+          "skeleton + .task(id: text) background parse; reveal plan stays tied to the current blocks")
 
     print("ALL STREAM REVEAL REPLAY CHECKS PASSED")
 

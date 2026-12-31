@@ -26,13 +26,33 @@ enum Diagnostics {
             parts.append("--- node-host.json 不存在 ---")
         }
         let logURL = dataRoot.appendingPathComponent("engine.log")
-        if let data = try? Data(contentsOf: logURL), let log = String(data: data, encoding: .utf8) {
-            let limited = String(log.suffix(64 * 1024))
-            parts.append("--- engine.log（最近 64KB）---\n" + sanitize(limited))
+        if let data = tailData(of: logURL, maxBytes: 64 * 1024),
+           let log = String(data: data, encoding: .utf8) {
+            parts.append("--- engine.log（最近 64KB）---\n" + sanitize(log))
         } else {
             parts.append("--- engine.log 不存在 ---")
         }
         return parts.joined(separator: "\n\n")
+    }
+
+    /// 只读文件尾部至多 `maxBytes` 字节（旧实现 `Data(contentsOf:)` 先把整个 engine.log 读进内存再截尾）。
+    /// 调用点只有两处按钮点按（按需、非 eager）；单次读取 ≤64KB，留在主线程也不会卡。
+    private static func tailData(of url: URL, maxBytes: Int) -> Data? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        let end = (try? handle.seekToEnd()) ?? 0
+        let offset = end > UInt64(maxBytes) ? end - UInt64(maxBytes) : 0
+        do {
+            try handle.seek(toOffset: offset)
+            var data = try handle.readToEnd() ?? Data()
+            if offset > 0 {
+                // 从多字节 UTF-8 字符中间截断时跳过续字节，避免首字符解码失败。
+                while let first = data.first, first & 0xC0 == 0x80 { data.removeFirst() }
+            }
+            return data
+        } catch {
+            return nil
+        }
     }
 
     static func copyToPasteboard() {

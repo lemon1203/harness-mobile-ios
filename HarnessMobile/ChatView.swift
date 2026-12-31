@@ -47,6 +47,9 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
     @StateObject internal var timeline = ChatTimelineViewport()
     /// 时间线快照引用缓存（P0-B）：无 @Published，不触发视图失效；仅按消息版本复用 O(n) 索引。
     @StateObject internal var snapshotCache = ChatTimelineSnapshotCache()
+    /// 共享「日切令牌」时钟：整个聊天页唯一（单 Timer 排到下一个本地午夜），经 Environment 下发给
+    /// MessageBubble 与富行共用的 HMAssistantTurnFooter；不按秒/帧轮询，不在每条消息上挂时钟。
+    @StateObject internal var dayClock = HMDayChangeClock()
     @State internal var showModelPanel = false
     @State internal var photoItems: [PhotosPickerItem] = []
     @State private var showPhotoPicker = false
@@ -313,6 +316,10 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
             busyModeOverride = nil
         }
         .onAppear { mirrorUnifiedSendingBehaviorIfNeeded() }
+        .onChange(of: scenePhase) { _, phase in
+            // 后台挂起期间午夜 Timer 不触发：回前台立刻对齐日切令牌并重排下一次午夜。
+            if phase == .active { dayClock.refresh() }
+        }
         .onChange(of: store.busyEnterMode) { _, _ in mirrorUnifiedSendingBehaviorIfNeeded() }
         .onChange(of: settings.sendingBehaviorScope) { _, _ in mirrorUnifiedSendingBehaviorIfNeeded() }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.userDidTakeScreenshotNotification)) { _ in
@@ -322,6 +329,7 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
             }
         }
         .environmentObject(imagePreview)
+        .environment(\.hmDayStart, dayClock.dayStart)
     }
 
     /// 底部浮动列（顺序与原 VStack 完全一致）：错误横幅 → Goal → Todo → 命令提示 → slash 面板 → 待发条 → composer → 统计条。

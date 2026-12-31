@@ -1,6 +1,6 @@
 # 源码地图（Source Map）
 
-> **快速索引：每个文件负责什么、去哪儿找。** 更新于 2026-12-31（build 129 工作树实测）：**167** 个 App Swift + `HarnessMobileTests/` **9** 个测试 Swift = `check.py` 口径 **176** 个 Swift；App 无 >1,200 行文件（最大 `ChatView+Timeline.swift` 1200 行，总 59,835 行）。
+> **快速索引：每个文件负责什么、去哪儿找。** 更新于 2027-01-01（build 130 工作树实测，含并行席位改动）：**169** 个 App Swift + `HarnessMobileTests/` **10** 个测试 Swift = `check.py` 口径 **179** 个 Swift；App 无 >1,200 行文件（最大 `ChatView+Timeline.swift` 1200 行，App 总 60,327 行，测试总 3,036 行）。
 > 行数只作体量参考；带 `+` 号的文件（如 `ChatView+Composer.swift`）是从原大文件按职责拆出来的同类型 extension（纯移动）。
 
 ## 1. 一眼定位（按任务找模块）
@@ -18,13 +18,13 @@
 | 会话管理（侧栏 / 标签 / 回收站 / 归档 / 媒体 / 通知） | `LocalSidebarPage.swift`、`SessionManagementView.swift`、`SessionDeleteConfirmSheet.swift`、`SessionInfoSheet.swift`、`SessionMediaSheet.swift`、`SessionTagEditorSheet.swift`、`SessionLocalMetadata.swift`、`SessionSearchRules.swift`、`TaskNotifications.swift`、`SessionDrawer/*` |
 | 图片 / 附件 / 预览 / 工作台 / 网页搜索设置 | `ImageAttachment.swift`、`ImagePreviewView.swift`、`CameraPicker.swift`、`HMDocumentPicker.swift`、`RecentScreenshotCoordinator.swift`、`ArtifactFiles.swift`、`RemoteAttachmentCache.swift`、`WorkbenchView.swift`、`WebSearchSettingsView.swift`、`WebSearchEngineSpecs.swift`、`ExtensionsView.swift` |
 | 本机引擎 / 官方 API 适配 / 诊断 | `NodeHost.swift`、`WebEngine.swift`、`Diagnostics.swift`、`LocalConnectionDiagnostics.swift`、`KeychainStore.swift` |
-| 主题 / 通用组件 | `Theme.swift`、`MarkdownView.swift`、`SidebarComponents.swift`、`InteractivePopGesture.swift`、`LaunchStatusView.swift` |
+| 主题 / 通用组件 / Markdown | `Theme.swift`、`MarkdownView.swift`、`MarkdownTable.swift`、`HMMarkdownParser.swift`、`HMMarkdownBlockCache.swift`、`HMStreamReveal.swift`、`SidebarComponents.swift`、`InteractivePopGesture.swift`、`LaunchStatusView.swift` |
 | 自动检查 / 搬移校验 / 回放 | `tools/dev_checks/check.py`、`tools/dev_checks/verify_pure_move.py`、`HarnessMobile/DevChecks/official_process_replay.py`、`HarnessMobile/DevChecks/remote_terminal_replay.py`、`HarnessMobile/DevChecks/timeline_window_replay.py`、`HarnessMobile/DevChecks/markdown_table_replay.py`、`HarnessMobile/DevChecks/official_visibility_replay.py`、`HarnessMobile/DevChecks/stream_reveal_replay.py` |
 | 引擎/补丁（Node 侧） | `nodejs-project/main.mjs`、`nodejs-project/container-path-repair.mjs`、`nodejs-project/patches/web-ios.yml`、`nodejs-project/patches/ensure-web-search-free-profile-patch.mjs`、`nodejs-project/patches/plugins/ios-runtime/*.mjs` |
 
 ## 2. 文件索引
 
-以下按模块列出 `HarnessMobile/` 下全部 **167** 个 Swift 文件；行数为 2026-12-31 实测（build 127 工作树）。
+以下按模块列出 `HarnessMobile/` 下全部 **169** 个 Swift 文件；行数为 2027-01-01 实测（build 130 工作树）。
 
 ### 2.1 入口 / 根壳 / 根页 / 全局 UI 基础
 
@@ -48,7 +48,7 @@
 | `HMSheetCloseButton.swift` | 25 | sheet 关闭钮共享组件（leading 44pt xmark / 双层 Circle 热区 / Haptic） |
 | `HMSheetDismissState.swift` | 17 | 子 sheet 关闭中环境闸门（17 行）：EnvironmentValues.hmSheetDismissing 默认 false（SessionInfoSheet 冻结 detent/暂停运行环；Permission/Model guard 回写） |
 | `Theme.swift` | 657 | 主题令牌：颜色/圆角/触感/按压样式/通用按钮与组件（radiusM=18、HMSheetMetrics page 容器 16/12/24/16、HMGlassCapsuleModifier(interactive:)、HMNotice(onClose:)、HMIconTile 默认 32/14） |
-| `Diagnostics.swift` | 41 | 本机诊断日志读取与脱敏 |
+| `Diagnostics.swift` | 61 | 本机诊断日志读取与脱敏 |
 | `LocalConnectionDiagnostics.swift` | 60 | 本机引擎握手/初始化失败诊断记录（脱敏写 engine.log + UserDefaults 兜底） |
 | `KeychainStore.swift` | 95 | Keychain 存取（API Key/茶话间密码/AI Hub 凭据） |
 
@@ -56,7 +56,7 @@
 
 | 文件 | 行数 | 职责 |
 |---|---:|---|
-| `ChatView.swift` | 423 | 统一聊天页（423 行）：sheet 呈现注入 `hmSheetDismissing`（showModelPanel !showModelPanel / showPermissionPicker !showPermissionPicker）；其余同前 |
+| `ChatView.swift` | 431 | 统一聊天页（431 行，build 130 加单一时钟 `dayClock`/`hmDayStart` 环境）：sheet 呈现注入 `hmSheetDismissing`（showModelPanel !showModelPanel / showPermissionPicker !showPermissionPicker）；其余同前 |
 | `ChatView+Timeline.swift` | 1200 | timeline 主视图（1200 行）：contextVisibility→visibleIndices→visibleRows/visibleRowIDs 单源；隐藏行不进 ForEach；`officialContext` 对不在 assistantIDs 的纯过程助手行（空正文/无图/非流式/无 turn-tail footer）返回全 false context（build 126，不进 ForEach 不吃 flowGap）；drawnIDs 仅可见行+visibleKey；pinsToBottom 按可见行；首可见行 anchorID override；hideNonFinalReplies 契约；renderRangeClosingTurn(turns/isUserRow) 渲染范围扩到 turn 尾；footerRowID 传 officialContext；`runningShowsDivider`（build 128：无可见行/role==user 且非 isUserAnchor/或 user-anchor 无 showPrefix·showHeader → false；role!=user → true；不再用 liveActivityAbove）；running 行 offset -4（视觉间距 12、布局 32）；`completionAddsTrailingReplacement`=assistant+isTurnTail+(footer!=nil || trim 非空)；构造 `HMAssistantTurnFooterConfig`（message.footer/copy/copied/onCopy）传 ConversationRowHost；minHeight 帧底对齐、首屏 reveal 6×40ms、trimTail 门 v2、MessageBubble 合并保留；build 127：`officialContext` 用 `settings.presentationPolicy(for:)` + `snapshot.stepDeferCollapse(for:policy:)`（next-input/最新轮/无待回声输入）+ `OfficialTurnHeaderPresentation.displayState`，context 携带 `stepDeferCollapse` 传两处 `OfficialFlowItemsView`；build 128：live interleaved 用户行作为实时过程组锚点（segment=assistantIDs.count，组渲染在用户气泡之后）、最后助手行 suffix 让位；ChatBottomFollow 传 `pin` 同帧贴底 `pinBottomSynchronously()` |
 | `ChatView+Composer.swift` | 1096 | composer：attachButton 生成中可加附件（supportsBusySend 且非 busySendInFlight）；model/permission chip 生成中可点（permission !isReady、model !composerActive||!isReady）；agentChip 保持生成中禁用；pendingBusyStrip r18/14 字/门控；busyModeChip 挂载（切回默认 nil）；sendOrStopButton 三态；permissionControl 已删 |
 | `ChatView+EmptyState.swift` | 147 | 空态/远控空态/本机欢迎页/工作区卡/错误横幅 |
@@ -74,7 +74,7 @@
 | `CommandPaletteView.swift` | 421 | 命令反馈条/斜杠命令面板/Goal 面板（`PresetPickerSheet` 已删；`GoalActionSheet` 写操作按 `canEditGoal` 门控、只读 `HMNotice(.info)`） |
 | `ComposerAttachmentSheet.swift` | 202 | 附件托盘：关闭钮 leading；生成中可加附件（supportsBusySend 且非 busySendInFlight）；footerNote 忙发真实口径；忙发隐藏斜杠命令卡；保留旧字号/旧卡（§8 豁免） |
 | `MessageBubble.swift` | 140 | 本机助手正文列（140 行）：尾部薄包装委托 `HMAssistantTurnFooter`（footer/copyOnly）；`if !isStreaming` 完成帧起容器占真实高度，仅 `revealSettled` 控 opacity/allowsHitTesting/accessibilityHidden（125 P1-2）；`@State revealSettled` 初值 !isStreaming、isStreaming→true 重置、空文本收尾 true、onRevealSettled；单实例同 id（121 P1）；HMMarkdownText 传 onRevealSettled；activity 区/用户行不变 |
-| `AssistantTurnFooter.swift` | 182 | 共享助手回合尾部（182 行）：HMAssistantTurnFooterConfig + HMAssistantTurnFooter 官方单行（复制→数据库用量 pill→时间；负 padding 28×44 命中；footer nil 只复制）；TurnUsageDetailSnapshot/Sheet（只真实 totalTokens/time）/hmFormatMessageClock；本机 MessageBubble 与远程富行尾行共用 |
+| `AssistantTurnFooter.swift` | 276 | 共享助手回合尾部（276 行，build 130 加 `HMDayChangeClock`/`hmDayStart` 日切令牌，Footer 与 Sheet 读环境时钟）：HMAssistantTurnFooterConfig + HMAssistantTurnFooter 官方单行（复制→数据库用量 pill→时间；负 padding 28×44 命中；footer nil 只复制）；TurnUsageDetailSnapshot/Sheet（只真实 totalTokens/time）/hmFormatMessageClock；本机 MessageBubble 与远程富行尾行共用 |
 | `ApprovalSheet.swift` | 294 | 审批弹层（inline 标题、48/r13 图标块、`HMButtonStyle` 50 主/危险按钮固定底部 `safeAreaInset`、错误 `HMNotice(.error)`） |
 | `QuestionSheet.swift` | 415 | 提问 Sheet（HMSheetMetrics/内卡 r18/输入 16 r10 field/错误 HMNotice/单选多选/自定义/跳过） |
 | `GoalBarView.swift` | 76 | 输入区上方目标栏（r18/22 图标槽/间距 10/中文 `phaseText`/15 medium 标签/14 medium 正文） |
@@ -82,7 +82,7 @@
 | `SessionStatsBar.swift` | 155 | 底栏统计条（会话 X tok / 轮次步数 / 速度 / 缓存命中 / 上下文占用；窄屏缩字） |
 | `StatsOverlayView.swift` | 399 | 统计格式化与明细弹层 |
 | `OfficialProcessPresentation.swift` | 959 | 官方过程展示语义（959 行）：流程/折叠/文案/时长/状态映射；build 127：`OfficialCollapseTiming`（completion/next-input + 官方 zh 标题）、`OfficialStepGrouping`、`OfficialPresentationPolicy`（foldCompletedTurns/stepGrouping/liveProcessDetail/settledReasoningPreview/programCallsOpen + `stepRunsGrouped` 镜像官方 step-process.ts）、`OfficialWorkStepsMode.policy(collapseTiming:foldedReplies:)` 四档 POLICIES 矩阵、`OfficialReasoningPreview`（firstLine/latestCompletedParagraphFirstLine/summary 去 '**'/preview 条件）、`OfficialTurnHeaderPresentation.displayState`（verbose 不可折叠默认展开 / defer 默认展开） |
-| `OfficialProcessViews.swift` | 875 | 官方过程视图（875 行）：OfficialRunningStatusView 文字 12*scale + lineSpacing(8)、glyph16/spacing6/minHeight32 保留；`showsDivider: Bool=false` → overlay 0.5px HMColor.hairline offset -4（间距内不占高、命中禁用、a11y 隐藏）；hold 整行 opacity 0 含线；build 127：`stepDeferCollapse` 透传，组头/正文由 `stepRunsGrouped(policy.stepGrouping, turnOpen: timeline.isOpen, deferCollapse:)` 决定（`showsHeader=grouped`，`bodyIsFlat = !grouped`）；运行中未 closed 且 `liveProcessDetail` 时标题 `label · runningDetail`（空不加）；`OfficialReasoningRowView` 折叠标题「思考 · summary」（running 最近完成段首行 / settled 首行、去 '**'、展开无预览、settled 由 `settledReasoningPreview` 门控）；programCallsOpen 仅作策略字段（无 subCalls 数据 → N/A 不造假） |
+| `OfficialProcessViews.swift` | 895 | 官方过程视图（895 行，build 130 shimmer 30fps+暂停、retry 静止不挂 4Hz 时钟）：OfficialRunningStatusView 文字 12*scale + lineSpacing(8)、glyph16/spacing6/minHeight32 保留；`showsDivider: Bool=false` → overlay 0.5px HMColor.hairline offset -4（间距内不占高、命中禁用、a11y 隐藏）；hold 整行 opacity 0 含线；build 127：`stepDeferCollapse` 透传，组头/正文由 `stepRunsGrouped(policy.stepGrouping, turnOpen: timeline.isOpen, deferCollapse:)` 决定（`showsHeader=grouped`，`bodyIsFlat = !grouped`）；运行中未 closed 且 `liveProcessDetail` 时标题 `label · runningDetail`（空不加）；`OfficialReasoningRowView` 折叠标题「思考 · summary」（running 最近完成段首行 / settled 首行、去 '**'、展开无预览、settled 由 `settledReasoningPreview` 门控）；programCallsOpen 仅作策略字段（无 subCalls 数据 → N/A 不造假） |
 | `ConversationActivityBlock.swift` | 33 | ChatView 实时活动块宿主（ActivityBlock） |
 | `ConversationActivitySupport.swift` | 372 | 活动推理/工具摘要/状态规范化辅助 |
 | `ConversationActivityViews.swift` | 638 | 本机/远程统一过程块视图（摘要/步骤/详情） |
@@ -91,9 +91,11 @@
 | `LocalChatUIMapper.swift` | 75 | 本机 ChatMessage/ActivityItem → 统一展示行 |
 | `RemoteHistoryUIMapper.swift` | 357 | 远程 RemoteHistoryItem → 统一展示行（build 126：assistant 消息图片只用正文 blockImages + unavailableImages，工具结果图不显示；user 仍用 item.images） |
 | `EffortStardustSlider.swift` | 337 | 推理等级滑条（HMEffortSlider） |
-| `MarkdownView.swift` | 1185 | Markdown 解析/渲染/跨块揭示（1185 行）：表格 helper 已拆到 MarkdownTable.swift；HMMarkdownText makePlan(blocks)→units（inline 字符计数；blocks 不再存 @State，body 每拍 HMMarkdownBlockCache.shared.blocks(for: text) 当期取，消除两拍滞后吞收口排水）、游标前普通 Text/当前 HMStreamRevealText(已揭示前缀布局)/之后不渲染、原子块 code/table/rule 轮到才淡入；onRevealSettled（非流式且无未揭示字符时 async 回调；onAppear/onChange isStreaming/revealTick/reduceMotion/streamTailMessageID/revealID；revealSnapshot 消费 settledEdge）；离屏 snap 仅当前揭示单元；解析/行内缓存/解析规则未变 |
+| `MarkdownView.swift` | 958 | Markdown 样式/行内渲染/视图（958 行；build 130 把块解析/检查点拆到 HMMarkdownParser.swift、块缓存拆到 HMMarkdownBlockCache.swift）：HMMarkdownStyle 令牌 + HMMarkdownInline/HMMarkdownInlineCache（行内样式缓存 + 文件名强调色）+ HMMarkdownText（P0-C：resolveBlocks 按 HMMarkdownTextPolicy.parseMode 分流——asyncBlocks 同 text 命中 / 全文缓存 / 增量续解析 / 短冷文本同步整段 / 冷长文本 nil→skeletonPlaceholder 三行骨架（任务挂在占位视图自身：`.task(id: text)` 先查缓存回写状态、否则 parseInBackground 同 text 去重、完成后回主线程写 asyncBlocks；占位消失即取消等待，占位重现即重启，短文本/缓存路径不挂任务；P2-2 解析前 12ms 合并等待 + 前后各查一次缓存；P2-1 HMMarkdownSettleGate：notifySettledIfNeeded 要求 blocksReady（占位期不回调 onRevealSettled）+ 流式/排水清标记 + (revealID,text) 去重，renderedBlocks 在 revealSnapshot 后补发首拍）；renderedBlocks 里 makePlan(blocks)→units、revealBox.sync 当期同拍、游标前普通 Text/当前 HMStreamRevealText 已揭示前缀/之后不渲染、onRevealSettled/settledEdge/离屏 snap 不变）+ HMMarkdownListRow/HMMarkdownQuoteView/HMCodeBlockView |
+| `HMMarkdownParser.swift` | 441 | Markdown 块解析纯函数（441 行；build 130 从 MarkdownView 拆出并改造）：HMMarkdownTaskState/HMMarkdownBlock（Equatable+Sendable）/HMMarkdownParseCheckpoint（lineIndex/utf8Offset/blocks/listIndents/listLevel）/HMMarkdownParseResult/HMMarkdownTextPolicy（synchronousColdParseLimit=3_000、parseMode 纯函数：cached/incremental/synchronousFull/background）；HMMarkdownParser.normalize；parse/parseResult/parseResult(normalized:resuming:) 确定性状态机（检查点只在顶层循环起点且段落已 flush、且 index==0 或 index<行数-1（末行可变不记录）时落；未闭合围栏/表格/引用/段落回退上一安全边界重解析；续解析 = depth 前缀块 + 尾段重解析，与整段 parse 等价）；Foundation-only，可 unhosted XCTest |
+| `HMMarkdownBlockCache.swift` | 136 | Markdown 块缓存（136 行；build 130 从 MarkdownView 拆出并扩展）：HMMarkdownBlockCache（@unchecked Sendable；NSCache 2048 条/2MB 全文缓存 key=源文本，存 blocks+checkpoint；records 环 maxIncrementalRecords=6 存最近「归一化文本+检查点」；canResumeIncrementally/incrementalBlocks 仅在 normalized.hasPrefix(record.source)（追加增长）时从检查点续解析；fullBlocks 冷整段；parseInBackground detached 整段解析 + inFlight[text] 同文本去重 + 结果 store 进缓存/环；NSLock 保护环与在途表；init 非 private 供测试隔离实例） |
 | `MarkdownTable.swift` | 167 | Markdown 表格渲染（167 行，125 从 MarkdownView 纯移动）：HMMarkdownTableLayout 列宽计算、WidthBox/WidthCache、HMMarkdownTableBlockView VStack/HStack 固定列宽 + 行级 hairline；HMMarkdownStyle 表格令牌 extension |
-| `HMStreamReveal.swift` | 881 | 流式揭示纯逻辑+视图（881 行）：HMStreamRevealPolicy（base 28/max 60/maxLag 1.5s/finish drain 2s/20k·120s；build 128 首帧一律从 0，不再 attach 尾 2）；HMStreamRevealQueue 全局字符流（units charCount/startOffset；progress hidden/revealing/complete；Anchor(id,intra,start)/currentAnchor/mappedRevealed/policy.reanchor 重分类锚定；0 字单元先 hidden 再 complete；build 128 sync 记粘性 wasStreaming，流式→收口同批新文本及两拍旧 units→新 units 均走 finish/drain 不 snap）；HMStreamRevealBox 队列 sync/frame/onBoundary/onFinished/settledEdge/consumeSettledEdge/noteDisappear/snapAll；旧单目标 API 保留；HMStreamRevealText 已揭示前缀布局（HMStreamRevealPrefix/PrefixCache，不再全文 TextRenderer/hold） |
+| `HMStreamReveal.swift` | 881 | 流式揭示纯逻辑+视图（881 行；build 130 未改逻辑，与 P0-C 协调：流式追加文本走同步增量/缓存 → 当期进入 reveal plan）：HMStreamRevealPolicy（base 28/max 60/maxLag 1.5s/finish drain 2s/20k·120s；build 128 首帧一律从 0，不再 attach 尾 2）；HMStreamRevealQueue 全局字符流（units charCount/startOffset；progress hidden/revealing/complete；Anchor(id,intra,start)/currentAnchor/mappedRevealed/policy.reanchor 重分类锚定；0 字单元先 hidden 再 complete；build 128 sync 记粘性 wasStreaming，流式→收口同批新文本及两拍旧 units→新 units 均走 finish/drain 不 snap）；HMStreamRevealBox 队列 sync/frame/onBoundary/onFinished/settledEdge/consumeSettledEdge/noteDisappear/snapAll；旧单目标 API 保留；HMStreamRevealText 已揭示前缀布局（HMStreamRevealPrefix/PrefixCache，不再全文 TextRenderer/hold） |
 
 ### 2.3 本机状态层（ConversationStore = ChatStore）
 
@@ -240,7 +242,7 @@
 
 ### 2.10 测试文件（`HarnessMobileTests/`：测试目标，unhosted，不打包进 app）
 
-`HarnessMobileTests` 为 unhosted `bundle.unit-test`（build 111 工作树候选，task-51）：被测纯逻辑 Swift 直接编入测试 bundle，不依赖 app target、不链接 NodeMobile、不启动 app / NodeHost，**不打包进 app**。CI 独立 `test` job 执行 `xcodebuild test -scheme HarnessMobileTests`；计划与源文件闭包清单见 [`docs/xctest-plan.md`](xctest-plan.md)。以下为 `HarnessMobileTests/` 下 **8** 个测试 Swift（不计入上面 App 的 155 个）：
+`HarnessMobileTests` 为 unhosted `bundle.unit-test`（build 111 工作树候选，task-51）：被测纯逻辑 Swift 直接编入测试 bundle，不依赖 app target、不链接 NodeMobile、不启动 app / NodeHost，**不打包进 app**。CI 独立 `test` job 执行 `xcodebuild test -scheme HarnessMobileTests`；计划与源文件闭包清单见 [`docs/xctest-plan.md`](xctest-plan.md)。以下为 `HarnessMobileTests/` 下 **10** 个测试 Swift（不计入上面 App 的 169 个；共 202 用例）：
 
 | 文件（仓库根相对路径） | 行数 | 职责 / 覆盖点 |
 |---|---:|---|
@@ -253,6 +255,7 @@
 | `HarnessMobileTests/SessionSearchRulesTests.swift` | 113 | 会话元数据作用域/置顶、标签规范化去重、`#tag` AND 搜索四字段（16 用例） |
 | `HarnessMobileTests/WebSearchEngineSpecsTests.swift` | 60 | 五搜索引擎目录/默认顺序、normalizedOrder 幂等补缺与文案规格（8 用例） |
 | `HarnessMobileTests/HMStreamRevealTests.swift` | 1200 | 流式揭示策略（HMStreamRevealPolicy/Box/Prefix 50 用例：首帧从 0（build 128 大首包不 attach 瞬现）/流式追平收口同批新文本排水不 snap/两拍旧 units→新 units 粘性 wasStreaming 仍排水不 snap/restart/200 字突发 30fps 每帧≤2/finish 排水 2.0s 每帧≤4/drainRate 120 封顶/零积压 idle/reduceMotion/替换对齐/snap 不重播/极端 25,000 字/hardLag 仅排水 drainSince/100cps×5s 快流/100cps×130s 长流不硬截/8.3fps 低帧/resume/box 生命周期/前缀 helper） |
+| `HarnessMobileTests/HMMarkdownParseTests.swift` | 364 | Markdown 解析/增量（build 130 新增 17 用例）：归一化 CRLF/CR；块解析回归（标题/引用/围栏状态/规则/嵌套列表/有序/任务/续行/表格与转义/缺列补空/非标题）；检查点边界（末行可变不记录、空行保留 listIndents/listLevel、未闭合围栏/表格回退构造起点、已闭合围栏后的空行、EOF 截断引用续上合并）；语料 × 每个前缀切分续解析 == 整段（并再续等价）；逐字符流式追加链 == 整段；parseMode 策略（cached/incremental/synchronousFull/background 与上限 3,000 字节）；HMMarkdownBlockCache 全文命中、增量需前缀前驱、追加等价、替换回退整段、逐字符追加链、环淘汰（maxIncrementalRecords）、后台解析入缓存并可续解析 |
 
 ## 3. 命名与维护约定
 
@@ -270,9 +273,9 @@
 | `HarnessMobile/DevChecks/official_process_replay.py` | 官方过程/折叠规则回放检查（纯逻辑，不编译 Swift；94 checks，含 build 126 步骤 seq flush 顺序镜像 + build 127 四档策略矩阵/stepRunsGrouped（detailed+next-input+defer）/liveProcessDetail 标题/ReasoningRow 预览镜像与源码不变量 + build 128 blocks 块序交织（无特判）/thin 剥块前置回复前/ask_user_question 不抢 step/callId 非空不兜底/分割线规则/live interleaved 用户锚点/同帧贴底源码不变量） |
 | `HarnessMobile/DevChecks/remote_terminal_replay.py` | 远程终端/失败映射回放检查 |
 | `HarnessMobile/DevChecks/timeline_window_replay.py` | 时间线有界窗口/跳转重试/闸门/锚点残差/冷启动 reveal/空白与 minHeight 对齐/键盘收起/拖动收键盘/视口变高 idle 回放（1–19 场景） |
-| `HarnessMobile/DevChecks/markdown_table_replay.py` | Markdown 表格列宽/行高/重叠回放（11 项 + 源码不变量；旧 Grid 模型叠印对照、确定性列宽/行高、cache、行级 hairline） |
+| `HarnessMobile/DevChecks/markdown_table_replay.py` | Markdown 表格列宽/行高/重叠回放（11 项 + 源码不变量；旧 Grid 模型叠印对照、确定性列宽/行高、cache、行级 hairline）+ build 130 块解析/增量镜像（checkpoint 边界、语料 901 个前缀切分 + 122 步逐字符追加等价、parseMode 决策）+ 源码不变量（HMMarkdownParser/HMMarkdownBlockCache/MarkdownView 接入与行数上限）；共 15 组 PASS |
 | `HarnessMobile/DevChecks/official_visibility_replay.py` | 助手可见性/折叠/渲染范围/锚点回放（94 checks；fallback、footer 优先、interleaved turn、隐藏行行距归零、render/window 尾分离、build 126 纯过程助手行 hidden 矩阵 + 历史末尾纯工具行不被误判流式（sourceSeq 守卫）+ blockImages 源码不变量） |
-| `HarnessMobile/DevChecks/stream_reveal_replay.py` | 跨块揭示/全局字符流/游标重分类/0 字单元/排水/settled footer 源码不变量回放（15 组 PASS：首帧从 0 不 attach、流式追平收口同批新文本排水不 snap、两拍 sync 仍排水不 snap、前缀布局不变量等；HMStreamRevealQueue/Box、MarkdownView 1185、HMStreamReveal 881、MessageBubble footer 占高门控） |
+| `HarnessMobile/DevChecks/stream_reveal_replay.py` | 跨块揭示/全局字符流/游标重分类/0 字单元/排水/settled footer 源码不变量回放（15 组 + build 130 P0-C 接入 1 组 = 16 组 PASS：首帧从 0 不 attach、流式追平收口同批新文本排水不 snap、两拍 sync 仍排水不 snap、前缀布局不变量等；build 130：parseMode 镜像 + resolveBlocks 缓存/增量/占位/后台接入、reveal sync 只与当期 blocks 同拍；HMStreamRevealQueue/Box、MarkdownView 958、HMStreamReveal 881、HMStreamRevealTests 50 例、MessageBubble footer 占高门控） |
 | `nodejs-project/main.mjs` | 内嵌 Node 引擎入口：runCli(`--profile web`) + patches 注册 + 旧 agent2api 清理 |
 | `nodejs-project/container-path-repair.mjs` | 启动前旧 iOS 容器路径自愈：当前容器（含暂时不存在的目录）与非 Data 容器路径（App Group/外部目录）保留；仅旧容器 UUID 记录重映射/丢弃，旧容器 projcache 与 session 项目目录移入 quarantine（fail-soft、幂等） |
 | `nodejs-project/tests/container-path-repair.test.mjs` | 上述自愈的离线回归（10 用例；`node tests/container-path-repair.test.mjs` 直跑） |
@@ -293,8 +296,8 @@
 | `docs/ui-baseline.md` | UI Baseline v1（build 35/36 历史冻结稿，非当前事实） |
 | `docs/aihub-direct-architecture.md` | AI Hub 直连 + 统一聊天架构设计稿（2026-12-25 v1 历史资料） |
 | `docs/fixtures/aihub-e2ee-vectors.json` | 上游 MIT E2EE 协议测试向量 |
-| `docs/source-map.md` | 本文件：源码地图/索引（2026-12-30 新增，2026-12-31 重生成） |
-| `docs/xctest-plan.md` | XCTest 基建与第一批纯逻辑单测计划（HarnessMobileTests unhosted、14 个被测源文件闭包、8 文件 135 用例、CI test job） |
+| `docs/source-map.md` | 本文件：源码地图/索引（2026-12-30 新增，2027-01-01 build 130 重生成） |
+| `docs/xctest-plan.md` | XCTest 基建与纯逻辑单测计划（HarnessMobileTests unhosted、17 个被测源文件闭包、10 文件 202 用例、CI test job；build 130 新增 HMMarkdownParser/HMMarkdownBlockCache 与被测文件清单） |
 | `docs/ui-unification-audit.md` | UI 统一与冻结规范 v1.3（结构/槽位/文案模板/能力位门控，UI 改动以此为准） |
 | `AGENTS.md` | 仓库级稳定协作规则：门禁命令、命名/文件约定、WIP 永不提交清单、提交授权与 `_ref/` 只读 |
 | `README.md` | 公开的当前状态 + 版本变更记录 + 目录说明 |
@@ -302,4 +305,4 @@
 | `HANDOFF-archive.md`（本地 gitignored） | 历史交接归档 |
 | `.github/workflows/ios-unsigned.yml` | CI：`build` job（NodeMobile → npm install → check.py → XcodeGen → xcodebuild unsigned IPA）+ 独立 `test` job（HarnessMobileTests unhosted `xcodebuild test -scheme HarnessMobileTests`） |
 | `.github/workflows/auto-retry.yml` | macOS runner 排队超时取消时自动重跑（同一 run 最多 3 次） |
-| `project.yml` | XcodeGen 工程（iOS 26；CURRENT_PROJECT_VERSION 以此文件为准，当前 112；含 HarnessMobileTests target/schemes 与 app `nodejs-project` excludes——XcodeGen `type: folder` 不消费 excludes，实际排除 tests 需 CI 清理） |
+| `project.yml` | XcodeGen 工程（iOS 26；CURRENT_PROJECT_VERSION 以此文件为准，当前 130；含 HarnessMobileTests target/schemes 与 app `nodejs-project` excludes——XcodeGen `type: folder` 不消费 excludes，实际排除 tests 需 CI 清理） |

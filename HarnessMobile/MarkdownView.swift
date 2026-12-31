@@ -10,23 +10,7 @@ import UIKit
 //   再由 HMMarkdownInline 统一套用 HMColor 动态色（行内代码 / 文件名强调色 + 浅底、链接强调色、粗斜体字重）；
 // - 流式输出时未闭合的代码围栏按代码块处理，直到收到结束围栏。
 
-enum HMMarkdownTaskState: Equatable {
-    case open
-    case active
-    case done
-}
-
-enum HMMarkdownBlock: Equatable {
-    case paragraph(String)
-    case heading(level: Int, text: String)
-    case bullet(level: Int, text: String)
-    case ordered(level: Int, marker: String, text: String)
-    case task(level: Int, state: HMMarkdownTaskState, text: String)
-    case quote(String)
-    case code(language: String, content: String)
-    case table(header: [String], rows: [[String]])
-    case rule
-}
+// HMMarkdownTaskState / HMMarkdownBlock / HMMarkdownParser（纯逻辑解析 + 检查点增量）已拆到 HMMarkdownParser.swift。
 
 // MARK: - 样式令牌（对齐 OpenCode MarkdownStyle / ThemePalette）
 
@@ -116,320 +100,6 @@ enum HMMarkdownInlineStyle: Int {
         case .tableHeader, .tableCell: return true
         case .body, .headingBold, .headingSemibold, .quote, .listDone: return false
         }
-    }
-}
-
-enum HMMarkdownParser {
-    static func parse(_ source: String) -> [HMMarkdownBlock] {
-        let normalized = source
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
-        let lines = normalized.components(separatedBy: "\n")
-        var blocks: [HMMarkdownBlock] = []
-        var paragraphLines: [String] = []
-        var listMarker: String?
-        var listLevel = 0
-        var listIndents: [Int] = []
-        var index = 0
-
-        func flushParagraph() {
-            guard !paragraphLines.isEmpty else { return }
-            let text = paragraphLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-            paragraphLines.removeAll(keepingCapacity: true)
-            defer { listMarker = nil }
-            guard !text.isEmpty else { return }
-            guard let marker = listMarker else {
-                blocks.append(.paragraph(text))
-                return
-            }
-            // 任务项（`- [ ] ...`、`- [~] ...`、`- [x] ...`）把方框当标记。
-            if marker == "•", let task = HMMarkdownParser.taskMarker(text) {
-                let rest = String(text.dropFirst(task.marker.count)).trimmingCharacters(in: .whitespaces)
-                guard !rest.isEmpty else { return }
-                blocks.append(.task(level: listLevel, state: task.state, text: rest))
-                return
-            }
-            if marker == "•" {
-                blocks.append(.bullet(level: listLevel, text: text))
-            } else {
-                blocks.append(.ordered(level: listLevel, marker: marker, text: text))
-            }
-        }
-
-        // 非缩进的普通块结束当前列表层级；缩进续行仍属于当前列表项。
-        func endListHierarchyIfUnindented(_ raw: String) {
-            if raw.first != " " && raw.first != "\t" {
-                listIndents.removeAll()
-            }
-        }
-
-        while index < lines.count {
-            let raw = lines[index]
-            let trimmed = raw.trimmingCharacters(in: .whitespaces)
-
-            if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
-                flushParagraph()
-                endListHierarchyIfUnindented(raw)
-                let fence = String(trimmed.prefix(3))
-                let language = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
-                var codeLines: [String] = []
-                index += 1
-                while index < lines.count {
-                    let candidate = lines[index].trimmingCharacters(in: .whitespaces)
-                    if candidate.hasPrefix(fence) {
-                        index += 1
-                        break
-                    }
-                    codeLines.append(lines[index])
-                    index += 1
-                }
-                blocks.append(.code(language: language, content: codeLines.joined(separator: "\n")))
-                continue
-            }
-
-            if trimmed.isEmpty {
-                flushParagraph()
-                index += 1
-                continue
-            }
-
-            if let heading = headingBlock(trimmed) {
-                flushParagraph()
-                endListHierarchyIfUnindented(raw)
-                blocks.append(heading)
-                index += 1
-                continue
-            }
-
-            if isRule(trimmed) {
-                flushParagraph()
-                endListHierarchyIfUnindented(raw)
-                blocks.append(.rule)
-                index += 1
-                continue
-            }
-
-            if trimmed.hasPrefix(">") {
-                flushParagraph()
-                endListHierarchyIfUnindented(raw)
-                var quoteLines: [String] = []
-                while index < lines.count {
-                    let line = lines[index].trimmingCharacters(in: .whitespaces)
-                    guard line.hasPrefix(">") else { break }
-                    var content = line.dropFirst()
-                    if content.first == " " { content = content.dropFirst() }
-                    quoteLines.append(String(content))
-                    index += 1
-                }
-                let quote = quoteLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-                if !quote.isEmpty { blocks.append(.quote(quote)) }
-                continue
-            }
-
-            if trimmed.hasPrefix("|"), index + 1 < lines.count,
-               isTableSeparator(lines[index + 1].trimmingCharacters(in: .whitespaces)) {
-                flushParagraph()
-                endListHierarchyIfUnindented(raw)
-                let header = splitTableCells(trimmed)
-                let columnCount = header.count
-                var tableRows: [[String]] = []
-                index += 2
-                while index < lines.count {
-                    let rowLine = lines[index].trimmingCharacters(in: .whitespaces)
-                    guard rowLine.hasPrefix("|") else { break }
-                    var cells = splitTableCells(rowLine)
-                    if cells.count < columnCount {
-                        cells.append(contentsOf: Array(repeating: "", count: columnCount - cells.count))
-                    } else if cells.count > columnCount {
-                        cells = Array(cells.prefix(columnCount))
-                    }
-                    tableRows.append(cells)
-                    index += 1
-                }
-                if columnCount > 0, !header.allSatisfy({ $0.isEmpty }) {
-                    blocks.append(.table(header: header, rows: tableRows))
-                }
-                continue
-            }
-
-            if let item = listItem(trimmed) {
-                flushParagraph()
-                let indent = leadingIndent(raw)
-                while let last = listIndents.last, last > indent { listIndents.removeLast() }
-                if listIndents.last != indent { listIndents.append(indent) }
-                listLevel = min(listIndents.count - 1, 3)
-                listMarker = item.marker
-                paragraphLines.append(item.text)
-                index += 1
-                continue
-            }
-
-            endListHierarchyIfUnindented(raw)
-            paragraphLines.append(raw)
-            index += 1
-        }
-
-        flushParagraph()
-        return blocks
-    }
-
-    private static func headingBlock(_ line: String) -> HMMarkdownBlock? {
-        var level = 0
-        var cursor = line.startIndex
-        while cursor < line.endIndex, line[cursor] == "#", level < 6 {
-            level += 1
-            cursor = line.index(after: cursor)
-        }
-        guard level > 0, cursor < line.endIndex, (line[cursor] == " " || line[cursor] == "\t") else { return nil }
-        let text = String(line[cursor...]).trimmingCharacters(in: .whitespaces)
-        guard !text.isEmpty else { return nil }
-        return .heading(level: level, text: text)
-    }
-
-    private static func isRule(_ line: String) -> Bool {
-        let compact = line.filter { $0 != " " && $0 != "\t" }
-        guard compact.count >= 3 else { return false }
-        guard let first = compact.first, first == "-" || first == "*" || first == "_" else { return false }
-        return compact.allSatisfy { $0 == first }
-    }
-
-    private static func listItem(_ line: String) -> (marker: String, text: String)? {
-        for prefix in ["- ", "* ", "• ", "+ "] where line.hasPrefix(prefix) {
-            let text = String(line.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
-            if !text.isEmpty { return ("•", text) }
-        }
-        if let ordered = orderedText(line) { return (ordered.marker, ordered.text) }
-        return nil
-    }
-
-    private static func orderedText(_ line: String) -> (marker: String, text: String)? {
-        var digits = ""
-        var cursor = line.startIndex
-        while cursor < line.endIndex, line[cursor].isNumber, digits.count < 3 {
-            digits.append(line[cursor])
-            cursor = line.index(after: cursor)
-        }
-        guard !digits.isEmpty, cursor < line.endIndex, line[cursor] == "." || line[cursor] == ")" else { return nil }
-        let punctuation = line[cursor]
-        let afterMarker = line.index(after: cursor)
-        guard afterMarker < line.endIndex, line[afterMarker] == " " else { return nil }
-        let text = String(line[afterMarker...]).trimmingCharacters(in: .whitespaces)
-        guard !text.isEmpty else { return nil }
-        return (digits + String(punctuation), text)
-    }
-
-    /// 前导空格计 1、制表符计 4（与 OpenCode 列表缩进层级规则一致）。
-    private static func leadingIndent(_ line: String) -> Int {
-        var indent = 0
-        for character in line {
-            if character == " " {
-                indent += 1
-            } else if character == "\t" {
-                indent += 4
-            } else {
-                break
-            }
-        }
-        return indent
-    }
-
-    private static func taskMarker(_ text: String) -> (marker: String, state: HMMarkdownTaskState)? {
-        let lower = text.lowercased()
-        if lower.hasPrefix("[ ] ") { return ("[ ]", .open) }
-        if lower.hasPrefix("[~] ") { return ("[~]", .active) }
-        if lower.hasPrefix("[x] ") { return ("[x]", .done) }
-        return nil
-    }
-
-    private static func isTableSeparator(_ line: String) -> Bool {
-        guard line.hasPrefix("|"), line.contains("-") else { return false }
-        return line.allSatisfy { "|-: ".contains($0) }
-    }
-
-    /// 管道表格行拆分为单元格：闭合成对的反引号代码段与 `\|` 内的竖线不拆列（对齐 OpenCode splitTableCells）。
-    private static func splitTableCells(_ line: String) -> [String] {
-        let trimmed = line.trimmingCharacters(in: .whitespaces)
-        guard trimmed.contains("|") else { return [trimmed] }
-        let characters = Array(trimmed)
-        let count = characters.count
-        var index = characters.first == "|" ? 1 : 0
-        var cells: [String] = []
-        var current = ""
-        while index < count {
-            let character = characters[index]
-            if character == "`" {
-                var end = index + 1
-                while end < count, characters[end] == "`" { end += 1 }
-                let run = end - index
-                if let close = nextBacktickRun(run, from: end, in: characters) {
-                    current.append(contentsOf: characters[index..<end])
-                    var inner = end
-                    while inner < close {
-                        if characters[inner] == "\\", inner + 1 < close, characters[inner + 1] == "|" {
-                            current.append("|")
-                            inner += 2
-                        } else {
-                            current.append(characters[inner])
-                            inner += 1
-                        }
-                    }
-                    current.append(contentsOf: characters[close..<(close + run)])
-                    index = close + run
-                } else {
-                    current.append(contentsOf: characters[index..<end])
-                    index = end
-                }
-                continue
-            }
-            if character == "\\" {
-                var end = index
-                while end < count, characters[end] == "\\" { end += 1 }
-                let run = end - index
-                if end < count, characters[end] == "|" {
-                    if run.isMultiple(of: 2) {
-                        // 偶数个反斜杠：`\\` 成对保留，后面的 `|` 是真实列分隔符。
-                        current.append(contentsOf: characters[index..<end])
-                        index = end
-                    } else {
-                        // 奇数个反斜杠：最后一个 `\|` 是转义管道，其余成对保留。
-                        current.append(contentsOf: characters[index..<(end - 1)])
-                        current.append("|")
-                        index = end + 1
-                    }
-                    continue
-                }
-                // 其他转义序列原样保留，交给行内 Markdown 解析。
-                current.append(contentsOf: characters[index..<end])
-                index = end
-                continue
-            }
-            if character == "|" {
-                if index == count - 1 { break }
-                cells.append(current.trimmingCharacters(in: .whitespaces))
-                current.removeAll(keepingCapacity: true)
-                index += 1
-                continue
-            }
-            current.append(character)
-            index += 1
-        }
-        cells.append(current.trimmingCharacters(in: .whitespaces))
-        return cells
-    }
-
-    private static func nextBacktickRun(_ run: Int, from start: Int, in characters: [Character]) -> Int? {
-        var index = start
-        while index < characters.count {
-            guard characters[index] == "`" else {
-                index += 1
-                continue
-            }
-            var end = index + 1
-            while end < characters.count, characters[end] == "`" { end += 1 }
-            if end - index == run { return index }
-            index = end
-        }
-        return nil
     }
 }
 
@@ -555,37 +225,8 @@ enum HMMarkdownInline {
     }
 }
 
-final class HMMarkdownBlockCacheBox {
-    let blocks: [HMMarkdownBlock]
-
-    init(blocks: [HMMarkdownBlock]) {
-        self.blocks = blocks
-    }
-}
-
-/// Markdown 块解析缓存：`HMMarkdownParser.parse` 的输出只由源文本决定（纯函数），
-/// 用源文本作 key 即可保证命中结果与直接 parse 完全一致。
-/// NSCache 自带线程安全并在收到内存警告时自动逐出；另限制条数与源字节总成本。
-final class HMMarkdownBlockCache: @unchecked Sendable {
-    static let shared = HMMarkdownBlockCache()
-
-    private let cache = NSCache<NSString, HMMarkdownBlockCacheBox>()
-
-    private init() {
-        cache.countLimit = 2048
-        cache.totalCostLimit = 2 * 1024 * 1024
-    }
-
-    func blocks(for text: String) -> [HMMarkdownBlock] {
-        let key = text as NSString
-        if let hit = cache.object(forKey: key) {
-            return hit.blocks
-        }
-        let parsed = HMMarkdownParser.parse(text)
-        cache.setObject(HMMarkdownBlockCacheBox(blocks: parsed), forKey: key, cost: text.utf8.count)
-        return parsed
-    }
-}
+// HMMarkdownBlockCache（全文缓存 + 最近增量检查点环 + 后台冷解析去重）已拆到 HMMarkdownBlockCache.swift；
+// 行内样式缓存（HMMarkdownInlineCache）依赖 SwiftUI 渲染样式，留在本文件。
 
 final class HMMarkdownInlineCacheBox {
     let attributed: AttributedString
@@ -622,6 +263,25 @@ final class HMMarkdownInlineCache: @unchecked Sendable {
 
 // MARK: - 渲染视图
 
+/// 落定通知门控（build 130 P2-1；引用语义，body 求值期 / 回调里只改引用内部，不写 SwiftUI 状态）：
+/// - `blocksReady`：当期已解析出真实 blocks（非占位）。占位期（冷长文本后台解析尚未落地）`notifySettledIfNeeded`
+///   一律不回调 onRevealSettled → MessageBubble 的尾部 / 复制容器不会在骨架仍显示时提前显形；
+/// - `notifiedRevealID` / `notifiedText`：已派发落定通知的 (revealID, text)。同一就绪态只派发一次
+///   （onAppear / onChange / blocks 落地首拍补发不重复）；流式 / 排水期间清空，下一轮落定重新派发。
+final class HMMarkdownSettleGate {
+    var blocksReady = false
+    var notifiedRevealID: String?
+    var notifiedText: String?
+
+    func noteBlocksReady() { blocksReady = true }
+    func notePlaceholder() { blocksReady = false }
+
+    func noteUnsettled() {
+        notifiedRevealID = nil
+        notifiedText = nil
+    }
+}
+
 struct HMMarkdownText: View {
     @EnvironmentObject private var settings: AppSettings
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -643,6 +303,10 @@ struct HMMarkdownText: View {
     @State private var revealBox = HMStreamRevealBox()
     /// 揭示回调（块边界 / 排水完成）由揭示视图异步递增，触发 body 重算 → 切下一块或切回普通 Text。
     @State private var revealTick = 0
+    /// 后台冷解析结果（P0-C）：只在 text 完全一致时使用（文本已替换则弃用，绝不显示旧文本的块）。
+    @State private var asyncBlocks: AsyncBlocks?
+    /// 落定通知门控（P2-1）：占位期不回调 onRevealSettled；blocks 落地首拍补发、同一就绪态去重。
+    @State private var settleGate = HMMarkdownSettleGate()
 
     init(text: String, isStreaming: Bool = false, revealID: String = "", trackedTailID: UUID? = nil,
          onRevealSettled: (() -> Void)? = nil) {
@@ -844,12 +508,119 @@ struct HMMarkdownText: View {
     }
 
     var body: some View {
-        // 当期 blocks 与 text 同拍取（缓存命中幂等）：不再存 @State 滞后一拍，否则收口与追加全文同批时
-        // 第一拍会用旧 blocks 消耗 wasStreaming（finish 无积压→idle），第二拍对新全文走 snap 整段瞬现。
-        let blocks = HMMarkdownBlockCache.shared.blocks(for: text)
+        content
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .tint(HMMarkdownStyle.accent)
+            .textSelection(.enabled)
+            .onAppear { notifySettledIfNeeded() }
+            .onChange(of: isStreaming) { _, streaming in
+                if !streaming { arrivals.reset() }
+                notifySettledIfNeeded()
+            }
+            .onChange(of: reduceMotion) { _, _ in notifySettledIfNeeded() }
+            .onChange(of: streamTailMessageID) { _, _ in notifySettledIfNeeded() }
+            .onChange(of: revealID) { _, _ in notifySettledIfNeeded() }
+            .onChange(of: revealTick) { _, _ in
+                notifySettledIfNeeded()
+            }
+    }
+
+    /// 当期内容：blocks 已确定 → 原渲染路径（同步，流式与缓存命中零变化）；未确定 → 轻量占位。
+    @ViewBuilder
+    private var content: some View {
+        if let blocks = resolveBlocks() {
+            renderedBlocks(blocks)
+        } else {
+            skeletonPlaceholder
+        }
+    }
+
+    /// 冷解析占位（P0-C）：长冷文本解析未完成时显示三行轻量骨架（不解析、不挂时钟、不播动画，
+    /// 也不显示旧文本的块 —— 宁可短暂占位也不串错文本）。块到达后按真实内容渲染。
+    private var skeletonPlaceholder: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            skeletonBar(trailingInset: 0)
+            skeletonBar(trailingInset: 28)
+            skeletonBar(trailingInset: 132)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityHidden(true)
+        // P0-C 后台冷解析只在占位可见期间存在：id 随 text 变化重启；占位消失（已解析 / 文本替换）
+        // 自动取消等待（在途 detached 解析完成仍写缓存/增量环，供后续续解析）。缓存/增量/短文本
+        // 同步路径不渲染占位，因此不挂载任何任务（零附加开销）。
+        // 先查缓存：别的视图（同文本）或上一次在途解析已写完 → 回写状态触发重绘（不会卡在占位）；
+        // 否则 parseInBackground（同 text 在途任务共享去重），完成后回主线程写状态。
+        .task(id: text) {
+            if let ready = asyncBlocks, ready.text == text { return }
+            if let hit = HMMarkdownBlockCache.shared.cachedBlocks(for: text) {
+                asyncBlocks = AsyncBlocks(text: text, blocks: hit)
+                return
+            }
+            // P2-2：冷长流式文本在首个解析落地前可能每个 chunk 都改 text（.task(id:) 反复重启）。
+            // 先让出 ~12ms 再解析：连发 chunk 只在文本稍停后启动一次 detached 全文解析（旧等待被取消；
+            // 已在途的 detached 解析完成仍入缓存/增量环），避免为过期文本并发多个整段解析。
+            try? await Task.sleep(for: .milliseconds(12))
+            if Task.isCancelled { return }
+            if let hit = HMMarkdownBlockCache.shared.cachedBlocks(for: text) {
+                asyncBlocks = AsyncBlocks(text: text, blocks: hit)
+                return
+            }
+            let result = await HMMarkdownBlockCache.shared.parseInBackground(for: text)
+            if Task.isCancelled { return }
+            asyncBlocks = AsyncBlocks(text: text, blocks: result.blocks)
+        }
+    }
+
+    private func skeletonBar(trailingInset: CGFloat) -> some View {
+        return RoundedRectangle(cornerRadius: 4, style: .continuous)
+            .fill(HMColor.surfaceMuted)
+            .frame(height: 12)
+            .padding(.trailing, trailingInset)
+    }
+
+    /// 当期 blocks 解析（P0-C 冷解析 + B3 增量）：顺序固定，绝不返回旧文本的块。
+    /// 1) 本视图已收到的后台解析结果（text 完全一致）→ 直接用；
+    /// 2) 全文缓存命中 → 同步即时（首屏短会话 / 已流式解析过的消息零延迟）；
+    /// 3) 最近记录是本文本的前缀（追加增长）→ 同步只解析新增尾段（流式 / 追加当期进入揭示计划）；
+    /// 4) 冷文本且不超过同步上限 → 同步整段（短文本即时，无占位闪烁）；
+    /// 5) 冷文本超过上限 → nil（占位 + `.task(id: text)` 后台解析）。
+    private func resolveBlocks() -> [HMMarkdownBlock]? {
+        if let ready = asyncBlocks, ready.text == text {
+            settleGate.noteBlocksReady()
+            return ready.blocks
+        }
+        let cache = HMMarkdownBlockCache.shared
+        let cached = cache.cachedBlocks(for: text)
+        let mode = HMMarkdownTextPolicy.parseMode(
+            isCached: cached != nil,
+            hasIncrementalPredecessor: cached == nil && cache.canResumeIncrementally(for: text),
+            utf8Count: text.utf8.count)
+        let blocks: [HMMarkdownBlock]?
+        switch mode {
+        case .cached:
+            blocks = cached
+        case .incremental:
+            blocks = cache.incrementalBlocks(for: text) ?? cache.fullBlocks(for: text)
+        case .synchronousFull:
+            blocks = cache.fullBlocks(for: text)
+        case .background:
+            blocks = nil
+        }
+        // 占位期（blocks == nil）由门控挡住落定通知；blocks 就绪后才允许 onRevealSettled。
+        if blocks == nil { settleGate.notePlaceholder() } else { settleGate.noteBlocksReady() }
+        return blocks
+    }
+
+    /// 原渲染路径（blocks 已确定）：渲染项 + 揭示计划 + 当期 reveal 快照。在 body 内同步求值
+    /// （计划与揭示单元的字符口径同源；流式新文本当期进入揭示队列，不等后台解析）。
+    @ViewBuilder
+    private func renderedBlocks(_ blocks: [HMMarkdownBlock]) -> some View {
         let plan = Self.makePlan(from: blocks)
         let _ = revealTick
         let snapshot = revealSnapshot(plan)
+        // 占位期被 settleGate 挡下的落定通知在 blocks 落地首拍（或随后拍）补发；同一 (revealID, text)
+        // 只派发一次（onRevealSettled 仅在 async 中回调，不写状态）。
+        let _ = notifySettledIfNeeded()
         let visibleItems = plan.items.filter { entryVisible($0, progress: snapshot.progress) }
         let arrivalStreaming = isStreaming || snapshot.revealing
         VStack(alignment: .leading, spacing: HMChatMetrics.paragraphGap) {
@@ -860,20 +631,12 @@ struct HMMarkdownText: View {
                 }
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .tint(HMMarkdownStyle.accent)
-        .textSelection(.enabled)
-        .onAppear { notifySettledIfNeeded() }
-        .onChange(of: isStreaming) { _, streaming in
-            if !streaming { arrivals.reset() }
-            notifySettledIfNeeded()
-        }
-        .onChange(of: reduceMotion) { _, _ in notifySettledIfNeeded() }
-        .onChange(of: streamTailMessageID) { _, _ in notifySettledIfNeeded() }
-        .onChange(of: revealID) { _, _ in notifySettledIfNeeded() }
-        .onChange(of: revealTick) { _, _ in
-            notifySettledIfNeeded()
-        }
+    }
+
+    /// 后台冷解析结果（text 用于确认结果属于当前文本）。
+    private struct AsyncBlocks: Equatable {
+        let text: String
+        let blocks: [HMMarkdownBlock]
     }
 
     /// 每个单元的进度快照（不可变，传给子视图构造）：未轮到的不渲染，当前单元挂揭示视图，其余普通 Text。
@@ -985,9 +748,19 @@ struct HMMarkdownText: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    /// 揭示已落定（非流式且无未揭示字符）时异步回调：MessageBubble 据此显示尾部 / 复制按钮。
+    /// 揭示已落定（非流式、无未揭示字符且当期 blocks 已就绪 ≠ 占位）时异步回调：MessageBubble 据此显示尾部 / 复制按钮。
+    /// build 130 P2-1：占位期（冷长文本后台解析尚未落地、仍是 skeletonPlaceholder）绝不回调，避免 footer 在骨架
+    /// 还显示时提前显形；blocks 落地后的渲染首拍由 renderedBlocks 调本方法补发；流式 / 排水期间清空已通知标记，
+    /// 下一轮落定重新派发；同一 (revealID, text) 只派发一次。
     private func notifySettledIfNeeded() {
-        guard let onRevealSettled, !isStreaming, !revealBox.isRevealing else { return }
+        if isStreaming || revealBox.isRevealing {
+            settleGate.noteUnsettled()
+            return
+        }
+        guard let onRevealSettled, settleGate.blocksReady else { return }
+        if settleGate.notifiedRevealID == revealID, settleGate.notifiedText == text { return }
+        settleGate.notifiedRevealID = revealID
+        settleGate.notifiedText = text
         DispatchQueue.main.async(execute: onRevealSettled)
     }
 

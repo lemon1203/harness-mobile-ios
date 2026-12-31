@@ -9,7 +9,7 @@ options:
 settings:
   base:
     MARKETING_VERSION: "1.0.0"
-    CURRENT_PROJECT_VERSION: "129"
+    CURRENT_PROJECT_VERSION: "130"
     SWIFT_VERSION: "5.0"
 
 targets:
@@ -96,6 +96,8 @@ targets:
       - path: HarnessMobile/AIHubDirectModels.swift
       - path: HarnessMobile/KeychainStore.swift
       - path: HarnessMobile/HMStreamReveal.swift
+      - path: HarnessMobile/HMMarkdownParser.swift
+      - path: HarnessMobile/HMMarkdownBlockCache.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.lemon1203.harnessmobile.tests

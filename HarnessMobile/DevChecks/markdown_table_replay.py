@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Markdown 管道表格列宽 / 行高纯逻辑回放（无 Xcode 环境验证布局推演）。
+"""Markdown 管道表格列宽 / 行高 + 块解析/增量续解析纯逻辑回放（无 Xcode 环境验证）。
 
 镜像 HarnessMobile/MarkdownView.swift 的 HMMarkdownTableLayout.columnWidths + HMMarkdownTableBlockView
 的确定性布局：先按全表单行固有宽定列宽（40..220pt），Text 在确定列宽内换行，行高 = 行内最高单元格
 的自然高度，行距 10pt、列距 20pt；同时对照旧 Grid 行为（行高按单行计 → 折行文字与下一行叠印）。
-并静态核对 MarkdownView.swift 的表格渲染不变量与行数硬上限。
+build 130 起另镜像 HMMarkdownParser（块解析纯函数 + 检查点/增量续解析 + 首帧解析策略）：
+检查点边界（末行可变不记录、空行保留列表层级、未闭合围栏/表格/引用回退）、语料 × 每个前缀切分
+与逐字符追加链的「增量 == 整段」等价性、解析时机决策；并静态核对
+HMMarkdownParser/HMMarkdownBlockCache/MarkdownView 的 build 130 源码不变量与行数硬上限。
 """
 from __future__ import annotations
 
@@ -243,6 +246,393 @@ def cache_key(header: list[str], rows: list[list[str]], font_size: float, max_wi
 
 # ---------- 测试 ----------
 
+SYNC_COLD_PARSE_LIMIT = 3000
+
+
+# ---------- build 130：HMMarkdownParser 镜像（块解析 + 检查点 + 增量续解析） ----------
+
+def md_normalize(source: str) -> str:
+    return source.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _trim_ws(text: str) -> str:
+    """Swift trimmingCharacters(in: .whitespaces) 的 ASCII 子集（空格 / 制表符）。"""
+    return text.strip(" \t")
+
+
+def _leading_indent(line: str) -> int:
+    indent = 0
+    for ch in line:
+        if ch == " ":
+            indent += 1
+        elif ch == "\t":
+            indent += 4
+        else:
+            break
+    return indent
+
+
+def _task_marker(text: str):
+    lower = text.lower()
+    if lower.startswith("[ ] "):
+        return ("[ ]", "open")
+    if lower.startswith("[~] "):
+        return ("[~]", "active")
+    if lower.startswith("[x] "):
+        return ("[x]", "done")
+    return None
+
+
+def _heading_block(line: str):
+    level = 0
+    cur = 0
+    while cur < len(line) and line[cur] == "#" and level < 6:
+        level += 1
+        cur += 1
+    if level == 0 or cur >= len(line) or line[cur] not in " \t":
+        return None
+    text = _trim_ws(line[cur:])
+    if not text:
+        return None
+    return ("heading", level, text)
+
+
+def _is_rule(line: str) -> bool:
+    compact = "".join(ch for ch in line if ch not in " \t")
+    if len(compact) < 3:
+        return False
+    first = compact[0]
+    if first not in "-*_":
+        return False
+    return all(ch == first for ch in compact)
+
+
+def _ordered_text(line: str):
+    digits = ""
+    cur = 0
+    while cur < len(line) and line[cur].isdigit() and len(digits) < 3:
+        digits += line[cur]
+        cur += 1
+    if not digits or cur >= len(line) or line[cur] not in ".)":
+        return None
+    punct = line[cur]
+    after = cur + 1
+    if after >= len(line) or line[after] != " ":
+        return None
+    text = _trim_ws(line[after:])
+    if not text:
+        return None
+    return (digits + punct, text)
+
+
+def _list_item(line: str):
+    for prefix in ("- ", "* ", "• ", "+ "):
+        if line.startswith(prefix):
+            text = _trim_ws(line[len(prefix):])
+            if text:
+                return ("•", text)
+    ordered = _ordered_text(line)
+    if ordered is not None:
+        return ordered
+    return None
+
+
+def _is_table_separator(line: str) -> bool:
+    if not line.startswith("|") or "-" not in line:
+        return False
+    return all(ch in "|-: " for ch in line)
+
+
+def _next_backtick_run(run: int, start: int, chars: list[str]):
+    index = start
+    while index < len(chars):
+        if chars[index] != "`":
+            index += 1
+            continue
+        end = index + 1
+        while end < len(chars) and chars[end] == "`":
+            end += 1
+        if end - index == run:
+            return index
+        index = end
+    return None
+
+
+def _split_table_cells(line: str) -> list[str]:
+    trimmed = _trim_ws(line)
+    if "|" not in trimmed:
+        return [trimmed]
+    chars = list(trimmed)
+    count = len(chars)
+    index = 1 if chars[0] == "|" else 0
+    cells: list[str] = []
+    current = ""
+    while index < count:
+        ch = chars[index]
+        if ch == "`":
+            end = index + 1
+            while end < count and chars[end] == "`":
+                end += 1
+            run = end - index
+            close = _next_backtick_run(run, end, chars)
+            if close is not None:
+                current += "".join(chars[index:end])
+                inner = end
+                while inner < close:
+                    if chars[inner] == "\\" and inner + 1 < close and chars[inner + 1] == "|":
+                        current += "|"
+                        inner += 2
+                    else:
+                        current += chars[inner]
+                        inner += 1
+                current += "".join(chars[close:close + run])
+                index = close + run
+            else:
+                current += "".join(chars[index:end])
+                index = end
+            continue
+        if ch == "\\":
+            end = index
+            while end < count and chars[end] == "\\":
+                end += 1
+            run = end - index
+            if end < count and chars[end] == "|":
+                if run % 2 == 0:
+                    current += "".join(chars[index:end])
+                    index = end
+                else:
+                    current += "".join(chars[index:end - 1])
+                    current += "|"
+                    index = end + 1
+                continue
+            current += "".join(chars[index:end])
+            index = end
+            continue
+        if ch == "|":
+            if index == count - 1:
+                break
+            cells.append(_trim_ws(current))
+            current = ""
+            index += 1
+            continue
+        current += ch
+        index += 1
+    cells.append(_trim_ws(current))
+    return cells
+
+
+def _md_parse_core(lines, start_blocks, start_indents, start_level, base_line, base_off, initial_cp):
+    """与 HMMarkdownParser.parseResult(normalized:resuming:) 一一对应的状态机。
+    checkpoint = (lineIndex, utf8Offset, blocks, listIndents, listLevel)；blocks 元素为不可变 tuple。"""
+    blocks = list(start_blocks)
+    para: list[str] = []
+    list_marker = [None]
+    list_indents = list(start_indents)
+    list_level = [start_level]
+    n = len(lines)
+    offsets = []
+    acc = 0
+    for ln in lines:
+        offsets.append(acc)
+        acc += len(ln.encode("utf-8")) + 1
+    best = [initial_cp]
+
+    def flush_paragraph():
+        if not para:
+            return
+        text = "\n".join(para).strip()
+        para.clear()
+        if not text:
+            list_marker[0] = None
+            return
+        marker = list_marker[0]
+        if marker is None:
+            blocks.append(("paragraph", text))
+            list_marker[0] = None
+            return
+        if marker == "•":
+            tm = _task_marker(text)
+            if tm is not None:
+                rest = _trim_ws(text[len(tm[0]):])
+                if rest:
+                    blocks.append(("task", list_level[0], tm[1], rest))
+                list_marker[0] = None
+                return
+        if marker == "•":
+            blocks.append(("bullet", list_level[0], text))
+        else:
+            blocks.append(("ordered", list_level[0], marker, text))
+        list_marker[0] = None
+
+    def end_list(raw):
+        if not raw or raw[0] not in " \t":
+            list_indents.clear()
+
+    index = 0
+    while index < n:
+        # 检查点：顶层循环起点 + 段落已 flush + 本行内容在追加中不可变（index 0 或后面还有一行）。
+        if (not para and list_marker[0] is None) and (index == 0 or index < n - 1):
+            best[0] = (base_line + index, base_off + offsets[index], list(blocks),
+                       list(list_indents), list_level[0])
+        raw = lines[index]
+        trimmed = _trim_ws(raw)
+        if trimmed.startswith("```") or trimmed.startswith("~~~"):
+            flush_paragraph()
+            end_list(raw)
+            fence = trimmed[:3]
+            language = _trim_ws(trimmed[3:])
+            code_lines = []
+            index += 1
+            while index < n:
+                candidate = _trim_ws(lines[index])
+                if candidate.startswith(fence):
+                    index += 1
+                    break
+                code_lines.append(lines[index])
+                index += 1
+            blocks.append(("code", language, "\n".join(code_lines)))
+            continue
+        if trimmed == "":
+            flush_paragraph()
+            index += 1
+            continue
+        heading = _heading_block(trimmed)
+        if heading is not None:
+            flush_paragraph()
+            end_list(raw)
+            blocks.append(heading)
+            index += 1
+            continue
+        if _is_rule(trimmed):
+            flush_paragraph()
+            end_list(raw)
+            blocks.append(("rule",))
+            index += 1
+            continue
+        if trimmed.startswith(">"):
+            flush_paragraph()
+            end_list(raw)
+            quote_lines = []
+            while index < n:
+                line = _trim_ws(lines[index])
+                if not line.startswith(">"):
+                    break
+                content = line[1:]
+                if content.startswith(" "):
+                    content = content[1:]
+                quote_lines.append(content)
+                index += 1
+            quote = "\n".join(quote_lines).strip()
+            if quote:
+                blocks.append(("quote", quote))
+            continue
+        if (trimmed.startswith("|") and index + 1 < n
+                and _is_table_separator(_trim_ws(lines[index + 1]))):
+            flush_paragraph()
+            end_list(raw)
+            header = _split_table_cells(trimmed)
+            column_count = len(header)
+            rows = []
+            index += 2
+            while index < n:
+                row_line = _trim_ws(lines[index])
+                if not row_line.startswith("|"):
+                    break
+                cells = _split_table_cells(row_line)
+                if len(cells) < column_count:
+                    cells = cells + [""] * (column_count - len(cells))
+                elif len(cells) > column_count:
+                    cells = cells[:column_count]
+                rows.append(tuple(cells))
+                index += 1
+            if column_count > 0 and not all(c == "" for c in header):
+                blocks.append(("table", tuple(header), tuple(rows)))
+            continue
+        item = _list_item(trimmed)
+        if item is not None:
+            flush_paragraph()
+            indent = _leading_indent(raw)
+            while list_indents and list_indents[-1] > indent:
+                list_indents.pop()
+            if not list_indents or list_indents[-1] != indent:
+                list_indents.append(indent)
+            list_level[0] = min(len(list_indents) - 1, 3)
+            list_marker[0] = item[0]
+            para.append(item[1])
+            index += 1
+            continue
+        end_list(raw)
+        para.append(raw)
+        index += 1
+    flush_paragraph()
+    return blocks, best[0]
+
+
+MD_INITIAL_CHECKPOINT = (0, 0, [], [], 0)
+
+
+def md_parse(source: str, checkpoint=None):
+    """整段（checkpoint=None）或从检查点续解析（source 为归一化文本，以旧文本为前缀）。"""
+    text = md_normalize(source)
+    lines = text.split("\n")
+    if checkpoint is None:
+        return _md_parse_core(lines, [], [], 0, 0, 0, MD_INITIAL_CHECKPOINT)
+    tail = text.encode("utf-8")[checkpoint[1]:].decode("utf-8")
+    return _md_parse_core(tail.split("\n"), checkpoint[2], checkpoint[3], checkpoint[4],
+                          checkpoint[0], checkpoint[1], checkpoint)
+
+
+def md_parse_mode(is_cached: bool, has_incremental: bool, utf8_count: int) -> str:
+    """镜像 HMMarkdownTextPolicy.parseMode（P0-C 首帧解析时机）。"""
+    if is_cached:
+        return "cached"
+    if has_incremental:
+        return "incremental"
+    return "synchronousFull" if utf8_count <= SYNC_COLD_PARSE_LIMIT else "background"
+
+
+MD_CORPUS = [
+    "",
+    "hello",
+    "你好，世界！",
+    "第一段。\n\n第二段。",
+    "第一段。\n第二段续行",
+    "# 标题\n\n正文 **粗体** 和 `code`。",
+    "## H2\n段落\n### H3\n\n- a\n- b\n  - c\n1. one\n2. two\n",
+    "- [ ] todo\n- [x] done\n- [~] doing\n",
+    "> 引用一\n> 引用二\n\n> 第二段引用",
+    "```swift\nlet x = 1\nprint(x)\n```\n\n结束。",
+    "前言\n\n```python\nunclosed fence\nline2",
+    "~~~js\nconst a = 1;\n~~~",
+    "| a | b |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n\n尾巴",
+    "intro\n\n| a | b |\n|:-|-:|\n| `x|y` | **b** |",
+    "| a | b |\n|---|---|\n| only |",
+    "---\n\n***\n\n___",
+    "段落一\n\n---\n\n段落二\n\n1. first\n   续行\n2. second\n\n结尾",
+    "1) paren\n2) paren2",
+    "混合\n\n- 列表\n  续行 **粗体**\n\n  松散段\n\n> 引用\n\n# 标题\n\n`inline` [link](https://x.y)\n",
+    "tab\t缩进\n\n\t- tab item\n\t- b",
+    "  - nested\n    - deeper\n- top\n",
+    "**bold**\n\n*em*\n\n~~del~~\n",
+    "| h |\n|---|\n| `a\\|b` |\n| c\\\\|d |",
+    "line with trailing spaces   \n\nnext\n",
+    "a\n\n\n\nb\n\n\n",
+    "no newline at end",
+    "```\ncode\n~~~\nstill code\n```",
+    "|a|\n|-|\n|x|\ny",
+    "- item\ncontinuation line\n- item2",
+    "# h1\n## h2\n#### h4\n#nospace\n####### seven",
+    "> q1\n> - not a list\n>> nested",
+    "a\r\nb\r\n\r\nc\r\n",
+    "混合 CRLF\r\n\r\n> q\r\n\r\n```\r\ncode\r\n```\r\n\r\ntail",
+]
+
+MD_STREAM_SAMPLES = [
+    "第一段。\n\n第二段 **粗体**。\n\n- 项一\n- 项二\n  续行\n\n> 引用\n\n```swift\nlet a = 1\n```\n\ntail",
+    "> 引用一\n> 引用二\n\n> 第三段\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n结束",
+]
+
+
 def main() -> None:
     # 1) 截图同款 2 列表格：右列长文本折行成多行，行高 = 最高单元格，无重叠
     header = ["项", "值"]
@@ -387,6 +777,174 @@ def main() -> None:
     assert re.search(r"case \.table\(let header, let rows\):\s*\n\s*HMMarkdownTableBlockView\(header: header, rows: rows, scale: settings\.chatFontScale\)", src)
     assert "case .prose, .list, .quote: return true" in src and "case .table, .code, .rule: return false" in src
     print("PASS table path shared by first-screen/history/completed messages; tables stay non-revealable blocks")
+
+    # 12) build 130 B3：增量续解析检查点边界（纯逻辑镜像）
+    #     - 末行（会被追加改写）不记录检查点：仅由 EOF 截断的引用 / 表格 / 段落必须回退重解析；
+    #     - 空行不清列表层级：检查点带 listIndents / listLevel；
+    #     - 未闭合围栏 / 表格回退到构造起点（已确定的前缀块复用）；已闭合围栏后的空行是稳定边界。
+    cp = md_parse("p1\n\np2")[1]
+    assert (cp[0], cp[1], cp[2]) == (0, 0, []), cp
+    cp = md_parse("p1\n\np2\n")[1]
+    assert (cp[0], cp[1]) == (2, 4) and cp[2] == [("paragraph", "p1")], cp
+    cp = md_parse("第一段。\n\n第二段。\n")[1]
+    assert (cp[0], cp[1]) == (2, 14) and cp[2] == [("paragraph", "第一段。")], cp
+    cp = md_parse("- a\n- b\n\n- c\n")[1]
+    assert (cp[0], cp[1]) == (3, 9) and cp[2] == [("bullet", 0, "a"), ("bullet", 0, "b")], cp
+    assert cp[3] == [0] and cp[4] == 0, cp
+    assert md_parse("- a\n- b\n\n- c")[1][0] == 0
+    cp = md_parse("p1\n\n```swift\ncode")[1]
+    assert (cp[0], cp[1]) == (2, 4) and cp[2] == [("paragraph", "p1")], cp
+    cp = md_parse("intro\n\n| a | b |\n|---|---|\n| 1 | 2 |")[1]
+    assert (cp[0], cp[1]) == (2, 7) and cp[2] == [("paragraph", "intro")], cp
+    cp = md_parse("p1\n\n```\ncode\n```\n\np2")[1]
+    assert (cp[0], cp[1]) == (5, 17) and len(cp[2]) == 2, cp
+    assert md_parse("## Hi\n")[1][0] == 0 and md_parse("## Hi\n\n")[1][0] == 1
+    assert md_parse("p1\n\n> quote")[1][0] == 0
+    # 仅由 EOF 截断的连续引用：新文本把它续上时必须合并成一个引用块（旧检查点会拆成两块）。
+    cp = md_parse("> 引用一\n")[1]
+    assert cp[0] == 0 and cp[2] == []
+    grown = "> 引用一\n> 引用二\n\n> 第三段"
+    resumed = md_parse(grown, cp)[0]
+    assert resumed == md_parse(grown)[0]
+    assert resumed == [("quote", "引用一\n引用二"), ("quote", "第三段")]
+    # 续解析保持列表层级与表格补行。
+    cp = md_parse("- a\n- b\n\n- c\n")[1]
+    grown_list = "- a\n- b\n\n- c\n  - d\n"
+    assert md_parse(grown_list, cp)[0] == md_parse(grown_list)[0]
+    assert md_parse(grown_list, cp)[0][-1] == ("bullet", 1, "d")
+    cp = md_parse("intro\n\n| a | b |\n|---|---|\n| 1 | 2 |")[1]
+    grown_table = "intro\n\n| a | b |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |"
+    assert md_parse(grown_table, cp)[0] == md_parse(grown_table)[0]
+    assert md_parse(grown_table, cp)[0][-1] == ("table", ("a", "b"), (("1", "2"), ("3", "4")))
+    print("PASS build 130 incremental checkpoints: mutable trailing line excluded, list state kept, "
+          "unclosed fence/table/quote fall back, EOF-truncated quote merges on append")
+
+    # 13) build 130 B3 等价性：语料 × 每个前缀切分 → 续解析 == 整段 parse；再续解析仍等价；
+    #     流式逐字符追加链（最近记录是前缀才续解析）每一步 == 整段 parse。
+    prefix_cases = 0
+    for sample in MD_CORPUS:
+        full_blocks, _full_cp = md_parse(sample)
+        for k in range(len(sample) + 1):
+            prefix = sample[:k]
+            cp = md_parse(prefix)[1]
+            resumed, cp2 = md_parse(sample, cp)
+            assert resumed == full_blocks, (sample, k, resumed, full_blocks)
+            again, _ = md_parse(sample, cp2)
+            assert again == full_blocks, (sample, k, "chained resume diverged")
+            prefix_cases += 1
+    chain_cases = 0
+    for sample in MD_STREAM_SAMPLES:
+        prev_source = ""
+        cp = MD_INITIAL_CHECKPOINT
+        for k in range(1, len(sample) + 1):
+            current = sample[:k]
+            current_norm = md_normalize(current)
+            if current_norm.startswith(prev_source):
+                blocks, cp = md_parse(current, cp)
+            else:
+                blocks, cp = md_parse(current)
+            assert blocks == md_parse(current)[0], (sample, k)
+            prev_source = current_norm
+            chain_cases += 1
+    print(f"PASS build 130 incremental equivalence: {prefix_cases} prefix cuts + {chain_cases} "
+          f"char-by-char appends equal full parse")
+
+    # 14) build 130 P0-C 首帧解析时机（纯逻辑镜像）：缓存命中 / 可增量 → 同步；冷文本按上限分流。
+    assert md_parse_mode(True, False, 10 ** 6) == "cached"
+    assert md_parse_mode(True, True, 10) == "cached"
+    assert md_parse_mode(False, True, 10 ** 6) == "incremental"
+    assert md_parse_mode(False, False, 0) == "synchronousFull"
+    assert md_parse_mode(False, False, SYNC_COLD_PARSE_LIMIT) == "synchronousFull"
+    assert md_parse_mode(False, False, SYNC_COLD_PARSE_LIMIT + 1) == "background"
+    print("PASS build 130 cold-parse policy: cached/incremental stay synchronous; cold long text goes background")
+
+    # 15) build 130 源码不变量：纯函数解析 + 检查点规则 + 缓存（NSCache / 增量环 / 后台去重）+ 视图接入。
+    parser_path = os.path.join(root, "HarnessMobile", "HMMarkdownParser.swift")
+    cache_path = os.path.join(root, "HarnessMobile", "HMMarkdownBlockCache.swift")
+    parser_src = open(parser_path, encoding="utf-8").read()
+    cache_src = open(cache_path, encoding="utf-8").read()
+    for path_name, file_src in (("HMMarkdownParser.swift", parser_src),
+                                ("HMMarkdownBlockCache.swift", cache_src)):
+        file_lines = len(file_src.splitlines())
+        assert file_lines <= MAX_FILE_LINES, f"{path_name} {file_lines} 行超过 {MAX_FILE_LINES} 上限"
+    for token in ("enum HMMarkdownTaskState: Equatable, Sendable",
+                  "enum HMMarkdownBlock: Equatable, Sendable",
+                  "struct HMMarkdownParseCheckpoint: Equatable, Sendable",
+                  "struct HMMarkdownParseResult: Equatable, Sendable",
+                  "enum HMMarkdownTextPolicy",
+                  "static let synchronousColdParseLimit = 3_000",
+                  "enum ParseMode: Equatable, Sendable",
+                  "static func parseMode(isCached: Bool, hasIncrementalPredecessor: Bool, utf8Count: Int) -> ParseMode",
+                  "if isCached { return .cached }",
+                  "if hasIncrementalPredecessor { return .incremental }",
+                  "return allowsSynchronousColdParse(utf8Count: utf8Count) ? .synchronousFull : .background",
+                  "static func parseResult(normalized source: String,",
+                  "resuming checkpoint: HMMarkdownParseCheckpoint?) -> HMMarkdownParseResult",
+                  "String(decoding: source.utf8.dropFirst(checkpoint.utf8Offset), as: UTF8.self)",
+                  "if paragraphLines.isEmpty, listMarker == nil, index == 0 || index < lines.count - 1 {",
+                  "blocks: blocks, listIndents: listIndents, listLevel: listLevel)",
+                  "static func normalize(_ source: String) -> String"):
+        assert token in parser_src, f"HMMarkdownParser.swift 缺少 {token}"
+    assert "parseResult(normalized: normalize(source), resuming: nil)" in parser_src
+    for token in ("final class HMMarkdownBlockCache: @unchecked Sendable",
+                  "static let maxIncrementalRecords = 6",
+                  "private let cache = NSCache<NSString, HMMarkdownBlockCacheBox>()",
+                  "cache.countLimit = 2048",
+                  "cache.totalCostLimit = 2 * 1024 * 1024",
+                  "func cachedBlocks(for text: String) -> [HMMarkdownBlock]?",
+                  "func canResumeIncrementally(for text: String) -> Bool",
+                  "normalized.hasPrefix(record.source)",
+                  "HMMarkdownParser.parseResult(normalized: normalized, resuming: record.checkpoint)",
+                  "Task.detached(priority: .userInitiated)",
+                  "inFlight[text] = BackgroundParse(token: token, task: task)",
+                  "let result = await task.value",
+                  "cache.setObject(HMMarkdownBlockCacheBox(result: result), forKey: text as NSString, cost: text.utf8.count + 64)",
+                  "records.removeAll { $0.source == normalized }",
+                  "records.removeFirst(records.count - Self.maxIncrementalRecords)"):
+        assert token in cache_src, f"HMMarkdownBlockCache.swift 缺少 {token}"
+    # 视图接入：body 不再同步整段 parse；冷长文本先占位、.task(id: text) 后台解析；增量/缓存同步进入揭示计划。
+    assert "HMMarkdownBlockCache.shared.blocks(for: text)" not in src, \
+        "body 不得直接同步整段解析（必须走 resolveBlocks 的缓存/增量/同步上限分流）"
+    for token in ("@State private var asyncBlocks: AsyncBlocks?",
+                  "@State private var settleGate = HMMarkdownSettleGate()",
+                  "if let ready = asyncBlocks, ready.text == text {",
+                  "settleGate.noteBlocksReady()",
+                  "settleGate.notePlaceholder()",
+                  "let mode = HMMarkdownTextPolicy.parseMode(",
+                  "isCached: cached != nil,",
+                  "hasIncrementalPredecessor: cached == nil && cache.canResumeIncrementally(for: text),",
+                  "blocks = cache.incrementalBlocks(for: text) ?? cache.fullBlocks(for: text)",
+                  "case .synchronousFull:",
+                  "blocks = cache.fullBlocks(for: text)",
+                  "case .background:",
+                  "blocks = nil",
+                  "if blocks == nil { settleGate.notePlaceholder() } else { settleGate.noteBlocksReady() }",
+                  ".task(id: text) {",
+                  "let result = await HMMarkdownBlockCache.shared.parseInBackground(for: text)",
+                  "if Task.isCancelled { return }",
+                  "asyncBlocks = AsyncBlocks(text: text, blocks: result.blocks)",
+                  "private func resolveBlocks() -> [HMMarkdownBlock]?",
+                  "private var skeletonPlaceholder: some View",
+                  "private func renderedBlocks(_ blocks: [HMMarkdownBlock]) -> some View",
+                  "let snapshot = revealSnapshot(plan)",
+                  "guard let onRevealSettled, settleGate.blocksReady else { return }",
+                  "let _ = notifySettledIfNeeded()"):
+        assert token in src, f"MarkdownView.swift 缺少 build 130 接入 {token}"
+    assert "final class HMMarkdownSettleGate" in src
+    assert "guard let onRevealSettled, !isStreaming, !revealBox.isRevealing else { return }" not in src
+    placeholder_block = src[src.index("private var skeletonPlaceholder"):
+                            src.index("private func skeletonBar")]
+    assert "HMStreamReveal" not in placeholder_block and "Text(" not in placeholder_block, \
+        "冷解析占位不得解析 / 不得挂揭示视图 / 不得显示旧文本块"
+    assert "notifySettledIfNeeded" not in placeholder_block and "revealSnapshot" not in placeholder_block, \
+        "占位分支不得派发落定通知 / 不得同步揭示队列（footer 在骨架上不提前显形）"
+    assert src.index("private func resolveBlocks") < src.index("private func renderedBlocks")
+    render_block = src[src.index("private func renderedBlocks"):src.index("private func notifySettledIfNeeded")]
+    assert "let plan = Self.makePlan(from: blocks)" in render_block, "渲染计划必须与当期 blocks 同拍构建"
+    assert "let snapshot = revealSnapshot(plan)" in render_block, "揭示队列必须与当期计划同拍 sync"
+    print(f"PASS build 130 source invariants: pure parser + checkpoint rule + NSCache/incremental ring/background "
+          f"dedupe + placeholder/async wiring; HMMarkdownParser={len(parser_src.splitlines())}/1200 "
+          f"HMMarkdownBlockCache={len(cache_src.splitlines())}/1200 MarkdownView={len(src.splitlines())}/1200")
 
     print("ALL MARKDOWN TABLE REPLAY CHECKS PASSED")
 

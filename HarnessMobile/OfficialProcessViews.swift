@@ -65,7 +65,9 @@ struct OfficialShimmerText: View {
     var body: some View {
         Group {
             if running && !reduceMotion {
-                TimelineView(.animation(minimumInterval: 1.0 / 48.0, paused: false)) { context in
+                // 30fps：1.5s 扫光周期每帧约 2.2% 进度，视觉与 48fps 无差但少约 37% 帧；
+                // paused 与分支条件同源：非运行 / Reduce Motion 时既不创建时间线也不驱动。
+                TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !running || reduceMotion)) { context in
                     let shifted = context.date.timeIntervalSince(startDate) - 0.3
                     let cycle = shifted >= 0 ? shifted.truncatingRemainder(dividingBy: 1.5) : 0
                     let active = shifted >= 0 && cycle < 1.0
@@ -772,64 +774,82 @@ struct OfficialRetryRowView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var expanded = false
 
-    var body: some View {
-        TimelineView(.periodic(from: .now, by: 0.25)) { context in
-            let state = OfficialRetryPresentation.viewState(
-                chain, now: context.date,
-                isInFlight: chain.phase == .started && chain.inFlight)
-            VStack(alignment: .leading, spacing: 6) {
-                Button {
-                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) { expanded.toggle() }
-                    HMHaptics.tap()
-                } label: {
-                    HStack(spacing: HMChatMetrics.clustered) {
-                        OfficialIcon(asset: state.iconAsset,
-                                     size: 16 * settings.chatFontScale,
-                                     tint: state.isFailed ? HMColor.danger : HMColor.textSecondary)
-                        OfficialShimmerText(text: state.title, running: state.isRetrying,
-                                            font: .system(size: 14 * settings.chatFontScale, weight: .medium))
-                            .lineLimit(1)
-                        if let suffix = state.collapsedSuffix {
-                            Text(suffix)
-                                .font(.system(size: 13.5 * settings.chatFontScale))
-                                .foregroundStyle(HMColor.textSecondary)
-                                .monospacedDigit()
-                        }
-                        Spacer(minLength: 0)
-                        if state.isRetrying {
-                            ProgressView().controlSize(.mini).tint(HMColor.textSecondary)
-                        }
-                        OfficialIcon(asset: expanded ? "OfficialIcon-chevron-up-outline"
-                                           : "OfficialIcon-chevron-down-outline",
-                                     size: 12 * settings.chatFontScale,
-                                     tint: HMColor.textTertiary)
-                    }
-                    .frame(minHeight: 36)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityElement(children: .combine)
-                .accessibilityLabel(state.title + (state.collapsedSuffix ?? ""))
-                .accessibilityValue(expanded ? "已展开" : "已折叠")
-                .accessibilityHint(expanded ? "收起重试详情" : "展开重试详情")
-                .accessibilityAddTraits(.isButton)
+    /// `viewState` 只在 `.scheduled`（等待倒计时）或 `.started && inFlight`（进行中）时依赖当前时间；
+    /// 已取消 / 已开始且不再 in-flight 时整行静止，不再挂 4Hz 时间线（文案与视觉不变）。
+    private var needsLiveClock: Bool {
+        switch chain.phase {
+        case .scheduled: return true
+        case .started: return chain.inFlight
+        case .cancelled: return false
+        }
+    }
 
-                if expanded {
-                    VStack(alignment: .leading, spacing: HMChatMetrics.compact) {
-                        if let delay = state.delayDetail {
-                            Text(delay).font(.system(size: 13)).foregroundStyle(HMColor.textSecondary)
-                        }
-                        if let failure = state.failureDetail {
-                            Text(failure).font(.system(size: 13)).foregroundStyle(HMColor.textSecondary)
-                                .textSelection(.enabled)
-                        }
-                        if let note = state.degradationNote {
-                            Text(note).font(.system(size: 12)).foregroundStyle(HMColor.textTertiary)
-                        }
+    var body: some View {
+        if needsLiveClock {
+            TimelineView(.periodic(from: .now, by: 0.25)) { context in
+                retryRow(now: context.date)
+            }
+        } else {
+            retryRow(now: Date())
+        }
+    }
+
+    @ViewBuilder private func retryRow(now: Date) -> some View {
+        let state = OfficialRetryPresentation.viewState(
+            chain, now: now,
+            isInFlight: chain.phase == .started && chain.inFlight)
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) { expanded.toggle() }
+                HMHaptics.tap()
+            } label: {
+                HStack(spacing: HMChatMetrics.clustered) {
+                    OfficialIcon(asset: state.iconAsset,
+                                 size: 16 * settings.chatFontScale,
+                                 tint: state.isFailed ? HMColor.danger : HMColor.textSecondary)
+                    OfficialShimmerText(text: state.title, running: state.isRetrying,
+                                        font: .system(size: 14 * settings.chatFontScale, weight: .medium))
+                        .lineLimit(1)
+                    if let suffix = state.collapsedSuffix {
+                        Text(suffix)
+                            .font(.system(size: 13.5 * settings.chatFontScale))
+                            .foregroundStyle(HMColor.textSecondary)
+                            .monospacedDigit()
                     }
-                    .padding(.leading, 24)
-                    .padding(.bottom, HMChatMetrics.compact)
+                    Spacer(minLength: 0)
+                    if state.isRetrying {
+                        ProgressView().controlSize(.mini).tint(HMColor.textSecondary)
+                    }
+                    OfficialIcon(asset: expanded ? "OfficialIcon-chevron-up-outline"
+                                       : "OfficialIcon-chevron-down-outline",
+                                 size: 12 * settings.chatFontScale,
+                                 tint: HMColor.textTertiary)
                 }
+                .frame(minHeight: 36)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(state.title + (state.collapsedSuffix ?? ""))
+            .accessibilityValue(expanded ? "已展开" : "已折叠")
+            .accessibilityHint(expanded ? "收起重试详情" : "展开重试详情")
+            .accessibilityAddTraits(.isButton)
+
+            if expanded {
+                VStack(alignment: .leading, spacing: HMChatMetrics.compact) {
+                    if let delay = state.delayDetail {
+                        Text(delay).font(.system(size: 13)).foregroundStyle(HMColor.textSecondary)
+                    }
+                    if let failure = state.failureDetail {
+                        Text(failure).font(.system(size: 13)).foregroundStyle(HMColor.textSecondary)
+                            .textSelection(.enabled)
+                    }
+                    if let note = state.degradationNote {
+                        Text(note).font(.system(size: 12)).foregroundStyle(HMColor.textTertiary)
+                    }
+                }
+                .padding(.leading, 24)
+                .padding(.bottom, HMChatMetrics.compact)
             }
         }
     }

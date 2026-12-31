@@ -1,6 +1,6 @@
 # XCTest 基建与第一批纯逻辑单测（task-51）
 
-状态：已落地 `HarnessMobileTests` unhosted 测试 target + 9 个测试文件（185 个用例）+
+状态：已落地 `HarnessMobileTests` unhosted 测试 target + 10 个测试文件（202 个用例）+
 CI 独立 `test` job。本机（Windows）无 swiftc/Xcode，未实际编译；首次编译验证在 CI。
 
 ## 1. 架构决策：unhosted 逻辑测试 target（不依赖 app target）
@@ -31,7 +31,7 @@ arm64/x86_64 runner 均可（测试代码本身不含 NodeMobile 引用）。
 必须重复该核对。参考工程 `_ref/opencode-mobile/ios` 用的是 hosted +
 `@testable import OpenCode`（TCA、无 Node 框架），与本项目约束不同，未照搬。
 
-## 2. 编入测试 target 的 app 源文件闭包（15 个，只读不改）
+## 2. 编入测试 target 的 app 源文件闭包（17 个，只读不改）
 
 | 文件 | 引入原因 / 依赖 |
 | --- | --- |
@@ -50,13 +50,15 @@ arm64/x86_64 runner 均可（测试代码本身不含 NodeMobile 引用）。
 | `AIHubDirectModels.swift` | `AIHubSessionActivity`。依赖 `KeychainStore`（凭据存取，只编译不运行） |
 | `KeychainStore.swift` | 闭包末端（Foundation+Security，自洽） |
 | `HMStreamReveal.swift` | 被测：流式揭示纯逻辑 `HMStreamRevealPolicy` 与引用盒 `HMStreamRevealBox`（policy/box 为 Foundation 语义、无 UIKit 依赖），以及 build 127 前缀布局纯 helper `HMStreamRevealPrefix`（revealed→前缀字符数 clamp）/`HMStreamRevealPrefixCache`（按同一文本缓存 `AttributedString.Index` 字符边界，每帧切已揭示前缀；box 持有该缓存）。该文件 `import SwiftUI`（含 `@Entry` 环境值 `hmStreamTailMessageID`），同文件还含 `HMStreamRevealProse`（`TimelineView`）/`HMBlockArrivalFade` 等 SwiftUI 视图：随测试 bundle 一起编译但不执行（unhosted 测试只触碰 policy/box/前缀 helper）；文件依赖仅 SwiftUI，自洽 |
+| `HMMarkdownParser.swift` | 被测（build 130）：`HMMarkdownTaskState`/`HMMarkdownBlock`（Equatable+Sendable）/`HMMarkdownParseCheckpoint`/`HMMarkdownParseResult`/`HMMarkdownTextPolicy`（`synchronousColdParseLimit=3_000`、`parseMode` 纯函数）/`HMMarkdownParser`（归一化、整段 parse、检查点/增量续解析、表格/列表/引用/围栏解析）。仅 `import Foundation`，自洽（不依赖 SwiftUI/UIKit/app 类型） |
+| `HMMarkdownBlockCache.swift` | 被测（build 130）：`HMMarkdownBlockCache`（`@unchecked Sendable`；NSCache 全文缓存 + 最近增量检查点环 `maxIncrementalRecords=6` + `parseInBackground` detached 去重；`init()` 非 private，测试可建隔离实例）。依赖 `HMMarkdownParser.swift`（同在闭包）与 Foundation（NSCache/NSLock/Task），自洽 |
 
 注意：`ChatTimelineViewport`/`ChatScrollViewFinder`（UIKit）随
 `ChatTimelineWindow.swift` 一起编译但**不被测试执行**；测试只触碰纯 struct
 `ChatTimelineWindow`（非 `@MainActor`）。全部测试方法均非隔离上下文，无需
 `@MainActor`；未使用 `@testable import`（同 module 直接编译，internal 可见）。
 
-## 3. 测试清单（9 文件 / 185 用例）
+## 3. 测试清单（10 文件 / 202 用例）
 
 | 文件 | 用例数 | 覆盖点 |
 | --- | --- | --- |
@@ -69,6 +71,7 @@ arm64/x86_64 runner 均可（测试代码本身不含 NodeMobile 引用）。
 | `ModelProviderSupportTests.swift` | 15 | 容量 K/M 格式化；parse 空/合法/非法（0/负/小数/科学计数/超 Int64）；positiveInt JSON 容错；档位 canonical 排序+未知字母序；schema 不可得兜底；Gemini 协议收窄/回退/保序；reasoningError 全分支（禁用跳过/空档位/重复/缺 wire/仅 off/Gemini 锁定） |
 | `WebSearchEngineSpecsTests.swift` | 8 | 目录与默认顺序一致；normalizedOrder nil/空补齐、保序补缺、丢未知、去重、全反转保留、幂等；spec/title/keyField/badge/placeholder 文案 |
 | `HMStreamRevealTests.swift` | 50 | 揭示前沿（build 121 节奏修订）：常量区间（baseRate 26–30 字符/秒、maxRate 55–65、maxLag 1.2–2.0s、drainMaxRate ≤160、attachThreshold ≥120、hardBacklog ≥10,000、hardLag ≥60s）；首帧从 0 逐字（首帧只建基准，第 2 帧出第 1 字、约 1 字/帧）；历史 / reduceMotion / 消息替换（非首次 messageID 变化）立即对齐；同一消息新揭示目标 restart 从 0；小 backlog 按 baseRate 逐字；200 字突发每帧 ≤2 字；生成结束 finish 进入排水（不 snap），排水每帧 ≤4 字、约 2s 内排完、完成后 idle；排水速率封顶 drainMaxRate；零积压 finish 直接 idle；finish + reduceMotion / 新 messageID 对齐；snap 立即停表且不重播旧字；极端积压（25,000 字）与 hardLag（120s）才强制对齐；混合增量流式+排水全程单调、不超 received；快上游（约 100 字符/秒 × 5s）流式每帧 ≤2 字、排水每帧 ≤4 字且 ≤66 帧；8.3fps 低帧率仍逐帧推进；snap 后 10s 回来首帧只建基准；`HMStreamRevealBox` 首帧 / 增长 / 新目标 restart / 排水完成 isRevealing=false；hardLag 120s 在屏幕内流式不触发（等待 121s 不硬截，之后逐帧打完）；hardLag 只在排水阶段从进入排水起算、超 120s 才对齐；约 100 字符/秒 × 130 秒长高速流流式全程每帧 ≤2 字（30fps）不硬截，结束进入排水每帧 ≤4 字（30fps）打完 ；**build 125 新增 21 例**：HMStreamRevealQueueTests（多 prose 顺序/列表逐行+引用/原子块轮到才出/新块到达保留进度/跨块排水≤4 字每帧≤66 帧/全局 backlog 定速/空可揭示单元/原子块-only/空队列/零积压/snap 各态/短单段回归/缩短 clamp）、游标身份重分类锚定（锚定单元保留进度/被替换回落边界/中段重分类/缩短不溢出）、0 字单元 hidden 优先、box settledEdge（排水期 reduceMotion/非尾条 body snap 消费一次、排水前不误报）、noteDisappear 仅当前揭示单元；既有 24 例保留 ；build 125 修复新增 `testBoxSnapAllSetsSettledEdge`（流式推进→box.snapAll()→isRevealing=false/activeUnitID=nil/consumeSettledEdge=true 且只一次；再次 snapAll 不重复置边沿）；**build 127 新增 2 例**：HMStreamRevealPrefixTests（`HMStreamRevealPrefix.length` revealed→前缀字符数 clamp 边界：中段/0/负值/超长/空文本/负 total；`HMStreamRevealPrefixCache` 按 grapheme 切片（中文/emoji/换行）、负值/越界 clamp、文本变化重建边界、空文本首次调用不越界）；**build 128 改 2 例 + 新增 2 例**：`testFirstObservationLargeStreamStartsFromZero` / `testFirstObservationLargeQueueStartsFromZero`（首次观察 200 字不再 attach 尾 2 → 从 0 逐帧单调 ≤2 字、>30 帧才打完，非一次性全文）；`testCaughtUpStreamThenFinishWithNewTextDrainsInsteadOfSnap`（流式追平后收口同批追加全文 → 保持已揭示、drain 逐帧 ≤4 字补齐，不 snap）；`testTwoBeatSyncOldUnitsThenNewUnitsStillDrainsInsteadOfSnap`（先旧 units 非流式 sync 一次，再新 units sync → 粘性 wasStreaming 使第二拍仍排水不 snap） |
+| `HMMarkdownParseTests.swift` | 17 | **build 130 新增**（HMStreamRevealTests 50 例语义/数量不变）：`HMMarkdownParseTests` 10 例 —— 归一化（CRLF/CR → LF，与 LF 文本解析一致）；块解析回归（标题/引用/围栏 swift+js/未闭合围栏/分隔线/嵌套列表层级/有序 `1)`/任务三项/列表续行/段落合并/标题需空白与 7 个 `#`/表格与 `\|`/偶数反斜杠列分隔/缺列补空）；检查点边界（末行可变不记录：`p1\n\np2`=0、`p1\n\np2\n`=line2/off4/[p1]、`第一段。…` off14、`## Hi\n`=0、`## Hi\n\n`=1、引用末行=0；列表空行保留 listIndents=[0]/level0 且续解析 2 级缩进正确；未闭合围栏回退 line2/off4、未闭合表格回退 line2/off7 且补行后成表、已闭合围栏后空行 line5/off17；EOF 截断引用 `> 引用一\n` 检查点 0 且续上后合并为一个引用块）；语料 33 条 × 每个前缀切分续解析 == 整段 parse（并再续仍等价）；逐字符流式追加链 == 整段（两条长流式样本）；`parseMode` 策略（cached/incremental 不看大小、冷文本 ≤3000 同步 / >3000 后台）与上限区间。`HMMarkdownBlockCacheTests` 7 例 —— 全文命中；增量需前缀前驱（`incrementalBlocks` nil / `canResumeIncrementally` false）；追加增量 == 整段 parse（中文多段）；替换文本回退整段；逐字符走 cache 追加链 == 整段；增量环淘汰（8 条只留最近 6 条：#0/#1 不可续、#7 可续）；后台冷解析（async）落缓存并喂增量链 |
 
 断言口径：边界值、空输入、非法输入、幂等/等价、精确错误枚举；固定密码学向量
 （SHA256("x)、base64url(0xAB×32)）已用本地 Python hashlib/base64 复核。
@@ -98,7 +101,7 @@ xcodebuild test \
 ## 5. XcodeGen 配置要点（project.yml）
 
 - `targets.HarnessMobileTests`：`type: bundle.unit-test`、`platform: iOS`；
-  `sources` = `HarnessMobileTests/` + §2 的 15 个 app 文件（单文件 path，默认
+  `sources` = `HarnessMobileTests/` + §2 的 17 个 app 文件（单文件 path，默认
   sources build phase）。无 `dependencies` → XcodeGen 不设置 `TEST_HOST`/
   `BUNDLE_LOADER`，即 unhosted。`GENERATE_INFOPLIST_FILE: YES`（无需手写 plist）。
 - 顶层 `schemes.HarnessMobileTests`：`build.targets: {HarnessMobileTests: all}`，
@@ -170,5 +173,6 @@ xcodebuild test \
 | XcodeGen 版本差异 | generate 报 unknown key/scheme 缺失 | 看 xcodegen --version；对照 ProjectSpec.md |
 | 断言失败 | Failing tests 列表 | 断言含精确期望值；窗口逻辑可对照 timeline_window_replay.py |
 
-另注：本地 `check.py --root .` 当前基线为 PASS（170 个 Swift 文件、JS/JSON/YAML 全部通过，
-0 FAIL）；新增 `HMStreamReveal.swift` / `HMStreamRevealTests.swift` 后仍为 PASS。
+另注：本地 `check.py --root .` 当前基线为 PASS（build 130 工作树 179 个 Swift 文件 =
+169 App + 10 Test、JS/JSON/YAML 全部通过，0 FAIL）；新增 `HMMarkdownParser.swift` /
+`HMMarkdownBlockCache.swift` / `HMMarkdownParseTests.swift` 后仍为 PASS。
