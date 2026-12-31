@@ -2,7 +2,18 @@ import Foundation
 
 typealias JSONObject = [String: Any]
 
-struct WebEngineError: LocalizedError {
+/// 一次性跨隔离域转移盒：把非 Sendable 的 JSON 值（`JSONObject` 或解码出的 `Any`）交给
+/// 后台 detached 任务，或把后台解析结果带回 MainActor。
+/// 并发假设：盒在任一时刻只属于一个隔离域——MainActor 构造并交出后不再读取盒内值；
+/// 后台闭包只在该闭包内使用盒内值，不把它另行逃逸给其他线程；结果盒整体作为 Sendable
+/// 返回值交回。因此 `@unchecked Sendable` 成立，不需要跨线程共享可变引用。
+private final class WebEngineJSONTransferBox<T>: @unchecked Sendable {
+    let value: T
+    init(_ value: T) { self.value = value }
+}
+
+/// `Sendable`：只含 String/Int? 不可变语义的字段，可安全跨越 detached 任务边界抛出。
+struct WebEngineError: LocalizedError, Sendable {
     let message: String
     /// 可选的结构化诊断信息（普通 HTTP 路由 / 插件回执的 HTTP 状态码与错误码）；既有 `WebEngineError(message:)` 调用不受影响。
     var statusCode: Int? = nil
@@ -122,24 +133,42 @@ final class WebEngineClient: ChatTransport {
         if let timeout { request.timeoutInterval = timeout }
         request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
         request.setValue("application/json", forHTTPHeaderField: "content-type")
-        let envelope: JSONObject = [
-            "type": "client-request",
-            "rpcId": UUID().uuidString.lowercased(),
-            "method": method,
-            "payload": ["args": args],
-        ]
-        request.httpBody = try JSONSerialization.data(withJSONObject: envelope)
+        request.httpBody = try await Self.encodeCallEnvelope(method: method, argsBox: WebEngineJSONTransferBox(args))
         let (data, _) = try await session.data(for: request)
-        guard let reply = try? JSONSerialization.jsonObject(with: data) as? JSONObject else {
-            throw WebEngineError(message: "\(method) 返回了无法解析的响应")
-        }
-        let result = reply["result"] as? JSONObject
-        if (result?["ok"] as? Bool) == true {
-            return result?["value"] ?? NSNull()
-        }
-        let error = (result?["error"] as? JSONObject) ?? (reply["error"] as? JSONObject)
-        let message = error?["message"] as? String ?? "\(method) 调用失败"
-        throw WebEngineError(message: message)
+        return try await Self.parseCallReply(data, method: method).value
+    }
+
+    /// `call` 请求体：envelope 组装 + JSON 序列化放后台。`args` 在 MainActor 侧装箱后
+    /// 交给 detached 闭包，此后主线程不再访问；闭包内只使用局部 `envelope` 做序列化。
+    private nonisolated static func encodeCallEnvelope(method: String,
+                                                       argsBox: WebEngineJSONTransferBox<JSONObject>) async throws -> Data {
+        try await Task.detached(priority: .userInitiated) {
+            let envelope: JSONObject = [
+                "type": "client-request",
+                "rpcId": UUID().uuidString.lowercased(),
+                "method": method,
+                "payload": ["args": argsBox.value],
+            ]
+            return try JSONSerialization.data(withJSONObject: envelope)
+        }.value
+    }
+
+    /// `call` 回复解析放后台：JSON 解码 + `{ok, value | error}` 映射在 detached 任务完成，
+    /// 成功值经一次性转移盒回 MainActor；抛出的 `WebEngineError` 与原先主线程版本的文案一致。
+    private nonisolated static func parseCallReply(_ data: Data,
+                                                   method: String) async throws -> WebEngineJSONTransferBox<Any> {
+        try await Task.detached(priority: .userInitiated) {
+            guard let reply = try? JSONSerialization.jsonObject(with: data) as? JSONObject else {
+                throw WebEngineError(message: "\(method) 返回了无法解析的响应")
+            }
+            let result = reply["result"] as? JSONObject
+            if (result?["ok"] as? Bool) == true {
+                return WebEngineJSONTransferBox<Any>(result?["value"] ?? NSNull())
+            }
+            let error = (result?["error"] as? JSONObject) ?? (reply["error"] as? JSONObject)
+            let message = error?["message"] as? String ?? "\(method) 调用失败"
+            throw WebEngineError(message: message)
+        }.value
     }
 
     /// 普通 HTTP 路由（不是 `/api/<method>` 的 client-request envelope）：
@@ -156,25 +185,34 @@ final class WebEngineClient: ChatTransport {
         if status == 404 {
             throw WebEngineError(message: "接口不存在或插件未启用（HTTP 404）", statusCode: 404, code: "not-found")
         }
-        guard let reply = (try? JSONSerialization.jsonObject(with: data)) as? JSONObject else {
-            throw WebEngineError(message: "\(normalized) 返回了无法解析的响应（HTTP \(status)）", statusCode: status)
-        }
-        if (reply["ok"] as? Bool) == true {
-            return reply["value"] ?? NSNull()
-        }
-        if let error = reply["error"] as? JSONObject {
-            let code = (error["code"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let message = (error["message"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let text: String
-            if let message, !message.isEmpty { text = message }
-            else if let code, !code.isEmpty { text = code }
-            else { text = "\(normalized) 调用失败（HTTP \(status)）" }
-            throw WebEngineError(message: text, statusCode: status, code: code)
-        }
-        if let message = reply["error"] as? String, !message.isEmpty {
-            throw WebEngineError(message: message, statusCode: status)
-        }
-        throw WebEngineError(message: "\(normalized) 调用失败（HTTP \(status)）", statusCode: status)
+        return try await Self.parseRawRouteReply(data, status: status, normalized: normalized).value
+    }
+
+    /// `rawRouteJSON` 回复解析放后台；404 已在 MainActor 侧短路，错误映射与原先逐字一致。
+    private nonisolated static func parseRawRouteReply(_ data: Data,
+                                                       status: Int,
+                                                       normalized: String) async throws -> WebEngineJSONTransferBox<Any> {
+        try await Task.detached(priority: .userInitiated) {
+            guard let reply = (try? JSONSerialization.jsonObject(with: data)) as? JSONObject else {
+                throw WebEngineError(message: "\(normalized) 返回了无法解析的响应（HTTP \(status)）", statusCode: status)
+            }
+            if (reply["ok"] as? Bool) == true {
+                return WebEngineJSONTransferBox<Any>(reply["value"] ?? NSNull())
+            }
+            if let error = reply["error"] as? JSONObject {
+                let code = (error["code"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let message = (error["message"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let text: String
+                if let message, !message.isEmpty { text = message }
+                else if let code, !code.isEmpty { text = code }
+                else { text = "\(normalized) 调用失败（HTTP \(status)）" }
+                throw WebEngineError(message: text, statusCode: status, code: code)
+            }
+            if let message = reply["error"] as? String, !message.isEmpty {
+                throw WebEngineError(message: message, statusCode: status)
+            }
+            throw WebEngineError(message: "\(normalized) 调用失败（HTTP \(status)）", statusCode: status)
+        }.value
     }
 
     /// 裸 JSON HTTP 路由：与 `rawRouteJSON` 使用相同的登录 Cookie、Content-Type/accept、404 与错误处理；
@@ -188,31 +226,40 @@ final class WebEngineClient: ChatTransport {
         if status == 404 {
             throw WebEngineError(message: "接口不存在或插件未启用（HTTP 404）", statusCode: 404, code: "not-found")
         }
-        guard let reply = (try? JSONSerialization.jsonObject(with: data)) as? JSONObject else {
-            throw WebEngineError(message: "\(normalized) 返回了无法解析的响应（HTTP \(status)）", statusCode: status)
-        }
-        if (reply["ok"] as? Bool) == true {
-            return reply["value"] ?? NSNull()
-        }
-        let error = reply["error"] as? JSONObject
-        let code = (error?["code"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let message = (error?["message"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            ?? (reply["error"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            ?? (reply["message"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if (reply["ok"] as? Bool) == false {
-            let text = message.map { !$0.isEmpty ? $0 : "\(normalized) 调用失败（HTTP \(status)）" }
-                ?? "\(normalized) 调用失败（HTTP \(status)）"
-            throw WebEngineError(message: text, statusCode: status, code: code)
-        }
-        guard (200...299).contains(status) else {
-            let text = message.map { !$0.isEmpty ? $0 : "\(normalized) 调用失败（HTTP \(status)）" }
-                ?? "\(normalized) 调用失败（HTTP \(status)）"
-            throw WebEngineError(message: text, statusCode: status, code: code)
-        }
-        if let message, !message.isEmpty, reply["error"] != nil {
-            throw WebEngineError(message: message, statusCode: status, code: code)
-        }
-        return reply
+        return try await Self.parseBareRouteReply(data, status: status, normalized: normalized).value
+    }
+
+    /// 裸 JSON 路由回复解析放后台；成功时把整个 `reply` 对象装盒回传，分支顺序与原实现一致。
+    private nonisolated static func parseBareRouteReply(_ data: Data,
+                                                        status: Int,
+                                                        normalized: String) async throws -> WebEngineJSONTransferBox<Any> {
+        try await Task.detached(priority: .userInitiated) {
+            guard let reply = (try? JSONSerialization.jsonObject(with: data)) as? JSONObject else {
+                throw WebEngineError(message: "\(normalized) 返回了无法解析的响应（HTTP \(status)）", statusCode: status)
+            }
+            if (reply["ok"] as? Bool) == true {
+                return WebEngineJSONTransferBox<Any>(reply["value"] ?? NSNull())
+            }
+            let error = reply["error"] as? JSONObject
+            let code = (error?["code"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let message = (error?["message"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                ?? (reply["error"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                ?? (reply["message"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if (reply["ok"] as? Bool) == false {
+                let text = message.map { !$0.isEmpty ? $0 : "\(normalized) 调用失败（HTTP \(status)）" }
+                    ?? "\(normalized) 调用失败（HTTP \(status)）"
+                throw WebEngineError(message: text, statusCode: status, code: code)
+            }
+            guard (200...299).contains(status) else {
+                let text = message.map { !$0.isEmpty ? $0 : "\(normalized) 调用失败（HTTP \(status)）" }
+                    ?? "\(normalized) 调用失败（HTTP \(status)）"
+                throw WebEngineError(message: text, statusCode: status, code: code)
+            }
+            if let message, !message.isEmpty, reply["error"] != nil {
+                throw WebEngineError(message: message, statusCode: status, code: code)
+            }
+            return WebEngineJSONTransferBox<Any>(reply)
+        }.value
     }
 
     private func sendRawRouteRequest(path: String,
@@ -233,10 +280,17 @@ final class WebEngineClient: ChatTransport {
         request.setValue("application/json", forHTTPHeaderField: "content-type")
         request.setValue("application/json", forHTTPHeaderField: "accept")
         if let body {
-            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            request.httpBody = try await Self.encodeRouteBody(WebEngineJSONTransferBox(body))
         }
         let (data, response) = try await session.data(for: request)
         return (data, response, normalized)
+    }
+
+    /// 普通 HTTP 路由的可选 JSON body 序列化放后台；默认 serializer 行为与原先一致。
+    private nonisolated static func encodeRouteBody(_ bodyBox: WebEngineJSONTransferBox<JSONObject>) async throws -> Data {
+        try await Task.detached(priority: .userInitiated) {
+            try JSONSerialization.data(withJSONObject: bodyBox.value)
+        }.value
     }
 
     func makeMux() -> WebEngineStreamMux? {
@@ -265,15 +319,27 @@ final class WebEngineStreamMux {
         let streamId = UUID().uuidString.lowercased()
         let (stream, continuation) = AsyncThrowingStream<JSONObject, Error>.makeStream()
         continuations[streamId] = continuation
-        let frame: JSONObject = [
-            "type": "open",
-            "streamId": streamId,
-            "endpoint": endpoint,
-            "payload": ["args": args],
-        ]
-        let data = try JSONSerialization.data(withJSONObject: frame)
-        try await task.send(.string(String(data: data, encoding: .utf8)!))
+        let payload = try await Self.encodeOpenFrame(endpoint: endpoint,
+                                                     streamId: streamId,
+                                                     argsBox: WebEngineJSONTransferBox(args))
+        try await task.send(.string(payload))
         return stream
+    }
+
+    /// `open` 帧组装 + JSON 序列化 + UTF-8 字符串化放后台；`args` 由一次性转移盒交给 detached 任务。
+    private nonisolated static func encodeOpenFrame(endpoint: String,
+                                                    streamId: String,
+                                                    argsBox: WebEngineJSONTransferBox<JSONObject>) async throws -> String {
+        try await Task.detached(priority: .userInitiated) {
+            let frame: JSONObject = [
+                "type": "open",
+                "streamId": streamId,
+                "endpoint": endpoint,
+                "payload": ["args": argsBox.value],
+            ]
+            let data = try JSONSerialization.data(withJSONObject: frame)
+            return String(data: data, encoding: .utf8)!
+        }.value
     }
 
     private func ensureSocket() throws -> URLSessionWebSocketTask {
@@ -305,8 +371,8 @@ final class WebEngineStreamMux {
                 case .data(let payload): data = payload
                 @unknown default: continue
                 }
-                guard let frame = try JSONSerialization.jsonObject(with: data) as? JSONObject else { continue }
-                handle(frame)
+                guard let frame = try await Self.decodeSocketFrame(data) else { continue }
+                handle(frame.value)
             } catch {
                 if socket === task {
                     socket = nil
@@ -317,6 +383,14 @@ final class WebEngineStreamMux {
                 return
             }
         }
+    }
+
+    /// 收帧 JSON 解码放后台；保持原语义：解码抛错走上层 catch 结束全部逻辑流，非对象 JSON 直接跳过。
+    private nonisolated static func decodeSocketFrame(_ data: Data) async throws -> WebEngineJSONTransferBox<JSONObject>? {
+        try await Task.detached(priority: .userInitiated) {
+            guard let frame = try JSONSerialization.jsonObject(with: data) as? JSONObject else { return nil }
+            return WebEngineJSONTransferBox<JSONObject>(frame)
+        }.value
     }
 
     /// 取消当前 WebSocket 并结束所有逻辑流；重连前替换为新实例。

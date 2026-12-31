@@ -37,6 +37,27 @@ private enum RemoteRootSheet: Identifiable {
     }
 }
 
+/// 单次 body 内复用的远程连接态 / 写权限判定：避免每行重复读权限集合、pending 集合与状态字段。
+private struct RemoteRowAccess {
+    let writeBlocked: Bool
+    let filesWriteAllowed: Bool
+    let inputAllowed: Bool
+    let dispatchAllowed: Bool
+    let pendingWriteKeys: Set<RemoteWriteKey>
+
+    func isWritePending(sessionID: String) -> Bool {
+        pendingWriteKeys.contains(.session(sessionID))
+    }
+}
+
+/// 单次 body 求值的列表派生快照：`groupedAll`、归档集合、置顶行与可见分组各只算一次。
+private struct RemoteListSnapshot {
+    let groups: [RemoteVisibleGroup]
+    let pinnedRows: [RemoteSessionRow]
+    let archivedIDs: Set<String>
+    let access: RemoteRowAccess
+}
+
 internal struct HMRootRemoteWorkspaceList: View {
     @ObservedObject var state: RemoteConnectionState
     let profile: ConnectionProfile
@@ -116,9 +137,9 @@ internal struct HMRootRemoteWorkspaceList: View {
         return result
     }
 
-    private var groupTitleBySessionID: [String: String] {
+    private func groupTitleBySessionID(_ groups: [RemoteWorkspaceGroup]) -> [String: String] {
         var titles: [String: String] = [:]
-        for group in groupedAll {
+        for group in groups {
             for row in group.sessions where titles[row.id] == nil { titles[row.id] = group.title }
         }
         return titles
@@ -137,26 +158,25 @@ internal struct HMRootRemoteWorkspaceList: View {
                               tags: tags)
     }
 
-    private var pinnedRows: [RemoteSessionRow] {
+    private func pinnedRows(parsed: SessionSearchQuery,
+                            archived: Set<String>,
+                            titles: [String: String]) -> [RemoteSessionRow] {
         guard archivedFilter != .onlyArchived else { return [] }
-        let parsed = parsedSearch
-        let titles = groupTitleBySessionID
-        let archived = archivedIDs
         return state.sessions.filter { row in
             guard row.pinned, !archived.contains(row.id) else { return false }
             return matches(row, query: parsed, groupTitle: titles[row.id] ?? "")
         }
     }
 
-    private func visibleGroups() -> [RemoteVisibleGroup] {
-        let parsed = parsedSearch
-        let pinned = Set(pinnedRows.map(\.id))
-        let archived = archivedIDs
+    private func visibleGroups(parsed: SessionSearchQuery,
+                               pinnedIDs: Set<String>,
+                               archived: Set<String>,
+                               allGroups: [RemoteWorkspaceGroup]) -> [RemoteVisibleGroup] {
         let includeEmptyWorkspaceGroups = normalizedQuery.isEmpty
             && archivedFilter != .onlyArchived
             && !state.workspaceItems.isEmpty
         var result: [RemoteVisibleGroup] = []
-        for group in groupedAll {
+        for group in allGroups {
             let rows = group.sessions.filter { row in
                 let isArchived = archived.contains(row.id)
                 switch archivedFilter {
@@ -167,7 +187,7 @@ internal struct HMRootRemoteWorkspaceList: View {
                 case .onlyArchived:
                     if !isArchived { return false }
                 }
-                if pinned.contains(row.id) { return false }
+                if pinnedIDs.contains(row.id) { return false }
                 return matches(row, query: parsed, groupTitle: group.title)
             }
             if !rows.isEmpty {
@@ -178,6 +198,26 @@ internal struct HMRootRemoteWorkspaceList: View {
             }
         }
         return orderedVisibleGroups(result)
+    }
+
+    /// 一次 body 只建一份快照：`groupedAll` / 归档集合 / 置顶行 / 可见分组 / 行内权限与连接态都不再逐区或逐行重复求值。
+    /// 同一份状态在同一拍内求值结果与原逐次计算一致，仅减少重复扫描与集合重建。
+    private func makeSnapshot() -> RemoteListSnapshot {
+        let parsed = parsedSearch
+        let archived = archivedIDs
+        let allGroups = groupedAll
+        let titles = groupTitleBySessionID(allGroups)
+        let pinned = pinnedRows(parsed: parsed, archived: archived, titles: titles)
+        let groups = visibleGroups(parsed: parsed,
+                                   pinnedIDs: Set(pinned.map(\.id)),
+                                   archived: archived,
+                                   allGroups: allGroups)
+        let access = RemoteRowAccess(writeBlocked: remoteConnectionWriteBlocked,
+                                     filesWriteAllowed: filesWriteAllowed,
+                                     inputAllowed: inputAllowed,
+                                     dispatchAllowed: dispatchAllowed,
+                                     pendingWriteKeys: state.pendingWriteKeys)
+        return RemoteListSnapshot(groups: groups, pinnedRows: pinned, archivedIDs: archived, access: access)
     }
 
     /// 置顶工作区按置顶顺序排前，其余保持 `/workspaces` 原顺序；`__ungrouped__` 永远最后且不参与置顶。
@@ -228,8 +268,11 @@ internal struct HMRootRemoteWorkspaceList: View {
     }
 
     var body: some View {
-        let groups = visibleGroups()
-        let pinned = pinnedRows
+        let snapshot = makeSnapshot()
+        let groups = snapshot.groups
+        let pinned = snapshot.pinnedRows
+        let archived = snapshot.archivedIDs
+        let access = snapshot.access
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: 12) {
                 remoteArchivedNotices(state)
@@ -241,7 +284,7 @@ internal struct HMRootRemoteWorkspaceList: View {
                         remotePlainHeader("已置顶", count: pinned.count)
                         VStack(spacing: 2) {
                             ForEach(pinned) { row in
-                                remoteRow(row, archived: false)
+                                remoteRow(row, archived: false, access: access)
                             }
                         }
                     }
@@ -255,7 +298,7 @@ internal struct HMRootRemoteWorkspaceList: View {
                             } else {
                                 VStack(spacing: 2) {
                                     ForEach(item.rows) { row in
-                                        remoteRow(row, archived: archivedIDs.contains(row.id))
+                                        remoteRow(row, archived: archived.contains(row.id), access: access)
                                     }
                                 }
                             }
@@ -559,13 +602,13 @@ internal struct HMRootRemoteWorkspaceList: View {
     }
 
     @ViewBuilder
-    private func remoteRow(_ row: RemoteSessionRow, archived: Bool) -> some View {
+    private func remoteRow(_ row: RemoteSessionRow, archived: Bool, access: RemoteRowAccess) -> some View {
         let status: HMDrawerStatus = archived ? .none : HMDrawerStatus.resolved(
             row.pendingInteraction == nil ? .none : .attention,
             row.running ? .running : .none
         )
-        let pending = state.isWritePending(sessionID: row.id)
-        let writeDisabled = remoteConnectionWriteBlocked || pending
+        let pending = access.isWritePending(sessionID: row.id)
+        let writeDisabled = access.writeBlocked || pending
         let drawerRow = HMDrawerRow(id: row.id,
                                     title: row.title,
                                     status: status,
@@ -574,15 +617,15 @@ internal struct HMRootRemoteWorkspaceList: View {
                                     isCurrent: archived ? false : (row.id == activeRemoteSessionID),
                                     preview: row.preview,
                                     hasContextMenu: true,
-                                    canPin: !archived && filesWriteAllowed,
-                                    canRename: !archived && inputAllowed,
-                                    canFork: !archived && dispatchAllowed,
-                                    canArchive: !archived && filesWriteAllowed,
+                                    canPin: !archived && access.filesWriteAllowed,
+                                    canRename: !archived && access.inputAllowed,
+                                    canFork: !archived && access.dispatchAllowed,
+                                    canArchive: !archived && access.filesWriteAllowed,
                                     canTrash: false,
                                     canPermanentDelete: false,
                                     deleteDisabled: archived,
                                     isArchived: archived,
-                                    canUnarchive: archived && filesWriteAllowed,
+                                    canUnarchive: archived && access.filesWriteAllowed,
                                     isRemote: true,
                                     remoteWritesDisabled: writeDisabled)
         // 远程会话不再显示行尾 `…`：全部操作只走长按（及 VoiceOver 自定义动作），状态环/橙点仍占右侧。

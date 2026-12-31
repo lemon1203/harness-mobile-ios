@@ -66,13 +66,25 @@ final class HMMarkdownBlockCache: @unchecked Sendable {
         return result.blocks
     }
 
-    /// 当前文本是否有可续前驱（最近某条记录的归一化文本是它的前缀 = 追加增长）。
-    func canResumeIncrementally(for text: String) -> Bool {
-        recentRecord(for: HMMarkdownParser.normalize(text)) != nil
+    /// 当前文本与最近增量记录的匹配结果（纯读）：前缀按**精确 UTF-8 字节**比较（不用 String.hasPrefix：
+    /// 后者按 Unicode 规范等价，NFC/NFD 字节不同也会判 true，但续解析按旧字节偏移 checkpoint.utf8Offset
+    /// 切尾段 → 规范等价而字节不同会错位）；空 source 记录忽略（空串是任意文本的字节前缀，会绕过 P0-C）。
+    /// `.initial`（检查点 lineIndex == 0）没有前缀收益，续解析等于整段；只有 `.resumable` 才算可增量。
+    func incrementalMatch(for text: String) -> HMMarkdownIncrementalMatch {
+        guard let record = recentRecord(for: HMMarkdownParser.normalize(text)) else { return .none }
+        return record.checkpoint.lineIndex > 0 ? .resumable : .initial
     }
 
-    /// 增量路径：新文本以最近某条记录的文本为前缀（追加增长）→ 从该记录的安全边界续解析，只重解析尾段。
-    /// 不可续（被替换 / 缩短 / 无记录）返回 nil，由调用方决定整段同步或后台解析。
+    /// 当前文本是否有「可续前驱」：最近某条记录 source 非空、是本文本的精确 UTF-8 字节前缀，且检查点有
+    /// 实际前缀收益（lineIndex > 0）。仅 `.initial`（无收益）→ false（不构成可增量）。
+    func canResumeIncrementally(for text: String) -> Bool {
+        incrementalMatch(for: text) == .resumable
+    }
+
+    /// 增量续解析：新文本以最近某条记录为精确字节前缀（追加增长）→ 从该记录的安全边界续解析。
+    /// - `.resumable`：只重解析尾段；
+    /// - `.initial`：检查点 lineIndex == 0，等价于整段 parse（无收益；调用方通常改走 fullBlocks/后台）；
+    /// - 不可续（被替换 / 缩短 / 字节前缀不匹配 / 无记录）→ nil。
     func incrementalBlocks(for text: String) -> [HMMarkdownBlock]? {
         let normalized = HMMarkdownParser.normalize(text)
         guard let record = recentRecord(for: normalized) else { return nil }
@@ -117,7 +129,8 @@ final class HMMarkdownBlockCache: @unchecked Sendable {
     private func store(_ result: HMMarkdownParseResult, for text: String, normalized: String) {
         cache.setObject(HMMarkdownBlockCacheBox(result: result), forKey: text as NSString, cost: text.utf8.count + 64)
         lock.lock()
-        records.removeAll { $0.source == normalized }
+        // 同源去重也按字节：String == 是规范等价比较，NFC / NFD 会被当成同一条（字节不同应各留一条）。
+        records.removeAll { $0.source.utf8.elementsEqual(normalized.utf8) }
         records.append(HMMarkdownIncrementalRecord(source: normalized, checkpoint: result.checkpoint))
         if records.count > Self.maxIncrementalRecords {
             records.removeFirst(records.count - Self.maxIncrementalRecords)
@@ -125,11 +138,17 @@ final class HMMarkdownBlockCache: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// 最近一条「source 非空 + 精确 UTF-8 字节前缀」的记录（最近优先）。
+    /// P2-A：必须按字节比较（Swift String.hasPrefix 是规范等价比较，NFC/NFD 字节不同也 true → 旧字节偏移
+    /// 续解析会切在字符中间）；P2-B：空 source 不算前缀（否则任意冷文本都命中为「可增量」在主线程整段解析）；
+    /// 初始检查点的记录仍可命中，但由 incrementalMatch 标为 `.initial`（无前缀收益）。
     private func recentRecord(for normalized: String) -> HMMarkdownIncrementalRecord? {
         lock.lock()
         defer { lock.unlock() }
-        for record in records.reversed() where normalized.hasPrefix(record.source) {
-            return record
+        for record in records.reversed() where !record.source.isEmpty {
+            if normalized.utf8.starts(with: record.source.utf8) {
+                return record
+            }
         }
         return nil
     }

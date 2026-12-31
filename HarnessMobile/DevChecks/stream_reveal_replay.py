@@ -28,15 +28,15 @@ MAX_FILE_LINES = 1200
 # ---------- 镜像 HMStreamRevealPolicy ----------
 
 class Policy:
-    base_rate = 28.0
-    max_rate = 60.0
+    base_rate = 18.0
+    max_rate = 30.0
     max_lag = 1.5
     max_step = 0.1
     resume_gap = 0.5
     attach_threshold = 120
     attach_tail = 2
-    drain_target = 2.0
-    drain_max_rate = 120.0
+    drain_target = 3.0
+    drain_max_rate = 60.0
     hard_backlog_limit = 20000
     hard_lag = 120.0
 
@@ -469,8 +469,9 @@ def main() -> None:
         if q.revealed < 60:
             assert abs(q.policy.drain_rate - rate) < 1e-9, "跨块排水不得重算速率"
     assert q.revealed == 60 and saw_order
-    assert worst <= 4, f"排水 30fps 每帧最多 4 字，实际 {worst}"
-    assert frames <= 66, f"排水应约 2s 内完成，实际 {frames} 帧"
+    assert worst <= 2, f"排水 30fps 每帧最多 2 字（drainMaxRate 60），实际 {worst}"
+    assert frames <= int((60 - before) / rate * 30.0) + 5, \
+        f"排水应按 drainTarget 3s / drainMaxRate 60 的预算内完成，实际 {frames} 帧"
     assert not q.is_revealing and not q.is_draining and q.active_unit_id() is None
     print(f"PASS finish drains across blocks in order: rate={rate:.1f}/s, frames={frames}, max_step={worst}")
 
@@ -541,7 +542,7 @@ def main() -> None:
     assert not q.is_revealing and q.active_unit_id() is None
     print("PASS snap semantics: reduceMotion / non-tail / history / message switch / 25k backlog guard")
 
-    # 8) 首帧大文本不再 attach 瞬现：一律从 0 逐字（逐帧 ≤2 字、单调增长、非一次性全文）+ 短单段回归 + 空队列
+    # 8) 首帧大文本不再 attach 瞬现：一律从 0 逐字（maxRate 30 → 逐帧 ≤1 字、单调增长、非一次性全文）+ 短单段回归 + 空队列
     q = Queue()
     stream_sync(q, [unit("prose-0", 100), unit("prose-1", 100)])
     assert q.revealed == 0 and q.active_unit_id() == "prose-0"
@@ -553,9 +554,9 @@ def main() -> None:
         now[0] += STEP
         values.append(q.advance(True, now[0]))
     assert values[-1] > 0 and values[-1] < 200, values
-    assert all(0 <= values[i + 1] - values[i] <= 2 for i in range(len(values) - 1)), values
+    assert all(0 <= values[i + 1] - values[i] <= 1 for i in range(len(values) - 1)), values
     frames = run_until(q, now, lambda x: x.revealed >= 200)
-    assert q.revealed == 200 and frames > 30
+    assert q.revealed == 200 and frames > 100
 
     q = Queue()
     stream_sync(q, [unit("prose-0", 5)])
@@ -596,7 +597,7 @@ def main() -> None:
         worst = max(worst, value - last)
         last = value
         frames += 1
-    assert q.revealed == 26 and worst <= 4 and frames >= 5
+    assert q.revealed == 26 and worst <= 2 and frames >= 5
     print(f"PASS caught-up stream + finish with new text drains per frame (max={worst}, frames={frames}) not snap")
 
     # 8a3) 两拍 body（旧 blocks 先非流式 sync 一次，再新 blocks sync）：粘性 was_streaming 保证第二拍仍排水不 snap。
@@ -618,7 +619,7 @@ def main() -> None:
         worst = max(worst, value - last)
         last = value
         frames += 1
-    assert q.revealed == 26 and worst <= 4 and frames >= 5
+    assert q.revealed == 26 and worst <= 2 and frames >= 5
     print("PASS two-beat sync (old units then new units, both non-streaming) drains instead of snap")
 
     # 8b) Markdown 重分类：游标锚定单元身份，新出现的单元从 0 开始（P2-1）
@@ -769,6 +770,13 @@ def main() -> None:
         "流式→收口同批追加全文走 finish/drain，不因旧队列已追平而 snap"
     assert "self.wasStreaming = self.wasStreaming || isStreaming" in reveal_src, \
         "wasStreaming 粘性：两拍 sync 第二拍仍排水不 snap"
+    # 9d) build 132：默认打字节奏调慢（与镜像常量一致）。
+    for token in ("static let baseRate: Double = 18", "static let maxRate: Double = 30",
+                  "static let drainTarget: Double = 3.0", "static let drainMaxRate: Double = 60",
+                  "static let maxLag: Double = 1.5", "static let maxStep: Double = 0.1",
+                  "static let resumeGap: Double = 0.5", "static let hardBacklogLimit: Int = 20_000",
+                  "static let hardLag: Double = 120"):
+        assert token in reveal_src, f"HMStreamRevealPolicy 常量与镜像不一致：缺 {token}"
     print(f"PASS source invariants: queue + cursor wiring + settled footer gate; "
           f"MarkdownView={len(view_src.splitlines())}/1200 HMStreamReveal={len(reveal_src.splitlines())}/1200")
     print("PASS prefix layout invariants: reveal branch slices revealed prefix Text; "
@@ -776,31 +784,50 @@ def main() -> None:
     print("PASS reveal rhythm invariants: first observation types from 0; finish-with-new-text drains (no snap)")
 
     # 10) build 130 P0-C：首帧解析时机策略镜像 + 与揭示队列协调的源码不变量
-    #     （缓存命中 / 可增量 → 同步；冷长文本 → 轻量占位 + .task(id: text) 后台解析；
-    #      流式追加只要可增量就同步续解析 → 当期进入 reveal plan，不等后台）
+    #     （缓存命中 / 有收益的字节前缀增量 → 同步；冷长文本 → 轻量占位 + .task(id: text) 后台解析；
+    #      流式追加只要可增量就同步续解析 → 当期进入 reveal plan，不等后台；
+    #      P2-B：仅初始检查点前缀记录（无收益）时非流式冷长文本仍后台，流式同步整段）
     SYNC_LIMIT = 3000
 
-    def parse_mode(is_cached, has_incremental, utf8_count):
+    def parse_mode(is_cached, incremental_match, utf8_count, is_streaming):
         if is_cached:
             return "cached"
-        if has_incremental:
+        if incremental_match == "resumable":
             return "incremental"
+        if incremental_match == "initial" and is_streaming:
+            return "synchronousFull"
         return "synchronousFull" if utf8_count <= SYNC_LIMIT else "background"
 
-    assert parse_mode(True, False, 10 ** 6) == "cached"
-    assert parse_mode(True, True, 10) == "cached"
-    assert parse_mode(False, True, 10 ** 6) == "incremental"
-    assert parse_mode(False, False, 0) == "synchronousFull"
-    assert parse_mode(False, False, SYNC_LIMIT) == "synchronousFull"
-    assert parse_mode(False, False, SYNC_LIMIT + 1) == "background"
+    assert parse_mode(True, "none", 10 ** 6, False) == "cached"
+    assert parse_mode(True, "resumable", 10, True) == "cached"
+    assert parse_mode(False, "resumable", 10 ** 6, False) == "incremental"
+    assert parse_mode(False, "resumable", 10 ** 6, True) == "incremental"
+    assert parse_mode(False, "none", 0, False) == "synchronousFull"
+    assert parse_mode(False, "none", SYNC_LIMIT, False) == "synchronousFull"
+    assert parse_mode(False, "none", SYNC_LIMIT + 1, False) == "background"
+    assert parse_mode(False, "none", SYNC_LIMIT + 1, True) == "background"
+    # P2-B：上一条短消息是下一条长回复的前缀（初始检查点 = 无前缀收益）→ 非流式冷长文本仍后台占位。
+    assert parse_mode(False, "initial", SYNC_LIMIT + 1, False) == "background"
+    assert parse_mode(False, "initial", SYNC_LIMIT + 1, True) == "synchronousFull"
+    assert parse_mode(False, "initial", SYNC_LIMIT, False) == "synchronousFull"
 
     parser_src = open(os.path.join(HM, "HMMarkdownParser.swift"), encoding="utf-8").read()
     cache_src = open(os.path.join(HM, "HMMarkdownBlockCache.swift"), encoding="utf-8").read()
     assert "static let synchronousColdParseLimit = 3_000" in parser_src
-    assert "static func parseMode(isCached: Bool, hasIncrementalPredecessor: Bool, utf8Count: Int) -> ParseMode" in parser_src
+    assert "enum HMMarkdownIncrementalMatch: Equatable, Sendable" in parser_src
+    assert "static func parseMode(isCached: Bool," in parser_src
+    assert "if incrementalMatch == .resumable { return .incremental }" in parser_src
+    assert "if incrementalMatch == .initial && isStreaming { return .synchronousFull }" in parser_src
     assert "return allowsSynchronousColdParse(utf8Count: utf8Count) ? .synchronousFull : .background" in parser_src
-    # 缓存：追加增长（最近记录是本文本前缀）才增量续解析；结果写回全文缓存 + 增量环；后台同类请求共享在途任务。
-    assert "normalized.hasPrefix(record.source)" in cache_src
+    # 缓存：追加增长才增量续解析——前缀按精确 UTF-8 字节比较（不用 String.hasPrefix：规范等价会把
+    # NFC/NFD 字节不同误判为前缀、旧字节偏移错位），空 source 忽略（否则任意文本命中、绕过 P0-C 后台），
+    # 检查点 lineIndex > 0 才算有收益（.resumable）；结果写回全文缓存 + 增量环；后台同类请求共享在途任务。
+    assert "normalized.utf8.starts(with: record.source.utf8)" in cache_src
+    assert "normalized.hasPrefix(record.source)" not in cache_src, \
+        "前缀判定不得用 String.hasPrefix（Unicode 规范等价 ≠ 字节前缀）"
+    assert "where !record.source.isEmpty" in cache_src, "空 source 记录不得当任意文本的前缀"
+    assert "return record.checkpoint.lineIndex > 0 ? .resumable : .initial" in cache_src
+    assert "$0.source.utf8.elementsEqual(normalized.utf8)" in cache_src
     assert "HMMarkdownParser.parseResult(normalized: normalized, resuming: record.checkpoint)" in cache_src
     assert "Task.detached(priority: .userInitiated)" in cache_src
     assert "inFlight[text] = BackgroundParse(token: token, task: task)" in cache_src
@@ -812,7 +839,9 @@ def main() -> None:
                   "if let ready = asyncBlocks, ready.text == text { return }",
                   "let mode = HMMarkdownTextPolicy.parseMode(",
                   "isCached: cached != nil,",
-                  "hasIncrementalPredecessor: cached == nil && cache.canResumeIncrementally(for: text),",
+                  "let match = cached == nil ? cache.incrementalMatch(for: text) : HMMarkdownIncrementalMatch.none",
+                  "incrementalMatch: match,",
+                  "isStreaming: isStreaming)",
                   "blocks = cache.incrementalBlocks(for: text) ?? cache.fullBlocks(for: text)",
                   "blocks = cache.fullBlocks(for: text)",
                   "case .background:",

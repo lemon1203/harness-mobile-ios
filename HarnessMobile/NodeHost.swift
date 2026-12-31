@@ -3,7 +3,7 @@ import NodeMobile
 
 @MainActor
 final class NodeHost: ObservableObject {
-    struct EngineStatus: Codable, Equatable {
+    struct EngineStatus: Codable, Equatable, Sendable {
         let state: String
         let profile: String?
         let provider: String?
@@ -11,7 +11,7 @@ final class NodeHost: ObservableObject {
         let error: String?
     }
 
-    struct HostRecord: Codable, Equatable {
+    struct HostRecord: Codable, Equatable, Sendable {
         let state: String
         let url: String?
         let launchUrl: String?
@@ -93,8 +93,10 @@ final class NodeHost: ObservableObject {
         let deadline = Date().addingTimeInterval(90)
         while Date() < deadline {
             if case .failed = phase { return }
-            if let data = try? Data(contentsOf: url),
-               let record = try? JSONDecoder().decode(HostRecord.self, from: data) {
+            if let record = await Self.readLaunchRecord(at: url) {
+                // 读盘在 detached 任务期间，Node 线程可能已把 phase 置为 .failed；
+                // 原实现主线程同步读没有这个空档，这里补复查保持「失败态优先」语义。
+                if case .failed = phase { return }
                 if record.state == "running", let launch = record.launchUrl, !launch.isEmpty {
                     launchURL = launch
                     phase = .running(record)
@@ -110,6 +112,16 @@ final class NodeHost: ObservableObject {
         if case .starting = phase {
             phase = .failed("等待官方 Web 引擎就绪超时（90 秒），详见 engine.log")
         }
+    }
+
+    /// 后台读取并解码 node-host.json（读盘 + JSONDecoder 不占主线程）；只把 Sendable 的值类型
+    /// `HostRecord` 交回 MainActor，主线程继续按原 300ms 节奏轮询并维护 phase/launchURL。
+    private nonisolated static func readLaunchRecord(at url: URL) async -> HostRecord? {
+        await Task.detached(priority: .userInitiated) {
+            guard let data = try? Data(contentsOf: url),
+                  let record = try? JSONDecoder().decode(HostRecord.self, from: data) else { return nil }
+            return record
+        }.value
     }
 
     /// node_start needs argv in one contiguous writable buffer.

@@ -49,8 +49,20 @@ struct HMMarkdownParseResult: Equatable, Sendable {
     let checkpoint: HMMarkdownParseCheckpoint
 }
 
-/// 首帧解析策略（P0-C）：缓存命中 / 可增量续解析一律同步；冷文本（无缓存、无前驱）只有不超过上限
-/// 才在主线程同步整段解析，超过则由视图先显示轻量占位并在后台解析（HMMarkdownBlockCache.parseInBackground）。
+/// 增量前驱匹配结果（build 130 P2-B）：由 HMMarkdownBlockCache 给出，用于区分「可只解析尾段」与「无前缀收益」。
+/// - `none`：最近没有「非空 source 且是本文本精确 UTF-8 字节前缀」的记录（空记录忽略；NFC/NFD 字节不同不算前缀）；
+/// - `initial`：前缀记录命中，但检查点仍是初始态（lineIndex == 0）→ 续解析等于整段（无前缀收益），
+///   不构成「可增量」；非流式冷长文本仍走后台，流式 / 短文本同步整段；
+/// - `resumable`：检查点有实际前缀收益（lineIndex > 0）→ 同步只重解析尾段。
+enum HMMarkdownIncrementalMatch: Equatable, Sendable {
+    case none
+    case initial
+    case resumable
+}
+
+/// 首帧解析策略（P0-C）：缓存命中 / 有收益的增量续解析一律同步；其余按大小 / 流式状态分流：
+/// 冷文本（无缓存、无可续前驱）不超过上限、或流式 + 仅有初始检查点前缀记录 → 主线程同步整段；
+/// 冷长文本（非流式，或无前缀记录的流式冷长文本）→ 视图先轻量占位、后台解析（parseInBackground）。
 enum HMMarkdownTextPolicy {
     /// 冷文本同步整段解析的文本上限（UTF-8 字节）：首屏常见的短消息 / 短回复保持零延迟即时。
     static let synchronousColdParseLimit = 3_000
@@ -58,19 +70,27 @@ enum HMMarkdownTextPolicy {
     enum ParseMode: Equatable, Sendable {
         /// 全文缓存命中：同步返回。
         case cached
-        /// 最近记录的文本是本文本的前缀（追加增长）：同步只解析新增尾段。
+        /// 最近记录的检查点有实际前缀收益（追加增长）：同步只解析新增尾段。
         case incremental
-        /// 冷文本且不超过同步上限：主线程同步整段解析。
+        /// 同步整段：短文本；或流式 + 仅有初始检查点的前缀记录（保证新文本当期进入揭示计划）。
         case synchronousFull
         /// 冷文本且超过同步上限：先轻量占位，后台解析完成后回主线程更新。
         case background
     }
 
-    /// 解析时机决策（纯函数）：缓存命中 / 可增量 → 同步；冷文本按大小分流。
-    /// 流式追加的新文本一定带前驱（同步增量）→ 当期进入揭示计划，不会等后台解析导致打字机停或整段跳。
-    static func parseMode(isCached: Bool, hasIncrementalPredecessor: Bool, utf8Count: Int) -> ParseMode {
+    /// 解析时机决策（纯函数）：
+    /// - 缓存命中 → 同步；
+    /// - 有收益的增量前驱（`.resumable`：精确 UTF-8 字节前缀 + 检查点 lineIndex > 0）→ 同步只解析尾段；
+    /// - 仅初始检查点前缀记录（`.initial`，续解析等于整段、无收益）：流式 → 同步整段（当期进入揭示计划 /
+    ///   打字机不停），非流式 → 按冷文本大小分流（冷长文本回退 `.background`，不绕过后台冷解析）；
+    /// - 无前缀记录：短文本同步整段；冷长文本 → `.background`（流式冷长文本首解也占位，落地后按首帧从 0 逐字）。
+    static func parseMode(isCached: Bool,
+                          incrementalMatch: HMMarkdownIncrementalMatch,
+                          utf8Count: Int,
+                          isStreaming: Bool) -> ParseMode {
         if isCached { return .cached }
-        if hasIncrementalPredecessor { return .incremental }
+        if incrementalMatch == .resumable { return .incremental }
+        if incrementalMatch == .initial && isStreaming { return .synchronousFull }
         return allowsSynchronousColdParse(utf8Count: utf8Count) ? .synchronousFull : .background
     }
 

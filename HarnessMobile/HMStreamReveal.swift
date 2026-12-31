@@ -25,8 +25,8 @@ import SwiftUI
 /// 流式揭示前沿策略：`update` 在文本 / 状态变化时调用，`advance(now:)` 每帧调用并返回应显示字符数。
 ///
 /// 节奏参数：
-/// - `baseRate` 28 字符/秒：稳态打字速度（30fps 下每帧约 0.9 字，均匀一字一字）；
-/// - `maxRate` 60 字符/秒：流式追赶上限（30fps 下每帧 ≤2 字；掉帧时 dt 封顶 0.1s，单帧最多 6 字），不按 backlog 无限提速；
+/// - `baseRate` 18 字符/秒：稳态打字速度（30fps 下每帧约 0.6 字，均匀一字一字）；
+/// - `maxRate` 30 字符/秒：流式追赶上限（30fps 下每帧 ≤1 字；掉帧时 dt 封顶 0.1s，单帧最多 3 字），不按 backlog 无限提速；
 /// - `maxLag` 1.5s：追赶窗口（软目标），到点不再硬截，只保持 maxRate 继续打；
 /// - 排水（drain）：生成结束后按 `drainRate`（finish 时按 backlog / drainTarget 定速，封顶 drainMaxRate）
 ///   把剩余字符稳定打完；
@@ -44,10 +44,10 @@ struct HMStreamRevealPolicy {
         case draining
     }
 
-    /// 稳态打字速度（字符/秒）。
-    static let baseRate: Double = 28
-    /// 流式追赶上限（字符/秒）：30fps 下每帧 ≤2 字；掉帧时单帧步长封顶 maxStep=0.1s（单帧最多 6 字）。
-    static let maxRate: Double = 60
+    /// 稳态打字速度（字符/秒）：build 132 调慢 28→18（30fps 下每帧约 0.6 字）。
+    static let baseRate: Double = 18
+    /// 流式追赶上限（字符/秒）：30fps 下每帧 ≤1 字；掉帧时单帧步长封顶 maxStep=0.1s（单帧最多 3 字）。
+    static let maxRate: Double = 30
     /// 追赶窗口（秒，软目标）：超过后保持 maxRate，不硬截。
     static let maxLag: Double = 1.5
     /// 单帧最大时间步长（秒）。
@@ -58,10 +58,10 @@ struct HMStreamRevealPolicy {
     static let attachThreshold: Int = 120
     /// 中途 attach 时只留尾部这几个字从当前位置打完。
     static let attachTail: Int = 2
-    /// 生成结束后排水剩余字符的目标时长（秒）。
-    static let drainTarget: Double = 2.0
-    /// 排水速率上限（字符/秒）：30fps 下每帧 ≤4 字；掉帧时单帧步长封顶 maxStep=0.1s（单帧最多 12 字）。
-    static let drainMaxRate: Double = 120
+    /// 生成结束后排水剩余字符的目标时长（秒）：build 132 2.0→3.0。
+    static let drainTarget: Double = 3.0
+    /// 排水速率上限（字符/秒）：30fps 下每帧 ≤2 字；掉帧时单帧步长封顶 maxStep=0.1s（单帧最多 6 字）。
+    static let drainMaxRate: Double = 60
     /// 极端积压保护：积压超过该字符数才强制对齐（远大于正常回复）。
     static let hardBacklogLimit: Int = 20_000
     /// 极端积压保护：最老未揭示字符等待超过该秒数才强制对齐。

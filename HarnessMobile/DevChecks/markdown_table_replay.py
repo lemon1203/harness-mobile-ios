@@ -14,6 +14,7 @@ from __future__ import annotations
 import math
 import os
 import re
+import unicodedata
 
 TABLE_FONT_SIZE = 15.0
 COLUMN_SPACING = 20.0
@@ -582,12 +583,17 @@ def md_parse(source: str, checkpoint=None):
                           checkpoint[0], checkpoint[1], checkpoint)
 
 
-def md_parse_mode(is_cached: bool, has_incremental: bool, utf8_count: int) -> str:
-    """镜像 HMMarkdownTextPolicy.parseMode（P0-C 首帧解析时机）。"""
+def md_parse_mode(is_cached: bool, incremental_match: str, utf8_count: int, is_streaming: bool) -> str:
+    """镜像 HMMarkdownTextPolicy.parseMode（P0-C 首帧解析时机；P2-B 修订）：
+    incremental_match ∈ {"none", "initial", "resumable"}（由缓存按非空 source + 精确 UTF-8 字节前缀 +
+    检查点 lineIndex > 0 判定）。resumable → 同步增量；initial 仅流式同步整段（非流式按冷文本上限）；
+    none → 短文本同步整段、冷长文本后台（流式冷长文本也后台）。"""
     if is_cached:
         return "cached"
-    if has_incremental:
+    if incremental_match == "resumable":
         return "incremental"
+    if incremental_match == "initial" and is_streaming:
+        return "synchronousFull"
     return "synchronousFull" if utf8_count <= SYNC_COLD_PARSE_LIMIT else "background"
 
 
@@ -849,14 +855,23 @@ def main() -> None:
     print(f"PASS build 130 incremental equivalence: {prefix_cases} prefix cuts + {chain_cases} "
           f"char-by-char appends equal full parse")
 
-    # 14) build 130 P0-C 首帧解析时机（纯逻辑镜像）：缓存命中 / 可增量 → 同步；冷文本按上限分流。
-    assert md_parse_mode(True, False, 10 ** 6) == "cached"
-    assert md_parse_mode(True, True, 10) == "cached"
-    assert md_parse_mode(False, True, 10 ** 6) == "incremental"
-    assert md_parse_mode(False, False, 0) == "synchronousFull"
-    assert md_parse_mode(False, False, SYNC_COLD_PARSE_LIMIT) == "synchronousFull"
-    assert md_parse_mode(False, False, SYNC_COLD_PARSE_LIMIT + 1) == "background"
-    print("PASS build 130 cold-parse policy: cached/incremental stay synchronous; cold long text goes background")
+    # 14) build 130 P0-C 首帧解析时机（纯逻辑镜像，P2-B 修订）：
+    #     缓存命中 / resumable 增量 → 同步；initial 仅流式同步整段；冷长文本（含 initial 非流式）→ 后台。
+    L = SYNC_COLD_PARSE_LIMIT
+    assert md_parse_mode(True, "none", 10 ** 6, False) == "cached"
+    assert md_parse_mode(True, "resumable", 10, True) == "cached"
+    assert md_parse_mode(False, "resumable", 10 ** 6, False) == "incremental"
+    assert md_parse_mode(False, "resumable", 10 ** 6, True) == "incremental"
+    assert md_parse_mode(False, "none", 0, False) == "synchronousFull"
+    assert md_parse_mode(False, "none", L, False) == "synchronousFull"
+    assert md_parse_mode(False, "none", L + 1, False) == "background"
+    assert md_parse_mode(False, "none", L + 1, True) == "background"
+    # P2-B：上一条短消息是下一条长回复的字节前缀（检查点初始态 = 无前缀收益）→ 不绕过后台冷解析。
+    assert md_parse_mode(False, "initial", L + 1, False) == "background"
+    assert md_parse_mode(False, "initial", L + 1, True) == "synchronousFull"
+    assert md_parse_mode(False, "initial", L, False) == "synchronousFull"
+    print("PASS build 130 cold-parse policy: cached/resumable sync; initial checkpoint only syncs while streaming; "
+          "cold long text goes background")
 
     # 15) build 130 源码不变量：纯函数解析 + 检查点规则 + 缓存（NSCache / 增量环 / 后台去重）+ 视图接入。
     parser_path = os.path.join(root, "HarnessMobile", "HMMarkdownParser.swift")
@@ -874,9 +889,14 @@ def main() -> None:
                   "enum HMMarkdownTextPolicy",
                   "static let synchronousColdParseLimit = 3_000",
                   "enum ParseMode: Equatable, Sendable",
-                  "static func parseMode(isCached: Bool, hasIncrementalPredecessor: Bool, utf8Count: Int) -> ParseMode",
+                  "enum HMMarkdownIncrementalMatch: Equatable, Sendable",
+                  "static func parseMode(isCached: Bool,",
+                  "incrementalMatch: HMMarkdownIncrementalMatch,",
+                  "utf8Count: Int,",
+                  "isStreaming: Bool) -> ParseMode",
                   "if isCached { return .cached }",
-                  "if hasIncrementalPredecessor { return .incremental }",
+                  "if incrementalMatch == .resumable { return .incremental }",
+                  "if incrementalMatch == .initial && isStreaming { return .synchronousFull }",
                   "return allowsSynchronousColdParse(utf8Count: utf8Count) ? .synchronousFull : .background",
                   "static func parseResult(normalized source: String,",
                   "resuming checkpoint: HMMarkdownParseCheckpoint?) -> HMMarkdownParseResult",
@@ -892,16 +912,22 @@ def main() -> None:
                   "cache.countLimit = 2048",
                   "cache.totalCostLimit = 2 * 1024 * 1024",
                   "func cachedBlocks(for text: String) -> [HMMarkdownBlock]?",
+                  "func incrementalMatch(for text: String) -> HMMarkdownIncrementalMatch",
                   "func canResumeIncrementally(for text: String) -> Bool",
-                  "normalized.hasPrefix(record.source)",
+                  "return record.checkpoint.lineIndex > 0 ? .resumable : .initial",
+                  "for record in records.reversed() where !record.source.isEmpty {",
+                  "if normalized.utf8.starts(with: record.source.utf8) {",
                   "HMMarkdownParser.parseResult(normalized: normalized, resuming: record.checkpoint)",
                   "Task.detached(priority: .userInitiated)",
                   "inFlight[text] = BackgroundParse(token: token, task: task)",
                   "let result = await task.value",
                   "cache.setObject(HMMarkdownBlockCacheBox(result: result), forKey: text as NSString, cost: text.utf8.count + 64)",
-                  "records.removeAll { $0.source == normalized }",
+                  "records.removeAll { $0.source.utf8.elementsEqual(normalized.utf8) }",
                   "records.removeFirst(records.count - Self.maxIncrementalRecords)"):
         assert token in cache_src, f"HMMarkdownBlockCache.swift 缺少 {token}"
+    assert "normalized.hasPrefix(record.source)" not in cache_src, \
+        "前缀判定不得用 String.hasPrefix（规范等价：NFC/NFD 字节不同也 true → 旧字节偏移续解析错位）"
+    assert "$0.source == normalized" not in cache_src, "记录同源去重也按字节（String == 是规范等价）"
     # 视图接入：body 不再同步整段 parse；冷长文本先占位、.task(id: text) 后台解析；增量/缓存同步进入揭示计划。
     assert "HMMarkdownBlockCache.shared.blocks(for: text)" not in src, \
         "body 不得直接同步整段解析（必须走 resolveBlocks 的缓存/增量/同步上限分流）"
@@ -912,7 +938,9 @@ def main() -> None:
                   "settleGate.notePlaceholder()",
                   "let mode = HMMarkdownTextPolicy.parseMode(",
                   "isCached: cached != nil,",
-                  "hasIncrementalPredecessor: cached == nil && cache.canResumeIncrementally(for: text),",
+                  "let match = cached == nil ? cache.incrementalMatch(for: text) : HMMarkdownIncrementalMatch.none",
+                  "incrementalMatch: match,",
+                  "isStreaming: isStreaming)",
                   "blocks = cache.incrementalBlocks(for: text) ?? cache.fullBlocks(for: text)",
                   "case .synchronousFull:",
                   "blocks = cache.fullBlocks(for: text)",
@@ -945,6 +973,45 @@ def main() -> None:
     print(f"PASS build 130 source invariants: pure parser + checkpoint rule + NSCache/incremental ring/background "
           f"dedupe + placeholder/async wiring; HMMarkdownParser={len(parser_src.splitlines())}/1200 "
           f"HMMarkdownBlockCache={len(cache_src.splitlines())}/1200 MarkdownView={len(src.splitlines())}/1200")
+
+    # 16) build 130 复核 P2（xiaohuanxiong 第二意见）镜像：字节前缀 / 空记录 / 初始检查点 / NFC-NFD。
+    def md_byte_prefix(text: str, prefix: str) -> bool:
+        return text.encode("utf-8").startswith(prefix.encode("utf-8"))
+
+    def md_incremental_match(records, text: str) -> str:
+        """镜像 HMMarkdownBlockCache.incrementalMatch：最近优先、空 source 跳过、精确 UTF-8 字节前缀、
+        检查点 lineIndex > 0（有前缀收益）才算 resumable，否则 initial；无匹配 none。"""
+        norm = md_normalize(text)
+        for source, ckpt in reversed(records):
+            if not source:
+                continue
+            if md_byte_prefix(norm, source):
+                return "resumable" if ckpt[0] > 0 else "initial"
+        return "none"
+
+    composed = "第一段。\n\n" + "é" * 5 + "\n\n第二段。\n"
+    decomposed = "第一段。\n\n" + "e\u0301" * 5 + "\n\n第二段。\n\n追加\n"
+    assert unicodedata.normalize("NFC", decomposed).startswith(composed), "NFC 规范等价下旧 hasPrefix 会误判为前缀"
+    assert not decomposed.startswith(composed), "Python 码点前缀按精确比较 → false"
+    assert not md_byte_prefix(decomposed, composed), "UTF-8 字节前缀不同（NFC é=C3A9 vs NFD e+CC81）"
+    composed_ckpt = md_parse(composed)[1]
+    assert composed_ckpt[0] > 0, "NFC 文本的检查点应在非首行（旧字节偏移才会错位）"
+    records = [(md_normalize(composed), composed_ckpt)]
+    assert md_incremental_match(records, decomposed) == "none", "字节前缀不成立 → 不匹配、不续解析"
+    assert md_parse(decomposed)[0] == [("paragraph", "第一段。"), ("paragraph", "e\u0301" * 5),
+                                        ("paragraph", "第二段。"), ("paragraph", "追加")]
+    # 空记录不构成前缀（否则任意长文本都命中为可增量、绕过 P0-C 后台冷解析）。
+    assert md_incremental_match([("", MD_INITIAL_CHECKPOINT)], "任意冷文本") == "none"
+    # 初始检查点记录（单段短文本 EOF → lineIndex 0）是长文本前缀但无收益：.initial。
+    short_ckpt = md_parse("好的")[1]
+    assert short_ckpt[0] == 0
+    long_text = "好的" + "很长的内容。\n\n" * 400
+    assert len(long_text.encode("utf-8")) > SYNC_COLD_PARSE_LIMIT
+    assert md_incremental_match([(md_normalize("好的"), short_ckpt)], long_text) == "initial"
+    assert md_parse_mode(False, "initial", len(long_text.encode("utf-8")), False) == "background"
+    assert md_parse_mode(False, "initial", len(long_text.encode("utf-8")), True) == "synchronousFull"
+    print("PASS build 130 P2 review mirror: NFC/NFD byte-prefix rejected; empty record ignored; "
+          "initial checkpoint does not bypass background cold parse")
 
     print("ALL MARKDOWN TABLE REPLAY CHECKS PASSED")
 

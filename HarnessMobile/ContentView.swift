@@ -25,12 +25,21 @@ struct ContentView: View {
         var autoSelectTasks: [UUID: AutoSelectRun] = [:]
     }
 
+    /// 仅被根页子视图消费的共享 store 盒（搜索 / 标签与置顶元数据 / 远程草稿）。
+    /// 本类不发布变化、也不被 ContentView 观察：搜索敲字与标签/置顶编辑只重算真正订阅它们的子视图，
+    /// 不再连带重算整棵根页（抽屉宿主 + 会话页都跟着重排）。子视图仍各自 @ObservedObject / @Binding 订阅，行为不变。
+    @MainActor
+    private final class RootSharedStores {
+        // lazy：ContentView 被父级重建时只构造空盒，首次由 body 取用时才真正创建 store（与 @StateObject 的惰性一致）。
+        lazy var remoteDrafts = RemoteChatDraftStore()
+        lazy var rootSearch = HMRootSearchState()
+        lazy var metadata = SessionLocalMetadataStore()
+    }
+
     @StateObject private var node = NodeHost.shared
     @StateObject private var chat = ConversationStore()
     @StateObject private var registry = ConnectionRegistry()
-    @StateObject private var remoteDrafts = RemoteChatDraftStore()
-    @StateObject private var rootSearch = HMRootSearchState()
-    @StateObject private var metadata = SessionLocalMetadataStore()
+    @State private var rootStores = RootSharedStores()
     @State private var selectedSource: HMRootSource = .local
     @State private var drawerPresented = false
     @State private var activeChat: HMActiveChat?
@@ -288,7 +297,7 @@ struct ContentView: View {
     private func handleProfileIDsChange(_ oldIDs: [UUID], _ ids: [UUID]) {
         // 删除远程电脑档案时清掉该档案下所有会话草稿（RemoteChatDraftStore 仅内存、按 profile 隔离）。
         for removedID in oldIDs where !ids.contains(removedID) {
-            remoteDrafts.removeProfileDrafts(removedID)
+            rootStores.remoteDrafts.removeProfileDrafts(removedID)
         }
         if let draft = remoteDraftRequest, !ids.contains(draft.profileID) {
             remoteDraftRequest = nil
@@ -320,14 +329,14 @@ struct ContentView: View {
                         HMRootHeaderView(chat: chat,
                                          registry: registry,
                                          selectedSource: $selectedSource,
-                                         search: rootSearch,
+                                         search: rootStores.rootSearch,
                                          onOpenLines: { rootSheets.linesProfileID = $0 },
                                          onRetryLocal: { retryLocalConnection() })
                         HMRootContentView(chat: chat,
                                           registry: registry,
                                           source: selectedSource,
-                                          search: rootSearch,
-                                           metadata: metadata,
+                                          search: rootStores.rootSearch,
+                                           metadata: rootStores.metadata,
                                            activeRemoteSessionID: activeRemoteSessionID,
                                            onSelectLocalSession: { selectLocalSession($0) },
                                            onOpenAddWorkspace: { openAddWorkspaceForSelectedSource() },
@@ -465,7 +474,7 @@ struct ContentView: View {
            let profile = registry.profiles.first(where: { $0.id == draft.profileID }) {
             RemoteNewSessionDraftView(profile: profile,
                                       state: registry.state(for: profile.id),
-                                      drafts: remoteDrafts,
+                                      drafts: rootStores.remoteDrafts,
                                       initialWorkspaceID: draft.workspaceID,
                                       onOpenDrawer: { drawerPresented = true },
                                       onCreated: { row in
@@ -484,7 +493,7 @@ struct ContentView: View {
                 NavigationStack {
                     RemoteChatView(profile: profile,
                                    session: row,
-                                   drafts: remoteDrafts,
+                                   drafts: rootStores.remoteDrafts,
                                    onOpenDrawer: { drawerPresented = true },
                                    workspaceIDProvider: {
                                        remoteWorkspaceID(profileID: profile.id, sessionID: row.id)

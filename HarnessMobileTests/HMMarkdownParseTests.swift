@@ -209,8 +209,9 @@ final class HMMarkdownParseTests: XCTestCase {
             for length in 0...sample.count {
                 let prefix = String(sample.prefix(length))
                 let checkpoint = HMMarkdownParser.parseResult(prefix).checkpoint
-                // 缓存层只在前缀关系成立时才续解析（normalize(prefix) 必为 normalize(sample) 的前缀）。
-                XCTAssertTrue(normalized.hasPrefix(HMMarkdownParser.normalize(prefix)),
+                // 缓存层只在精确 UTF-8 字节前缀成立时才续解析（不能用 String.hasPrefix：它按规范等价比较，
+                // NFC/NFD 字节不同也会 true，而续解析按旧字节偏移切尾段）。
+                XCTAssertTrue(normalized.utf8.starts(with: HMMarkdownParser.normalize(prefix).utf8),
                               "normalized prefix broken at \(length) of \(sample.debugDescription)")
                 let resumed = HMMarkdownParser.parseResult(normalized: normalized, resuming: checkpoint)
                 XCTAssertEqual(resumed.blocks, full.blocks,
@@ -233,8 +234,8 @@ final class HMMarkdownParseTests: XCTestCase {
                 let current = String(sample.prefix(length))
                 let currentNormalized = HMMarkdownParser.normalize(current)
                 let result: HMMarkdownParseResult
-                if currentNormalized.hasPrefix(previousSource) {
-                    // 流式逐字符追加：缓存层「最近记录是前缀」→ 增量续解析。
+                if currentNormalized.utf8.starts(with: previousSource.utf8) {
+                    // 流式逐字符追加：缓存层「最近记录是精确 UTF-8 字节前缀」→ 增量续解析。
                     result = HMMarkdownParser.parseResult(normalized: currentNormalized, resuming: checkpoint)
                 } else {
                     result = HMMarkdownParser.parseResult(current)
@@ -260,19 +261,33 @@ final class HMMarkdownParseTests: XCTestCase {
         XCTAssertTrue(HMMarkdownTextPolicy.allowsSynchronousColdParse(utf8Count: 0))
         XCTAssertTrue(HMMarkdownTextPolicy.allowsSynchronousColdParse(utf8Count: limit))
         XCTAssertFalse(HMMarkdownTextPolicy.allowsSynchronousColdParse(utf8Count: limit + 1))
-        // 缓存命中 / 可增量 → 一律同步（不看大小）；冷文本按上限分流。
-        XCTAssertEqual(HMMarkdownTextPolicy.parseMode(isCached: true, hasIncrementalPredecessor: false,
-                                                      utf8Count: 1_000_000), .cached)
-        XCTAssertEqual(HMMarkdownTextPolicy.parseMode(isCached: true, hasIncrementalPredecessor: true,
-                                                      utf8Count: 10), .cached)
-        XCTAssertEqual(HMMarkdownTextPolicy.parseMode(isCached: false, hasIncrementalPredecessor: true,
-                                                      utf8Count: 1_000_000), .incremental)
-        XCTAssertEqual(HMMarkdownTextPolicy.parseMode(isCached: false, hasIncrementalPredecessor: false,
-                                                      utf8Count: 0), .synchronousFull)
-        XCTAssertEqual(HMMarkdownTextPolicy.parseMode(isCached: false, hasIncrementalPredecessor: false,
-                                                      utf8Count: limit), .synchronousFull)
-        XCTAssertEqual(HMMarkdownTextPolicy.parseMode(isCached: false, hasIncrementalPredecessor: false,
-                                                      utf8Count: limit + 1), .background)
+        // 缓存命中 → 同步（不看大小 / 匹配）。
+        XCTAssertEqual(HMMarkdownTextPolicy.parseMode(isCached: true, incrementalMatch: .none,
+                                                      utf8Count: 1_000_000, isStreaming: false), .cached)
+        XCTAssertEqual(HMMarkdownTextPolicy.parseMode(isCached: true, incrementalMatch: .resumable,
+                                                      utf8Count: 10, isStreaming: true), .cached)
+        // 有收益的增量前驱（检查点 lineIndex > 0）→ 同步只解析尾段（任何大小 / 流式与否）。
+        XCTAssertEqual(HMMarkdownTextPolicy.parseMode(isCached: false, incrementalMatch: .resumable,
+                                                      utf8Count: 1_000_000, isStreaming: false), .incremental)
+        XCTAssertEqual(HMMarkdownTextPolicy.parseMode(isCached: false, incrementalMatch: .resumable,
+                                                      utf8Count: 1_000_000, isStreaming: true), .incremental)
+        // 无前缀记录：短文本同步整段；冷长文本 → 后台（流式冷长文本也占位，落地后按首帧从 0 逐字）。
+        XCTAssertEqual(HMMarkdownTextPolicy.parseMode(isCached: false, incrementalMatch: .none,
+                                                      utf8Count: 0, isStreaming: false), .synchronousFull)
+        XCTAssertEqual(HMMarkdownTextPolicy.parseMode(isCached: false, incrementalMatch: .none,
+                                                      utf8Count: limit, isStreaming: false), .synchronousFull)
+        XCTAssertEqual(HMMarkdownTextPolicy.parseMode(isCached: false, incrementalMatch: .none,
+                                                      utf8Count: limit + 1, isStreaming: false), .background)
+        XCTAssertEqual(HMMarkdownTextPolicy.parseMode(isCached: false, incrementalMatch: .none,
+                                                      utf8Count: limit + 1, isStreaming: true), .background)
+        // 仅初始检查点前缀记录（无收益，续解析 == 整段）：非流式冷长文本 → 后台（不绕过 P0-C）；
+        // 流式 / 短文本仍同步整段（保证新文本当期进入揭示计划 / 打字机不停）。
+        XCTAssertEqual(HMMarkdownTextPolicy.parseMode(isCached: false, incrementalMatch: .initial,
+                                                      utf8Count: limit + 1, isStreaming: false), .background)
+        XCTAssertEqual(HMMarkdownTextPolicy.parseMode(isCached: false, incrementalMatch: .initial,
+                                                      utf8Count: limit + 1, isStreaming: true), .synchronousFull)
+        XCTAssertEqual(HMMarkdownTextPolicy.parseMode(isCached: false, incrementalMatch: .initial,
+                                                      utf8Count: limit, isStreaming: false), .synchronousFull)
     }
 }
 
@@ -292,13 +307,25 @@ final class HMMarkdownBlockCacheTests: XCTestCase {
         let cache = HMMarkdownBlockCache()
         XCTAssertNil(cache.incrementalBlocks(for: "无前驱的冷文本"))
         XCTAssertFalse(cache.canResumeIncrementally(for: "无前驱的冷文本"))
+        XCTAssertEqual(cache.incrementalMatch(for: "无前驱的冷文本"), .none)
+        // 单段短文本（EOF 结尾）检查点为初始态（lineIndex == 0）→ 前缀记录无收益：.initial，不算可续前驱。
         _ = cache.blocks(for: "前缀。")
-        XCTAssertTrue(cache.canResumeIncrementally(for: "前缀。追加"))
+        XCTAssertEqual(cache.incrementalMatch(for: "前缀。追加"), .initial)
+        XCTAssertFalse(cache.canResumeIncrementally(for: "前缀。追加"))
         XCTAssertFalse(cache.canResumeIncrementally(for: "另一个开头"))
-        let grown = "前缀。追加\n\n第二段。\n"
+        // .initial 的 incrementalBlocks 等价于整段 parse（无收益，但结果正确）。
+        let initialGrown = "前缀。追加\n\n第二段。\n"
+        XCTAssertEqual(cache.incrementalBlocks(for: initialGrown), HMMarkdownParser.parse(initialGrown))
+        XCTAssertEqual(cache.incrementalBlocks(for: initialGrown),
+                       [.paragraph("前缀。追加"), .paragraph("第二段。")])
+        // 有收益的前驱：两段 + 尾换行 → 检查点 lineIndex == 2 > 0 → .resumable，只解析尾段。
+        XCTAssertEqual(cache.incrementalMatch(for: "前缀。追加\n\n第二段。\n"), .resumable)
+        let grown = "前缀。追加\n\n第二段。\n\n第三段。\n"
+        XCTAssertEqual(cache.incrementalMatch(for: grown), .resumable)
+        XCTAssertTrue(cache.canResumeIncrementally(for: grown))
         let incremental = cache.incrementalBlocks(for: grown)
         XCTAssertEqual(incremental, HMMarkdownParser.parse(grown))
-        XCTAssertEqual(incremental, [.paragraph("前缀。追加"), .paragraph("第二段。")])
+        XCTAssertEqual(incremental, [.paragraph("前缀。追加"), .paragraph("第二段。"), .paragraph("第三段。")])
         XCTAssertEqual(cache.cachedBlocks(for: grown), incremental)
     }
 
@@ -339,13 +366,15 @@ final class HMMarkdownBlockCacheTests: XCTestCase {
 
     func testIncrementalRingEvictsOldRecords() {
         let cache = HMMarkdownBlockCache()
+        // 两段 + 尾换行：检查点 lineIndex == 2 > 0（有前缀收益，.resumable 才算可续）。
         for index in 0..<(HMMarkdownBlockCache.maxIncrementalRecords + 2) {
-            _ = cache.blocks(for: "段落#\(index)\n")
+            _ = cache.blocks(for: "段落#\(index)\n\n尾部。\n")
         }
         // 环里只留最近 maxIncrementalRecords 条：最早的两条不可续，最新一条可续。
-        XCTAssertFalse(cache.canResumeIncrementally(for: "段落#0\n追加"))
-        XCTAssertFalse(cache.canResumeIncrementally(for: "段落#1\n追加"))
-        XCTAssertTrue(cache.canResumeIncrementally(for: "段落#\(HMMarkdownBlockCache.maxIncrementalRecords + 1)\n追加"))
+        XCTAssertEqual(cache.incrementalMatch(for: "段落#0\n\n尾部。\n追加"), .none)
+        XCTAssertEqual(cache.incrementalMatch(for: "段落#1\n\n尾部。\n追加"), .none)
+        XCTAssertEqual(cache.incrementalMatch(for: "段落#\(HMMarkdownBlockCache.maxIncrementalRecords + 1)\n\n尾部。\n追加"),
+                       .resumable)
         XCTAssertGreaterThanOrEqual(HMMarkdownBlockCache.maxIncrementalRecords, 4)
         XCTAssertLessThanOrEqual(HMMarkdownBlockCache.maxIncrementalRecords, 16)
     }
@@ -362,5 +391,55 @@ final class HMMarkdownBlockCacheTests: XCTestCase {
         // 后台解析结果进增量环：后续追加文本可同步增量续解析，且与整段一致。
         let grown = text + "追加尾段。\n"
         XCTAssertEqual(cache.incrementalBlocks(for: grown), HMMarkdownParser.parse(grown))
+    }
+
+    // MARK: - 复核 P2（xiaohuanxiong 第二意见）
+
+    /// P2-A：NFC / NFD 规范等价但 UTF-8 字节不同 → 不得当作字节前缀续解析（旧字节偏移会切进字符中间）。
+    func testCanonicalEquivalentPrefixIsNotATextBytePrefix() {
+        let cache = HMMarkdownBlockCache()
+        let composed = "第一段。\n\n" + String(repeating: "é", count: 5) + "\n\n第二段。\n"
+        let decomposed = "第一段。\n\n" + String(repeating: "e\u{0301}", count: 5) + "\n\n第二段。\n\n追加\n"
+        // 旧写法 String.hasPrefix 按规范等价比较 → true（正是 bug 的来源）；UTF-8 字节前缀 → false。
+        XCTAssertTrue(decomposed.hasPrefix(composed))
+        XCTAssertFalse(decomposed.utf8.starts(with: composed.utf8))
+        _ = cache.blocks(for: composed)
+        // 字节前缀不成立 → 不匹配任何记录：不续解析、不算可续前驱；整段 parse 结果正确。
+        XCTAssertEqual(cache.incrementalMatch(for: decomposed), .none)
+        XCTAssertFalse(cache.canResumeIncrementally(for: decomposed))
+        XCTAssertNil(cache.incrementalBlocks(for: decomposed))
+        XCTAssertEqual(cache.blocks(for: decomposed), HMMarkdownParser.parse(decomposed))
+        XCTAssertEqual(HMMarkdownParser.parse(decomposed),
+                       [.paragraph("第一段。"), .paragraph(String(repeating: "e\u{0301}", count: 5)),
+                        .paragraph("第二段。"), .paragraph("追加")])
+        // 反向（NFD 记录 → NFC 文本）同样按字节拒绝。
+        let cache2 = HMMarkdownBlockCache()
+        _ = cache2.blocks(for: decomposed)
+        XCTAssertEqual(cache2.incrementalMatch(for: composed), .none)
+        XCTAssertEqual(cache2.blocks(for: composed), HMMarkdownParser.parse(composed))
+    }
+
+    /// P2-B：空记录不命中原文本；上一条短消息是下一条长回复的字节前缀（检查点初始态）时，
+    /// 非流式冷长文本仍回退后台占位（不绕过 P0-C），流式 / 短文本同步整段。
+    func testEmptyRecordIgnoredAndInitialCheckpointDoesNotBypassBackground() {
+        let cache = HMMarkdownBlockCache()
+        _ = cache.blocks(for: "")
+        XCTAssertEqual(cache.incrementalMatch(for: "任意冷文本"), .none)
+        XCTAssertFalse(cache.canResumeIncrementally(for: "任意冷文本"))
+        XCTAssertNil(cache.incrementalBlocks(for: "任意冷文本"))
+        // 上一条短消息 "好的"（EOF 结尾 → 初始检查点）是下一条长回复的精确字节前缀。
+        _ = cache.blocks(for: "好的")
+        let longText = "好的" + String(repeating: "很长的内容。\n\n", count: 400)
+        XCTAssertGreaterThan(longText.utf8.count, HMMarkdownTextPolicy.synchronousColdParseLimit)
+        XCTAssertEqual(cache.incrementalMatch(for: longText), .initial)
+        XCTAssertFalse(cache.canResumeIncrementally(for: longText), "初始检查点无前缀收益，不算可续前驱")
+        let mode = HMMarkdownTextPolicy.parseMode(isCached: false, incrementalMatch: cache.incrementalMatch(for: longText),
+                                                  utf8Count: longText.utf8.count, isStreaming: false)
+        XCTAssertEqual(mode, .background, "非流式冷长文本必须回退后台占位（不被初始检查点记录劫持为同步整段）")
+        // 流式仍同步整段：续解析 == 整段 parse。
+        XCTAssertEqual(cache.incrementalBlocks(for: longText), HMMarkdownParser.parse(longText))
+        // 流式模式下同一输入 → 同步整段（保证当期进入揭示计划）。
+        XCTAssertEqual(HMMarkdownTextPolicy.parseMode(isCached: false, incrementalMatch: .initial,
+                                                      utf8Count: longText.utf8.count, isStreaming: true), .synchronousFull)
     }
 }

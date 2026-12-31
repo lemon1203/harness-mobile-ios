@@ -581,9 +581,10 @@ struct HMMarkdownText: View {
     /// 当期 blocks 解析（P0-C 冷解析 + B3 增量）：顺序固定，绝不返回旧文本的块。
     /// 1) 本视图已收到的后台解析结果（text 完全一致）→ 直接用；
     /// 2) 全文缓存命中 → 同步即时（首屏短会话 / 已流式解析过的消息零延迟）；
-    /// 3) 最近记录是本文本的前缀（追加增长）→ 同步只解析新增尾段（流式 / 追加当期进入揭示计划）；
-    /// 4) 冷文本且不超过同步上限 → 同步整段（短文本即时，无占位闪烁）；
-    /// 5) 冷文本超过上限 → nil（占位 + `.task(id: text)` 后台解析）。
+    /// 3) 最近记录是本文本的精确 UTF-8 字节前缀且有前缀收益（检查点 lineIndex > 0）→ 同步只解析新增尾段
+    ///    （流式 / 追加当期进入揭示计划）；
+    /// 4) 其余同步整段：短文本（≤ 上限），或流式 + 仅有初始检查点前缀记录（无收益，续解析 == 整段）；
+    /// 5) 冷长文本（含仅初始检查点前缀记录的非流式长文本）→ nil（占位 + `.task(id: text)` 后台解析）。
     private func resolveBlocks() -> [HMMarkdownBlock]? {
         if let ready = asyncBlocks, ready.text == text {
             settleGate.noteBlocksReady()
@@ -591,10 +592,12 @@ struct HMMarkdownText: View {
         }
         let cache = HMMarkdownBlockCache.shared
         let cached = cache.cachedBlocks(for: text)
+        let match = cached == nil ? cache.incrementalMatch(for: text) : HMMarkdownIncrementalMatch.none
         let mode = HMMarkdownTextPolicy.parseMode(
             isCached: cached != nil,
-            hasIncrementalPredecessor: cached == nil && cache.canResumeIncrementally(for: text),
-            utf8Count: text.utf8.count)
+            incrementalMatch: match,
+            utf8Count: text.utf8.count,
+            isStreaming: isStreaming)
         let blocks: [HMMarkdownBlock]?
         switch mode {
         case .cached:

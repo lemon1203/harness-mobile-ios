@@ -49,6 +49,22 @@ private enum LocalSidebarAlert: Identifiable {
     }
 }
 
+private struct SidebarWorkspaceSection: Identifiable {
+    let workspace: WorkspaceRow
+    let rows: [SessionRow]
+    var id: String { workspace.id }
+}
+
+/// 单次 body 求值的列表派生快照：可见会话只过滤一次，置顶/工作区/未分组的分组与排序复用同一份结果，
+/// 不再让 body、置顶区、各工作区组与未分组区各自重复扫描、排序整张会话表（行为与原逐次计算结果一致）。
+private struct SidebarListSnapshot {
+    let pinnedRows: [SessionRow]
+    let workspaceSections: [SidebarWorkspaceSection]
+    let orphanRows: [SessionRow]
+    let showsOrphanSection: Bool
+    let hasVisibleSessions: Bool
+}
+
 struct LocalSidebarPage: View {
     @ObservedObject var chat: ConversationStore
     let onOpenChat: (String) -> Void
@@ -144,39 +160,33 @@ struct LocalSidebarPage: View {
         return titles
     }
 
-    private func sessions(in workspace: WorkspaceRow) -> [SessionRow] {
+    private func rows(in workspace: WorkspaceRow,
+                      visible: [SessionRow],
+                      pinnedIDs: Set<String>) -> [SessionRow] {
         let ids = Set(workspace.sessionIds)
-        let pinned = Set(pinnedRows.map(\.id))
-        return visibleSessions.filter { ids.contains($0.id) && !pinned.contains($0.id) }
+        return visible.filter { ids.contains($0.id) && !pinnedIDs.contains($0.id) }
             .sorted { $0.updatedAt > $1.updatedAt }
     }
 
-    private var orphanSessions: [SessionRow] {
+    private func orphanRows(from visible: [SessionRow], pinnedIDs: Set<String>) -> [SessionRow] {
         let known = Set(chat.workspaces.flatMap { $0.sessionIds })
-        let pinned = Set(pinnedRows.map(\.id))
-        return visibleSessions.filter { !known.contains($0.id) && !pinned.contains($0.id) }
+        return visible.filter { !known.contains($0.id) && !pinnedIDs.contains($0.id) }
             .sorted { $0.updatedAt > $1.updatedAt }
     }
 
     /// 仅显示已归档：只保留含归档行的工作区组，避免空壳文件夹；置顶工作区按置顶顺序排前，其余保持原顺序。
-    private var displayedWorkspaces: [WorkspaceRow] {
-        let filtered: [WorkspaceRow]
-        if archivedFilter == .onlyArchived || isSearching {
-            filtered = chat.workspaces.filter { !sessions(in: $0).isEmpty }
-        } else {
-            filtered = chat.workspaces
-        }
+    private func orderedWorkspaces(_ filtered: [SidebarWorkspaceSection]) -> [SidebarWorkspaceSection] {
         let pinnedIDs = metadata.pinnedWorkspaceIDs(scope: metadataScope)
         guard !pinnedIDs.isEmpty else { return filtered }
         let byID = Dictionary(filtered.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        var ordered: [WorkspaceRow] = []
+        var ordered: [SidebarWorkspaceSection] = []
         var used = Set<String>()
         for workspaceID in pinnedIDs where SessionLocalScope.isPinnableWorkspaceID(workspaceID) {
-            guard let workspace = byID[workspaceID], used.insert(workspaceID).inserted else { continue }
-            ordered.append(workspace)
+            guard let section = byID[workspaceID], used.insert(workspaceID).inserted else { continue }
+            ordered.append(section)
         }
-        for workspace in filtered where used.insert(workspace.id).inserted {
-            ordered.append(workspace)
+        for section in filtered where used.insert(section.id).inserted {
+            ordered.append(section)
         }
         return ordered
     }
@@ -185,18 +195,9 @@ struct LocalSidebarPage: View {
         metadata.isPinned(workspaceID: id, scope: metadataScope)
     }
 
-    private var showsOrphanSection: Bool {
-        switch archivedFilter {
-        case .onlyArchived:
-            return !orphanSessions.isEmpty
-        case .hidden, .showAll:
-            return !orphanSessions.isEmpty || (chat.workspaces.isEmpty && !isSearching)
-        }
-    }
-
     /// 全局「已置顶」：沿用 chat.pinnedSessionIDs 顺序；归档行不参与置顶，工作区组不重复。
-    private var pinnedRows: [SessionRow] {
-        let byID = Dictionary(visibleSessions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    private func pinnedRows(from visible: [SessionRow]) -> [SessionRow] {
+        let byID = Dictionary(visible.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var seen = Set<String>()
         return chat.pinnedSessionIDs.compactMap { id in
             guard seen.insert(id).inserted,
@@ -205,8 +206,37 @@ struct LocalSidebarPage: View {
         }
     }
 
+    private func makeListSnapshot() -> SidebarListSnapshot {
+        let searching = isSearching
+        let visible = visibleSessions
+        let pinned = pinnedRows(from: visible)
+        let pinnedIDs = Set(pinned.map(\.id))
+        let allSections = chat.workspaces.map { workspace in
+            SidebarWorkspaceSection(workspace: workspace,
+                                    rows: rows(in: workspace, visible: visible, pinnedIDs: pinnedIDs))
+        }
+        let filtered = archivedFilter == .onlyArchived || searching
+            ? allSections.filter { !$0.rows.isEmpty }
+            : allSections
+        let sections = orderedWorkspaces(filtered)
+        let orphans = orphanRows(from: visible, pinnedIDs: pinnedIDs)
+        let showsOrphans: Bool
+        switch archivedFilter {
+        case .onlyArchived:
+            showsOrphans = !orphans.isEmpty
+        case .hidden, .showAll:
+            showsOrphans = !orphans.isEmpty || (chat.workspaces.isEmpty && !searching)
+        }
+        return SidebarListSnapshot(pinnedRows: pinned,
+                                   workspaceSections: sections,
+                                   orphanRows: orphans,
+                                   showsOrphanSection: showsOrphans,
+                                   hasVisibleSessions: !visible.isEmpty)
+    }
+
     var body: some View {
-        ZStack {
+        let snapshot = makeListSnapshot()
+        return ZStack {
             HMBackdrop()
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
@@ -224,19 +254,19 @@ struct LocalSidebarPage: View {
                         .accessibilityElement(children: .contain)
                     }
 
-                    if !pinnedRows.isEmpty {
-                        pinnedSection
+                    if !snapshot.pinnedRows.isEmpty {
+                        pinnedSection(snapshot.pinnedRows)
                     }
 
-                    ForEach(displayedWorkspaces) { workspace in
-                        workspaceSection(workspace)
+                    ForEach(snapshot.workspaceSections) { section in
+                        workspaceSection(section)
                     }
 
-                    if showsOrphanSection {
-                        orphanSection
+                    if snapshot.showsOrphanSection {
+                        orphanSection(snapshot.orphanRows)
                     }
 
-                    if archivedFilter == .onlyArchived && visibleSessions.isEmpty {
+                    if archivedFilter == .onlyArchived && !snapshot.hasVisibleSessions {
                         emptyHint(isSearching ? "没有匹配的已归档会话" : "暂无已归档会话")
                     }
                 }
@@ -282,8 +312,9 @@ struct LocalSidebarPage: View {
     // MARK: 工作区与会话
 
     @ViewBuilder
-    private func workspaceSection(_ workspace: WorkspaceRow) -> some View {
-        let rows = sessions(in: workspace)
+    private func workspaceSection(_ section: SidebarWorkspaceSection) -> some View {
+        let workspace = section.workspace
+        let rows = section.rows
         let collapsed = isWorkspaceCollapsed(workspace.id)
         let isPinned = isWorkspacePinned(workspace.id)
         let creatingSession = creatingSessionWorkspaceIDs.contains(workspace.id)
@@ -379,11 +410,11 @@ struct LocalSidebarPage: View {
         }
     }
 
-    private var orphanSection: some View {
-        let rows = orphanSessions
+    @ViewBuilder
+    private func orphanSection(_ rows: [SessionRow]) -> some View {
         let collapsed = isWorkspaceCollapsed(Self.orphanGroupID)
         let title = "未分组"
-        return VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 6) {
             HMSidebarWorkspaceHeader(
                 title: title,
                 count: rows.count,
@@ -416,8 +447,8 @@ struct LocalSidebarPage: View {
     }
 
     /// 「已置顶」不是文件夹：无折叠箭头，15 medium 组头样式与工作区列表区分层级。
-    private var pinnedSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
+    private func pinnedSection(_ rows: [SessionRow]) -> some View {
+        return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Image(systemName: "pin.fill")
                     .font(.system(size: 12, weight: .semibold))
@@ -427,7 +458,7 @@ struct LocalSidebarPage: View {
                 Text("已置顶")
                     .font(.system(size: 15, weight: .medium))
                     .foregroundStyle(HMColor.textSecondary)
-                Text("\(pinnedRows.count)")
+                Text("\(rows.count)")
                     .font(.system(size: 14, weight: .regular))
                     .foregroundStyle(HMColor.textSecondary)
                 Spacer(minLength: 0)
@@ -437,7 +468,7 @@ struct LocalSidebarPage: View {
             .padding(.top, 12)
             .padding(.bottom, 4)
             .accessibilityAddTraits(.isHeader)
-            sessionGroup(pinnedRows)
+            sessionGroup(rows)
         }
     }
 
