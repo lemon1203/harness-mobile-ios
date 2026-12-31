@@ -356,9 +356,12 @@ final class HMChatHeaderReveal: ObservableObject {
 /// KVO `contentOffset` 计算「滚到 header 下方的距离」= offset.y + adjustedContentInset.top，
 /// 轻量写入 `HMChatHeaderReveal`。不新开 SwiftUI 每帧发布源：KVO 只写一个被小背板订阅的
 /// ObservableObject，且距离钳制后静止不再发布。切会话/ScrollView 重建时重新挂接。
+/// 同时复用这条 KVO 链区分「用户真实滚动」与程序化补偿：只在用户拖动结束时（90ms 后）
+/// 递增 `scrollSettled`，供历史加载触发器做到一次手势只展开一段。
 struct HMChatScrollRevealBridge: UIViewRepresentable {
     let reveal: HMChatHeaderReveal?
     var revealDistance: CGFloat = 24
+    var scrollSettled: Binding<Int>? = nil
 
     func makeUIView(context: Context) -> Bridge {
         let view = Bridge()
@@ -366,27 +369,31 @@ struct HMChatScrollRevealBridge: UIViewRepresentable {
         view.backgroundColor = .clear
         view.reveal = reveal
         view.revealDistance = revealDistance
+        view.scrollSettled = scrollSettled
         return view
     }
 
     func updateUIView(_ view: Bridge, context: Context) {
         view.reveal = reveal
         view.revealDistance = revealDistance
+        view.scrollSettled = scrollSettled
         view.attach()
     }
 
     final class Bridge: UIView {
         weak var reveal: HMChatHeaderReveal?
         var revealDistance: CGFloat = 24
+        var scrollSettled: Binding<Int>?
         private weak var attached: UIScrollView?
         private var observation: NSKeyValueObservation?
+        private var settleWork: DispatchWorkItem?
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
             if window != nil { attach() } else { detach() }
         }
 
-        deinit { observation?.invalidate() }
+        deinit { detach() }
 
         func attach() {
             var current: UIView? = superview
@@ -398,6 +405,7 @@ struct HMChatScrollRevealBridge: UIViewRepresentable {
             guard let scroll = target, attached !== scroll else { return }
             detach()
             attached = scroll
+            scroll.panGestureRecognizer.addTarget(self, action: #selector(handlePan(_:)))
             observation = scroll.observe(\.contentOffset, options: [.new]) { [weak self] scroll, _ in
                 MainActor.assumeIsolated {
                     guard let self else { return }
@@ -411,9 +419,34 @@ struct HMChatScrollRevealBridge: UIViewRepresentable {
         }
 
         func detach() {
+            if let scroll = attached {
+                scroll.panGestureRecognizer.removeTarget(self, action: #selector(handlePan(_:)))
+            }
             observation?.invalidate()
             observation = nil
+            settleWork?.cancel()
+            settleWork = nil
             attached = nil
+        }
+
+        @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {
+            guard gesture === attached?.panGestureRecognizer else { return }
+            if gesture.state == .ended || gesture.state == .cancelled {
+                scheduleSettle()
+            }
+        }
+
+        private func scheduleSettle() {
+            settleWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, let scroll = self.attached, !scroll.isDragging else { return }
+                    self.scrollSettled?.wrappedValue &+= 1
+                    self.settleWork = nil
+                }
+            }
+            settleWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.09, execute: work)
         }
     }
 }

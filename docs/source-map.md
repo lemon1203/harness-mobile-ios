@@ -1,6 +1,6 @@
 # 源码地图（Source Map）
 
-> **快速索引：每个文件负责什么、去哪儿找。** 更新于 2026-12-31（build 112 `69fa4fa` + 批次 C 死代码清理工作树候选：在 158 个 App Swift 基础上再删 `RemoteHistoryView`/`RemoteHistoryRowViews`/`HMSolidActionSheet` 3 个死文件后为 **155** 个 App Swift，另有 `HarnessMobileTests/` **8** 个测试 Swift，全仓 `check.py` 口径 **163** 个 Swift；App 无 >1,200 行文件）。
+> **快速索引：每个文件负责什么、去哪儿找。** 更新于 2026-12-31（build 115 工作树实测）：**155** 个 App Swift + `HarnessMobileTests/` **8** 个测试 Swift = `check.py` 口径 **163** 个 Swift；App 无 >1,200 行文件。
 > 行数只作体量参考；带 `+` 号的文件（如 `ChatView+Composer.swift`）是从原大文件按职责拆出来的同类型 extension（纯移动）。
 
 ## 1. 一眼定位（按任务找模块）
@@ -24,7 +24,7 @@
 
 ## 2. 文件索引
 
-以下按模块列出 `HarnessMobile/` 下全部 **155** 个 Swift 文件；行数为 2026-12-31 实测（build 111 `b77b7e3` 基线 + 批次 C 死代码清理工作树候选）。
+以下按模块列出 `HarnessMobile/` 下全部 **155** 个 Swift 文件；行数为 2026-12-31 build 115 工作树实测。
 
 ### 2.1 入口 / 根壳 / 根页 / 全局 UI 基础
 
@@ -33,7 +33,7 @@
 | `HarnessMobileApp.swift` | 115 | App 入口：窗口/外观设置与根控制器安全区 |
 | `ContentView.swift` | 772 | 根视图：来源切换、抽屉/全屏页、通知跳转、启动恢复、选择会话、删除远程档案清草稿 |
 | `Root/HMHalfDrawerContainer.swift` | 754 | 半页抽屉容器：safe area、键盘隔离、抽屉手势动画 |
-| `Root/HMRootHeader.swift` | 430 | 根页头部：搜索状态与标题行/搜索胶囊 |
+| `Root/HMRootHeader.swift` | 441 | 根页头部：搜索状态与标题行/搜索胶囊 |
 | `Root/HMRootContent.swift` | 281 | 根内容区：工作区/本机/远程列表 + 底部胶囊 |
 | `Root/HMRootRemoteWorkspaceList.swift` | 984 | 远程工作区/会话列表视图（只读 + 归档恢复等） |
 | `Root/HMRootTypes.swift` | 59 | 根页数据类型：来源/归档筛选/持久化 |
@@ -53,19 +53,19 @@
 
 | 文件 | 行数 | 职责 |
 |---|---:|---|
-| `ChatView.swift` | 348 | 统一泛型 ChatView<Store> 主文件：存储属性/computed/body（本机远程共用） |
-| `ChatView+Timeline.swift` | 894 | 消息区域渲染、官方过程分区、键盘/场景事件、复制/回到底部/恢复跟随 |
-| `ChatView+Composer.swift` | 1101 | 输入栏全部：附件/图片/文件导入、权限/模型/发送停止、HMComposerMorphLayout |
+| `ChatView.swift` | 399 | 统一泛型 ChatView<Store> 主文件：存储属性/computed/body（本机远程共用） |
+| `ChatView+Timeline.swift` | 962 | 消息区域渲染、官方过程分区、键盘/场景事件、复制/回到底部/恢复跟随 |
+| `ChatView+Composer.swift` | 1104 | 输入栏全部：附件/图片/文件导入、权限/模型/发送停止、HMComposerMorphLayout |
 | `ChatView+EmptyState.swift` | 171 | 空态/远控空态/本机欢迎页/工作区卡/错误横幅 |
 | `NewSessionWelcome.swift` | 339 | 双端共享新建会话欢迎页（NewSessionWelcome + Config：模式/Agent 预设/工作区胶囊/建议词） |
-| `ChatView+HistoryJump.swift` | 158 | 远程显式翻页 + 轮次跳转滚动 |
+| `ChatView+HistoryJump.swift` | 189 | 远程显式翻页 + 轮次跳转滚动 |
 | `ChatView+SlashCommands.swift` | 126 | 斜杠命令面板筛选、命令反馈条 |
-| `ChatDetailView.swift` | 445 | 本机聊天详情壳：标题胶囊/浮层菜单/会话信息 Sheet/本地动作（含 ChatDetailSheet 等嵌套类型） |
-| `ChatTimelineSupport.swift` | 544 | 13 个顶层时间线辅助类型（滚动边界桥/锚点/跟随/加载触发器/渲染快照/顶部遮罩等） |
-| `HMHeaderBlurView.swift` | 196 | 顶部渐进模糊（OpenCode 同款 UIVisualEffectView + CAFilter variableBlur + 1px mask ramp） |
-| `ChatTimelineWindow.swift` | 337 | 时间线窗口/视口/滚动跟随模型（分段渲染） |
+| `ChatDetailView.swift` | 396 | 本机聊天详情壳：标题胶囊/浮层菜单/会话信息 Sheet/本地动作（含 ChatDetailSheet 等嵌套类型） |
+| `ChatTimelineSupport.swift` | 617 | 13 个顶层时间线辅助类型（滚动边界桥/锚点/跟随/加载触发器/渲染快照/顶部遮罩等） |
+| `HMHeaderBlurView.swift` | 215 | 顶部渐进模糊（OpenCode 同款 UIVisualEffectView + CAFilter variableBlur + 1px mask ramp） |
+| `ChatTimelineWindow.swift` | 452 | 时间线窗口/视口/滚动跟随模型（分段渲染） |
 | `ChatMetrics.swift` | 58 | 会话页排版令牌（字号/行距/间距） |
-| `ChatHeaderPanels.swift` | 264 | 标题胶囊锚定浮层（模式/权限面板） |
+| `ChatHeaderPanels.swift` | 130 | 标题胶囊锚定浮层（模式/权限面板） |
 | `ChatHeaderComponents.swift` | 167 | 统一聊天页 header（HMChatHeader 三列 + 原生 Menu）与顶部 HMNotice 状态/控制器/浮层 |
 | `CommandPaletteView.swift` | 606 | 命令反馈条/斜杠命令面板/预设选择/Goal 面板 |
 | `ComposerAttachmentSheet.swift` | 201 | 输入栏“+”附件/模式托盘 |
@@ -86,7 +86,7 @@
 | `LocalChatUIMapper.swift` | 75 | 本机 ChatMessage/ActivityItem → 统一展示行 |
 | `RemoteHistoryUIMapper.swift` | 356 | 远程 RemoteHistoryItem → 统一展示行 |
 | `EffortStardustSlider.swift` | 337 | 推理等级滑条（HMEffortSlider） |
-| `MarkdownView.swift` | 444 | Markdown 解析与渲染（HMMarkdownText/代码块） |
+| `MarkdownView.swift` | 991 | Markdown 解析与渲染（HMMarkdownText/代码块） |
 
 ### 2.3 本机状态层（ConversationStore = ChatStore）
 
@@ -123,9 +123,9 @@
 | `RemoteConversationStore+SendDraft.swift` | 657 | 内存草稿、发送（图片/文件上传/乐观/幂等/delivery 核对）、停止、斜杠命令 |
 | `RemoteConversationStore+SSE.swift` | 690 | SSE 生命周期与重连、SSE reducer、审批/提问作答 |
 | `RemoteConversationStore+Attachments.swift` | 177 | 历史图片加载/缓存、remoteMediaSnapshot、artifact 查询/下载 |
-| `RemoteChatView.swift` | 587 | 远程会话统一聊天页包装：导航壳/首屏 load/SSE 生命周期/会话信息 |
+| `RemoteChatView.swift` | 615 | 远程会话统一聊天页包装：导航壳/首屏 load/SSE 生命周期/会话信息 |
 | `RemoteChatDraftStore.swift` | 116 | 远程会话内存草稿（App 根持有、按 profile+session 隔离；删档案时 removeProfileDrafts） |
-| `RemoteDraftConversationStore.swift` | 797 | 远程新建会话草稿 store（RemoteDraftConversationStore，首发送才 session/new，幂等）+ 欢迎页包装视图（原 RemoteNewSessionDraftView.swift，build 111 后改名） |
+| `RemoteDraftConversationStore.swift` | 800 | 远程新建会话草稿 store（RemoteDraftConversationStore，首发送才 session/new，幂等）+ 欢迎页包装视图（原 RemoteNewSessionDraftView.swift，build 111 后改名） |
 | `RemoteHistoryStore.swift` | 677 | 远程只读历史状态（分页/增量/代次校验） |
 | `RemoteHistoryModels.swift` | 695 | 远程历史解析与展示模型（RemoteHistoryItem/ToolCall/ModelRef 等） |
 | `RemoteHistoryPagingViews.swift` | 218 | 远程更早历史状态条 + 下拉触发器 |
@@ -172,7 +172,7 @@
 | `SettingsView.swift` | 197 | 设置中心（Large Title + inset grouped） |
 | `SettingsDetailPages.swift` | 678 | 设置二级页：模型与供应商/外观/阅读/会话显示/发送等 |
 | `SettingsComponents.swift` | 105 | 设置小组件（图标/分组/控件块） |
-| `SettingsUIKit.swift` | 387 | 设置页共享组件 12 件（HMSettingsBackButton/HubRow/OptionRow/ToggleRow/StatusCard 等） |
+| `SettingsUIKit.swift` | 390 | 设置页共享组件 12 件（HMSettingsBackButton/HubRow/OptionRow/ToggleRow/StatusCard 等） |
 | `SettingsNotificationsPage.swift` | 200 | 设置→通知页 |
 | `SettingsTeaRoomPage.swift` | 259 | 茶话间（局域网 FileBrowser）设置 |
 | `AppSettings.swift` | 559 | App 设置模型与持久化（外观/字号/过程显示/图片质量等枚举与存储） |
@@ -183,7 +183,7 @@
 | `ModelConfigView.swift` | 391 | 单个模型设置页（显示名/容量/输入/推理等级） |
 | `ModelProviderSupport.swift` | 281 | 容量解析/推理等级草稿/发现模型/Provider schema 支持 |
 | `ModelPanelView.swift` | 359 | 模型与推理面板 Sheet（模型/思考档/团队开关） |
-| `PermissionPickerView.swift` | 198 | Agent 权限选择 Sheet |
+| `PermissionPickerView.swift` | 211 | Agent 权限选择 Sheet |
 | `HMPresetDisplay.swift` | 115 | 预设中文名/说明显示 |
 | `ExtensionsView.swift` | 93 | 扩展 Tab 入口（本机 Agent 扩展） |
 

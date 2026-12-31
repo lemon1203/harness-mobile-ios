@@ -11,11 +11,12 @@ struct HMSettingsBackButton: View {
         Button(action: action) {
             Image(systemName: "chevron.backward")
                 .font(.system(size: 20, weight: .medium))
-                .frame(width: 20, height: 20)
-                .padding(12)
+                .frame(width: 44, height: 44)
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
+        .contentShape(Circle())
+        .fixedSize()
         .accessibilityLabel(accessibilityLabel)
     }
 }

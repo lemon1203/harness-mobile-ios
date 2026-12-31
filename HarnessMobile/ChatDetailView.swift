@@ -152,12 +152,14 @@ struct ChatDetailView: View {
         }
     }
 
-    /// 空闲副行只显示当前会话真实所属的工作区名；新会话/未归属/未命中一律回退「当前会话」。
+    /// 空闲副行只显示当前会话真实所属的工作区名；默认工作区视为无项目，统一回退「当前会话」。
     private var localWorkspaceName: String? {
         guard let id = chat.currentSessionID,
-              let matched = chat.workspaces.first(where: { $0.sessionIds.contains(id) })?.title,
-              !matched.isEmpty else { return nil }
-        return matched
+              let rawTitle = chat.workspaces.first(where: { $0.sessionIds.contains(id) })?.title else {
+            return nil
+        }
+        let matched = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        return matched.isEmpty || matched == "默认工作区" ? nil : matched
     }
 
     private func copySessionID() {

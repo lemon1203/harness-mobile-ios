@@ -16,6 +16,7 @@ extension ChatView {
                 timelineScrollSurface(viewport: viewport, proxy: proxy, snapshot: snapshot)
             }
         }
+        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).maxY } action: { timelineBottom = $0 }
     }
 
     /// 按 Fish Pocket 的 TimelineAnchor / BottomFollow / LoadOlderTrigger 组合滚动与历史窗口。
@@ -28,6 +29,17 @@ extension ChatView {
                                     proxy: proxy, snapshot: snapshot),
                 proxy: proxy, snapshot: snapshot),
             proxy: proxy, snapshot: snapshot)
+            // 回到底部按钮挂在 ScrollView 之外的同层 overlay：真机上 ScrollView.overlay 的
+            // `.bottomTrailing` 曾漂到屏幕中部；放到 messagesArea 层后底边与 scroll 容器底边严格一致，
+            // 再按实测可见区高度（bottomColumnGap）上浮，始终贴在 composer 上方约 12pt。
+            .overlay(alignment: .bottomTrailing) {
+                if !followBottom && (!snapshot.messages.isEmpty || store.isSending || store.turnStartedAt != nil) {
+                    backToBottomButton(proxy)
+                        .padding(.trailing, 14)
+                        .padding(.bottom, bottomColumnGap + 12)
+                        .transition(.opacity.combined(with: .scale(scale: 0.9, anchor: .bottomTrailing)))
+                }
+            }
     }
 
     private func timelineScroll(viewport: GeometryProxy,
@@ -47,15 +59,6 @@ extension ChatView {
             // 用户手指一开始拖动时间线（任何方向，尤其上滑翻更早消息）即自动收起键盘，
             // 由 HMChatDragKeyboardDismissBridge 监听主 UIScrollView pan 的 .began；
             // 不再用 .scrollDismissesKeyboard(.interactively)（它只在朝键盘方向拖时才收）。
-            .overlay(alignment: .bottomTrailing) {
-                if !followBottom && (!snapshot.messages.isEmpty || store.isSending || store.turnStartedAt != nil) {
-                    backToBottomButton(proxy)
-                        .padding(.trailing, 14)
-                        // 消息区现在延伸到 composer 之下：按钮按底部列实测高度上浮，始终悬浮在 composer 列上方。
-                        .padding(.bottom, bottomColumnHeight + 10)
-                        .transition(.opacity.combined(with: .scale(scale: 0.9, anchor: .bottomTrailing)))
-                }
-            },
             proxy: proxy, snapshot: snapshot)
     }
 
@@ -136,6 +139,7 @@ extension ChatView {
                     timelineTop: timelineTop,
                     settled: true,
                     taskKey: [sessionKey, firstDrawnID, ids.first],
+                    scrollSettled: olderScrollSettled,
                     isLoading: false,
                     errorMessage: nil,
                     hiddenCount: start,
@@ -148,6 +152,7 @@ extension ChatView {
                 timelineTop: timelineTop,
                 settled: timeline.settled,
                 taskKey: [sessionKey, firstDrawnID, ids.first],
+                scrollSettled: olderScrollSettled,
                 isLoading: false,
                 errorMessage: nil,
                 hiddenCount: start,
@@ -158,6 +163,7 @@ extension ChatView {
                 timelineTop: timelineTop,
                 settled: timeline.settled,
                 taskKey: [sessionKey, ids.first, ids.first],
+                scrollSettled: olderScrollSettled,
                 isLoading: store.isLoadingOlderHistory,
                 errorMessage: store.olderHistoryError,
                 hiddenCount: 0,
@@ -196,6 +202,7 @@ extension ChatView {
             ChatWindowMoreTrigger(
                 timelineTop: timelineTop,
                 taskKey: [sessionKey, firstDrawnID, lastDrawnID, ids.last],
+                scrollSettled: olderScrollSettled,
                 load: { await loadNewerPart(in: ids) }
             )
         }
@@ -248,6 +255,9 @@ extension ChatView {
                                                viewport: GeometryProxy,
                                                start: Int,
                                                ids: [String]) -> some View {
+        // 可见消息区高度 = 视口高 − 底部列自身高度；room/minHeight 同基准，
+        // 不再对 bounds(of:.scrollView).height 二次扣减底部列高度。
+        let visibleHeight = max(viewport.size.height - bottomColumnGap, 1)
         return base
             .padding(.horizontal, HMChatMetrics.contentGutter)
             .padding(.top, 12 + topContentInset)
@@ -255,10 +265,7 @@ extension ChatView {
             .frame(maxWidth: HMChatMetrics.readableWidth, alignment: .leading)
             .frame(maxWidth: .infinity)
             .onGeometryChange(for: ChatTimelineFill.self) { geometry in
-                // 消息区现在延伸到 composer 之下：可见区 = 滚动视图高 − 底部浮动列高，
-                // 与 minHeight 同基准，保持「短内容自动向上补窗」的原语义。
-                ChatTimelineFill(height: geometry.size.height,
-                                 room: max((geometry.bounds(of: .scrollView)?.height ?? 0) - bottomColumnHeight, 0))
+                ChatTimelineFill(height: geometry.size.height, room: visibleHeight)
             } action: { fill in
                 timeline.short = fill.room > 0 && fill.height < fill.room
                 guard timeline.short, start > 0 else { return }
@@ -268,7 +275,7 @@ extension ChatView {
                     timeline.hold(ChatTimelineWindow.back(from: start), in: ids, session: sessionKey)
                 }
             }
-            .frame(minHeight: max(viewport.size.height - bottomColumnHeight, 1), alignment: .top)
+            .frame(minHeight: visibleHeight, alignment: .top)
     }
 
     /// 外层背景与窗口事件：滚动边界 / 拖动收键盘 / 视口测量桥 + 首次绘出的窗口登记。
@@ -280,7 +287,8 @@ extension ChatView {
             .background(HMChatScrollBoundsBridge())
             .background(HMChatDragKeyboardDismissBridge())
             .background(ChatScrollViewFinder(viewport: timeline))
-            .background(HMChatScrollRevealBridge(reveal: headerReveal))
+            .background(HMChatScrollRevealBridge(reveal: headerReveal,
+                                                 scrollSettled: $olderScrollSettled))
             .onChange(of: drawnKey, initial: true) { _, drawn in
                 guard drawn != nil else { return }
                 // 只在初始/切会话（窗口 session 尚未建立）时把已画行记入窗口；
@@ -823,34 +831,58 @@ extension ChatView {
         imagePreview.presentGallery(initialIndex: index)
     }
 
-    /// 用户主动上翻后浮在消息区右下角的“回到底部”胶囊；生成中附带脉冲点提示仍在输出。
+    /// 用户主动上翻后浮在 composer 上方右侧的 44pt 圆形回到底部按钮；
+    /// 生成中对整个圆按钮施加呼吸 glow/scale（reduceMotion 时静止），不再用旁边小圆点。
     private func backToBottomButton(_ proxy: ScrollViewProxy) -> some View {
         return Button {
             resumeFollow(proxy)
         } label: {
-            HStack(spacing: 5) {
-                if store.isSending {
-                    HMPulsingDot(color: HMColor.accent)
+            Circle()
+                .fill(.ultraThinMaterial)
+                .overlay(Circle().strokeBorder(HMColor.hairline, lineWidth: 0.6))
+                .shadow(color: HMColor.shadow, radius: 6, x: 0, y: 2)
+                .frame(width: 44, height: 44)
+                .overlay {
+                    Image(systemName: "arrow.down")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(HMColor.textPrimary)
                 }
-                Image(systemName: "arrow.down")
-                    .font(.system(size: 11, weight: .semibold))
-                Text("回到底部")
-                    .font(.system(size: 12, weight: .medium))
-                    .lineLimit(1)
-            }
-            .foregroundStyle(HMColor.textPrimary)
-            .padding(.horizontal, 10)
-            .frame(height: 30)
-            .background(.ultraThinMaterial, in: Capsule())
-            .overlay(Capsule().strokeBorder(HMColor.hairline, lineWidth: 0.6))
-            .shadow(color: HMColor.shadow, radius: 6, x: 0, y: 2)
-            .contentShape(Capsule())
+                .modifier(HMBackToBottomBreathing(active: store.isSending && !reduceMotion))
+                .contentShape(Circle())
         }
         .buttonStyle(HMScaleButtonStyle())
         .accessibilityLabel(store.isSending ? "正在生成，回到底部并跟随最新输出" : "回到底部")
     }
 
-    /// 点击“回到底部”：恢复跟随并滚到稳定底部哨兵；不需要多次延迟补滚。
+    /// 正在生成时整圆呼吸：外圈 accent glow + 轻微 scale 脉冲；reduceMotion 时修饰为空、保持静止。
+    private struct HMBackToBottomBreathing: ViewModifier {
+        let active: Bool
+        @State private var pulsing = false
+
+        func body(content: Content) -> some View {
+            return content
+                .scaleEffect(active && pulsing ? 1.06 : 1)
+                .shadow(color: HMColor.accent.opacity(active && pulsing ? 0.48 : 0.12),
+                        radius: active && pulsing ? 14 : 4, x: 0, y: 0)
+                .onAppear {
+                    guard active else { return }
+                    withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) {
+                        pulsing = true
+                    }
+                }
+                .onChange(of: active) { _, now in
+                    if now {
+                        withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) {
+                            pulsing = true
+                        }
+                    } else {
+                        pulsing = false
+                    }
+                }
+        }
+    }
+
+    /// 点击回到底部：恢复跟随并滚到稳定底部哨兵；不需要多次延迟补滚。
     private func resumeFollow(_ proxy: ScrollViewProxy) {
         HMHaptics.tap()
         followBottom = true
@@ -873,24 +905,56 @@ extension ChatView {
 
     /// 长会话里如果窗口聚焦在历史中段（不贴尾），贴底/跟随最新输出前先切回尾部尾窗，
     /// 否则底部哨兵只是窗口下沿，滚到的是已画行而不是真正的最新消息。
-    private func ensureTailWindow() {
-        guard timeline.window.session == sessionKey, !timeline.window.followsTail else { return }
-        guard !store.messages.isEmpty else { return }
+    private func ensureTailWindow() -> Bool {
+        guard timeline.window.session == sessionKey, !timeline.window.followsTail else { return false }
+        guard !store.messages.isEmpty else { return false }
         let ids = store.messages.map(\.id.uuidString)
         timeline.resetTail(in: ids, session: sessionKey)
+        return true
     }
 
-    /// 下一轮布局后滚到稳定底部哨兵（Fish Pocket 同款）；是否应滚由调用方根据 followBottom 决定。
+    /// 滚到稳定底部哨兵；resetTail 后按布局/内容高度变化等待首轮提交，再有限重试，
+    /// 保证一次点击就到真正底部并保持 followBottom，且贴底后立即停止、不反复补滚。
     private func scrollToBottom(_ proxy: ScrollViewProxy, animated: Bool = true) {
-        ensureTailWindow()
+        let reset = ensureTailWindow()
         Task { @MainActor in
             await Task.yield()
-            if animated, !reduceMotion {
-                withAnimation(.easeOut(duration: 0.2)) {
+            let scroll = timeline.scrollView
+            // resetTail 后新尾窗尚未提交时，旧聚焦窗口的 atEnd 不代表真正到底；
+            // 观察到内容/偏移变化，或至少已对新尾窗提交一次 scrollTo 后才允许 atEnd 早退。
+            var observedTailLayout = !reset
+            if reset {
+                for _ in 0..<4 {
+                    if let scroll {
+                        let before = scroll.contentSize.height
+                        let previousOffset = scroll.contentOffset.y
+                        scroll.layoutIfNeeded()
+                        if scroll.contentSize.height != before || scroll.contentOffset.y != previousOffset {
+                            observedTailLayout = true
+                            break
+                        }
+                    }
+                    do { try await Task.sleep(for: .milliseconds(16)) } catch { return }
+                    scroll?.layoutIfNeeded()
+                }
+            }
+            let attempts = reset ? 3 : 1
+            for attempt in 0..<attempts {
+                if observedTailLayout, let scroll, timeline.atEnd { break }
+                if animated, !reduceMotion {
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        proxy.scrollTo(chatBottomAnchorID, anchor: .bottom)
+                    }
+                } else {
                     proxy.scrollTo(chatBottomAnchorID, anchor: .bottom)
                 }
-            } else {
-                proxy.scrollTo(chatBottomAnchorID, anchor: .bottom)
+                // 至少已对新尾窗提交一次 scrollTo，之后才允许 atEnd 早退。
+                observedTailLayout = true
+                guard attempt + 1 < attempts else { break }
+                do { try await Task.sleep(for: .milliseconds(32)) } catch { return }
+                scroll?.layoutIfNeeded()
+                if observedTailLayout, let scroll, timeline.atEnd { break }
+                await Task.yield()
             }
         }
     }

@@ -28,7 +28,7 @@ struct RemoteChatView: View {
     @State private var turnJumpError: String?
     @State private var showModelPanel = false
     @StateObject private var notice = HMChatNoticeController()
-    @State private var remoteStateRevision = 0
+    @State private var remoteStateRevision = ""
     @State private var didAttemptInitialPermissionLoad = false
     /// 顶部渐进模糊滚动揭示单源：同时传给 ChatView 内的滚动桥与顶部背板（只有背板订阅）。
     @State private var headerReveal = HMChatHeaderReveal()
@@ -58,25 +58,27 @@ struct RemoteChatView: View {
          workspaceLocationProvider: (() -> HMSessionInfoLocation?)? = nil,
          modelInputAllowedProvider: (() -> Bool)? = nil,
          onOpenRemoteSession: ((RemoteSessionRow) -> Void)? = nil) {
-        let createdStore = RemoteConversationStore(profile: profile, session: session, drafts: drafts)
-        // 与 store 共享 input/在线/归档门控，避免 setPermission 协议入口绕过 RemoteChatView 动作检查。
-        createdStore.remotePermissionGate = {
-            if let state = remoteStateProvider?(),
-               state.archivedSessions.contains(where: { $0.id == session.id }) {
-                return "已归档会话需先取消归档后再切换权限。"
+        // @StateObject 惰性创建；与 store 共享 input/在线/归档门控，避免 setPermission 协议入口绕过 RemoteChatView 动作检查。
+        _store = StateObject(wrappedValue: {
+            let createdStore = RemoteConversationStore(profile: profile, session: session, drafts: drafts)
+            createdStore.remotePermissionGate = {
+                if let state = remoteStateProvider?(),
+                   state.archivedSessions.contains(where: { $0.id == session.id }) {
+                    return "已归档会话需先取消归档后再切换权限。"
+                }
+                if (modelInputAllowedProvider?() ?? true) == false {
+                    return "当前设备凭据缺少 input 权限，无法切换远程会话权限。"
+                }
+                guard let state = remoteStateProvider?() else {
+                    return "远程连接状态不可用，无法切换远程会话权限。"
+                }
+                if state.isLoading || state.status != .online || state.needsRepair {
+                    return "远程电脑当前离线或需重新配对，无法切换远程会话权限。"
+                }
+                return nil
             }
-            if (modelInputAllowedProvider?() ?? true) == false {
-                return "当前设备凭据缺少 input 权限，无法切换远程会话权限。"
-            }
-            guard let state = remoteStateProvider?() else {
-                return "远程连接状态不可用，无法切换远程会话权限。"
-            }
-            if state.isLoading || state.status != .online || state.needsRepair {
-                return "远程电脑当前离线或需重新配对，无法切换远程会话权限。"
-            }
-            return nil
-        }
-        _store = StateObject(wrappedValue: createdStore)
+            return createdStore
+        }())
         _turnLoader = StateObject(wrappedValue: RemoteTurnOutlineLoader(profile: profile, sessionID: session.id))
         self.session = session
         self.profile = profile
@@ -148,7 +150,25 @@ struct RemoteChatView: View {
             handleRemoteSendingChange(from: oldValue, to: newValue)
         }
         .onReceive(remoteStatePublisher) { _ in
-            remoteStateRevision &+= 1
+            // objectWillChange 在 @Published willSet 发出；异步读变更后的派生摘要，仅影响本页的字段变化才重算 body。
+            DispatchQueue.main.async {
+                guard let state = self.remoteStateProvider?() else { return }
+                let row = self.liveRemoteRow
+                let location = self.remoteSessionLocation
+                let signature = [
+                    "\(state.status)", "\(state.needsRepair)", "\(state.isLoading)",
+                    "\(state.permissionGranted("input") != false)",
+                    "\(state.permissionGranted("files.write") != false)",
+                    "\(state.permissionGranted("dispatch") != false)",
+                    "\(state.isWritePending(sessionID: session.id))",
+                    "\(self.isRemoteArchived)",
+                    row.pendingInteraction ?? "", "\(row.running)", "\(row.pinned)",
+                    location.title, location.detail ?? ""
+                ].joined(separator: "|")
+                if self.remoteStateRevision != signature {
+                    self.remoteStateRevision = signature
+                }
+            }
         }
         .onDisappear {
             showModelPanel = false
@@ -218,9 +238,10 @@ struct RemoteChatView: View {
         )
     }
 
-    /// 空闲副行：只显示真实工作区/项目名，取不到回退「当前会话」（与本机一致）。
+    /// 空闲副行：只显示 provider 返回的真实已登记远程工作区名；无归属时用「当前会话」，不用 cwd 目录名。
     private var remoteWorkspaceTitle: String? {
-        let title = remoteSessionLocation.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let location = workspaceLocationProvider?() else { return nil }
+        let title = location.title.trimmingCharacters(in: .whitespacesAndNewlines)
         return title.isEmpty || title == "远程会话" ? nil : title
     }
 

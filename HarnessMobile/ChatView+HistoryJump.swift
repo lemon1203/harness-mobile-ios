@@ -45,7 +45,9 @@ extension ChatView {
         guard store.usesExplicitOlderHistoryLoading,
               store.isReady,
               store.hasMoreHistory,
-              !store.isLoadingOlderHistory else { return }
+              !store.isLoadingOlderHistory,
+              // 只有窗口已顶到已加载头部才允许显式翻页；中途展开窗口时不能有第二页插队。
+              timeline.window.isAtHead(in: store.messages.map(\.id.uuidString), session: sessionKey) else { return }
         let anchorID = store.messages.first?.id
         let expectedHeight = timeline.scrollView?.contentSize.height ?? 0
         Task { @MainActor in
@@ -59,6 +61,7 @@ extension ChatView {
 
     @MainActor
     private func applyRemoteAnchorScroll(_ anchorID: UUID, proxy: ScrollViewProxy, token: Int) {
+        let inset = topContentInset
         guard topContentInset > 0 else {
             var transaction = Transaction(animation: nil)
             transaction.disablesAnimations = true
@@ -67,21 +70,28 @@ extension ChatView {
             }
             return
         }
-        let inset = topContentInset
         var transaction = Transaction(animation: nil)
         transaction.disablesAnimations = true
         withTransaction(transaction) {
             proxy.scrollTo(anchorID, anchor: .top)
         }
         // scrollTo(anchor: .top) 会把目标行贴到 ScrollView 顶部（叠层 header 后面）；
-        // 底层 contentOffset 由 SwiftUI 在 transaction 提交阶段写入，因此下一拍再上移 topContentInset，
-        // 让目标行顶部落在 header 下方约 12pt，且每次 scrollTo 只扣减一次，避免累计偏移。
+        // 底层 contentOffset 由 SwiftUI 在 transaction 提交阶段写入，因此下一拍再上移 topContentInset + 10，
+        // 让目标行顶部落在 header 下方约 10pt，且每次 scrollTo 只扣减一次，避免累计偏移。
         let viewport = timeline
         viewport.jumpAnchorToken = token
         Task { @MainActor [weak viewport] in
             guard let viewport, viewport.jumpAnchorToken == token, let scroll = viewport.scrollView else { return }
-            scroll.contentOffset.y = max(-scroll.adjustedContentInset.top,
-                                          scroll.contentOffset.y - inset)
+            let minY = -scroll.adjustedContentInset.top
+            // 目标行已贴到内容顶部、无法再上移时，直接滚到内容最顶（offset = minY），
+            // 让顶部 12 + topContentInset 的 padding 把第一条用户消息完整露在 header 下方约 12pt；
+            // 原 max(minY, offset - inset) 会把第一行死死钉在 header 后面。
+            let target = scroll.contentOffset.y - (inset + 10)
+            if target < minY {
+                scroll.contentOffset.y = minY
+            } else {
+                scroll.contentOffset.y = target
+            }
         }
     }
 
@@ -138,8 +148,14 @@ extension ChatView {
         // 本机若用 hold(targetIndex) 会把 target..<ids.count 全部铺开（followsTail=true），
         // 长会话跳第 1 轮时一次性物化整段已加载历史，32ms 内布局未稳导致 scrollTo 落空或被拉回底部。
         // 统一用 focus 的有界窗口后，本机与远程走同一条已验证的跳转滚动链路。
-        let hasRowsBelow = targetIndex + ChatTimelineWindow.part < latest.ids.count
-        timeline.focus(on: targetIndex, in: latest.ids, session: sessionKey)
+        // 轮次导航的 UUID 可能落在 assistant 行（远程 history 的 turn 排序优先 assistant，
+        // 或本机同 seq 的 assistant 排在 user 前）。视觉上应定位到该轮的用户提问气泡：
+        // 以该轮号/相邻 seq 区间内最靠前的 user 消息为准，找不到再回退传入的 target。
+        let anchor = resolvedTurnUserAnchor(for: target, in: latest) ?? target
+        // 用户气泡可能排在传入 target 之前（同轮 assistant 被优先选中时），窗口上沿要退到它那里。
+        let focusIndex = min(targetIndex, latest.index(of: anchor) ?? targetIndex)
+        let hasRowsBelow = focusIndex + ChatTimelineWindow.part < latest.ids.count
+        timeline.focus(on: focusIndex, in: latest.ids, session: sessionKey)
 
         // 等 SwiftUI 提交目标窗口的首轮布局并强制 UIKit 完成布局，再一次性锚定；
         // 目标行/图片撑高导致第一次 scrollTo 静默失败时，有限重试（仍受 isJumpScrolling 保护）。
@@ -148,10 +164,25 @@ extension ChatView {
             timeline.scrollView?.layoutIfNeeded()
             do { try await Task.sleep(for: .milliseconds(attempt == 0 ? 32 : 60)) } catch { return }
             guard !Task.isCancelled, jumpScrollToken == token else { return }
-            applyRemoteAnchorScroll(target, proxy: proxy, token: token)
+            applyRemoteAnchorScroll(anchor, proxy: proxy, token: token + attempt)
             timeline.scrollView?.layoutIfNeeded()
             guard hasRowsBelow, timeline.stuckAtBottom else { return }
         }
+    }
+
+    /// 目标若不是用户消息，先回退同一轮最靠前的用户气泡；同轮无 user（如 turn == nil）时
+    /// 退到 target 之前最近的一条用户消息，仍找不到才返回 nil 由调用方回退 target。
+    private func resolvedTurnUserAnchor(for target: UUID,
+                                        in snapshot: ChatTimelineRenderSnapshot<Store>) -> UUID? {
+        guard let targetIndex = snapshot.index(of: target) else { return nil }
+        let messages = snapshot.messages
+        let targetMessage = messages[targetIndex]
+        if targetMessage.role == .user { return target }
+        if let turn = targetMessage.turn,
+           let sameTurnUser = messages.first(where: { $0.turn == turn && $0.role == .user }) {
+            return sameTurnUser.id
+        }
+        return messages[..<targetIndex].last(where: { $0.role == .user })?.id
     }
 
 

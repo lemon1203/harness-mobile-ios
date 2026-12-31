@@ -56,10 +56,21 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
     @State internal var busyModeOverride: BusyEnterMode?
     /// 是否位于底部并跟随最新输出；由 ChatBottomFollow 的 25pt 距底阈值驱动，不再依赖手势探测。
     @State internal var followBottom = true
-    /// 底部浮动列实测高度：供「回到底部」按钮悬浮在 composer 列上方（消息区现在延伸到 composer 之下）。
-    @State internal var bottomColumnHeight: CGFloat = 0
+    /// 底部浮动列自身高度（ScrollView 底边 − 底部列顶边，全局坐标派生）：
+    /// 两处 onGeometryChange 各自只写自己的坐标，任一更新自动重算，不依赖回调顺序；
+    /// 供「回到底部」按钮上浮，可见消息区高度为 `viewport.size.height - bottomColumnGap`。
+    internal var bottomColumnGap: CGFloat {
+        timelineBottom > 0 && bottomColumnTop > 0
+            ? max(timelineBottom - bottomColumnTop, 0) : 0
+    }
+    /// ScrollView 在全局坐标中的底边。
+    @State internal var timelineBottom: CGFloat = 0
+    /// 底部浮动列在全局坐标中的顶边。
+    @State internal var bottomColumnTop: CGFloat = 0
     /// 远程显式翻页：下拉越过阈值、等待松手的状态。
     @State internal var remoteOlderPullArmed = false
+    /// 用户滚动停止序号：每次手势停下递增一次，历史展开触发器据此做到一次手势只展开一段。
+    @State internal var olderScrollSettled = 0
     /// ScrollView 顶部在全局坐标中的位置，供顶部加载触发器判断距离。
     @State internal var timelineTop: CGFloat = 0
     /// 发送/回到底部时请求一次直接贴底（不依赖多次延迟补滚）。
@@ -342,10 +353,7 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
             }
         }
         .background { HMComposerBackdrop() }
-        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-            let rounded = height.rounded()
-            if rounded != bottomColumnHeight { bottomColumnHeight = rounded }
-        }
+        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { bottomColumnTop = $0 }
     }
 
     /// 权限选择 sheet（图 4，本机/远程共用的唯一 composer 入口）：远程注入真实档位名/选中值，

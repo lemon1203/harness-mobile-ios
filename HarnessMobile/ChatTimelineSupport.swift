@@ -243,10 +243,14 @@ internal struct HMChatDragKeyboardDismissBridge: UIViewRepresentable {
 }
 
 /// 距顶部约 `lead` 屏时，等布局稳定再确认 near，然后按段或按页补更早历史。
+/// 自动展开是**用户滚动驱动的一次手势一段**：`scrollSettled` 只在用户手势停下时递增，
+/// 一次展开后的窗口首行变化 / 内容补偿不递增，避免重启 `.task` 造成自动连发。
 internal struct ChatLoadOlderTrigger: View {
     let timelineTop: CGFloat
     let settled: Bool
     let taskKey: [String?]?
+    /// 用户滚动停止序号；每次手势只武装一次。
+    let scrollSettled: Int
     let isLoading: Bool
     let errorMessage: String?
     let hiddenCount: Int
@@ -255,6 +259,13 @@ internal struct ChatLoadOlderTrigger: View {
     var lead: CGFloat = 2
 
     @State internal var near = false
+    @State private var firedSettled = -1
+
+    private var fireKey: String? {
+        guard near else { return nil }
+        let base = taskKey?.map { $0 ?? "" }.joined(separator: "|") ?? ""
+        return "\(base)|\(scrollSettled)"
+    }
 
     var body: some View {
         return Group {
@@ -271,10 +282,11 @@ internal struct ChatLoadOlderTrigger: View {
         .onGeometryChange(for: Bool.self) { proxy in
             proxy.frame(in: .global).maxY > timelineTop - lead * (proxy.bounds(of: .scrollView)?.height ?? 0)
         } action: { near = $0 }
-        .task(id: near ? taskKey : nil) {
-            guard near, errorMessage == nil else { return }
+        .task(id: fireKey) {
+            guard near, errorMessage == nil, firedSettled != scrollSettled else { return }
             try? await Task.sleep(for: .milliseconds(settled ? 80 : 300))
-            guard !Task.isCancelled, near, errorMessage == nil else { return }
+            guard !Task.isCancelled, near, errorMessage == nil, firedSettled != scrollSettled else { return }
+            firedSettled = scrollSettled
             await load()
         }
         .accessibilityLabel("正在加载更早的消息")
@@ -347,9 +359,18 @@ internal struct ChatLoadOlderTrigger: View {
 internal struct ChatWindowMoreTrigger: View {
     let timelineTop: CGFloat
     let taskKey: [String?]?
+    /// 用户滚动停止序号：每次手势一段，窗口下沿变化重启 task 也不会自动连发。
+    let scrollSettled: Int
     let load: () async -> Void
 
     @State internal var near = false
+    @State private var firedSettled = -1
+
+    private var fireKey: String? {
+        guard near else { return nil }
+        let base = taskKey?.map { $0 ?? "" }.joined(separator: "|") ?? ""
+        return "\(base)|\(scrollSettled)"
+    }
 
     var body: some View {
         return Color.clear
@@ -359,10 +380,11 @@ internal struct ChatWindowMoreTrigger: View {
                 guard height > 0 else { return false }
                 return proxy.frame(in: .global).minY < timelineTop + 2 * height
             } action: { near = $0 }
-            .task(id: near ? taskKey : nil) {
-                guard near else { return }
+            .task(id: fireKey) {
+                guard near, firedSettled != scrollSettled else { return }
                 try? await Task.sleep(for: .milliseconds(60))
-                guard !Task.isCancelled, near else { return }
+                guard !Task.isCancelled, near, firedSettled != scrollSettled else { return }
+                firedSettled = scrollSettled
                 await load()
             }
             .accessibilityHidden(true)
