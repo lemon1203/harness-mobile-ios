@@ -55,7 +55,7 @@ extension ChatView {
                 guard followBottom, !isJumpScrolling else { return }
                 scrollToBottom(proxy, animated: animated)
             })
-            .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { timelineTop = $0 }
+            .onGeometryChange(for: CGFloat.self, of: { $0.frame(in: .global).minY }, action: { timelineTop = $0 })
             // 用户手指一开始拖动时间线（任何方向，尤其上滑翻更早消息）即自动收起键盘，
             // 由 HMChatDragKeyboardDismissBridge 监听主 UIScrollView pan 的 .began；
             // 不再用 .scrollDismissesKeyboard(.interactively)（它只在朝键盘方向拖时才收）。
@@ -940,7 +940,7 @@ extension ChatView {
             }
             let attempts = reset ? 3 : 1
             for attempt in 0..<attempts {
-                if observedTailLayout, let scroll, timeline.atEnd { break }
+                if observedTailLayout, timeline.atEnd { break }
                 if animated, !reduceMotion {
                     withAnimation(.easeOut(duration: 0.2)) {
                         proxy.scrollTo(chatBottomAnchorID, anchor: .bottom)
@@ -953,7 +953,7 @@ extension ChatView {
                 guard attempt + 1 < attempts else { break }
                 do { try await Task.sleep(for: .milliseconds(32)) } catch { return }
                 scroll?.layoutIfNeeded()
-                if observedTailLayout, let scroll, timeline.atEnd { break }
+                if observedTailLayout, timeline.atEnd { break }
                 await Task.yield()
             }
         }

@@ -173,13 +173,17 @@ final class RemoteConnectionState: ObservableObject {
             currentLineProbe = .failed("地址无效")
             return
         }
+        let token = loadToken
         currentLineProbe = .measuring
         let instanceId = profile.instanceId ?? AIHubPairedCredentials.load(profileID: profile.id.uuidString)?.instanceId
         switch await AIHubDirectClient.probeHealth(baseURL: url, instanceId: instanceId) {
         case .success(let ms):
+            // 探测期间若已切线/重连（loadToken 轮换），丢弃过期结果，避免写错当前线路延迟。
+            guard loadToken == token else { return }
             currentLineProbe = .ok(ms)
             recordLatency(ms)
         case .failure(let error):
+            guard loadToken == token else { return }
             currentLineProbe = .failed(Self.shortProbeFailure(error))
         }
     }
@@ -228,7 +232,9 @@ final class RemoteConnectionState: ObservableObject {
         bestAutoProbe = .measuring
         let instanceId = profile.instanceId ?? AIHubPairedCredentials.load(profileID: profile.id.uuidString)?.instanceId
         let probes = await Self.probeLines(lines, instanceId: instanceId)
-        guard autoSelectGeneration == token, !Task.isCancelled else { return }
+        // 探测期间用户可能手动固定线路：以 registry 最新 lineMode 为准，绝不覆盖手动选择。
+        guard autoSelectGeneration == token, !Task.isCancelled,
+              registry.profiles.first(where: { $0.id == profile.id })?.lineMode == .automatic else { return }
 
         func reachable(_ pool: [RemoteNetworkLine]) -> [(line: RemoteNetworkLine, ms: Int)] {
             return pool.compactMap { line -> (line: RemoteNetworkLine, ms: Int)? in

@@ -67,7 +67,10 @@ private extension UIColor {
 }
 
 enum HMMetrics {
+    /// 输入/小标签用 radiusS 10；内嵌卡/well/sheet 内卡/工具面板条目用 radiusM 18；页面级分组卡用 radiusL 22。
+    /// 14/15/16/20 不再用于卡片。
     static let radiusS: CGFloat = 10
+    static let radiusM: CGFloat = 18
     static let radiusL: CGFloat = 22
     static let pagePadding: CGFloat = 16
     static let readableWidth: CGFloat = 760
@@ -307,11 +310,18 @@ struct HMGlassChromeButton: View {
 }
 
 /// 自定义 chrome 单层玻璃胶囊（模式/标题/浮层容器）。
+/// `interactive` 默认 false 保持既有外观；true 时启用可交互玻璃效果。
 struct HMGlassCapsuleModifier: ViewModifier {
+    var interactive: Bool = false
+
     @ViewBuilder
     func body(content: Content) -> some View {
         if #available(iOS 26.0, *) {
-            content.glassEffect(.regular, in: Capsule())
+            if interactive {
+                content.glassEffect(.regular.interactive(), in: Capsule())
+            } else {
+                content.glassEffect(.regular, in: Capsule())
+            }
         } else {
             content.background(.ultraThinMaterial, in: Capsule())
         }
@@ -336,6 +346,7 @@ struct HMGlassContainerModifier: ViewModifier {
 /// 原生底部 Sheet（会话信息卡 / Agent 权限卡 / 模型卡）统一排版指标。
 /// 三者共用原生 sheet 表面、宽度与行胶囊规格，不叠加自绘玻璃容器。
 enum HMSheetMetrics {
+    /// NavigationStack sheet 页面容器；三张自适应面板沿用 18/28/24 不动。
     static let horizontalPadding: CGFloat = 18
     static let topPadding: CGFloat = 28
     static let bottomPadding: CGFloat = 24
@@ -343,6 +354,12 @@ enum HMSheetMetrics {
     static let rowCornerRadius: CGFloat = 20
     static let rowMinHeight: CGFloat = 48
     static let rowHorizontalPadding: CGFloat = 16
+
+    /// NavigationStack sheet 页面容器排版指标。
+    static let pageHorizontalPadding: CGFloat = 16
+    static let pageTopPadding: CGFloat = 12
+    static let pageBottomPadding: CGFloat = 24
+    static let sectionSpacing: CGFloat = 16
 }
 
 /// 上述三张原生 Sheet 的行胶囊底色：与系统 sheet 材质叠加，仅用于区分可点行。
@@ -369,12 +386,13 @@ extension View {
     }
 }
 
-/// 单色小图标（原方形彩色底板已去掉，改为 iOS 原生克制的图标列）。
+/// 单色小图标（glyph-only 无底板；原方形彩色底板已去掉，改为 iOS 原生克制的图标列）。
+/// 三档：行档 HMSettingGlyph 16/22 列、卡片档 32/14、空态档 58/24；26/28/30/34/38/52 不再新增。
 struct HMIconTile: View {
     let systemName: String
     var tint: Color = HMColor.accent
-    var size: CGFloat = 34
-    var iconSize: CGFloat = 15
+    var size: CGFloat = 32
+    var iconSize: CGFloat = 14
 
     var body: some View {
         Image(systemName: systemName)
@@ -466,6 +484,7 @@ struct HMNotice: View {
     let text: String
     var tone: Tone = .info
     var icon: String? = nil
+    var onClose: (() -> Void)? = nil
 
     private var tint: Color {
         switch tone {
@@ -498,6 +517,18 @@ struct HMNotice: View {
                 .lineSpacing(2)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
+            if let onClose {
+                Button(action: onClose) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 8, weight: .bold))
+                        .foregroundStyle(HMColor.textSecondary)
+                        .frame(width: 26, height: 26)
+                        .background(HMColor.fillSoft, in: Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(HMScaleButtonStyle())
+                .accessibilityLabel("关闭提示")
+            }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)

@@ -163,14 +163,14 @@ struct ProvidersView: View {
             openEditor(provider)
         } label: {
             HStack(spacing: 12) {
-                HMIconTile(systemName: "shippingbox.fill", tint: HMColor.accent, size: 38, iconSize: 16)
+                HMIconTile(systemName: "shippingbox.fill", tint: HMColor.accent, size: 32, iconSize: 14)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(provider.displayName)
                         .font(.system(size: 15.5, weight: .semibold))
                         .foregroundStyle(HMColor.textPrimary)
                         .lineLimit(1)
                     Text("\(provider.models.count) 个模型 · \(provider.baseURL)")
-                        .font(.system(size: 12, weight: .medium))
+                        .font(.system(size: 12.5, weight: .regular))
                         .foregroundStyle(HMColor.textSecondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -178,10 +178,10 @@ struct ProvidersView: View {
                 Spacer(minLength: 6)
                 HMBadge(text: "\(provider.models.count)", tint: HMColor.accent)
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 11, weight: .bold))
+                    .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(HMColor.textTertiary)
             }
-            .padding(13)
+            .padding(14)
             .hmCard(radius: 18, fill: HMColor.surface, shadow: false)
             .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         }
@@ -227,14 +227,14 @@ struct ProvidersView: View {
             openOfficialDeepSeekEditor()
         } label: {
             HStack(spacing: 12) {
-                HMIconTile(systemName: "sparkles", tint: HMColor.accent, size: 38, iconSize: 16)
+                HMIconTile(systemName: "sparkles", tint: HMColor.accent, size: 32, iconSize: 14)
                 VStack(alignment: .leading, spacing: 3) {
                     Text("DeepSeek 官方")
                         .font(.system(size: 15.5, weight: .semibold))
                         .foregroundStyle(HMColor.textPrimary)
                         .lineLimit(1)
                     Text(subtitle)
-                        .font(.system(size: 12, weight: .medium))
+                        .font(.system(size: 12.5, weight: .regular))
                         .foregroundStyle(HMColor.textSecondary)
                         .lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
@@ -243,10 +243,10 @@ struct ProvidersView: View {
                 HMBadge(text: configured ? "\(modelCount)" : "未配置",
                         tint: configured ? HMColor.accent : HMColor.textSecondary)
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 11, weight: .bold))
+                    .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(HMColor.textTertiary)
             }
-            .padding(13)
+            .padding(14)
             .hmCard(radius: 18, fill: HMColor.surface, shadow: false)
             .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         }

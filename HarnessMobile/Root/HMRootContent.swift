@@ -164,10 +164,10 @@ struct HMRootContentView: View {
 
     private var modelSetupCard: some View {
         HStack(alignment: .top, spacing: 10) {
-            HMIconTile(systemName: "sparkles", tint: HMColor.accent, size: 30, iconSize: 12)
+            HMIconTile(systemName: "sparkles", tint: HMColor.accent, size: 32, iconSize: 14)
             VStack(alignment: .leading, spacing: 5) {
                 Text("还没有可用模型")
-                    .font(.system(size: 14.5, weight: .semibold))
+                    .font(.system(size: 15.5, weight: .semibold))
                     .foregroundStyle(HMColor.textPrimary)
                 Text("引擎已启动；请添加 DeepSeek 官方 API Key 或自定义模型供应商后开始发送消息。")
                     .font(.system(size: 12.5, weight: .regular))
@@ -184,26 +184,23 @@ struct HMRootContentView: View {
                             .font(.system(size: 10, weight: .bold))
                     }
                     .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(HMColor.accent)
+                    .foregroundStyle(HMColor.textPrimary)
                     .padding(.horizontal, 12)
-                    .frame(height: 34)
-                    .background(HMColor.accentSoft, in: Capsule())
+                    .frame(height: 32)
+                    .background(HMColor.textPrimary.opacity(0.11), in: Capsule())
                     .contentShape(Capsule())
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("去配置模型")
                 .accessibilityHint("打开模型与供应商，添加 DeepSeek 官方 API Key 或自定义模型供应商")
-                .padding(.top, 1)
             }
             Spacer(minLength: 0)
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(HMColor.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(HMColor.hairline, lineWidth: 0.8)
-        )
+        .background(HMColor.surface, in: RoundedRectangle(cornerRadius: HMMetrics.radiusL, style: .continuous))
     }
 
     // MARK: - 底部：两枚原生融合玻璃胶囊（每格 48×48、图标 22pt，与顶部搜索圆同量级；左 96：新建工作区+筛选；右 144：连接+扩展+设置）
@@ -238,14 +235,14 @@ struct HMRootContentView: View {
                         HMHaptics.tap()
                         onOpenPairing()
                     }
-                    footerButton(icon: "puzzlepiece.extension.fill",
+                    footerButton(icon: "puzzlepiece.extension",
                                  label: "扩展",
                                  unionID: "rootBottomRight",
                                  namespace: footerRightGlass) {
                         HMHaptics.tap()
                         onOpenExtensions()
                     }
-                    footerButton(icon: "gearshape.fill",
+                    footerButton(icon: "gearshape",
                                  label: "设置",
                                  unionID: "rootBottomRight",
                                  namespace: footerRightGlass) {

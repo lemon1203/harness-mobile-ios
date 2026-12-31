@@ -1,6 +1,6 @@
 # 源码地图（Source Map）
 
-> **快速索引：每个文件负责什么、去哪儿找。** 更新于 2026-12-31（build 115 工作树实测）：**155** 个 App Swift + `HarnessMobileTests/` **8** 个测试 Swift = `check.py` 口径 **163** 个 Swift；App 无 >1,200 行文件。
+> **快速索引：每个文件负责什么、去哪儿找。** 更新于 2026-12-31（build 116 工作树实测）：**156** 个 App Swift + `HarnessMobileTests/` **8** 个测试 Swift = `check.py` 口径 **164** 个 Swift；App 无 >1,200 行文件（最大 `ChatView+Composer.swift` 1104 行，总 55,757 行）。
 > 行数只作体量参考；带 `+` 号的文件（如 `ChatView+Composer.swift`）是从原大文件按职责拆出来的同类型 extension（纯移动）。
 
 ## 1. 一眼定位（按任务找模块）
@@ -24,17 +24,17 @@
 
 ## 2. 文件索引
 
-以下按模块列出 `HarnessMobile/` 下全部 **155** 个 Swift 文件；行数为 2026-12-31 build 115 工作树实测。
+以下按模块列出 `HarnessMobile/` 下全部 **156** 个 Swift 文件；行数为 2026-12-31 实测（build 116 工作树）。
 
 ### 2.1 入口 / 根壳 / 根页 / 全局 UI 基础
 
 | 文件 | 行数 | 职责 |
 |---|---:|---|
 | `HarnessMobileApp.swift` | 115 | App 入口：窗口/外观设置与根控制器安全区 |
-| `ContentView.swift` | 772 | 根视图：来源切换、抽屉/全屏页、通知跳转、启动恢复、选择会话、删除远程档案清草稿 |
+| `ContentView.swift` | 867 | 根视图：来源切换、抽屉/全屏页、通知跳转、启动恢复、选择会话、删除远程档案清草稿 |
 | `Root/HMHalfDrawerContainer.swift` | 754 | 半页抽屉容器：safe area、键盘隔离、抽屉手势动画 |
 | `Root/HMRootHeader.swift` | 441 | 根页头部：搜索状态与标题行/搜索胶囊 |
-| `Root/HMRootContent.swift` | 281 | 根内容区：工作区/本机/远程列表 + 底部胶囊 |
+| `Root/HMRootContent.swift` | 278 | 根内容区：工作区/本机/远程列表 + 底部胶囊 |
 | `Root/HMRootRemoteWorkspaceList.swift` | 984 | 远程工作区/会话列表视图（只读 + 归档恢复等） |
 | `Root/HMRootTypes.swift` | 59 | 根页数据类型：来源/归档筛选/持久化 |
 | `Root/HMRootLastChatStore.swift` | 50 | 上次会话记录（仅 id，不存正文/凭据） |
@@ -44,7 +44,7 @@
 | `LaunchStatusView.swift` | 128 | 启动/连接状态视图 |
 | `InteractivePopGesture.swift` | 430 | 全屏页左缘右滑返回（UIKit 交互手势） |
 | `SidebarComponents.swift` | 92 | 本机/远程侧栏共用纯展示组件（搜索/筛选/工作区头/会话行/空提示） |
-| `Theme.swift` | 623 | 主题令牌：颜色/圆角/触感/按压样式/通用按钮与组件 |
+| `Theme.swift` | 654 | 主题令牌：颜色/圆角/触感/按压样式/通用按钮与组件 |
 | `Diagnostics.swift` | 41 | 本机诊断日志读取与脱敏 |
 | `LocalConnectionDiagnostics.swift` | 60 | 本机引擎握手/初始化失败诊断记录（脱敏写 engine.log + UserDefaults 兜底） |
 | `KeychainStore.swift` | 95 | Keychain 存取（API Key/茶话间密码/AI Hub 凭据） |
@@ -158,11 +158,12 @@
 | `AIHubQRScannerScreen.swift` | 85 | 全屏扫码界面 |
 | `AIHubPairingSheet.swift` | 400 | 配对流程 Sheet：扫码/粘贴 → 解析 → 加密配对 → Keychain 保存 → 更新档案 |
 | `RemoteConnectionModels.swift` | 416 | 远程连接领域模型：ConnectionProfile/RemoteConnectionStatus/RemoteSessionRow/WorkspaceGroup/Item/目录/RemoteWriteKey/ActivePrompt |
-| `RemoteConnectionState.swift` | 536 | 远程连接状态主类核心：存储属性/嵌套类型/加载/探测/刷新/加载权限等 |
+| `RemoteConnectionState.swift` | 542 | 远程连接状态主类核心：存储属性/嵌套类型/加载/探测（loadToken stale guard）/自动选线/刷新/加载权限等 |
 | `RemoteConnectionState+WriteActions.swift` | 545 | 统一远程写动作：置顶/重命名/分叉/归档/恢复/删除工作区/新建会话等 |
 | `RemoteConnectionState+Directory.swift` | 188 | 目录根/列表浏览、新建目录、新建工作区 |
 | `ConnectionRegistry.swift` | 175 | 档案注册/状态缓存/线路选择/加载与保存 |
-| `RemoteNetworkLinesSheet.swift` | 225 | 线路测速与手动切换 Sheet |
+| `RemoteNetworkLinesSheet.swift` | 479 | 网络线路 Sheet：Hero 连接卡 + 卡片化自动/线路列表（✓=你的选择、使用中徽标、去关闭钮、重新测速在卡内） |
+| `HMConnectionMonitorCard.swift` | 515 | 远程连接监控 Hero 卡（可复用纯值组件）：点阵 EKG 延迟曲线（Canvas+TimelineView）/ 状态 / 地址·线路 / 重新测速钮 |
 | `RemoteNetworkLines.swift` | 169 | 线路选择模型/探测状态/连接信息解析 |
 
 ### 2.6 设置 / 模型 / 供应商 / 权限
@@ -183,9 +184,9 @@
 | `ModelConfigView.swift` | 391 | 单个模型设置页（显示名/容量/输入/推理等级） |
 | `ModelProviderSupport.swift` | 281 | 容量解析/推理等级草稿/发现模型/Provider schema 支持 |
 | `ModelPanelView.swift` | 359 | 模型与推理面板 Sheet（模型/思考档/团队开关） |
-| `PermissionPickerView.swift` | 211 | Agent 权限选择 Sheet |
+| `PermissionPickerView.swift` | 201 | Agent 权限选择 Sheet |
 | `HMPresetDisplay.swift` | 115 | 预设中文名/说明显示 |
-| `ExtensionsView.swift` | 93 | 扩展 Tab 入口（本机 Agent 扩展） |
+| `ExtensionsView.swift` | 88 | 扩展 Tab 入口（本机 Agent 扩展） |
 
 ### 2.7 会话管理 / 侧栏 / 标签 / 通知
 

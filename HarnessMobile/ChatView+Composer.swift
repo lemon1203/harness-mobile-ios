@@ -425,7 +425,7 @@ extension ChatView {
             showPermissionPicker = true
         } label: {
             HStack(spacing: 4) {
-                HMPermissionGlyph(value: glyphValue, size: 18)
+                HMPermissionGlyph(value: glyphValue, size: 22)
                 if horizontalSizeClass != .compact {
                     Text(displayName)
                         .font(.system(size: 11.5, weight: .medium))
@@ -527,7 +527,7 @@ extension ChatView {
             showPermissionPicker = true
         } label: {
             HStack(spacing: 5) {
-                HMPermissionGlyph(value: store.currentPermission, size: 24)
+                HMPermissionGlyph(value: store.currentPermission, size: 22)
                 Text(store.currentPermissionDisplayName)
                     .font(.system(size: 12.5, weight: .regular))
                     .lineLimit(1)

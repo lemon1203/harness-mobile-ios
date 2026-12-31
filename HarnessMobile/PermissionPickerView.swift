@@ -1,12 +1,14 @@
 import SwiftUI
 
-// MARK: - 权限图标（盾牌 + 语义徽记）
+// MARK: - 权限图标（单色盾牌 + 语义徽记，无底板）
 //
 // read-only       盾牌 + 对勾     仅可查看
 // workspace-write 盾牌 + 铅笔     工作区内修改
 // danger-full-access 盾牌 + 感叹号 完全访问（更高权限，需二次确认）
 // auto / custom   各自语义徽记
-// 所有选项共用固定尺寸的图标底座，文字从同一位置开始，右侧只为当前项显示勾。
+// 单色语言：盾牌为 tint 单色填充（无圆角底板 / 渐变 / 描边），徽记用 onInk（≈画布色）
+// 做反白镂空视觉，深浅色均可读。尺寸收敛为两档：行内 16pt、sheet 行/输入栏控件 22pt；
+// 所有选项共用固定尺寸的图标列，文字从同一位置开始，右侧只为当前项显示勾。
 
 struct HMPermissionStyle {
     let tint: Color
@@ -43,26 +45,14 @@ struct HMPermissionGlyph: View {
     var body: some View {
         let style = HMPermissionStyle(value: value)
         ZStack {
-            RoundedRectangle(cornerRadius: size * 0.30, style: .continuous)
-                .fill(style.tint.opacity(0.12))
             Image(systemName: "shield.fill")
-                .font(.system(size: size * 0.58, weight: .semibold))
-                .foregroundStyle(
-                    LinearGradient(
-                        colors: [style.tint, style.tint.opacity(0.72)],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                )
+                .font(.system(size: size * 0.86, weight: .semibold))
+                .foregroundStyle(style.tint)
             Image(systemName: style.badgeSymbol)
-                .font(.system(size: size * 0.23, weight: .heavy))
+                .font(.system(size: size * 0.34, weight: .heavy))
                 .foregroundStyle(HMColor.onInk)
         }
         .frame(width: size, height: size)
-        .overlay(
-            RoundedRectangle(cornerRadius: size * 0.30, style: .continuous)
-                .strokeBorder(style.tint.opacity(0.18), lineWidth: 0.8)
-        )
         .accessibilityHidden(true)
     }
 }

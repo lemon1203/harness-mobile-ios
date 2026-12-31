@@ -511,7 +511,7 @@ struct SettingsPermissionPage: View {
                 title: option.name,
                 detail: hint,
                 isSelected: isSelected,
-                customIcon: AnyView(HMPermissionGlyph(value: option.value, size: 30)),
+                customIcon: AnyView(HMPermissionGlyph(value: option.value, size: 16)),
                 detailWraps: true
             )
         }

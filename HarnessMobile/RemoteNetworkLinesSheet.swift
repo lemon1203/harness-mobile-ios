@@ -1,7 +1,9 @@
 import SwiftUI
-import UIKit
 
 /// 同一台电脑的直连/自建中转/Cloudflare 候选线路测速与手动切换；仅 /health 匿名探测与本机地址切换。
+///
+/// 语义约定：✓ 只表示「你的选择」（自动模式或手动固定线）；「使用中」徽标 + 左侧竖条
+/// 只表示「当前实际在走的线路」。去掉「关闭」钮，半屏/全屏 sheet 直接下滑关闭。
 struct RemoteNetworkLinesSheet: View {
     let profile: ConnectionProfile
     let registry: ConnectionRegistry
@@ -19,128 +21,361 @@ struct RemoteNetworkLinesSheet: View {
     private var currentURLString: String? { currentProfile.resolvedBaseURL?.absoluteString }
     private var autoRowProbe: RemoteLineProbeState {
         if state.isAutoSelecting { return .measuring }
-        if currentProfile.lineMode == .automatic { return state.bestAutoProbe }
         if isMeasuring { return .measuring }
         let best = lines.compactMap { line -> Int? in
             guard case .ok(let ms) = probes[line.id] else { return nil }
             return ms
         }.min()
-        return best.map { .ok($0) } ?? .idle
+        if let best { return .ok(best) }
+        if currentProfile.lineMode == .automatic {
+            return state.bestAutoProbe
+        }
+        for line in lines {
+            if case .failed(let reason) = probes[line.id] {
+                return .failed(reason)
+            }
+        }
+        return .idle
     }
 
     var body: some View {
-        NavigationStack {
-            List {
-                Section {
-                    autoRow
-                    ForEach(lines) { line in
-                        lineRow(line)
-                    }
-                } header: {
-                    Text("线路选择")
-                } footer: {
-                    Text("线路地址由电脑自动下发（含配对二维码与连接信息）；自动模式优先直连，直连不可达时经自建中转/Cloudflare 兜底，手动模式固定指定线路。不支持裸 TCP 或厂家云中转。")
-                }
-                if let switchError {
-                    Section {
+        return NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    heroCard
+
+                    if let switchError {
                         HMNotice(text: switchError, tone: .error, icon: "exclamationmark.triangle.fill")
                     }
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        HMSectionLabel(title: "线路选择")
+                        linesCard
+                        footerNotes
+                    }
                 }
+                .padding(.horizontal, HMMetrics.pagePadding)
+                .padding(.top, 6)
+                .padding(.bottom, 32)
+                .frame(maxWidth: HMSheetMetrics.maxWidth)
+                .frame(maxWidth: .infinity)
             }
-            .hmFormBackground()
+            .background(HMBackdrop())
+            .tint(HMColor.accent)
             .navigationTitle("网络线路")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { dismiss() }
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        Task { await measureAll() }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                    }
-                    .disabled(isMeasuring)
-                    .accessibilityLabel("重新测速")
-                }
-            }
         }
+        .presentationDragIndicator(.visible)
         .task { await measureAll() }
         .onDisappear { measureTask?.cancel() }
     }
 
-    private var autoRow: some View {
-        let selected = currentProfile.lineMode == .automatic
-        return HStack(spacing: 10) {
-            HMIconTile(systemName: selected ? "checkmark.circle.fill" : "wand.and.stars",
-                       tint: selected ? HMColor.accent : HMColor.textTertiary,
-                       size: 28, iconSize: 15)
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text("自动")
-                        .font(.system(size: 14.5, weight: .semibold))
-                        .foregroundStyle(HMColor.textPrimary)
-                    if state.isAutoSelecting { HMBadge(text: "选择中", tint: HMColor.warning) }
-                }
-                Text("优先直连，直连不可达时经自建中转/Cloudflare 兜底")
-                    .font(.system(size: 11.5))
+    // MARK: - Hero 连接监控卡
+
+    private var heroCard: some View {
+        return HMConnectionMonitorCard(
+            computerName: profile.name,
+            address: currentProfile.displayAddress,
+            routeName: heroRouteName,
+            statusText: heroStatusText,
+            tone: heroTone,
+            latencySamples: state.recentLatencies,
+            baselineLatencyMS: state.rollingLatencyMS,
+            statusSymbol: heroStatusSymbol,
+            isMeasuring: isMeasuring,
+            onMeasure: {
+                Task { await measureAll() }
+            }
+        )
+        .accessibilityIdentifier("remote-network-lines-hero")
+    }
+
+    private var heroRouteName: String {
+        if let currentLine = lines.first(where: { $0.urlString == currentURLString }) {
+            return currentLine.label
+        }
+        return currentProfile.lineMode == .automatic ? "自动选路" : "当前线路"
+    }
+
+    private var heroOnlineLatencyMS: Int? {
+        if let ms = state.rollingLatencyMS { return ms }
+        if case .ok(let ms) = state.currentLineProbe { return ms }
+        return nil
+    }
+
+    private var heroStatusText: String {
+        if state.needsRepair || state.status == .unpaired { return "需重新配对" }
+        if state.status == .connecting || state.isLoading { return "连接中…" }
+        if state.isAutoSelecting { return "选线中…" }
+        switch state.status {
+        case .online:
+            if let ms = heroOnlineLatencyMS { return "在线 · \(ms) ms" }
+            return "在线"
+        case .offline:
+            return "离线"
+        case .disconnected:
+            return "未连接"
+        case .connecting:
+            return "连接中…"
+        case .unpaired:
+            return "需重新配对"
+        }
+    }
+
+    private var heroStatusSymbol: String {
+        if state.needsRepair || state.status == .unpaired { return "lock.slash" }
+        if state.status == .connecting || state.isLoading { return "arrow.triangle.2.circlepath" }
+        if state.isAutoSelecting { return "arrow.left.arrow.right" }
+        switch state.status {
+        case .online:
+            return heroTone == .degraded ? "tortoise.fill" : "waveform.path.ecg"
+        case .offline, .disconnected:
+            return "network.slash"
+        case .connecting:
+            return "arrow.triangle.2.circlepath"
+        case .unpaired:
+            return "lock.slash"
+        }
+    }
+
+    private var heroTone: HMConnectionMonitorTone {
+        if state.needsRepair || state.status == .unpaired { return .repair }
+        if state.status == .connecting || state.isLoading { return .active }
+        if state.isAutoSelecting { return .active }
+        switch state.status {
+        case .online:
+            if let ms = heroOnlineLatencyMS, ms > 200 { return .degraded }
+            return .online
+        case .offline:
+            return .offline
+        case .disconnected:
+            return .idle
+        case .connecting:
+            return .active
+        case .unpaired:
+            return .repair
+        }
+    }
+
+    // MARK: - 线路卡片列表
+
+    private var linesCard: some View {
+        return VStack(spacing: 0) {
+            autoRow
+            HMDivider(leadingInset: 46)
+            ForEach(lines) { line in
+                lineRow(line)
+            }
+        }
+        .background(HMColor.surface)
+        .clipShape(RoundedRectangle(cornerRadius: HMMetrics.radiusL, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: HMMetrics.radiusL, style: .continuous)
+                .strokeBorder(HMColor.hairline, lineWidth: 0.8)
+        }
+    }
+
+    private var footerNotes: some View {
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 5) {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(HMColor.accent)
+                    .accessibilityHidden(true)
+                Text("你的选择")
+                    .foregroundStyle(HMColor.textSecondary)
+                Text("·")
+                    .foregroundStyle(HMColor.textTertiary)
+                Text("「使用中」与左侧竖条为当前实际线路")
                     .foregroundStyle(HMColor.textSecondary)
             }
-            Spacer(minLength: 6)
-            Text(autoRowProbe.displayText)
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(autoRowProbe.tint)
+            .font(.system(size: 11.5))
+            .accessibilityElement(children: .combine)
+
+            Text("线路地址由电脑自动下发（含配对二维码与连接信息）；自动模式优先直连，直连不可达时经自建中转/Cloudflare 兜底，手动模式固定指定线路。不支持裸 TCP 或厂家云中转。")
+                .font(.system(size: 12))
+                .foregroundStyle(HMColor.textTertiary)
+                .lineSpacing(3)
+                .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(.vertical, 6)
-        .contentShape(Rectangle())
-        .onTapGesture { chooseAutomatic() }
-        .accessibilityLabel("自动，优先直连，直连不可达时经自建中转/Cloudflare 兜底\(selected ? "，已选中" : "")")
+        .padding(.horizontal, 4)
+        .padding(.top, 2)
+    }
+
+    private var autoRow: some View {
+        let selected = currentProfile.lineMode == .automatic
+        return Button {
+            chooseAutomatic()
+        } label: {
+            HStack(spacing: 11) {
+                selectionGlyph(isSelected: selected)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("自动")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(HMColor.textPrimary)
+                    Text("优先直连，直连不可达时经自建中转/Cloudflare 兜底")
+                        .font(.system(size: 12))
+                        .foregroundStyle(HMColor.textSecondary)
+                        .lineSpacing(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 8)
+                HStack(spacing: 6) {
+                    if state.isAutoSelecting || autoRowProbe == .measuring {
+                        ProgressView()
+                            .progressViewStyle(.circular)
+                            .controlSize(.mini)
+                            .tint(HMColor.textSecondary)
+                            .accessibilityHidden(true)
+                    }
+                    Text(autoProbeText)
+                        .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(probeTint(autoRowProbe))
+                        .lineLimit(1)
+                }
+                .fixedSize()
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 13)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("自动，优先直连，直连不可达时经自建中转/Cloudflare 兜底")
+        .accessibilityValue(selected ? "已选中，\(autoProbeText)" : autoProbeText)
+        .accessibilityAddTraits(selected ? [.isSelected] : [])
+    }
+
+    private var autoProbeText: String {
+        if state.isAutoSelecting { return "选线中…" }
+        return autoRowProbe.displayText
     }
 
     @ViewBuilder
     private func lineRow(_ line: RemoteNetworkLine) -> some View {
         let isCurrent = line.urlString == currentURLString
+        let isPinned = currentProfile.lineMode == .manual && isCurrent
         let probe = probes[line.id] ?? .idle
         let canSelect = !isCurrent && probe.isReachable
-        HStack(spacing: 10) {
-            HMIconTile(systemName: isCurrent ? "checkmark.circle.fill" : "network",
-                       tint: isCurrent ? HMColor.accent : HMColor.textTertiary,
-                       size: 28, iconSize: 15)
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(line.label)
-                        .font(.system(size: 14.5, weight: .semibold))
-                        .foregroundStyle(HMColor.textPrimary)
-                        .lineLimit(1)
-                    if isCurrent { HMBadge(text: "当前", tint: HMColor.accent) }
+        VStack(spacing: 0) {
+            if isCurrent {
+                lineRowContent(line, probe: probe, isPinned: isPinned, canSelect: canSelect)
+            } else {
+                Button {
+                    select(line, probe: probe)
+                } label: {
+                    lineRowContent(line, probe: probe, isPinned: isPinned, canSelect: canSelect)
                 }
-                Text(line.displayAddress)
-                    .font(.system(size: 12, weight: .medium, design: .monospaced))
-                    .foregroundStyle(HMColor.textSecondary)
+                .buttonStyle(.plain)
+                .disabled(!canSelect)
+                .accessibilityLabel("切换到 \(line.label) \(line.displayAddress)")
+                .accessibilityValue(probe.displayText)
+                .accessibilityHint(canSelect ? "切换后手动固定该线路" : Self.unavailableReason(probe))
+            }
+            if line.id != lines.last?.id {
+                HMDivider(leadingInset: 46)
+            }
+        }
+        .background(isCurrent ? HMColor.fillSoft : Color.clear)
+        .overlay(alignment: .leading) {
+            if isCurrent {
+                Capsule()
+                    .fill(HMColor.accent)
+                    .frame(width: 3)
+                    .padding(.vertical, 14)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func lineRowContent(
+        _ line: RemoteNetworkLine,
+        probe: RemoteLineProbeState,
+        isPinned: Bool,
+        canSelect: Bool
+    ) -> some View {
+        let isCurrent = line.urlString == currentURLString
+        HStack(alignment: .center, spacing: 11) {
+            selectionGlyph(isSelected: isPinned)
+            lineTextColumn(line, probe: probe, isCurrent: isCurrent)
+            Spacer(minLength: 8)
+            lineTrailing(probe: probe, isCurrent: isCurrent, canSelect: canSelect)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .contentShape(Rectangle())
+    }
+
+    private func lineTextColumn(
+        _ line: RemoteNetworkLine,
+        probe: RemoteLineProbeState,
+        isCurrent: Bool
+    ) -> some View {
+        return VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                Text(line.label)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(HMColor.textPrimary)
                     .lineLimit(1)
-                if let helper = line.kind?.helperText {
-                    Text(helper)
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(HMColor.textTertiary)
-                }
-                if !isCurrent && !probe.isReachable {
-                    Text(Self.unavailableReason(probe))
-                        .font(.system(size: 11))
-                        .foregroundStyle(HMColor.textTertiary)
+                if isCurrent {
+                    inUseBadge
                 }
             }
-            Spacer(minLength: 6)
+            Text(line.displayAddress)
+                .font(.system(size: 12, design: .monospaced))
+                .foregroundStyle(HMColor.textSecondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            if let helper = line.kind?.helperText, helper != line.label, !helper.isEmpty {
+                Text(helper)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(HMColor.textTertiary)
+                    .lineLimit(2)
+            }
+            if !isCurrent && !probe.isReachable {
+                Text(Self.unavailableReason(probe))
+                    .font(.system(size: 11))
+                    .foregroundStyle(HMColor.textTertiary)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private var inUseBadge: some View {
+        return HStack(spacing: 4) {
+            Circle()
+                .fill(HMColor.success)
+                .frame(width: 5, height: 5)
+                .accessibilityHidden(true)
+            Text("使用中")
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(HMColor.textPrimary)
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 2)
+        .background(HMColor.fillStrong, in: Capsule())
+        .fixedSize()
+    }
+
+    private func lineTrailing(
+        probe: RemoteLineProbeState,
+        isCurrent: Bool,
+        canSelect: Bool
+    ) -> some View {
+        return VStack(alignment: .trailing, spacing: 6) {
             Text(probe.displayText)
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(probe.tint)
+                .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                .foregroundStyle(probeTint(probe))
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
             if isCurrent {
                 if currentProfile.lineMode == .automatic {
                     Button {
                         lockCurrent()
                     } label: {
                         Text("手动固定")
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(HMColor.accent)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(HMColor.textPrimary)
                             .padding(.horizontal, 10)
                             .frame(height: 28)
                             .background(HMColor.control, in: Capsule())
@@ -149,24 +384,43 @@ struct RemoteNetworkLinesSheet: View {
                     .accessibilityLabel("手动固定当前线路")
                 }
             } else {
-                Button {
-                    select(line, probe: probe)
-                } label: {
-                    Text("切换")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(canSelect ? HMColor.onInk : HMColor.textTertiary)
-                        .padding(.horizontal, 11)
-                        .frame(height: 28)
-                        .background(canSelect ? AnyShapeStyle(HMColor.ink) : AnyShapeStyle(HMColor.control), in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .disabled(!canSelect)
-                .accessibilityLabel("切换到 \(line.label) \(line.displayAddress)")
+                switchCapsule(canSelect: canSelect)
             }
         }
-        .padding(.vertical, 4)
-        .contentShape(Rectangle())
-        .onTapGesture { if canSelect { select(line, probe: probe) } }
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private func switchCapsule(canSelect: Bool) -> some View {
+        return Text("切换")
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(canSelect ? HMColor.onInk : HMColor.textTertiary)
+            .padding(.horizontal, 12)
+            .frame(height: 28)
+            .background(canSelect ? HMColor.ink : HMColor.control, in: Capsule())
+            .opacity(canSelect ? 1 : 0.72)
+    }
+
+    private func selectionGlyph(isSelected: Bool) -> some View {
+        return Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+            .font(.system(size: isSelected ? 18 : 17, weight: .medium))
+            .foregroundStyle(isSelected ? HMColor.accent : HMColor.textTertiary.opacity(0.55))
+            .frame(width: 22, height: 22)
+            .accessibilityHidden(true)
+    }
+
+    private func latencyTint(_ ms: Int) -> Color {
+        if ms <= 80 { return HMColor.success }
+        if ms <= 200 { return HMColor.warning }
+        return HMColor.danger
+    }
+
+    private func probeTint(_ probe: RemoteLineProbeState) -> Color {
+        switch probe {
+        case .ok(let ms): return latencyTint(ms)
+        case .failed: return HMColor.danger
+        case .measuring: return HMColor.textSecondary
+        case .idle: return HMColor.textTertiary
+        }
     }
 
     private static func unavailableReason(_ probe: RemoteLineProbeState) -> String {

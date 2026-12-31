@@ -10,6 +10,12 @@ struct ContentView: View {
         let generation: UUID
     }
 
+    /// Task 是值类型，用类包装持有身份以便并发触发按 profile 合并同一个选线 Task。
+    private final class AutoSelectRun {
+        let task: Task<Void, Never>
+        init(task: Task<Void, Never>) { self.task = task }
+    }
+
     @StateObject private var node = NodeHost.shared
     @StateObject private var chat = ConversationStore()
     @StateObject private var registry = ConnectionRegistry()
@@ -32,6 +38,9 @@ struct ContentView: View {
     @State private var localNavigationToken = 0
     @State private var localDraftInFlight = false
     @State private var drawerCloseToken = 0
+    /// 自动选线按 profile 合并并发触发；周期 /health 探测 Task 句柄（切后台/切源/退出时取消）。
+    @State private var autoSelectTasks: [UUID: AutoSelectRun] = [:]
+    @State private var healthProbeTask: Task<Void, Never>?
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @EnvironmentObject private var taskNotifications: TaskNotificationCoordinator
@@ -55,6 +64,9 @@ struct ContentView: View {
     private func handleScenePhaseChange(_ phase: ScenePhase) {
         if phase == .active {
             Task { @MainActor in await taskNotifications.refreshPermission() }
+            startHealthProbeIfNeeded(source: selectedSource, phase: phase)
+        } else {
+            stopHealthProbe()
         }
         guard phase == .active, engineReady else { return }
         node.requestListenerCheck()
@@ -151,6 +163,7 @@ struct ContentView: View {
         let state = registry.state(for: profileID)
         Task { @MainActor in
             await ensureLoaded(profile: profile)
+            await autoSelectHandled(profileID: profile.id)
             guard !Task.isCancelled else { endLocalNavigation(navToken); return }
             guard state.status == .online, !state.needsRepair,
                   let row = state.sessions.first(where: { $0.id == sessionID }) else {
@@ -230,9 +243,10 @@ struct ContentView: View {
     private func handleSelectedSourceChange(_ source: HMRootSource) {
         remoteDraftRequest = nil
         HMRootSourcePersistence.save(source)
+        startHealthProbeIfNeeded(source: source, phase: scenePhase)
         guard case .remote(let id) = source,
               let profile = registry.profiles.first(where: { $0.id == id }) else { return }
-        Task { await loadAndProbe(profile: profile) }
+        Task { @MainActor in await loadAndProbe(profile: profile) }
     }
 
     private func handleProfileIDsChange(_ oldIDs: [UUID], _ ids: [UUID]) {
@@ -360,6 +374,14 @@ struct ContentView: View {
         }
         .onChange(of: registry.profiles.map(\.id)) { oldIDs, ids in
             handleProfileIDsChange(oldIDs, ids)
+        }
+        .onChange(of: linesProfileID) { oldID, newID in
+            guard let id = oldID, newID == nil else { return }
+            // 线路页关闭后若仍是自动模式，补一次自动选线（手动固定会被 coordinator 直接忽略）。
+            Task { @MainActor in await autoSelectHandled(profileID: id) }
+        }
+        .onDisappear {
+            stopHealthProbe()
         }
         .sheet(item: $addWorkspacePresentation) { presentation in
             addWorkspaceSheetContent(presentation)
@@ -608,6 +630,7 @@ struct ContentView: View {
         cancelScheduledDrawerClose()
         let token = drawerCloseToken
         await ensureLoaded(profile: profile)
+        await autoSelectHandled(profileID: profile.id)
         let state = registry.state(for: profile.id)
         guard !Task.isCancelled, token == drawerCloseToken else { return }
         if state.status == .online, !state.needsRepair,
@@ -643,18 +666,90 @@ struct ContentView: View {
         }
     }
 
+    /// 自动选线统一协调入口：仅 automatic 模式触发；手动固定绝不探测候选/不切换。
+    /// 同一 profile 的并发触发共享同一 Task，且只由显式时机调用，不在 load 完成回调里递归。
+    @MainActor
+    @discardableResult
+    private func autoSelectHandled(profileID: UUID) async -> Bool {
+        guard let latest = registry.profiles.first(where: { $0.id == profileID }),
+              latest.lineMode == .automatic else { return false }
+        if let existing = autoSelectTasks[profileID] {
+            await existing.task.value
+            return true
+        }
+        let state = registry.state(for: profileID)
+        if state.isAutoSelecting { return true }
+        // 并发 load 在途时短暂等待其收尾，避免吞掉一次自动选线（有界最多 4s）。
+        for _ in 0..<40 where state.isLoading {
+            try? await Task.sleep(for: .milliseconds(100))
+            if Task.isCancelled { return true }
+            if state.isAutoSelecting { return true }
+        }
+        guard !state.isLoading, !state.isAutoSelecting,
+              let current = registry.profiles.first(where: { $0.id == profileID }),
+              current.lineMode == .automatic else { return true }
+        if let existing = autoSelectTasks[profileID] {
+            await existing.task.value
+            return true
+        }
+        let registryRef = registry
+        let task = Task { @MainActor in
+            await state.autoSelectBestLine(profile: current, registry: registryRef)
+        }
+        let run = AutoSelectRun(task: task)
+        autoSelectTasks[profileID] = run
+        await task.value
+        if autoSelectTasks[profileID] === run { autoSelectTasks[profileID] = nil }
+        return true
+    }
+
+    @MainActor
+    private func stopHealthProbe() {
+        healthProbeTask?.cancel()
+        healthProbeTask = nil
+    }
+
+    /// 前台选中的远程电脑每 ~2s 轻量 /health 探测：仅更新 currentLineProbe / recentLatencies，
+    /// 不触发整包 load 或自动选线；切后台/切本机/换电脑/退出均取消旧 Task。
+    @MainActor
+    private func startHealthProbeIfNeeded(source: HMRootSource, phase: ScenePhase) {
+        stopHealthProbe()
+        guard phase == .active,
+              case .remote(let profileID) = source,
+              registry.profiles.contains(where: { $0.id == profileID }) else { return }
+        let registryRef = registry
+        let state = registryRef.state(for: profileID)
+        guard !state.needsRepair else { return }
+        let task = Task { @MainActor [weak state, weak registryRef] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(2))
+                guard !Task.isCancelled, let state, let registryRef,
+                      let latest = registryRef.profiles.first(where: { $0.id == profileID }),
+                      registryRef.state(for: profileID) === state,
+                      !state.needsRepair else { return }
+                if state.isLoading || state.isAutoSelecting { continue }
+                await state.probeCurrentLine(profile: latest)
+            }
+        }
+        healthProbeTask = task
+    }
+
     @MainActor
     private func loadAndProbe(profile: ConnectionProfile) async {
         await ensureLoaded(profile: profile)
+        guard !Task.isCancelled else { return }
+        // 自动模式先按实时候选选线（含 load 离线/当前线失败时尝试其它线）；手动模式照旧探测当前线。
+        if await autoSelectHandled(profileID: profile.id) { return }
         let state = registry.state(for: profile.id)
-        guard state.status == .online else { return }
-        await state.probeCurrentLine(profile: profile)
+        guard state.status == .online,
+              let latest = registry.profiles.first(where: { $0.id == profile.id }) else { return }
+        await state.probeCurrentLine(profile: latest)
     }
 
     private func retrySelectedRemote() {
         guard case .remote(let id) = selectedSource,
               let profile = registry.profiles.first(where: { $0.id == id }) else { return }
-        Task { await loadAndProbe(profile: profile) }
+        Task { @MainActor in await loadAndProbe(profile: profile) }
     }
 
     /// 根页左下「新建工作区」按当前来源分流：本机走本地 AddWorkspaceView，远程只走远程专用 Sheet，绝不回落本机。
