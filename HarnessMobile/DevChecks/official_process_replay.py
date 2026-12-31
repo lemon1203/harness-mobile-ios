@@ -220,13 +220,69 @@ def order_process_entries(items, steps):
             continue
         if item.get("role") != "assistant":
             continue
-        for _, step in steps_by_seq.get(item["seq"], []):
-            key = step_key(step)
+        raw_steps = [step for _, step in steps_by_seq.get(item["seq"], [])]
+        blocks = item.get("blocks") or []
+        # build 128：按 item.blocks 内容块顺序交织（think 先出；text→reply；tool-call 按 callId 匹配，
+        # ask_user_question / callId 非空但匹配不到 → 跳过不占位；缺 callId 的块才顺序兜底；
+        # 未匹配任何 block 的步骤在第一条 text reply 之前补出）。
+        consumed = [False] * len(raw_steps)
+        reserved = [False] * len(raw_steps)
+        block_match = {}
+
+        def emit_step(index):
+            consumed[index] = True
+            key = step_key(raw_steps[index])
             if key not in used:
                 used.add(key)
-                append_step(step)
-        if item.get("text"):
-            entries.append(("reply", item["seq"]))
+                append_step(raw_steps[index])
+
+        for index, step in enumerate(raw_steps):
+            if step.get("kind") == "think":
+                emit_step(index)
+        for block_index, block in enumerate(blocks):
+            if block.get("type") != "toolCall" or block.get("name") == "ask_user_question":
+                continue
+            cid = block.get("callId") or ""
+            match = None
+            if cid:
+                for index, step in enumerate(raw_steps):
+                    if (not consumed[index] and not reserved[index]
+                            and step.get("kind", "tool") != "think"
+                            and (step.get("callId") or "") == cid):
+                        match = index
+                        break
+            else:
+                for index, step in enumerate(raw_steps):
+                    if not consumed[index] and not reserved[index] and step.get("kind", "tool") != "think":
+                        match = index
+                        break
+            if match is not None:
+                reserved[match] = True
+                block_match[block_index] = match
+        unmatched_emitted = [False]
+
+        def emit_unmatched():
+            if unmatched_emitted[0]:
+                return
+            unmatched_emitted[0] = True
+            for index in range(len(raw_steps)):
+                if not consumed[index] and not reserved[index]:
+                    emit_step(index)
+
+        for block_index, block in enumerate(blocks):
+            btype = block.get("type")
+            if btype == "text":
+                if item.get("text") and block.get("text"):
+                    emit_unmatched()
+                    entries.append(("reply", item["seq"]))
+            elif btype == "toolCall":
+                matched = block_match.get(block_index)
+                if matched is not None and not consumed[matched]:
+                    emit_step(matched)
+        emit_unmatched()
+        for index in range(len(raw_steps)):
+            if not consumed[index]:
+                emit_step(index)
     flush_before(None)
     return entries
 
@@ -380,8 +436,10 @@ def main():
 
     # ---- build 126：步骤按 seq 插到所属回复之前，thin 快照下最终回复之后不再残留过程组 ----
     full_items = [{"seq": 10, "role": "user"},
-                  {"seq": 11, "role": "assistant", "text": "r1"},
-                  {"seq": 12, "role": "assistant", "text": "r2"}]
+                  {"seq": 11, "role": "assistant", "text": "r1",
+                   "blocks": [{"type": "toolCall"}, {"type": "text", "text": "r1"}]},
+                  {"seq": 12, "role": "assistant", "text": "r2",
+                   "blocks": [{"type": "toolCall"}, {"type": "text", "text": "r2"}]}]
     full_steps = [{"seq": 11, "index": 0, "kind": "tool"},
                   {"seq": 12, "index": 0, "kind": "tool"}]
     check("full history: seq-matched steps stay before their own reply (existing order unchanged)",
@@ -390,8 +448,10 @@ def main():
               ("step", "tool", 12, 0), ("reply", 12)])
 
     thin_items = [{"seq": 653, "role": "user"},
-                  {"seq": 662, "role": "assistant", "text": "final-1"},
-                  {"seq": 675, "role": "assistant", "text": "final-2"}]
+                  {"seq": 662, "role": "assistant", "text": "final-1",
+                   "blocks": [{"type": "toolCall"}, {"type": "text", "text": "final-1"}]},
+                  {"seq": 675, "role": "assistant", "text": "final-2",
+                   "blocks": [{"type": "text", "text": "final-2"}]}]
     thin_steps = [{"seq": seq, "index": i, "kind": "tool"}
                   for i, seq in enumerate([605, 610, 655, 662, 668])]
     thin_entries = order_process_entries(thin_items, thin_steps)
@@ -412,31 +472,37 @@ def main():
     same_seq_steps = [{"seq": 20, "index": 1, "kind": "tool", "callId": "b"},
                       {"seq": 20, "index": 0, "kind": "tool", "callId": "a"}]
     check("same seq keeps stepsBySeq index order (index 0 before index 1) before the reply",
-          order_process_entries([{"seq": 20, "role": "assistant", "text": "r"}], same_seq_steps) == [
+          order_process_entries([{"seq": 20, "role": "assistant", "text": "r",
+                                  "blocks": [{"type": "toolCall"}, {"type": "toolCall"},
+                                             {"type": "text", "text": "r"}]}], same_seq_steps) == [
               ("step", "tool", 20, 0), ("step", "tool", 20, 1), ("reply", 20)])
 
     trailing_steps = [{"seq": 42, "index": 0, "kind": "tool"},
                       {"seq": 35, "index": 0, "kind": "tool"}]
     check("steps after the last item flush at tail in ascending seq order",
-          order_process_entries([{"seq": 30, "role": "assistant", "text": "r"}], trailing_steps) == [
+          order_process_entries([{"seq": 30, "role": "assistant", "text": "r",
+                                  "blocks": [{"type": "text", "text": "r"}]}], trailing_steps) == [
               ("reply", 30), ("step", "tool", 35, 0), ("step", "tool", 42, 0)])
 
     check("seqless steps still prepend (existing behaviour preserved)",
           order_process_entries(
-              [{"seq": 1, "role": "assistant", "text": "r"}],
+              [{"seq": 1, "role": "assistant", "text": "r",
+                "blocks": [{"type": "toolCall"}, {"type": "text", "text": "r"}]}],
               [{"seq": None, "index": 0, "kind": "think"},
                {"seq": 1, "index": 0, "kind": "tool"}]) == [
               ("step", "think", None, 0), ("step", "tool", 1, 0), ("reply", 1)])
     check("mirror dedupe matches Swift raw.callId ?? \"\" (explicit None equals empty)",
           order_process_entries(
-              [{"seq": 30, "role": "assistant", "text": "r"}],
+              [{"seq": 30, "role": "assistant", "text": "r",
+                "blocks": [{"type": "toolCall"}, {"type": "text", "text": "r"}]}],
               [{"seq": 30, "index": 0, "kind": "tool", "callId": None},
                {"seq": 30, "index": 0, "kind": "tool", "callId": ""}]) == [
               ("step", "tool", 30, 0), ("reply", 30)])
 
     retry_items = [{"seq": 50, "role": "user"},
                    {"seq": 60, "kind": "retry"},
-                   {"seq": 70, "role": "assistant", "text": "r"}]
+                   {"seq": 70, "role": "assistant", "text": "r",
+                    "blocks": [{"type": "text", "text": "r"}]}]
     check("flush runs before retry/user continue branches (steps land before the next item)",
           order_process_entries(retry_items, [{"seq": 65, "index": 0, "kind": "tool"},
                                               {"seq": 55, "index": 0, "kind": "tool"}]) == [
@@ -458,9 +524,77 @@ def main():
           and flush_call < process_src.index('if item.role == "user"'))
     check("source: remaining steps flushed after loop, seq-matched consumption kept",
           "flushProcessSteps(before: nil)" in process_src
-          and "for (_, raw) in seqSteps {" in process_src
+          and "func appendStepIfUnused(_ raw: RemoteTurnStep)" in process_src
           and flush_call < process_src.index("flushProcessSteps(before: nil)")
           < process_src.index("if let final = replyMeta.last"))
+    # ---- build 128：同一 assistant/message 的步骤与回复按 item.blocks 内容块顺序交织 ----
+    check("source: history interleaves seqSteps with reply by item.blocks order",
+          'for (index, raw) in seqSteps.enumerated() where raw.kind == "think"' in process_src
+          and "var blockMatch: [Int: Int] = [:]" in process_src
+          and "guard case .toolCall(let call) = block, call.name != \"ask_user_question\" else { continue }" in process_src
+          and "!consumed[$0] && !reserved[$0] && seqSteps[$0].kind != \"think\"" in process_src
+          and "&& seqSteps[$0].callId == call.callId" in process_src
+          and "for (index, raw) in seqSteps.enumerated() where !consumed[index] && !reserved[index]" in process_src
+          and "if !unmatchedEmitted {" in process_src
+          and "if case .text(let text) = block, hasText, !text.isEmpty" in process_src
+          and "for (index, raw) in seqSteps.enumerated() where !consumed[index]" in process_src
+          and "过程先、正文后的稳定近似" not in process_src)
+    block_text_then_tool = [{
+        "seq": 1605, "role": "assistant", "text": "看到了，这个退回明显",
+        "blocks": [{"type": "text", "text": "看到了，这个退回明显"},
+                   {"type": "toolCall", "callId": "send-1"}],
+    }]
+    block_steps = [{"seq": 1605, "index": 0, "kind": "think", "callId": None},
+                   {"seq": 1605, "index": 1, "kind": "tool", "callId": "send-1"}]
+    check("history: text before tool-call block → reply before tool group (official seq 1605 order)",
+          order_process_entries(block_text_then_tool, block_steps) == [
+              ("step", "think", 1605, 0), ("reply", 1605), ("step", "tool", 1605, 1)])
+    check("history: tool-call before text block → tool group before reply (block order preserved)",
+          order_process_entries([{
+              "seq": 7, "role": "assistant", "text": "done",
+              "blocks": [{"type": "toolCall", "callId": "a"}, {"type": "text", "text": "done"}],
+          }], [{"seq": 7, "index": 0, "kind": "tool", "callId": "a"}]) == [
+              ("step", "tool", 7, 0), ("reply", 7)])
+    check("history: tool block matches seqStep by callId even when index order differs",
+          order_process_entries([{
+              "seq": 9, "role": "assistant", "text": "r",
+              "blocks": [{"type": "text", "text": "r"},
+                         {"type": "toolCall", "callId": "second"},
+                         {"type": "toolCall", "callId": "first"}],
+          }], [{"seq": 9, "index": 0, "kind": "tool", "callId": "first"},
+               {"seq": 9, "index": 1, "kind": "tool", "callId": "second"}]) == [
+              ("reply", 9), ("step", "tool", 9, 1), ("step", "tool", 9, 0)])
+    check("history: unmatched seqSteps emit before the first text reply; matched tool-call stays at its block position",
+          order_process_entries([{
+              "seq": 11, "role": "assistant", "text": "r",
+              "blocks": [{"type": "text", "text": "r"},
+                         {"type": "toolCall", "callId": "matched"}],
+          }], [{"seq": 11, "index": 0, "kind": "tool", "callId": "matched"},
+               {"seq": 11, "index": 1, "kind": "tool", "callId": "orphan"}]) == [
+              ("step", "tool", 11, 1), ("reply", 11), ("step", "tool", 11, 0)])
+    check("thin stripped blocks: seq-matched steps still emit before the reply, nothing after",
+          order_process_entries([{
+              "seq": 662, "role": "assistant", "text": "final-1",
+              "blocks": [{"type": "text", "text": "final-1"}],
+          }], [{"seq": 662, "index": 0, "kind": "think"},
+               {"seq": 662, "index": 1, "kind": "tool", "callId": "tool-1"}]) == [
+              ("step", "think", 662, 0), ("step", "tool", 662, 1), ("reply", 662)])
+    check("ask_user_question block never steals the next real tool step",
+          order_process_entries([{
+              "seq": 40, "role": "assistant", "text": "请回答",
+              "blocks": [{"type": "text", "text": "请回答"},
+                         {"type": "toolCall", "name": "ask_user_question", "callId": "ask-1"},
+                         {"type": "toolCall", "name": "read", "callId": "read-1"}],
+          }], [{"seq": 40, "index": 0, "kind": "tool", "callId": "read-1"}]) == [
+              ("reply", 40), ("step", "tool", 40, 0)])
+    check("non-empty callId with no matching block skips (no sequential fallback stealing)",
+          order_process_entries([{
+              "seq": 41, "role": "assistant", "text": "r",
+              "blocks": [{"type": "toolCall", "callId": "ghost"},
+                         {"type": "toolCall", "callId": "real"},
+                         {"type": "text", "text": "r"}],
+          }], [{"seq": 41, "index": 0, "kind": "tool", "callId": "real"}]) == [
+              ("step", "tool", 41, 0), ("reply", 41)])
 
     # ---- build 127：四档策略完全对齐官方 presentation-policy / step-process / ReasoningRow ----
     official_policies = {
@@ -622,6 +756,38 @@ def main():
           and "OfficialTurnHeaderPresentation.displayState($0, policy: policy, stepDefer: stepDefer)" in timeline_src
           and "if policy.mode == .verbose { return true }" in timeline_src
           and "stepDeferCollapse: context.stepDeferCollapse" in timeline_src)
+    # ---- build 128：分割线只在前一可见行是真实过程/输出行时显示；live interleaved 用户行锚定 running 过程组 ----
+    def running_divider(last_role, is_user_anchor, show_prefix, show_header):
+        if last_role is None:
+            return False
+        if last_role != "user":
+            return True
+        if is_user_anchor:
+            return show_prefix or show_header
+        return False
+    check("build 128: running divider requires a real previous visible process/output row",
+          running_divider("assistant", False, False, False) is True
+          and running_divider(None, False, False, False) is False
+          and running_divider("user", False, False, False) is False
+          and running_divider("user", True, False, False) is False
+          and running_divider("user", True, True, False) is True
+          and running_divider("user", True, False, True) is True
+          and "runningShowsDivider" in timeline_src
+          and "liveActivityAbove" not in timeline_src
+          and "guard let lastVisible else { return false }" in timeline_src
+          and "if lastVisible.message.role != .user { return true }" in timeline_src
+          and "return ctx.showPrefix || ctx.showHeader" in timeline_src)
+    check("build 128: live interleaved user anchors running process after the user bubble",
+          "let lastUserIndex = snapshot.messages.lastIndex(where: { $0.role == .user })" in timeline_src
+          and "let isInterleavedLiveUser = !assistantIDs.isEmpty && userAfterLastAssistant && timeline.isOpen" in timeline_src
+          and "let lastAssistantIndex = assistantIDs.last.flatMap { snapshot.ids.firstIndex(of: $0) }" in timeline_src
+          and "let suffixMovedToUser = timeline.isOpen && isLastVisible && liveTailMovedToUser" in timeline_src
+          and "let segmentIndex = assistantIDs.isEmpty ? 0 : assistantIDs.count" in timeline_src)
+    check("build 128: ChatBottomFollow pins same-frame before async follow (running row stays put)",
+          "var pin: ((CGFloat) -> Void)? = nil" in support_src
+          and "pin?(new.contentHeight)" in support_src
+          and "scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x, y: target), animated: false)" in timeline_src
+          and "private func pinBottomSynchronously(contentHeight: CGFloat) {" in timeline_src)
     check("source: snapshot derives latestTurn + pending transcript echo only from real store data",
           "let latestTurn: Int?" in support_src and "let hasPendingTranscriptEcho: Bool" in support_src
           and "latestTurn = all.last(where: { $0.turn != nil })?.turn" in support_src

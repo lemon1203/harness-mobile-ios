@@ -61,7 +61,8 @@ class Policy:
             self.drain_rate = 0.0
             self.drain_since = 0.0
             if first and is_streaming and not reduce_motion:
-                self.revealed = max(0, clamped - self.attach_tail) if clamped > self.attach_threshold else 0
+                # build 128：首帧一律从 0 逐字；旧 attach 尾 2 启发式会让大首包整段瞬现。
+                self.revealed = 0
                 self.phase = "streaming"
                 return self.revealed
             self.revealed = clamped
@@ -227,6 +228,7 @@ class Queue:
         self.policy = Policy()
         self.reveal_id = ""
         self.has_synced = False
+        self.was_streaming = False
 
     def _rebuild(self) -> None:
         self.start_offsets = []
@@ -311,6 +313,7 @@ class Queue:
              reduce_motion: bool, is_tail: bool) -> None:
         replaced = (not self.has_synced) or reveal_id != self.reveal_id
         was_revealing = self.policy.revealed < self.total
+        was_streaming = self.was_streaming
         anchor = None if replaced else self.current_anchor()
         self.units = list(units)
         self._rebuild()
@@ -320,16 +323,18 @@ class Queue:
             self.policy.update(self.total, reveal_id, is_streaming, reduce_motion)
             if reduce_motion or not is_tail:
                 self.policy.snap(self.total, reveal_id)
+            self.was_streaming = is_streaming
             return
         self.policy.reanchor(self.mapped_revealed(anchor))
         if reduce_motion or not is_tail:
             self.policy.snap(self.total, reveal_id)
         elif is_streaming:
             self.policy.update(self.total, reveal_id, True, False)
-        elif was_revealing:
+        elif was_revealing or was_streaming:
             self.policy.finish(self.total, reveal_id, False)
         else:
             self.policy.snap(self.total, reveal_id)
+        self.was_streaming = self.was_streaming or is_streaming
 
     def advance(self, is_streaming: bool, now: float) -> int:
         if not self.has_synced:
@@ -533,14 +538,21 @@ def main() -> None:
     assert not q.is_revealing and q.active_unit_id() is None
     print("PASS snap semantics: reduceMotion / non-tail / history / message switch / 25k backlog guard")
 
-    # 8) 中途 attach（首帧已有 >120 字）只留全局尾部 2 字 + 短单段逐字回归 + 空队列
+    # 8) 首帧大文本不再 attach 瞬现：一律从 0 逐字（逐帧 ≤2 字、单调增长、非一次性全文）+ 短单段回归 + 空队列
     q = Queue()
     stream_sync(q, [unit("prose-0", 100), unit("prose-1", 100)])
-    assert q.revealed == 198 and q.active_unit_id() == "prose-1"
-    assert q.progress("prose-0") == "complete" and q.revealed_in_unit("prose-1") == 98
+    assert q.revealed == 0 and q.active_unit_id() == "prose-0"
+    assert q.progress("prose-0") == "revealing" and q.progress("prose-1") == "hidden"
     now = [100.0]
     q.advance(True, now[0])
-    assert run_until(q, now, lambda x: x.revealed >= 200) == 3
+    values = []
+    for _ in range(8):
+        now[0] += STEP
+        values.append(q.advance(True, now[0]))
+    assert values[-1] > 0 and values[-1] < 200, values
+    assert all(0 <= values[i + 1] - values[i] <= 2 for i in range(len(values) - 1)), values
+    frames = run_until(q, now, lambda x: x.revealed >= 200)
+    assert q.revealed == 200 and frames > 30
 
     q = Queue()
     stream_sync(q, [unit("prose-0", 5)])
@@ -562,7 +574,49 @@ def main() -> None:
     assert q.progress("prose-0") == "complete", "空可揭示单元不阻塞游标"
     assert q.progress("prose-1") == "revealing" and q.active_unit_id() == "prose-1"
     assert q.revealed_in_unit("prose-1") == 0
-    print("PASS mid-stream attach tail=2, short single-paragraph typing, atomic-only / empty queue")
+    print("PASS first-observation typing from 0 (no attach snap), short single-paragraph typing, atomic-only / empty queue")
+
+    # 8a2) 流式追平后收口与新增全文同批到达：wasStreaming → 排水逐字补齐，不 snap 整段（build 128）
+    q = Queue()
+    stream_sync(q, [unit("prose-0", 10)])
+    now = [100.0]
+    q.advance(True, now[0])
+    run_until(q, now, lambda x: x.revealed >= 10)
+    assert q.revealed == 10 and not q.is_revealing
+    q.sync([unit("prose-0", 26)], "m1", False, False, True)
+    assert q.revealed == 10, "收口同批新增文本不得 snap 成全文"
+    assert q.is_draining and q.is_revealing
+    last, worst, frames = q.revealed, 0, 0
+    while q.revealed < 26 and frames < 100:
+        now[0] += STEP
+        value = q.advance(False, now[0])
+        worst = max(worst, value - last)
+        last = value
+        frames += 1
+    assert q.revealed == 26 and worst <= 4 and frames >= 5
+    print(f"PASS caught-up stream + finish with new text drains per frame (max={worst}, frames={frames}) not snap")
+
+    # 8a3) 两拍 body（旧 blocks 先非流式 sync 一次，再新 blocks sync）：粘性 was_streaming 保证第二拍仍排水不 snap。
+    q = Queue()
+    stream_sync(q, [unit("prose-0", 10)])
+    now = [100.0]
+    q.advance(True, now[0])
+    run_until(q, now, lambda x: x.revealed >= 10)
+    assert q.revealed == 10 and not q.is_revealing
+    q.sync([unit("prose-0", 10)], "m1", False, False, True)   # 第 1 拍：旧 blocks，isStreaming=false
+    assert not q.is_revealing
+    q.sync([unit("prose-0", 26)], "m1", False, False, True)   # 第 2 拍：新 blocks 同批收口
+    assert q.revealed == 10, "两拍 sync 第二拍不得 snap 全文"
+    assert q.is_draining and q.is_revealing
+    last, worst, frames = q.revealed, 0, 0
+    while q.revealed < 26 and frames < 100:
+        now[0] += STEP
+        value = q.advance(False, now[0])
+        worst = max(worst, value - last)
+        last = value
+        frames += 1
+    assert q.revealed == 26 and worst <= 4 and frames >= 5
+    print("PASS two-beat sync (old units then new units, both non-streaming) drains instead of snap")
 
     # 8b) Markdown 重分类：游标锚定单元身份，新出现的单元从 0 开始（P2-1）
     q = Queue()
@@ -701,10 +755,22 @@ def main() -> None:
         "MarkdownView 不再给揭示分支传全文 TextRenderer / hold 字体"
     assert view_src.count("HMStreamRevealText(attributed:") == 3, \
         "正文 / 列表行 / 引用三处共用 HMStreamRevealText（前缀揭示）"
+    # 9c) 节奏不变量（build 128）：首帧大文本不再 attach 瞬现；流式追平后收口同批新文本走排水不 snap。
+    assert "revealed = clamped > Self.attachThreshold" not in reveal_src, \
+        "旧首帧 attach 尾 2 启发式（>120 字直接 revealed=received-2）应移除"
+    assert "revealed = 0\n                phase = .streaming" in reveal_src, \
+        "首次观察且流式：一律从 0 逐字"
+    assert "private var wasStreaming = false" in reveal_src
+    assert "let wasStreaming = self.wasStreaming" in reveal_src
+    assert "} else if wasRevealing || wasStreaming {" in reveal_src, \
+        "流式→收口同批追加全文走 finish/drain，不因旧队列已追平而 snap"
+    assert "self.wasStreaming = self.wasStreaming || isStreaming" in reveal_src, \
+        "wasStreaming 粘性：两拍 sync 第二拍仍排水不 snap"
     print(f"PASS source invariants: queue + cursor wiring + settled footer gate; "
           f"MarkdownView={len(view_src.splitlines())}/1200 HMStreamReveal={len(reveal_src.splitlines())}/1200")
     print("PASS prefix layout invariants: reveal branch slices revealed prefix Text; "
           "no full-text TextRenderer/hold layout; three shared call sites")
+    print("PASS reveal rhythm invariants: first observation types from 0; finish-with-new-text drains (no snap)")
 
     print("ALL STREAM REVEAL REPLAY CHECKS PASSED")
 

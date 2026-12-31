@@ -172,14 +172,17 @@ extension RemoteConversationStore {
         // 下一个可见 item 之前 flush（thin 入口快照裁掉纯工具步骤项时，不能把整轮过程组追加到最终回复之后；user 前 flush 的 hasInterleavedInput 属低风险边界未扩范围）。
         let sortedStepSeqs = stepsBySeq.keys.sorted()
         var stepSeqCursor = 0
+        func appendStepIfUnused(_ raw: RemoteTurnStep) {
+            let key = "\(raw.kind)|\(raw.callId ?? "")|\(raw.seq ?? -1)|\(raw.index ?? -1)"
+            if usedStepKeys.insert(key).inserted { appendProcessStep(raw) }
+        }
         func flushProcessSteps(before seq: Int?) {
             while stepSeqCursor < sortedStepSeqs.count {
                 let stepSeq = sortedStepSeqs[stepSeqCursor]
                 if let seq, stepSeq >= seq { break }
                 stepSeqCursor += 1
                 for (_, raw) in stepsBySeq[stepSeq] ?? [] {
-                    let key = "\(raw.kind)|\(raw.callId ?? "")|\(raw.seq ?? -1)|\(raw.index ?? -1)"
-                    if usedStepKeys.insert(key).inserted { appendProcessStep(raw) }
+                    appendStepIfUnused(raw)
                 }
             }
         }
@@ -245,12 +248,19 @@ extension RemoteConversationStore {
             }
             guard item.role == "assistant" else { continue }
             let hasText = !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let messageID = baselineMessageID(for: item).uuidString
 
             // 有 turnProcess 时步骤由清单给顺序；否则退回 item 自身 tool-call 块（老宿主降级）。
+            // build 128：历史也按 item.blocks 内容块顺序：think 先出；text→reply；tool-call 按 callId 匹配
+            // seqSteps 的 tool step 在该位置出；未匹配 block 的 seqSteps（含 thin 剥块）在第一条 text reply 前补出（不越过回复，
+            // 与 live officialLiveApplyAssistantMessage 的块序一致）。
             if seqSteps.isEmpty, !usesProcessSteps {
                 var blockIndex = 0
                 for block in item.blocks {
-                    if case .toolCall(let call) = block {
+                    if case .text(let text) = block, hasText, !text.isEmpty {
+                        timeline.entries.append(.reply(OfficialReplyRecord(
+                            id: "\(messageID)-\(blockIndex)", messageID: messageID, text: text, isFinal: false)))
+                    } else if case .toolCall(let call) = block {
                         let step = ConversationActivityStep(
                             kind: "tool", name: call.name,
                             summary: OfficialToolDetail.summary(toolName: call.name, rawArgs: call.argsRaw)
@@ -266,30 +276,73 @@ extension RemoteConversationStore {
                         applyDetailOverlay(&applied, key: activityDetailKey(for: applied))
                         timeline.entries.append(.tool(OfficialToolRecord(step: applied, startedAt: nil,
                                                                          order: timeline.entries.count)))
-                        blockIndex += 1
-                    }
-                }
-            } else if seqSteps.isEmpty, usesProcessSteps, hasText {
-                // 此条是阶段/最终回复；其过程步骤已在其它 seq 或不存在。
-            } else if !seqSteps.isEmpty, hasText {
-                mixedSeqs.insert(item.seq)
-            }
-            for (_, raw) in seqSteps {
-                let key = "\(raw.kind)|\(raw.callId ?? "")|\(raw.seq ?? -1)|\(raw.index ?? -1)"
-                if usedStepKeys.insert(key).inserted { appendProcessStep(raw) }
-            }
-
-            if hasText {
-                let messageID = baselineMessageID(for: item).uuidString
-                var blockIndex = 0
-                for block in item.blocks {
-                    if case .text(let text) = block, !text.isEmpty {
-                        let replyID = "\(messageID)-\(blockIndex)"
-                        timeline.entries.append(.reply(OfficialReplyRecord(
-                            id: replyID, messageID: messageID, text: text, isFinal: false)))
                     }
                     blockIndex += 1
                 }
+            } else {
+                if !seqSteps.isEmpty, hasText { mixedSeqs.insert(item.seq) }
+                // 思考步骤在文本前（官方 reasoning 块位于文本前）。
+                var consumed = [Bool](repeating: false, count: seqSteps.count)
+                var reserved = [Bool](repeating: false, count: seqSteps.count)
+                for (index, raw) in seqSteps.enumerated() where raw.kind == "think" {
+                    consumed[index] = true
+                    appendStepIfUnused(raw)
+                }
+                // 先按 blocks 顺序给 tool-call 块配对：ask_user_question 不在 collectSteps → 跳过不占位；
+                // callId 非空只按 callId 匹配（匹配不到不兜底，避免抢走后续真实工具的 step）；
+                // 只有缺 callId 的块才顺序取下一个未消费 tool step。
+                var blockMatch: [Int: Int] = [:]
+                for (blockIndex, block) in item.blocks.enumerated() {
+                    guard case .toolCall(let call) = block, call.name != "ask_user_question" else { continue }
+                    var match: Int?
+                    if !call.callId.isEmpty {
+                        match = seqSteps.indices.first {
+                            !consumed[$0] && !reserved[$0] && seqSteps[$0].kind != "think"
+                                && seqSteps[$0].callId == call.callId
+                        }
+                    } else {
+                        match = seqSteps.indices.first { !consumed[$0] && !reserved[$0] && seqSteps[$0].kind != "think" }
+                    }
+                    if let match {
+                        reserved[match] = true
+                        blockMatch[blockIndex] = match
+                    }
+                }
+                // 未匹配任何 block 的步骤（thin 剥块 / 老宿主缺块）：在第一条 text reply 之前补出（回到 build 126 行为）；
+                // 真正在 blocks 中匹配到 tool-call 块的步骤按块序（text 之后才在回复之后）。
+                var unmatchedEmitted = false
+                var blockIndex = 0
+                for block in item.blocks {
+                    if case .text(let text) = block, hasText, !text.isEmpty {
+                        if !unmatchedEmitted {
+                            unmatchedEmitted = true
+                            for (index, raw) in seqSteps.enumerated() where !consumed[index] && !reserved[index] {
+                                consumed[index] = true
+                                appendStepIfUnused(raw)
+                            }
+                        }
+                        timeline.entries.append(.reply(OfficialReplyRecord(
+                            id: "\(messageID)-\(blockIndex)", messageID: messageID, text: text, isFinal: false)))
+                    } else if case .toolCall = block, let match = blockMatch[blockIndex], !consumed[match] {
+                        consumed[match] = true
+                        appendStepIfUnused(seqSteps[match])
+                    }
+                    blockIndex += 1
+                }
+                if !unmatchedEmitted {
+                    for (index, raw) in seqSteps.enumerated() where !consumed[index] && !reserved[index] {
+                        consumed[index] = true
+                        appendStepIfUnused(raw)
+                    }
+                }
+                // 防御：已配对但块循环未消费的步骤（理论上不会发生）不丢。
+                for (index, raw) in seqSteps.enumerated() where !consumed[index] {
+                    consumed[index] = true
+                    appendStepIfUnused(raw)
+                }
+            }
+
+            if hasText {
                 let hasToolCallBlock = item.blocks.contains {
                     if case .toolCall = $0 { return true }
                     return false
@@ -352,7 +405,7 @@ extension RemoteConversationStore {
             }
         }
         if !mixedSeqs.isEmpty {
-            timeline.degradationNotes.append("远程历史同 seq 同时含过程与正文，缺少 sourceIndex：采用过程先、正文后的稳定近似")
+            timeline.degradationNotes.append("远程历史同 seq 同时含过程与正文：按 blocks 内容块顺序稳定交织")
         }
         var existingStepIDs = Set<String>()
         for entry in timeline.entries {

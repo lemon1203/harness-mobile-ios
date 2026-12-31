@@ -637,9 +637,6 @@ struct HMMarkdownText: View {
     var trackedTailID: UUID? = nil
     /// 揭示全部落定（切回普通 Text）时异步回调：MessageBubble 据此再显示尾部 / 复制按钮。
     var onRevealSettled: (() -> Void)? = nil
-    /// 解析结果缓存：只在文本真正变化时重新解析；父视图（例如流式输出时的 ChatView）重绘时，
-    /// 历史消息不会在每次 token 到达时被重复解析/重新排版，保证长会话 VStack 渲染仍然轻量。
-    @State private var blocks: [HMMarkdownBlock]
     /// 流式块级到达记录（引用语义）：只在揭示期间把首次出现的渲染项标为「到达」。
     @State private var arrivals = HMStreamArrivalTracker()
     /// 揭示状态盒（引用语义）：跨「流式 → 排水 → 普通 Text」存活；队列 / 游标在盒内，跨块不重建。
@@ -654,7 +651,6 @@ struct HMMarkdownText: View {
         self.revealID = revealID
         self.trackedTailID = trackedTailID
         self.onRevealSettled = onRevealSettled
-        _blocks = State(initialValue: HMMarkdownBlockCache.shared.blocks(for: text))
     }
 
     private var bodySize: CGFloat { HMChatMetrics.scaled(HMChatMetrics.bodySize, by: settings.chatFontScale) }
@@ -848,6 +844,9 @@ struct HMMarkdownText: View {
     }
 
     var body: some View {
+        // 当期 blocks 与 text 同拍取（缓存命中幂等）：不再存 @State 滞后一拍，否则收口与追加全文同批时
+        // 第一拍会用旧 blocks 消耗 wasStreaming（finish 无积压→idle），第二拍对新全文走 snap 整段瞬现。
+        let blocks = HMMarkdownBlockCache.shared.blocks(for: text)
         let plan = Self.makePlan(from: blocks)
         let _ = revealTick
         let snapshot = revealSnapshot(plan)
@@ -865,9 +864,6 @@ struct HMMarkdownText: View {
         .tint(HMMarkdownStyle.accent)
         .textSelection(.enabled)
         .onAppear { notifySettledIfNeeded() }
-        .onChange(of: text) { _, newValue in
-            blocks = HMMarkdownBlockCache.shared.blocks(for: newValue)
-        }
         .onChange(of: isStreaming) { _, streaming in
             if !streaming { arrivals.reset() }
             notifySettledIfNeeded()

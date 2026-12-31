@@ -32,9 +32,9 @@ import SwiftUI
 ///   把剩余字符稳定打完；
 /// - 极端保护：积压 > `hardBacklogLimit`（20,000 字）或最老未揭示字符等待 > `hardLag`（120s）才强制对齐。
 ///
-/// 首帧 / attach：
-/// - 首次观察（messageID nil → id）且正在流式：received ≤ `attachThreshold`（120）→ 从 0 开始逐字；
-///   received 更大（中途进入一个正在流式的消息）→ 只留尾部 `attachTail`（2）个字从当前位置打完，不重播整段；
+/// 首帧：
+/// - 首次观察（messageID nil → id）且正在流式：build 128 一律从 0 逐字（含大首包 / 中途进入正在流式的消息）；旧的
+///   「received > attachThreshold 只留尾部 attachTail 字」会把大块正文瞬间露完，不再使用；
 /// - 消息替换（非首次的 messageID 变化）、历史（isStreaming == false）、reduceMotion → 立即对齐全文；
 /// - 同一消息内换新的揭示目标（新 prose 段 / 新列表行）→ `restart` 从 0 开始。
 struct HMStreamRevealPolicy {
@@ -101,9 +101,9 @@ struct HMStreamRevealPolicy {
             drainRate = 0
             drainSince = 0
             if firstObservation && isStreaming && !reduceMotion {
-                // 正常新消息从 0 逐字；首次观察就有大段文本（中途进入正在流式的消息）→
-                // 只留尾部少量字从当前位置打完，不重播整段。
-                revealed = clamped > Self.attachThreshold ? max(0, clamped - Self.attachTail) : 0
+                // build 128：首次观察一律从 0 逐字。旧 attach 启发式在首包 >120 字时直接
+                // revealed=received-2，前缀布局下等于整段瞬现（远程大 chunk / 新草稿首帧必现）。
+                revealed = 0
                 phase = .streaming
                 return revealed
             }
@@ -332,6 +332,10 @@ struct HMStreamRevealQueue {
     private(set) var policy = HMStreamRevealPolicy()
     private(set) var revealID: String = ""
     private(set) var hasSynced = false
+    /// 本条消息是否曾经流式（粘性，直到换消息/首次观察重置）：同消息收口（true→false）伴随的新增文本
+    /// 要继续排水，不能因旧队列刚好追平（wasRevealing=false）而 snap 整段；也兼容旧 blocks 一拍滞后时
+    /// 先旧 units 非流式 sync、下一拍新 units sync 的双拍情况。
+    private var wasStreaming = false
 
     var revealed: Int { policy.revealed }
     /// 仍有未揭示字符（流式 / 排水进行中）→ true；全部对齐 / 非流式 → false。
@@ -409,7 +413,7 @@ struct HMStreamRevealQueue {
     }
 
     /// 同步队列（由 `HMMarkdownText` 在 body 求值时调用；幂等，不写 SwiftUI 状态）。
-    /// - 消息身份变化 / 首次观察：交给 `policy.update`（首次流式从 0 或只留尾部 attach；替换 / 历史对齐全文）；
+    /// - 消息身份变化 / 首次观察：交给 `policy.update`（首次流式一律从 0；替换 / 历史对齐全文）；
     /// - reduceMotion / 非尾条（新消息到达）：立即对齐全文；
     /// - 流式中：保留已揭示进度，只更新 received；
     /// - 生成结束且此前仍在揭示：进入 / 继续排水（按全局积压定速）；
@@ -418,6 +422,7 @@ struct HMStreamRevealQueue {
                        isStreaming: Bool, reduceMotion: Bool, isTail: Bool) {
         let replaced = !hasSynced || newID != revealID
         let wasRevealing = policy.revealed < totalChars
+        let wasStreaming = self.wasStreaming
         // 游标锚定（P2-1）：Markdown 重分类会改变单元列表与字符总量；
         // 只存全局整数会让新出现的单元继承别人的已揭示字数（例如列表首行提前露出前 2 字）。
         let anchor = replaced ? nil : currentAnchor()
@@ -430,6 +435,7 @@ struct HMStreamRevealQueue {
             if reduceMotion || !isTail {
                 policy.snap(received: totalChars, messageID: newID)
             }
+            self.wasStreaming = isStreaming
             return
         }
         policy.reanchor(revealed: mappedRevealed(anchor))
@@ -437,11 +443,13 @@ struct HMStreamRevealQueue {
             policy.snap(received: totalChars, messageID: newID)
         } else if isStreaming {
             policy.update(received: totalChars, messageID: newID, isStreaming: true, reduceMotion: false)
-        } else if wasRevealing {
+        } else if wasRevealing || wasStreaming {
+            // build 128：上一拍还在流式（即便已追平旧文本）→ 收口同批新增的全文走排水逐字打完，不 snap。
             policy.finish(received: totalChars, messageID: newID, reduceMotion: false)
         } else {
             policy.snap(received: totalChars, messageID: newID)
         }
+        self.wasStreaming = self.wasStreaming || isStreaming
     }
 
     /// 每帧推进全局字符前沿；`isStreaming == false` 时走排水（finish + 限速打完）。返回全局 revealed。

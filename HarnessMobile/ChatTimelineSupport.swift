@@ -131,6 +131,9 @@ internal struct ChatBottomFollow: ViewModifier {
     /// 轮次跳转进行中（ChatView.isJumpScrolling）：回调短路，绝不恢复/触发跟随。
     var isJumping: Bool = false
     let follow: (_ animated: Bool) -> Void
+    /// 同帧贴底（build 128）：内容增高的同一几何回调里直接补 contentOffset，不等异步 scrollToBottom；
+    /// 前缀布局逐行长高时 running 状态行不再先被压下再弹回。
+    var pin: ((CGFloat) -> Void)? = nil
 
     private struct Metrics: Equatable {
         var contentHeight: CGFloat
@@ -167,7 +170,10 @@ internal struct ChatBottomFollow: ViewModifier {
 
                 if contentDelta > 0 {
                     // 内容长高：只有仍在跟随中且窗口贴住尾部才贴底；读历史 / 有界窗口一律不滚动。
-                    if atBottom, followsTail { follow(false) }
+                    if atBottom, followsTail {
+                        pin?(new.contentHeight)
+                        follow(false)
+                    }
                     return
                 }
                 if contentDelta < 0 {

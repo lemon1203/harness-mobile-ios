@@ -6,7 +6,7 @@ import Foundation
 @preconcurrency import XCTest
 
 /// HMStreamRevealPolicy 纯逻辑状态机（build 121 修订）：
-/// 稳态打字节奏（baseRate 28 / maxRate 60，30fps 下每帧 ≤2 字；掉帧 dt≤0.1s 时单帧最多 6 字）、首帧从 0 逐字、中途 attach 只留尾部、
+/// 稳态打字节奏（baseRate 28 / maxRate 60，30fps 下每帧 ≤2 字；掉帧 dt≤0.1s 时单帧最多 6 字）、首帧一律从 0 逐字（大首包不 attach 瞬现）、
 /// 生成结束排水（不 snap，≤drainMaxRate 限速打完）、reduceMotion / 离屏 / 消息替换 snap、极端积压保护。
 /// 源码直接编入测试 target（unhosted），不启动 app 进程、不依赖 UIKit 运行态。
 final class HMStreamRevealPolicyTests: XCTestCase {
@@ -43,7 +43,7 @@ final class HMStreamRevealPolicyTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(HMStreamRevealPolicy.hardLag, 60)
     }
 
-    // MARK: - 首帧 / 中途 attach
+    // MARK: - 首帧 / 大首包
 
     func testFirstObservationStreamingStartsFromZero() {
         var policy = HMStreamRevealPolicy()
@@ -62,16 +62,28 @@ final class HMStreamRevealPolicyTests: XCTestCase {
         XCTAssertLessThan(values[5], 10)
     }
 
-    func testMidStreamAttachLeavesOnlyTail() {
+    func testFirstObservationLargeStreamStartsFromZero() {
         var policy = HMStreamRevealPolicy()
-        // 首次观察就有 200 字（中途进入一个正在流式的消息）：不从头重播，只留尾部 attachTail 个字。
-        XCTAssertEqual(policy.update(received: 200, messageID: "m1", isStreaming: true, reduceMotion: false), 198)
+        // 首次观察就有 200 字（大首包 / 中途进入正在流式的消息）：一律从 0 逐字，不再 attach 到尾部瞬现全文。
+        XCTAssertEqual(policy.update(received: 200, messageID: "m1", isStreaming: true, reduceMotion: false), 0)
         var now = 100.0
-        XCTAssertEqual(policy.advance(now: now), 198)
-        let values = run(&policy, frames: 4, now: &now)
-        XCTAssertEqual(values[0], 198)
-        XCTAssertEqual(values[2], 200)
+        XCTAssertEqual(policy.advance(now: now), 0)
+        let values = run(&policy, frames: 8, now: &now)
+        XCTAssertEqual(values[0], 0)
+        XCTAssertTrue(values.contains { $0 > 0 })
+        XCTAssertLessThan(values.last ?? 0, 200, "大首帧不得整段瞬现")
+        for index in 1..<values.count {
+            XCTAssertLessThanOrEqual(values[index] - values[index - 1], 2, "流式每帧 ≤2 字")
+            XCTAssertGreaterThanOrEqual(values[index], values[index - 1])
+        }
+        var guardFrames = 0
+        while policy.revealed < 200, guardFrames < 400 {
+            now += step
+            _ = policy.advance(now: now)
+            guardFrames += 1
+        }
         XCTAssertEqual(policy.revealed, 200)
+        XCTAssertGreaterThan(guardFrames, 30, "应为逐帧推进而非一次性全文")
     }
 
     // MARK: - 历史 / reduceMotion / 消息替换
@@ -770,20 +782,103 @@ final class HMStreamRevealQueueTests: XCTestCase {
         XCTAssertEqual(streaming.progress(of: "prose-1"), .complete)
     }
 
-    func testMidStreamAttachLeavesOnlyGlobalTail() {
+    func testFirstObservationLargeQueueStartsFromZero() {
         var queue = HMStreamRevealQueue()
         let units = [unit("prose-0", 100), unit("prose-1", 100)]
         syncStreaming(&queue, units: units)
-        XCTAssertEqual(queue.revealed, 198)
-        XCTAssertEqual(queue.activeUnitID, "prose-1")
-        XCTAssertEqual(queue.progress(of: "prose-0"), .complete)
-        XCTAssertEqual(queue.progress(of: "prose-1"), .revealing)
-        XCTAssertEqual(queue.revealedInUnit("prose-1"), 98)
+        XCTAssertEqual(queue.revealed, 0)
+        XCTAssertEqual(queue.activeUnitID, "prose-0")
+        XCTAssertEqual(queue.progress(of: "prose-0"), .revealing)
+        XCTAssertEqual(queue.progress(of: "prose-1"), .hidden)
+        XCTAssertEqual(queue.revealedInUnit("prose-0"), 0)
         var now = 100.0
         _ = queue.advance(isStreaming: true, now: now)
-        let values = advance(&queue, now: &now, isStreaming: true) { $0.revealed >= 200 }
-        XCTAssertEqual(values, 3)
+        var last = queue.revealed
+        var worst = 0
+        var frames = 0
+        while queue.revealed < 200, frames < 1000 {
+            now += step
+            let value = queue.advance(isStreaming: true, now: now)
+            worst = max(worst, value - last)
+            last = value
+            frames += 1
+            if frames == 8 {
+                XCTAssertGreaterThan(queue.revealed, 0)
+                XCTAssertLessThan(queue.revealed, 200, "大首帧不得整段瞬现")
+            }
+        }
         XCTAssertEqual(queue.revealed, 200)
+        XCTAssertLessThanOrEqual(worst, 2, "流式 30fps 每帧 ≤2 字")
+        XCTAssertGreaterThan(frames, 30)
+        XCTAssertNil(queue.activeUnitID)
+        XCTAssertFalse(queue.isRevealing)
+    }
+
+    func testCaughtUpStreamThenFinishWithNewTextDrainsInsteadOfSnap() {
+        var queue = HMStreamRevealQueue()
+        queue.sync(units: [unit("prose-0", 10)], revealID: "m1", isStreaming: true, reduceMotion: false, isTail: true)
+        var now = 100.0
+        _ = queue.advance(isStreaming: true, now: now)
+        var guardFrames = 0
+        while queue.revealed < 10, guardFrames < 100 {
+            now += step
+            _ = queue.advance(isStreaming: true, now: now)
+            guardFrames += 1
+        }
+        XCTAssertEqual(queue.revealed, 10)
+        XCTAssertFalse(queue.isRevealing)
+        // 收口（isStreaming=false）与追加全文同批：旧队列已追平，仍必须排水逐字补出而非 snap 全文。
+        queue.sync(units: [unit("prose-0", 26)], revealID: "m1", isStreaming: false, reduceMotion: false, isTail: true)
+        XCTAssertEqual(queue.revealed, 10)
+        XCTAssertTrue(queue.isDraining)
+        XCTAssertTrue(queue.isRevealing)
+        var last = queue.revealed
+        var worst = 0
+        var frames = 0
+        while queue.revealed < 26, frames < 100 {
+            now += step
+            let value = queue.advance(isStreaming: false, now: now)
+            worst = max(worst, value - last)
+            last = value
+            frames += 1
+        }
+        XCTAssertEqual(queue.revealed, 26)
+        XCTAssertLessThanOrEqual(worst, 4, "排水 30fps 每帧 ≤4 字")
+        XCTAssertGreaterThanOrEqual(frames, 5)
+    }
+
+    func testTwoBeatSyncOldUnitsThenNewUnitsStillDrainsInsteadOfSnap() {
+        var queue = HMStreamRevealQueue()
+        queue.sync(units: [unit("prose-0", 10)], revealID: "m1", isStreaming: true, reduceMotion: false, isTail: true)
+        var now = 100.0
+        _ = queue.advance(isStreaming: true, now: now)
+        var guardFrames = 0
+        while queue.revealed < 10, guardFrames < 100 {
+            now += step
+            _ = queue.advance(isStreaming: true, now: now)
+            guardFrames += 1
+        }
+        XCTAssertEqual(queue.revealed, 10)
+        // 两拍 body：第 1 拍仍是旧 units（10 字）且 isStreaming=false；第 2 拍才是新全文（26 字）。
+        queue.sync(units: [unit("prose-0", 10)], revealID: "m1", isStreaming: false, reduceMotion: false, isTail: true)
+        XCTAssertFalse(queue.isRevealing)
+        queue.sync(units: [unit("prose-0", 26)], revealID: "m1", isStreaming: false, reduceMotion: false, isTail: true)
+        XCTAssertEqual(queue.revealed, 10, "粘性 wasStreaming：第二拍仍不得 snap 全文")
+        XCTAssertTrue(queue.isDraining)
+        XCTAssertTrue(queue.isRevealing)
+        var last = queue.revealed
+        var worst = 0
+        var frames = 0
+        while queue.revealed < 26, frames < 100 {
+            now += step
+            let value = queue.advance(isStreaming: false, now: now)
+            worst = max(worst, value - last)
+            last = value
+            frames += 1
+        }
+        XCTAssertEqual(queue.revealed, 26)
+        XCTAssertLessThanOrEqual(worst, 4, "排水 30fps 每帧 ≤4 字")
+        XCTAssertGreaterThanOrEqual(frames, 5)
     }
 
     func testAtomicOnlyMessageIsImmediatelyVisible() {
