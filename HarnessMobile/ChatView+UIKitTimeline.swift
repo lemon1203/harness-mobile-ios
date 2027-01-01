@@ -91,6 +91,7 @@ struct HMChatTimelinePlan<Store: ConversationStoreProtocol> {
     var runningShowsDivider: Bool
     var firstVisibleMessageID: UUID?
     var lastVisibleMessageID: UUID?
+    var precomputedRows: [UUID: HMChatPrecomputedRowData]
 }
 
 /// 无 @Published 的计划缓存：key 不变（如键盘每帧、纯 inset 变化）直接复用 plan，避免 O(n) context/visible 重建。
@@ -167,26 +168,39 @@ final class HMChatTimelinePlanCache<Store: ConversationStoreProtocol> {
             return false
         }()
 
-        var items: [HMChatListItem] = []
+        // 时间顺序（视觉顶→底，含 chrome，不含 bottomAnchor）：仅用于计算 topGaps，
+        // 保证每个 item 的 topGap 与其上方相邻项的间距语义同旧版完全一致。
+        var chronologicalItems: [HMChatListItem] = []
         let hasHistoryError = !(store.olderHistoryError ?? "").isEmpty
         let showBar = !snapshot.messages.isEmpty && store.isReady
             && (store.isLoadingOlderHistory || hasHistoryError || store.hasMoreHistory
                 || (store.usesExplicitOlderHistoryLoading && !store.hasMoreHistory))
-        if showBar { items.append(.historyBar) }
+        if showBar { chronologicalItems.append(.historyBar) }
+        if snapshot.messages.isEmpty && !store.isSending { chronologicalItems.append(.emptyState) }
+        for message in visibleMessages { chronologicalItems.append(.message(message.id)) }
+        let showLiveActivity = store.showsLiveActivityBlock
+            && store.turnStartedAt != nil
+            && last?.role != .assistant
+            && last.flatMap({ store.activityGroup(for: $0) }) == nil
+            && store.liveActivityGroup != nil
+        if showLiveActivity { chronologicalItems.append(.liveActivity) }
+        let showRunningStatus = running != nil || runningStatusHoldStart != nil
+        if showRunningStatus { chronologicalItems.append(.runningStatus) }
+
+        // build 140 flipped UITableView：items 为显示顺序（视觉底→顶），index 0 在视觉最底。
+        // 更早历史在末尾 append；running/liveActivity 在最底（消息之下），emptyState 在 historyBar 之下、
+        // 消息之上（仅无消息时出现），historyBar 在视觉最顶；不再产生 .bottomAnchor。
+        var items: [HMChatListItem] = []
+        if showRunningStatus { items.append(.runningStatus) }
+        if showLiveActivity { items.append(.liveActivity) }
+        items.append(contentsOf: visibleMessages.reversed().map { HMChatListItem.message($0.id) })
         if snapshot.messages.isEmpty && !store.isSending { items.append(.emptyState) }
-        for message in visibleMessages { items.append(.message(message.id)) }
-        if store.showsLiveActivityBlock,
-           store.turnStartedAt != nil,
-           last?.role != .assistant,
-           last.flatMap({ store.activityGroup(for: $0) }) == nil,
-           store.liveActivityGroup != nil {
-            items.append(.liveActivity)
-        }
-        if running != nil || runningStatusHoldStart != nil { items.append(.runningStatus) }
-        items.append(.bottomAnchor)
+        if showBar { items.append(.historyBar) }
 
         // 行 diff token 与 chrome token（均独立 Equatable struct 包装进类型擦除 HMChatRowDiffToken）。
         var diffKeys: [HMChatListItem: HMChatRowDiffToken] = [:]
+        var precomputedRows: [UUID: HMChatPrecomputedRowData] = [:]
+        precomputedRows.reserveCapacity(visibleMessages.count)
         var messageByID: [UUID: ChatMessage] = [:]
         messageByID.reserveCapacity(visibleMessages.count)
         for message in visibleMessages { messageByID[message.id] = message }
@@ -194,6 +208,21 @@ final class HMChatTimelinePlanCache<Store: ConversationStoreProtocol> {
         for originalIndex in visibleIndices {
             let message = messages[originalIndex]
             let context = allContexts[originalIndex]
+            // build 140：context != nil 官方行 richRow 交由行视图 lazy store.conversationRow(for:)，
+            // 避免 plan 重建时对全部可见官方行做远程 O(N) 映射；richRow 仅 context == nil 预计算（供 G1 复用）。
+            let richRow: ConversationRow? = context == nil ? store.conversationRow(for: message) : nil
+            let officialExists: Bool = {
+                guard context == nil else { return false }
+                if let turn = message.turn, snapshot.flow(forTurn: turn, store: store) != nil {
+                    return true
+                }
+                return message.role == .user && snapshot.liveFlow(store: store) != nil
+            }()
+            precomputedRows[message.id] = HMChatPrecomputedRowData(
+                context: context,
+                officialExists: officialExists,
+                richRow: richRow
+            )
             let turnChoice: Bool?
             if let turn = context?.turn {
                 turnChoice = officialTurnChoices["\(sessionKey)|\(turn)"]
@@ -204,7 +233,7 @@ final class HMChatTimelinePlanCache<Store: ConversationStoreProtocol> {
                 && message.id == snapshot.lastAssistantID && snapshot.lastMessageID == message.id
             // G1：仅 context == nil 的非官方行读取 legacy activity（官方行短路传 nil，不引入全局 revision，避免流式活动全量 reconfigure）。
             let nonOfficialActivity: ConversationActivityGroup? = context == nil
-                ? (store.conversationRow(for: message)?.messageActivity ?? store.activityGroup(for: message))
+                ? (richRow?.messageActivity ?? store.activityGroup(for: message))
                 : nil
             let token = HMChatUIKitRowToken(
                 message: message,
@@ -233,7 +262,7 @@ final class HMChatTimelinePlanCache<Store: ConversationStoreProtocol> {
                                     pullArmed: pullArmed)
             )
         }
-        if running != nil || runningStatusHoldStart != nil {
+        if showRunningStatus {
             let active = running != nil
             diffKeys[.runningStatus] = HMChatRowDiffToken(
                 HMChatUIKitRunningToken(active: active,
@@ -247,8 +276,9 @@ final class HMChatTimelinePlanCache<Store: ConversationStoreProtocol> {
             )
         }
 
-        // topGaps：topGapForItem 按 items 顺序（chrome role=.chrome，首/末可见 message id）。
-        let gapItems: [HMChatScrollPolicy.GapItem] = items.map { item in
+        // topGaps：topGapForItem 按时间顺序（chronologicalItems，chrome role=.chrome，首/末可见 message id）
+        // 计算，结果按 item 存入字典后随 item 携带到显示顺序数组，重排不改变任何 item 的 topGap 值。
+        let gapItems: [HMChatScrollPolicy.GapItem] = chronologicalItems.map { item in
             switch item {
             case .message(let id):
                 let role: HMChatScrollPolicy.ItemRole = messageByID[id]?.role == .user ? .user : .assistant
@@ -258,11 +288,11 @@ final class HMChatTimelinePlanCache<Store: ConversationStoreProtocol> {
             }
         }
         var topGaps: [HMChatListItem: CGFloat] = [:]
-        if !items.isEmpty {
+        if !chronologicalItems.isEmpty {
             let firstStr = firstVisibleID?.uuidString
             let lastStr = lastVisibleID?.uuidString
-            for index in items.indices {
-                topGaps[items[index]] = HMChatScrollPolicy.topGapForItem(
+            for index in chronologicalItems.indices {
+                topGaps[chronologicalItems[index]] = HMChatScrollPolicy.topGapForItem(
                     at: index, in: gapItems, firstUserID: firstStr, lastUserID: lastStr
                 )
             }
@@ -298,7 +328,8 @@ final class HMChatTimelinePlanCache<Store: ConversationStoreProtocol> {
             runningStatus: running,
             runningShowsDivider: runningShowsDivider,
             firstVisibleMessageID: firstVisibleID,
-            lastVisibleMessageID: lastVisibleID
+            lastVisibleMessageID: lastVisibleID,
+            precomputedRows: precomputedRows
         )
         cachedKey = key
         cachedPlan = plan
@@ -385,24 +416,8 @@ extension ChatView {
                 AnyView(content
                     .environmentObject(self.settings)
                     .environment(\.hmDayStart, self.dayClock.dayStart))
-            },
-            layoutEpoch: makeUIKitLayoutEpoch(),
-            heightCacheInvalidationPublisher: uikitTimelineDisclosure.objectWillChange.eraseToAnyPublisher()
+            }
         )
-    }
-
-    /// 影响行高但未全部进入 `itemDiffKeys` 的设置签名（chatFontScale 不在行 token 内；过程档位/收起策略全量纳入以防 context 未覆盖字段漏变）。
-    /// Dynamic Type / 粗体 legibility / displayScale 由 VC 在 `currentHeightCacheEpoch()` 叠加；宽度由缓存 entry 单独匹配。
-    private func makeUIKitLayoutEpoch() -> String {
-        let backend = store.activityDisplayBackend
-        return [
-            settings.chatTextSize.rawValue,
-            String(Double(settings.chatFontScale).bitPattern),
-            settings.showsWorkProcess(for: backend) ? "wp1" : "wp0",
-            settings.workStepsMode(for: backend).rawValue,
-            settings.collapseTiming(for: backend).rawValue,
-            settings.foldedReplies(for: backend).rawValue,
-        ].joined(separator: "|")
     }
 
     private func makeUIKitListCallbacks() -> HMChatListCallbacks {
@@ -446,7 +461,8 @@ extension ChatView {
                 isFirstVisible: id == plan.firstVisibleMessageID,
                 isLastVisible: id == plan.lastVisibleMessageID,
                 appliesLegacyTurnGap: false,
-                dayStart: dayClock.dayStart
+                dayStart: dayClock.dayStart,
+                precomputedRowData: plan.precomputedRows[id]
             )
             return uikitColumn(row)
         case .historyBar:
@@ -666,6 +682,13 @@ extension ChatView {
         }
         guard !Task.isCancelled, sessionKey == sessionAtStart,
               jumpMessageID?.wrappedValue == target else { return }
+        if chosen != target {
+            // 让 binding 与实际跳转目标一致（同轮 user anchor），onJumpCompleted 才能按 id 清空。
+            if jumpMessageID?.wrappedValue == target {
+                jumpMessageID?.wrappedValue = chosen
+            }
+            return
+        }
         followBottom = false
         sendUIKitCommand(.jumpToMessage(chosen))
     }

@@ -1,22 +1,23 @@
-// 时间线锚定与原子 apply：apply 前捕获阅读行内容坐标，CATransaction 禁动画内 apply + layout + 迭代收敛 contentOffset。
+// flipped 时间线快照 apply、阅读锚恢复、行高重核与闲置近屏 reload。
+// 所有 layoutIfNeeded 只出现在 main 异步拍 / 命令路径（非 SwiftUI update、非 viewDidLayoutSubviews、非手指/惯性滚动中）。
 import UIKit
 
 struct HMChatPositionAnchor {
     struct Candidate {
         let item: HMChatListItem
+        /// view 坐标系中的视觉 minY（`tableView.convert(rectForRow, to: view).minY`）。
         let oldMinY: CGFloat
     }
 
     let primary: Candidate?
     let fallbacks: [Candidate]
 
-    /// 解析首个仍在新布局中有 frame 的候选行（primary 被折叠隐藏时自动退到 fallbacks）。
-    func resolved(using layoutMinY: (HMChatListItem) -> CGFloat?) -> (item: HMChatListItem, oldMinY: CGFloat, currentMinY: CGFloat)? {
-        if let primary, let current = layoutMinY(primary.item) {
+    func resolved(using screenMinY: (HMChatListItem) -> CGFloat?) -> (item: HMChatListItem, oldMinY: CGFloat, currentMinY: CGFloat)? {
+        if let primary, let current = screenMinY(primary.item) {
             return (primary.item, primary.oldMinY, current)
         }
         for candidate in fallbacks {
-            if let current = layoutMinY(candidate.item) {
+            if let current = screenMinY(candidate.item) {
                 return (candidate.item, candidate.oldMinY, current)
             }
         }
@@ -24,66 +25,66 @@ struct HMChatPositionAnchor {
     }
 }
 
-struct HMChatPendingPrependAnchor {
-    let item: HMChatListItem
-    var minY: CGFloat
-    var screenY: CGFloat
-    let expiresAt: CFTimeInterval
-}
-
 extension HMChatListViewController {
 
-    // MARK: - 坐标与 offset 基础工具（全部走 contentInset 显式控制，.never 不叠加系统安全区）
+    // MARK: - flipped 坐标与 offset 工具（contentInset.top 为视觉底遮挡，contentInset.bottom 为视觉顶 header）
 
-    func contentOffsetLowerBound() -> CGFloat {
-        -collectionView.adjustedContentInset.top
-    }
-
-    func bottomOffsetY() -> CGFloat {
-        HMChatScrollPolicy.bottomOffsetY(
-            contentHeight: collectionView.contentSize.height,
-            boundsHeight: collectionView.bounds.height,
-            insetBottom: collectionView.adjustedContentInset.bottom,
-            insetTop: collectionView.adjustedContentInset.top
+    func maxContentOffsetY() -> CGFloat {
+        HMChatScrollPolicy.maxOffsetY(
+            contentHeight: tableView.contentSize.height,
+            boundsHeight: tableView.bounds.height,
+            insetTop: tableView.contentInset.top,
+            insetBottom: tableView.contentInset.bottom
         )
     }
 
+    func bottomOffsetY() -> CGFloat {
+        HMChatScrollPolicy.bottomOffsetY(insetTop: tableView.contentInset.top)
+    }
+
     func clampedContentOffsetY(_ proposedY: CGFloat) -> CGFloat {
-        let inset = collectionView.adjustedContentInset
-        let lower = -inset.top
-        let upper = max(lower, collectionView.contentSize.height + inset.bottom - collectionView.bounds.height)
-        return min(max(proposedY, lower), upper)
+        HMChatScrollPolicy.clampedOffset(
+            proposedY,
+            contentHeight: tableView.contentSize.height,
+            boundsHeight: tableView.bounds.height,
+            insetTop: tableView.contentInset.top,
+            insetBottom: tableView.contentInset.bottom
+        )
     }
 
     func moveOffset(to y: CGFloat) {
-        guard abs(collectionView.contentOffset.y - y) > 0.01 else { return }
+        guard abs(tableView.contentOffset.y - y) > 0.01 else { return }
         isMovingOffset = true
-        collectionView.setContentOffset(CGPoint(x: collectionView.contentOffset.x, y: y), animated: false)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        tableView.setContentOffset(CGPoint(x: tableView.contentOffset.x, y: y), animated: false)
+        CATransaction.commit()
         isMovingOffset = false
     }
 
-    /// 前插预补偿目标：不能按旧 contentSize 的 max 夹紧——旧内容即将因前插变高，按旧 max 夹会先跳到旧内容底，
-    /// 反而创建一屏无关 cell。下界仍守住顶部 inset，上界交给 apply 后的真实 contentSize 与锚定收敛。
-    func preShiftOffsetY(offsetBefore: CGFloat, shift: CGFloat) -> CGFloat {
-        max(-collectionView.adjustedContentInset.top, offsetBefore + shift)
+    /// 行在 VC.view 中的视觉顶部 y（翻转坐标下 convertedMinY 随 contentOffset.y 同向 +1 变化）。
+    func rowScreenMinY(forItem item: HMChatListItem) -> CGFloat? {
+        guard isViewLoaded, let indexPath = dataSource.indexPath(for: item),
+              indexPath.row < tableView.numberOfRows(inSection: indexPath.section) else { return nil }
+        return tableView.convert(tableView.rectForRow(at: indexPath), to: view).minY
     }
 
-    func layoutMinY(forItem item: HMChatListItem) -> CGFloat? {
-        guard let indexPath = dataSource.indexPath(for: item) else { return nil }
-        return collectionView.collectionViewLayout.layoutAttributesForItem(at: indexPath)?.frame.minY
-    }
-
-    // MARK: - 捕获阅读锚（header 下 44pt 阅读行，OpenCode readingStableID 思路）
+    // MARK: - 阅读锚捕获与恢复（视觉最上方靠近 header 下的阅读行优先）
 
     func capturePositionAnchor() -> HMChatPositionAnchor? {
-        guard collectionView.bounds.width > 0, collectionView.bounds.height > 0 else { return nil }
-        let visibleTop = collectionView.contentOffset.y + collectionView.adjustedContentInset.top
+        guard tableView.bounds.width > 0, tableView.bounds.height > 0 else { return nil }
+        let viewportInView = tableView.convert(tableView.bounds, to: view)
+        let visibleTop = viewportInView.minY + tableView.contentInset.bottom
         let readingTop = visibleTop + 44
-        let entries: [(HMChatListItem, CGRect)] = collectionView.indexPathsForVisibleItems.sorted().compactMap { indexPath in
-            guard let item = dataSource.itemIdentifier(for: indexPath),
-                  let frame = collectionView.collectionViewLayout.layoutAttributesForItem(at: indexPath)?.frame else { return nil }
-            return (item, frame)
-        }
+        let entries: [(HMChatListItem, CGRect)] = (tableView.indexPathsForVisibleRows ?? [])
+            .sorted()
+            .compactMap { indexPath in
+                guard let item = dataSource.itemIdentifier(for: indexPath),
+                      item != .bottomAnchor else { return nil }
+                let frame = tableView.convert(tableView.rectForRow(at: indexPath), to: view)
+                return (item, frame)
+            }
+            .sorted { $0.1.minY < $1.1.minY }
         guard !entries.isEmpty else { return nil }
 
         var chosen = entries.first(where: { $0.1.maxY > readingTop }) ?? entries[0]
@@ -98,173 +99,350 @@ extension HMChatListViewController {
         return HMChatPositionAnchor(primary: primaryCandidate, fallbacks: belowCandidates + aboveCandidates)
     }
 
-    /// 按内容坐标差把锚行收敛回捕获位置（同一布局事务内多次 layoutIfNeeded，抵消估算高度挂载修正）。
-    /// 若上一轮已经对齐（例如前插前预补偿已经命中估计高度），跳过重复 move/layout。
-    @discardableResult
-    func convergeOffsetPreservingAnchor(_ anchor: HMChatPositionAnchor,
-                                        offsetBefore: CGFloat,
-                                        maxPasses: Int) -> CGFloat {
-        var lastDelta: CGFloat = 0
-        for _ in 0..<max(1, maxPasses) {
-            guard let resolved = anchor.resolved(using: layoutMinY(forItem:)) else { break }
-            let delta = resolved.currentMinY - resolved.oldMinY
-            lastDelta = delta
-            let target = clampedContentOffsetY(offsetBefore + delta)
-            if abs(collectionView.contentOffset.y - target) > 0.01 {
-                moveOffset(to: target)
-                collectionView.layoutIfNeeded()
-            }
-            guard let next = anchor.resolved(using: layoutMinY(forItem:)) else { break }
-            let nextDelta = next.currentMinY - next.oldMinY
-            lastDelta = nextDelta
-            if abs(nextDelta - delta) <= 0.5 {
-                // 最后一遍按收敛后的 delta 再对齐一次 offset，保证偏移精确。
-                let finalTarget = clampedContentOffsetY(offsetBefore + nextDelta)
-                if abs(collectionView.contentOffset.y - finalTarget) > 0.01 {
-                    moveOffset(to: finalTarget)
-                }
-                break
-            }
+    func restorePositionAnchor(_ anchor: HMChatPositionAnchor) {
+        guard let resolved = anchor.resolved(using: rowScreenMinY(forItem:)) else {
+            moveOffset(to: clampedContentOffsetY(tableView.contentOffset.y))
+            return
         }
-        collectionView.layoutIfNeeded()
-        return lastDelta
+        let target = HMChatScrollPolicy.anchorRestoredOffset(
+            offsetBefore: tableView.contentOffset.y,
+            oldScreenMinY: resolved.oldMinY,
+            newScreenMinY: resolved.currentMinY,
+            contentHeight: tableView.contentSize.height,
+            boundsHeight: tableView.bounds.height,
+            insetTop: tableView.contentInset.top,
+            insetBottom: tableView.contentInset.bottom
+        )
+        moveOffset(to: target)
     }
 
-    // MARK: - 原子 apply（非动画 + 禁 CoreAnimation actions + 锚点补偿 + 未改动行复用测量缓存）
+    // MARK: - 配置应用（由 main.async 驱动；allowImmediateLayout=false 仅用于首帧无强制 layout 路径）
 
-    func applyPreservingPosition(_ newSnapshot: NSDiffableDataSourceSnapshot<HMChatListSection, HMChatListItem>,
-                                 reconfigured: [HMChatListItem],
-                                 reloaded: [HMChatListItem],
-                                 isInitialForSession: Bool) {
-        let offsetBefore = collectionView.contentOffset.y
-        let modeBefore = policy.mode
-        let userScrolling = isUserScrollingActive
-        let anchor: HMChatPositionAnchor? = (!isInitialForSession && (modeBefore == .browsing || userScrolling))
-            ? capturePositionAnchor()
-            : nil
-        pendingPrependAnchor = nil
+    func applyConfigurationNow(_ configuration: HMChatListConfiguration,
+                               isInitialForSession: Bool,
+                               allowImmediateLayout: Bool) {
+        loadViewIfNeeded()
+        guard configuration.sessionKey == currentSessionKey else { return }
+        config = configuration
+        applyBottomObstructionImmediately()
 
-        let touched = Set(reconfigured).union(reloaded)
-        // 任何未改动的可见行（前插时全部可见旧行）都复用上次 SwiftUI 测量结果，避免 apply 布局时重测。
-        let untouchedCells: [HMChatHostingCell] = (!isInitialForSession)
-            ? collectionView.visibleCells.compactMap { cell in
-                guard let hosted = cell as? HMChatHostingCell,
-                      let item = hosted.representedItem, !touched.contains(item) else { return nil }
-                return hosted
+        if hasAppliedOnce, !lastConfiguredHasMoreHistory, configuration.hasMoreHistory {
+            policy.noteHistoryReloaded()
+        }
+        lastConfiguredHasMoreHistory = configuration.hasMoreHistory
+
+        let orderedItems = deduplicatedItems(configuration.items)
+        let oldItems = lastAppliedItems
+        let oldSet = Set(oldItems)
+        let newSet = Set(orderedItems)
+        let reloadSet = Set(configuration.reloadItems.filter { newSet.contains($0) && oldSet.contains($0) })
+
+        var reconfigured: [HMChatListItem] = []
+        let orderUnchanged = oldItems == orderedItems
+        if !isInitialForSession {
+            for item in orderedItems where oldSet.contains(item) {
+                if reloadSet.contains(item) { continue }
+                let keyChanged: Bool
+                if let newKey = configuration.itemDiffKeys[item] {
+                    keyChanged = !newKey.isEqual(to: lastDiffKeys[item])
+                } else {
+                    keyChanged = lastDiffKeys[item] != nil
+                }
+                let gapChanged = abs((configuration.topGaps[item] ?? 0) - (lastTopGaps[item] ?? 0)) > 0.5
+                if keyChanged || gapChanged {
+                    reconfigured.append(item)
+                }
             }
-            : []
-        for cell in untouchedCells { cell.reusesMeasurement = true }
-
-        // 前插预补偿：按 layout 的估算行高先把 offset 推到「前插行全部位于视口上方」的位置，
-        // 这样首次 layoutIfNeeded 只会复用仍可见的旧 cell（含测量缓存），不会先把新行拉进视口
-        // 创建/测量一顿、再被下面的锚定收敛丢回回收池。纯删除 / 无新增前插时为 0。
-        let preShift: CGFloat = {
-            guard !isInitialForSession, let anchor else { return 0 }
-            let newItems = newSnapshot.itemIdentifiers
-            var candidates: [HMChatListItem] = []
-            if let primary = anchor.primary { candidates.append(primary.item) }
-            candidates.append(contentsOf: anchor.fallbacks.map(\.item))
-            guard let anchorItem = candidates.first(where: { newItems.contains($0) }) else { return 0 }
-            return HMChatScrollPolicy.estimatedPrependShift(
-                oldIDs: lastAppliedItems.map(\.swiftIdentity),
-                newIDs: newItems.map(\.swiftIdentity),
-                anchorID: anchorItem.swiftIdentity
-            )
-        }()
-
-        isApplyingSnapshot = true
-        defer {
-            for cell in untouchedCells { cell.reusesMeasurement = false }
-            isApplyingSnapshot = false
         }
 
-        var anchorDelta: CGFloat = 0
+        let structuralChange = !orderUnchanged || isInitialForSession
+            || !oldSet.symmetricDifference(newSet).isEmpty
+            || !reconfigured.isEmpty || !reloadSet.isEmpty
+
+        if structuralChange {
+            var snapshot = NSDiffableDataSourceSnapshot<HMChatListSection, HMChatListItem>()
+            snapshot.appendSections([.main])
+            snapshot.appendItems(orderedItems)
+            if !reconfigured.isEmpty {
+                snapshot.reconfigureItems(reconfigured)
+            }
+            let reloadArray = orderedItems.filter { reloadSet.contains($0) }
+            if !reloadArray.isEmpty {
+                snapshot.reloadItems(reloadArray)
+            }
+            // 只有“真正尾部追加旧历史”才免锚恢复；同 ID 内容重配/展开/图片自增高在浏览中也要恢复阅读锚。
+            let isTrueAppend = orderedItems.count > oldItems.count
+                && HMChatScrollPolicy.isPureHistoryAppend(
+                    oldIDs: oldItems.map(\.swiftIdentity), newIDs: orderedItems.map(\.swiftIdentity)
+                )
+            let preserveAnchor = !isInitialForSession && policy.mode == .browsing && !isTrueAppend
+            applySnapshotWithPositionRestore(
+                snapshot,
+                preserveAnchor: preserveAnchor,
+                isInitialOrPin: isInitialForSession || hasPendingInitialPin,
+                allowImmediateLayout: allowImmediateLayout
+            )
+            lastAppliedItems = orderedItems
+            lastDiffKeys = configuration.itemDiffKeys
+            lastTopGaps = configuration.topGaps
+            markRecentlyReconfigured(reconfigured)
+        } else {
+            // 结构未变（如纯 bottomObstruction / 键盘 inset 更新）：不在 SwiftUI update 中 layoutIfNeeded。
+            if allowImmediateLayout, tableView.bounds.height > 0 {
+                tableView.layoutIfNeeded()
+                if policy.mode == .following, !isUserScrollingActive, !isJumpScrolling {
+                    pinBottomNow()
+                }
+            } else if policy.mode == .following, !isUserScrollingActive, !isJumpScrolling {
+                pinBottomNow()
+            } else {
+                tableView.setNeedsLayout()
+            }
+        }
+
+        hasAppliedOnce = true
+
+        if isInitialForSession || hasPendingInitialPin {
+            let generation = sessionChangeGeneration
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.sessionChangeGeneration == generation else { return }
+                self.startInitialBottomReveal()
+            }
+        }
+
+        execute(policy.handleContentApplied(anchorDelta: 0, makeScrollMetrics(offsetDelta: 0)))
+        evaluatePrefetchDirectly()
+    }
+
+    func applySnapshotWithPositionRestore(_ snapshot: NSDiffableDataSourceSnapshot<HMChatListSection, HMChatListItem>,
+                                          preserveAnchor: Bool,
+                                          isInitialOrPin: Bool,
+                                          allowImmediateLayout: Bool) {
+        if allowImmediateLayout, tableView.bounds.height > 0 {
+            tableView.layoutIfNeeded()
+        }
+        let anchor = (preserveAnchor && allowImmediateLayout) ? capturePositionAnchor() : nil
+        isApplyingSnapshot = true
+
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         UIView.performWithoutAnimation {
-            if preShift > 0 {
-                // apply 前的第一次布局（若 diffable apply 内部触发）也落在预补偿后的位置。
-                moveOffset(to: preShiftOffsetY(offsetBefore: offsetBefore, shift: preShift))
-            }
-            dataSource.apply(newSnapshot, animatingDifferences: false)
-            if preShift > 0 {
-                // apply 可能夹紧过 offset：布局前再对齐一次。
-                moveOffset(to: preShiftOffsetY(offsetBefore: offsetBefore, shift: preShift))
-            }
-            guard collectionView.bounds.width > 0, collectionView.bounds.height > 0 else {
-                collectionView.setNeedsLayout()
+            dataSource.apply(snapshot, animatingDifferences: false)
+            guard allowImmediateLayout, tableView.bounds.width > 0, tableView.bounds.height > 0 else {
+                tableView.setNeedsLayout()
+                if isInitialOrPin || policy.mode == .following {
+                    moveOffset(to: bottomOffsetY())
+                }
                 return
             }
-            collectionView.layoutIfNeeded()
-            if syncShortContentTopInset() {
-                collectionView.layoutIfNeeded()
-            }
-
-            if isInitialForSession {
-                if policy.mode == .following {
-                    pinBottomSynchronously()
-                }
-            } else if modeBefore == .following, !userScrolling, !isProgrammaticScrollAnimating {
-                // 跟随时 UIKit 在增量布局中可能自行夹紧或推移 offset，统一由显式 pin 收尾。
-                pinBottomSynchronously()
+            tableView.layoutIfNeeded()
+            if isInitialOrPin || (policy.mode == .following && !isUserScrollingActive && !isJumpScrolling) {
+                pinBottomNow()
             } else if let anchor {
-                anchorDelta = convergeOffsetPreservingAnchor(anchor, offsetBefore: offsetBefore, maxPasses: 12)
-                if let resolved = anchor.resolved(using: layoutMinY(forItem:)),
-                   let minY = layoutMinY(forItem: resolved.item) {
-                    pendingPrependAnchor = HMChatPendingPrependAnchor(
-                        item: resolved.item,
-                        minY: minY,
-                        screenY: minY - collectionView.contentOffset.y,
-                        expiresAt: CACurrentMediaTime() + 0.45
-                    )
-                }
+                restorePositionAnchor(anchor)
+                tableView.layoutIfNeeded()
+                restorePositionAnchor(anchor)
             } else {
-                moveOffset(to: clampedContentOffsetY(offsetBefore))
-                collectionView.layoutIfNeeded()
+                moveOffset(to: clampedContentOffsetY(tableView.contentOffset.y))
             }
+            tableView.layoutIfNeeded()
         }
         CATransaction.commit()
-
-        execute(policy.handleContentApplied(anchorDelta: anchorDelta, makeScrollMetrics(offsetDelta: 0)))
+        isApplyingSnapshot = false
+        // apply/idle reload 期间被自报告记录的新高度 mismatch 在下一个 main.async 重核（isApplyingSnapshot 已复位）。
+        if !pendingHeightRecheckItems.isEmpty {
+            scheduleHeightRecheck()
+        }
     }
 
-    /// prepend 后 0.45s 内 self-size 二次修正（SwiftUI hosting 异步测量 / 未挂载估算行真实高度落位）继续稳住锚行屏幕位置。
-    func stabilizePendingPrependAnchorIfNeeded() {
-        guard !isApplyingSnapshot, !isStabilizingPrependAnchor, let pending = pendingPrependAnchor else { return }
-        if CACurrentMediaTime() > pending.expiresAt || policy.mode == .following {
-            pendingPrependAnchor = nil
-            return
-        }
-        guard layoutMinY(forItem: pending.item) != nil else {
-            pendingPrependAnchor = nil
-            return
-        }
-        // 只在读者真正停稳（无跟踪/拖动/惯性）时做自撑开晚到高度的二次稳定；
-        // 读者一旦继续滑动，滚动事件已在 ScrollEngine 里清掉 pending，绝不把 offset 拉回旧屏幕位置。
-        guard !isUserScrollingActive, !isUserGestureActive, policy.mode == .browsing else { return }
+    // MARK: - 行高自报告 -> automaticDimension 重核（合并、防循环、非滚动空闲执行）
 
-        isStabilizingPrependAnchor = true
-        defer { isStabilizingPrependAnchor = false }
-        var current = pending
-        UIView.performWithoutAnimation {
-            for _ in 0..<4 {
-                guard let minY = layoutMinY(forItem: current.item) else { break }
-                let delta = (minY - collectionView.contentOffset.y) - current.screenY
-                if abs(delta) <= 0.5 { break }
-                let proposed = collectionView.contentOffset.y + delta
-                let target = clampedContentOffsetY(proposed)
-                moveOffset(to: target)
-                collectionView.layoutIfNeeded()
-                if abs(target - proposed) > 0.5 {
-                    // 撞到顶部/底部边界：接受夹紧结果并重置屏幕基线，避免残差无限累加。
-                    if let adjustedMinY = layoutMinY(forItem: current.item) {
-                        current.screenY = adjustedMinY - collectionView.contentOffset.y
-                    }
-                    break
-                }
-            }
+    func noteReportedRowHeight(_ height: CGFloat, from cell: HMChatHostingCell) {
+        guard height > 0.5, let item = cell.representedItem, isViewLoaded else { return }
+        guard let indexPath = tableView.indexPath(for: cell),
+              indexPath.row < tableView.numberOfRows(inSection: indexPath.section),
+              dataSource.itemIdentifier(for: indexPath) == item else { return }
+
+        cell.lastReportedHeight = height
+        let tableRowHeight = tableView.rectForRow(at: indexPath).height
+        guard abs(tableRowHeight - height) > 0.5 else {
+            cell.lastHeightRecheckValue = height
+            return
         }
-        current.minY = layoutMinY(forItem: current.item) ?? current.minY
-        pendingPrependAnchor = current
+        // 同一报告高度已重核过仍与 rect 不一致：等下一次内容/尺寸变化，避免自触发死循环。
+        guard abs(cell.lastHeightRecheckValue - height) > 0.5 else { return }
+        pendingHeightRecheckItems.insert(item)
+        if !isApplyingSnapshot, !isUpdatingRowHeights {
+            scheduleHeightRecheck()
+        }
+    }
+
+    func scheduleHeightRecheck() {
+        guard !heightRecheckScheduled, !pendingHeightRecheckItems.isEmpty else { return }
+        heightRecheckScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.heightRecheckScheduled = false
+            self.performPendingHeightRechecks()
+        }
+    }
+
+    func performPendingHeightRechecks() {
+        guard isViewLoaded, !pendingHeightRecheckItems.isEmpty else { return }
+        if isApplyingSnapshot || isUpdatingRowHeights {
+            scheduleHeightRecheckRetry(delayMs: 120)
+            return
+        }
+        if isUserScrollingActive || tableView.isTracking || isJumpScrolling
+            || isProgrammaticScrollAnimating || pendingConfiguration != nil {
+            scheduleHeightRecheckRetry(delayMs: 180)
+            return
+        }
+        let now = CACurrentMediaTime()
+        let minInterval: CFTimeInterval = 0.08
+        if now - lastHeightRecheckAt < minInterval {
+            scheduleHeightRecheckRetry(delayMs: Int((minInterval - (now - lastHeightRecheckAt)) * 1000) + 20)
+            return
+        }
+
+        // 只处理当前 table 高度仍与 cell 自报告高度不一致的项；已对齐的项直接记录已核值并丢弃。
+        var targetPaths: [IndexPath] = []
+        var attemptedHeights: [HMChatListItem: CGFloat] = [:]
+        for item in pendingHeightRecheckItems where lastAppliedItems.contains(item) {
+            guard let indexPath = dataSource.indexPath(for: item),
+                  indexPath.row < tableView.numberOfRows(inSection: indexPath.section) else { continue }
+            let reported = (tableView.cellForRow(at: indexPath) as? HMChatHostingCell)?.lastReportedHeight ?? 0
+            guard reported > 0.5, abs(tableView.rectForRow(at: indexPath).height - reported) > 0.5 else {
+                (tableView.cellForRow(at: indexPath) as? HMChatHostingCell)?.lastHeightRecheckValue = reported
+                continue
+            }
+            targetPaths.append(indexPath)
+            attemptedHeights[item] = reported
+        }
+        pendingHeightRecheckItems.removeAll()
+        guard !targetPaths.isEmpty else { return }
+        targetPaths.sort()
+        lastHeightRecheckAt = now
+
+        let anchor = policy.mode == .browsing ? capturePositionAnchor() : nil
+        isUpdatingRowHeights = true
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        UIView.performWithoutAnimation {
+            // reconfigureRows 原地重配（同 .id 保 SwiftUI state），强制 automaticDimension 重测指定行高度。
+            self.tableView.reconfigureRows(at: targetPaths)
+            self.tableView.layoutIfNeeded()
+            if self.policy.mode == .following, !self.isUserScrollingActive, !self.isJumpScrolling {
+                self.pinBottomNow()
+            } else if let anchor {
+                self.restorePositionAnchor(anchor)
+            }
+            self.tableView.layoutIfNeeded()
+        }
+        CATransaction.commit()
+        isUpdatingRowHeights = false
+
+        // reconfigure 可能重置 cell 报告值：恢复本次已核高度记忆，确保同高度回调不会无限重试。
+        for (item, height) in attemptedHeights {
+            guard let indexPath = dataSource.indexPath(for: item),
+                  let hosted = tableView.cellForRow(at: indexPath) as? HMChatHostingCell else { continue }
+            if abs(hosted.lastReportedHeight) < 0.5 {
+                hosted.lastReportedHeight = height
+            }
+            hosted.lastHeightRecheckValue = max(height, hosted.lastReportedHeight)
+        }
+    }
+
+    func scheduleHeightRecheckRetry(delayMs: Int) {
+        guard !heightRecheckRetryScheduled, !pendingHeightRecheckItems.isEmpty else { return }
+        heightRecheckRetryScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(max(20, delayMs))) { [weak self] in
+            guard let self else { return }
+            self.heightRecheckRetryScheduled = false
+            self.performPendingHeightRechecks()
+        }
+    }
+
+    // MARK: - 闲置近屏 reload（修 reconfigure 后偶发旧像素，OpenCode 生产经验；滚动/apply 中禁用）
+
+    func markRecentlyReconfigured(_ items: [HMChatListItem]) {
+        guard !items.isEmpty else { return }
+        let now = CACurrentMediaTime()
+        for item in items {
+            recentlyReconfiguredAt[item] = now
+        }
+        scheduleIdleRepaint()
+    }
+
+    func scheduleIdleRepaint(delay: TimeInterval = 0.6) {
+        idleRepaintTask?.cancel()
+        idleRepaintTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(Int(delay * 1000)))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.performIdleRepaint()
+        }
+    }
+
+    func performIdleRepaint() {
+        guard isViewLoaded, !isApplyingSnapshot, !isUpdatingRowHeights else { return }
+        let now = CACurrentMediaTime()
+        guard HMChatScrollPolicy.shouldRunIdleRepaint(
+            isUserScrollingActive: isUserScrollingActive || isUserGestureActive,
+            isProgrammaticScrollAnimating: isProgrammaticScrollAnimating,
+            isJumping: isJumpScrolling,
+            hasDeferredApply: pendingConfiguration != nil || tableView.isTracking
+        ) else {
+            recentlyReconfiguredAt = recentlyReconfiguredAt.mapValues { _ in now }
+            if !recentlyReconfiguredAt.isEmpty {
+                scheduleIdleRepaint(delay: 0.45)
+            }
+            return
+        }
+        recentlyReconfiguredAt = recentlyReconfiguredAt.filter { now - $0.value < 2.0 }
+        guard !recentlyReconfiguredAt.isEmpty else { return }
+
+        let viewportInView = tableView.convert(tableView.bounds, to: view)
+        let nearRect = viewportInView.insetBy(dx: 0, dy: -viewportInView.height * 0.5)
+        var presentTargets: [HMChatListItem] = []
+        for (item, _) in recentlyReconfiguredAt {
+            guard let indexPath = dataSource.indexPath(for: item) else {
+                recentlyReconfiguredAt.removeValue(forKey: item)
+                continue
+            }
+            let frame = tableView.convert(tableView.rectForRow(at: indexPath), to: view)
+            guard frame.intersects(nearRect) else { continue }
+            if let cell = tableView.cellForRow(at: indexPath), cellIsPresentingSheet(cell) { continue }
+            presentTargets.append(item)
+        }
+        guard !presentTargets.isEmpty else { return }
+        for item in presentTargets {
+            recentlyReconfiguredAt.removeValue(forKey: item)
+        }
+
+        var snapshot = dataSource.snapshot()
+        let existing = presentTargets.filter { snapshot.indexOfItem($0) != nil }
+        guard !existing.isEmpty else { return }
+        snapshot.reloadItems(existing)
+        applySnapshotWithPositionRestore(
+            snapshot,
+            preserveAnchor: policy.mode == .browsing,
+            isInitialOrPin: false,
+            allowImmediateLayout: true
+        )
+    }
+
+    func cellIsPresentingSheet(_ cell: UIView) -> Bool {
+        var current = cell.next
+        while let responder = current {
+            if let controller = responder as? UIViewController, controller.presentedViewController != nil {
+                return true
+            }
+            current = responder.next
+        }
+        return false
     }
 }

@@ -1,32 +1,30 @@
-// 时间线自撑开 cell：UIHostingConfiguration(margins 0) + SwiftUI 测量缓存 + 行高自报告（防复用旧高度/异步高度不失效）。
+// 时间线自撑开 UITableViewCell：UIHostingConfiguration(margins 0) + 系统 automaticDimension。
+// 无 preferredLayoutAttributesFitting / 跨 cell 高度缓存；HMChatRowHeightReporter 仅作行高重核触发。
 import SwiftUI
 import UIKit
 
-final class HMChatHostingCell: UICollectionViewCell {
-    /// 上次 SwiftUI 宿主内容测得的尺寸与测量宽度（nil 表示内容可能已变，下次 sizing 重新测量）。
-    var measurement: (width: CGFloat, size: CGSize)?
-    /// 增量 apply 中由 VC 对未改动可见 cell 临时置 true：直接复用 measurement，避免 O(可见数) 次 SwiftUI 重测。
-    var reusesMeasurement = false
-    /// VC 跨 cell 高度缓存命中时预填 measurement 后置 true：一次性消费，首次命中返回后即复位（保留 measurement），
-    /// 下次 sizing 走 super 实测以立即响应 disclosure/内容变化；与 apply 窗口的 reusesMeasurement 相互独立、互不覆盖。
-    var reusesPrefilledMeasurement = false
-    /// 防测量重入（SwiftUI 布局过程中触发二次 sizing 时直接返回原 attributes，避免无限递归）。
-    var isMeasuring = false
+final class HMChatHostingCell: UITableViewCell {
+    static let reuseIdentifier = "HMChatHostingCell"
+
     /// 当前 cell 承载的 item；用于高度自报告校验归属（旧行延迟回调不会改到新行高度）。
     var representedItem: HMChatListItem?
     var lastReportedHeight: CGFloat = 0
+    var lastHeightRecheckValue: CGFloat = 0
     var onSelfHeightChange: ((HMChatHostingCell, CGFloat) -> Void)?
-    /// super 实测完成回调（VC 用来把最新 SwiftUI 尺寸回写到跨 cell 高度缓存）。参数：cell、实测尺寸、测量宽度。
-    var onMeasuredSize: ((HMChatHostingCell, CGSize, CGFloat) -> Void)?
+    var onTraitSizeChange: ((HMChatHostingCell) -> Void)?
 
-    override init(frame: CGRect) {
-        super.init(frame: frame)
+    override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
+        super.init(style: style, reuseIdentifier: reuseIdentifier)
+        selectionStyle = .none
         backgroundColor = .clear
         contentView.backgroundColor = .clear
         backgroundConfiguration = UIBackgroundConfiguration.clear()
         contentView.layoutMargins = .zero
-        registerForTraitChanges([UITraitPreferredContentSizeCategory.self, UITraitLegibilityWeight.self]) { (cell: HMChatHostingCell, _) in
-            cell.invalidateMeasurement()
+        // tableView 整体 scaleY:-1，contentView 反向 transform 恢复正向渲染与正常命中测试。
+        contentView.transform = CGAffineTransform(scaleX: 1, y: -1)
+        registerForTraitChanges([UITraitPreferredContentSizeCategory.self, UITraitLegibilityWeight.self]) { (cell: HMChatHostingCell, _: UITraitCollection) in
+            cell.lastHeightRecheckValue = 0
+            cell.onTraitSizeChange?(cell)
         }
     }
 
@@ -35,50 +33,20 @@ final class HMChatHostingCell: UICollectionViewCell {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func invalidateMeasurement() {
-        measurement = nil
-        reusesPrefilledMeasurement = false
-    }
-
     override func prepareForReuse() {
         super.prepareForReuse()
-        measurement = nil
-        reusesMeasurement = false
-        reusesPrefilledMeasurement = false
-        isMeasuring = false
+        contentConfiguration = nil
         representedItem = nil
         lastReportedHeight = 0
+        lastHeightRecheckValue = 0
         onSelfHeightChange = nil
-        onMeasuredSize = nil
+        onTraitSizeChange = nil
         alpha = 1
         contentView.alpha = 1
         clipsToBounds = false
         contentView.clipsToBounds = false
         backgroundConfiguration = UIBackgroundConfiguration.clear()
-    }
-
-    override func preferredLayoutAttributesFitting(_ attributes: UICollectionViewLayoutAttributes) -> UICollectionViewLayoutAttributes {
-        if isMeasuring {
-            return attributes.copy() as? UICollectionViewLayoutAttributes ?? attributes
-        }
-        let offeredWidth = attributes.frame.width
-        if (reusesMeasurement || reusesPrefilledMeasurement),
-           let cached = measurement,
-           abs(cached.width - offeredWidth) < 0.5,
-           let copy = attributes.copy() as? UICollectionViewLayoutAttributes {
-            copy.frame.size = cached.size
-            // 预填标记一次性消费：首次返回缓存高度后即清除（不动 reusesMeasurement 的 apply 窗口语义），
-            // 避免后续 disclosure/行内变化再次 sizing 仍返回旧预填高度或 apply 期间回调被丢弃而卡住。
-            reusesPrefilledMeasurement = false
-            return copy
-        }
-        isMeasuring = true
-        defer { isMeasuring = false }
-        let measured = super.preferredLayoutAttributesFitting(attributes)
-        measurement = (offeredWidth, measured.frame.size)
-        reusesPrefilledMeasurement = false
-        onMeasuredSize?(self, measured.frame.size, offeredWidth)
-        return measured
+        contentView.transform = CGAffineTransform(scaleX: 1, y: -1)
     }
 }
 
@@ -100,19 +68,30 @@ struct HMChatRowHeightReporter: View {
 
 /// UIHostingConfiguration 内的统一根视图（每 cell 一层 AnyView，避免巨型 opaque type 类型检查超时）。
 /// - 行内 state 隔离：`.id(item.swiftIdentity)` 使同一 cell 换行时重建整棵 @State 子树；同 item reconfigure 时 identity 不变。
-/// - 环境注入：R1 所需的 settings/hmDayStart/hmStreamTailMessageID 等由 Wave2 在 contentBuilder 或 config.decorateContent 注入，
-///   因为 hosted cell 不继承外层 SwiftUI EnvironmentObject。
+/// - topGap：cell.contentView 已反翻转回正常方向，`.padding(.top, ...)` 即该行视觉上方间距（由 plan 侧按 newest→oldest 计算）。
 struct HMChatCellRootView: View {
     let item: HMChatListItem
     let topGap: CGFloat
     let content: AnyView
+    /// 非 0 时给行内容最小高度（仅空态行用于铺满 header 下沿至底部遮挡的可用视口，让欢迎页 Spacer 居中展开）。
+    var minHeight: CGFloat = 0
     let onHeight: (CGFloat) -> Void
 
     var body: some View {
+        Group {
+            if minHeight > 0.5 {
+                rowContent.frame(minHeight: minHeight, alignment: .top)
+            } else {
+                rowContent
+            }
+        }
+        .background(HMChatRowHeightReporter(onHeight: onHeight))
+    }
+
+    private var rowContent: some View {
         content
             .id(item.swiftIdentity)
             .padding(.top, max(0, topGap))
             .frame(maxWidth: .infinity, alignment: .topLeading)
-            .background(HMChatRowHeightReporter(onHeight: onHeight))
     }
 }

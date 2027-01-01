@@ -1,41 +1,91 @@
-// 时间线滚动引擎：UIScrollViewDelegate → HMChatScrollPolicy（25pt/拖动暂停/键盘/预取策略）→ UIKit 命令执行与有限收敛。
+// flipped 时间线滚动引擎：UIScrollViewDelegate → HMChatScrollPolicy（flipped 25pt / 下拉松手 / 2.8 屏预取）→ UIKit 执行。
+// 跳转使用转换后的 row 视觉 frame 直接收敛，无前插 preShift / converge / stabilize 逻辑。
 import UIKit
 
 extension HMChatListViewController {
 
     var isUserScrollingActive: Bool {
-        collectionView.isTracking || collectionView.isDragging || collectionView.isDecelerating
+        tableView.isTracking || tableView.isDragging || tableView.isDecelerating
     }
 
     func currentBottomDistance() -> CGFloat {
-        let inset = collectionView.adjustedContentInset
-        return collectionView.contentSize.height + inset.bottom - (collectionView.contentOffset.y + collectionView.bounds.height)
+        HMChatScrollPolicy.distanceFromBottom(offsetY: tableView.contentOffset.y, insetTop: tableView.contentInset.top)
     }
 
-    func pinBottomSynchronously() {
-        guard isViewLoaded, collectionView.bounds.height > 0 else { return }
-        // 纯 offset 写入、不嵌套 layout：viewDidLayoutSubviews 等布局回调内调用绝对安全。
+    func currentDistanceFromTop() -> CGFloat {
+        HMChatScrollPolicy.distanceFromTop(
+            offsetY: tableView.contentOffset.y,
+            contentHeight: tableView.contentSize.height,
+            boundsHeight: tableView.bounds.height,
+            insetTop: tableView.contentInset.top,
+            insetBottom: tableView.contentInset.bottom
+        )
+    }
+
+    func currentPullOverscroll() -> CGFloat {
+        HMChatScrollPolicy.pullOverscroll(
+            offsetY: tableView.contentOffset.y,
+            contentHeight: tableView.contentSize.height,
+            boundsHeight: tableView.bounds.height,
+            insetTop: tableView.contentInset.top,
+            insetBottom: tableView.contentInset.bottom
+        )
+    }
+
+    /// 纯 offset 写入、不嵌套 layout（布局/滚动回调内也安全）。
+    func pinBottomNow() {
+        guard isViewLoaded, tableView.bounds.height > 0 else { return }
         moveOffset(to: bottomOffsetY())
     }
 
-    /// 非布局回调入口（外部回底命令 / 动画 completion 等）专用：先 flush 布局拿到最新 contentSize 再贴底。
+    /// 非布局回调入口（命令 / 异步停稳 / 首帧异步 reveal 等）专用。
     func layoutAndPinBottom() {
-        guard isViewLoaded, collectionView.bounds.height > 0 else { return }
-        collectionView.layoutIfNeeded()
-        moveOffset(to: bottomOffsetY())
+        guard isViewLoaded, tableView.bounds.height > 0 else { return }
+        tableView.layoutIfNeeded()
+        pinBottomNow()
+    }
+
+    func handleAsyncLayoutFollowUp() {
+        guard isViewLoaded, !isApplyingSnapshot else { return }
+        // bounds/宽度变化后允许所有可见行重新核对一次自报告高度。
+        for case let hosted as HMChatHostingCell in tableView.visibleCells {
+            hosted.lastHeightRecheckValue = 0
+        }
+        // 空态 minHeight 随可用视口尺寸更新（异步路径，非布局回调；仅行高目标变化时才 reconfigure）。
+        if lastAppliedItems.contains(.emptyState),
+           let emptyPath = dataSource.indexPath(for: .emptyState),
+           emptyPath.section < tableView.numberOfSections,
+           emptyPath.row < tableView.numberOfRows(inSection: emptyPath.section) {
+            let availableHeight = max(0, tableView.bounds.height - tableView.contentInset.top - tableView.contentInset.bottom)
+            if abs(tableView.rectForRow(at: emptyPath).height - availableHeight) > 0.5 {
+                tableView.reconfigureRows(at: [emptyPath])
+            }
+        }
+        if hasPendingInitialPin, tableView.bounds.height > 0 {
+            if initialPinTask == nil {
+                startInitialBottomReveal()
+            }
+            return
+        }
+        if policy.mode == .following, !isUserScrollingActive, !isJumpScrolling, !isProgrammaticScrollAnimating {
+            layoutAndPinBottom()
+        } else if !isUserScrollingActive, !isJumpScrolling, !isProgrammaticScrollAnimating {
+            moveOffset(to: clampedContentOffsetY(tableView.contentOffset.y))
+        }
     }
 
     func makeScrollMetrics(offsetDelta: CGFloat) -> HMChatScrollPolicy.Metrics {
-        let inset = collectionView.adjustedContentInset
+        let inset = tableView.contentInset
         return HMChatScrollPolicy.Metrics(
-            offsetY: collectionView.contentOffset.y,
-            contentHeight: collectionView.contentSize.height,
-            boundsHeight: collectionView.bounds.height,
+            offsetY: tableView.contentOffset.y,
+            contentHeight: tableView.contentSize.height,
+            boundsHeight: tableView.bounds.height,
             insetTop: inset.top,
             insetBottom: inset.bottom,
             offsetDelta: offsetDelta,
             isUserScrolling: isUserScrollingActive,
-            canLoadOlder: config.canLoadOlderHistory && !prefetchInFlight,
+            isUserTracking: tableView.isTracking,
+            canLoadOlder: config.canLoadOlderHistory && config.hasMoreHistory && !prefetchInFlight,
             isJumping: isJumpScrolling,
             isInitialLanding: isInitialLanding || hasPendingInitialPin,
             prefetchArmed: policy.prefetchArmed,
@@ -43,7 +93,7 @@ extension HMChatListViewController {
         )
     }
 
-    // MARK: - 策略命令执行（所有写 SwiftUI 状态的回调均异步派发）
+    // MARK: - 策略命令执行（写 SwiftUI 状态的回调均异步派发）
 
     func execute(_ commands: [HMChatScrollPolicy.Command]) {
         guard !commands.isEmpty else { return }
@@ -53,10 +103,12 @@ extension HMChatListViewController {
         for command in commands {
             switch command {
             case .setFollowing(let value):
+                guard value != lastReportedFollowing else { continue }
+                lastReportedFollowing = value
                 let cb = callbacks.onFollowBottomChange
                 DispatchQueue.main.async { cb(value) }
             case .pinBottom:
-                pinBottomSynchronously()
+                pinBottomNow()
             case .dismissKeyboard:
                 dismissKeyboardNow()
             case .requestOlderHistory:
@@ -64,8 +116,8 @@ extension HMChatListViewController {
             case .setPullArmed(let armed):
                 let cb = callbacks.onPullArmedChange
                 DispatchQueue.main.async { cb(armed) }
-            default:
-                break
+            case .requestManualPullLoad:
+                triggerManualPullLoad()
             }
         }
     }
@@ -77,52 +129,73 @@ extension HMChatListViewController {
     }
 
     func reportScrollingStateIfNeeded() {
-        let active = isUserScrollingActive || isProgrammaticScrollAnimating
+        let active = isUserScrollingActive || isProgrammaticScrollAnimating || isJumpScrolling
         guard active != lastReportedScrolling else { return }
         lastReportedScrolling = active
         let cb = callbacks.onScrollingChange
         DispatchQueue.main.async { cb(active) }
     }
 
-    // MARK: - 外部一次性命令（回底按钮 / 发送 scrollRequest / 跳转）
+    // MARK: - 外部一次性命令（Bridge 已 main.async；这里 force flush 仍在异步拍）
 
-    func executeExternalCommand(_ command: HMChatListCommand) {
-        // 回底 / 跳转 / 重试等显式命令前，先强制落掉惯性中暂挂的前插配置，避免命令作用在旧 items 上。
+    func executeExternalCommand(_ command: HMChatListCommand,
+                                expectedSessionKey: String? = nil,
+                                expectedGeneration: Int? = nil) {
+        loadViewIfNeeded()
+        if let expectedGeneration, sessionChangeGeneration != expectedGeneration {
+            // 命令排队期间已发生会话切换（含 A→B→A）：直接丢弃旧会话命令。
+            return
+        }
+        if let expectedSessionKey {
+            let targetSession = requestedSessionKey ?? currentSessionKey
+            guard targetSession == expectedSessionKey else { return }
+        }
+        if requestedSessionKey != currentSessionKey {
+            commitPendingSessionSwitchIfNeeded()
+        }
         flushPendingConfiguration(force: true)
         switch command {
         case .scrollToBottom(let animated):
-            // 先同步落掉同一轮 store 更新（如刚发送的用户消息），再算目标底部，避免先滚旧底再等下一拍补滚。
             requestScrollToBottom(animated: animated && !config.reduceMotion)
         case .revealInitialBottom:
             startInitialBottomReveal()
         case .jumpToMessage(let id):
             performJump(to: id)
         case .retryLoadOlder:
-            _ = policy.noteManualPrefetchRetry(now: Date().timeIntervalSinceReferenceDate)
+            policy.noteManualPrefetchRetry(now: Date().timeIntervalSinceReferenceDate)
             startOlderLoadTask(forceManual: true)
         }
     }
 
     func requestScrollToBottom(animated: Bool) {
+        if isJumpScrolling {
+            interruptJumpForUser()
+        }
         initialPinTask?.cancel()
+        initialPinTask = nil
         hasPendingInitialPin = false
         isInitialLanding = false
-        let metrics = makeScrollMetrics(offsetDelta: 0)
-        // resumeFollowFromButton 同步 policy 内部 mode=.following 并恢复武装；动画分支由我们执行 0.2s easeOut，避免被瞬时 pin 抢先。
-        let commands = policy.resumeFollowFromButton(metrics)
+        let commands = policy.resumeFollowFromButton(makeScrollMetrics(offsetDelta: 0))
         execute(commands.filter { command in
             if case .pinBottom = command { return !animated }
             return true
         })
         if animated {
+            tableView.layoutIfNeeded()
             animateToBottom()
         } else {
             layoutAndPinBottom()
         }
+        reportScrollingStateIfNeeded()
     }
 
     func animateToBottom() {
+        guard isViewLoaded else { return }
         let targetY = bottomOffsetY()
+        if abs(tableView.contentOffset.y - targetY) <= 0.5 {
+            pinBottomNow()
+            return
+        }
         isProgrammaticScrollAnimating = true
         reportScrollingStateIfNeeded()
         let generation = sessionChangeGeneration
@@ -131,7 +204,7 @@ extension HMChatListViewController {
             delay: 0,
             options: [.curveEaseOut, .beginFromCurrentState, .allowUserInteraction],
             animations: {
-                self.collectionView.contentOffset = CGPoint(x: self.collectionView.contentOffset.x, y: targetY)
+                self.tableView.contentOffset = CGPoint(x: self.tableView.contentOffset.x, y: targetY)
             },
             completion: { [weak self] _ in
                 guard let self, self.sessionChangeGeneration == generation else { return }
@@ -139,12 +212,13 @@ extension HMChatListViewController {
                 if self.policy.mode == .following, !self.isUserScrollingActive, !self.isJumpScrolling {
                     self.layoutAndPinBottom()
                 }
+                self.scheduleSettle()
                 self.reportScrollingStateIfNeeded()
             }
         )
     }
 
-    // MARK: - 初始贴底（首帧先同步贴，再用有限 40ms 收敛吸收 .estimated 高度替换）
+    // MARK: - 初始贴底（异步首帧 layoutIfNeeded + 有限收敛吸收自撑开行首测修正）
 
     func startInitialBottomReveal() {
         initialPinTask?.cancel()
@@ -153,48 +227,40 @@ extension HMChatListViewController {
         guard policy.mode == .following else {
             hasPendingInitialPin = false
             isInitialLanding = false
+            initialPinTask = nil
             return
         }
-        // bounds 尚未撑开时不误判 distance≈0 贴底成功，也不清 pending/landing 锁：
-        // viewDidLayoutSubviews 在 boundsChanged 到非零高度时下一 runloop 异步重启本 reveal（不在布局回调内嵌套 layout）。
-        guard isViewLoaded, collectionView.bounds.height > 0 else { return }
+        guard isViewLoaded, tableView.bounds.height > 0 else { return }
         let generation = sessionChangeGeneration
-        collectionView.layoutIfNeeded()
-        syncShortContentTopInset()
-        collectionView.layoutIfNeeded()
-        pinBottomSynchronously()
-        if currentBottomDistance() <= 1.5 {
-            hasPendingInitialPin = false
-            isInitialLanding = false
-            return
-        }
-
         initialPinTask = Task { @MainActor [weak self] in
-            for _ in 0..<6 {
-                if Task.isCancelled { return }
-                guard let self else { return }
-                guard self.sessionChangeGeneration == generation,
-                      self.policy.mode == .following,
-                      !self.isUserScrollingActive else { return }
-                self.collectionView.layoutIfNeeded()
-                self.syncShortContentTopInset()
-                self.collectionView.layoutIfNeeded()
-                self.pinBottomSynchronously()
-                if self.currentBottomDistance() <= 1.5 {
-                    self.hasPendingInitialPin = false
-                    self.isInitialLanding = false
+            guard let self else { return }
+            for pass in 0..<5 {
+                if pass > 0 {
+                    do {
+                        try await Task.sleep(for: .milliseconds(40))
+                    } catch {
+                        return
+                    }
+                }
+                guard !Task.isCancelled, self.sessionChangeGeneration == generation,
+                      self.policy.mode == .following, !self.isUserScrollingActive, !self.isJumpScrolling else {
                     return
                 }
-                try? await Task.sleep(for: .milliseconds(40))
+                self.tableView.layoutIfNeeded()
+                self.applyBottomObstructionImmediately()
+                self.pinBottomNow()
+                self.headerReveal?.scrolled(self.currentDistanceFromTop(), revealDistance: 24)
             }
-            guard !Task.isCancelled, let self, self.sessionChangeGeneration == generation else { return }
-            // 有限收敛结束无论是否完美到 1.5pt 内都解除 landing 锁，避免永久禁止预取。
+            guard !Task.isCancelled, self.sessionChangeGeneration == generation else { return }
             self.hasPendingInitialPin = false
             self.isInitialLanding = false
+            self.initialPinTask = nil
+            self.reportScrollingStateIfNeeded()
+            self.evaluatePrefetchDirectly()
         }
     }
 
-    // MARK: - 轮次跳转（全部已加载行已在数据源，scrollTo/offset 后按真实 layout frame 有限精修）
+    // MARK: - 轮次跳转（目标在 table 中后按转换后的视觉 row frame 收敛到 topContentInset + 10）
 
     func performJump(to targetUUID: UUID) {
         let targetItem = HMChatListItem.message(targetUUID)
@@ -203,78 +269,163 @@ extension HMChatListViewController {
         let generation = sessionChangeGeneration
         jumpTask?.cancel()
         initialPinTask?.cancel()
-        collectionView.layer.removeAllAnimations()
+        initialPinTask = nil
+        tableView.layer.removeAllAnimations()
 
         isJumpScrolling = true
         activeJumpMessageID = targetUUID
         hasPendingInitialPin = false
         isInitialLanding = false
         isProgrammaticScrollAnimating = false
-        pendingPrependAnchor = nil
         reportScrollingStateIfNeeded()
         execute(policy.noteJumpStarted())
 
-        // 目标可能刚由 store 拉页发布、SwiftUI 尚未把新 plan apply 到 dataSource：有限等待其出现后再精修；
-        // 全程最多 12 轮（首拍后立即，其后约 40ms/拍，最长约 0.45s），超时仍安全复位并回调清理外部 binding。
         jumpTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            for attempt in 0..<12 {
+            var foundTarget = false
+            // 目标可能正由 store 拉页发布、SwiftUI 尚未把新 plan 送达到 update：最长等待约 2s（40 × 50ms）。
+            for attempt in 0..<40 {
                 if Task.isCancelled { return }
-                guard self.sessionChangeGeneration == generation, self.jumpToken == token else { return }
-                self.collectionView.layoutIfNeeded()
+                guard self.sessionChangeGeneration == generation, self.jumpToken == token, self.isJumpScrolling else {
+                    return
+                }
+                if self.tableView.isTracking {
+                    self.interruptJumpForUser()
+                    return
+                }
+                self.flushPendingConfiguration(force: true)
+                self.tableView.layoutIfNeeded()
+
                 var converged = false
                 if let indexPath = self.dataSource.indexPath(for: targetItem),
-                   let frame = self.collectionView.collectionViewLayout.layoutAttributesForItem(at: indexPath)?.frame {
+                   indexPath.section < self.tableView.numberOfSections,
+                   indexPath.row < self.tableView.numberOfRows(inSection: indexPath.section) {
+                    let convertedY = self.tableView.convert(self.tableView.rectForRow(at: indexPath), to: self.view).minY
                     let desired = HMChatScrollPolicy.jumpOffsetY(
-                        frameMinY: frame.minY,
+                        currentOffset: self.tableView.contentOffset.y,
+                        convertedMinY: convertedY,
                         topContentInset: self.config.topContentInset,
-                        insetTop: self.collectionView.adjustedContentInset.top
+                        contentHeight: self.tableView.contentSize.height,
+                        boundsHeight: self.tableView.bounds.height,
+                        insetTop: self.tableView.contentInset.top,
+                        insetBottom: self.tableView.contentInset.bottom,
+                        headroom: 10
                     )
-                    self.moveOffset(to: self.clampedContentOffsetY(desired))
-                    self.collectionView.layoutIfNeeded()
+                    self.moveOffset(to: desired)
+                    foundTarget = true
+                    self.tableView.layoutIfNeeded()
 
-                    if let refreshed = self.collectionView.collectionViewLayout.layoutAttributesForItem(at: indexPath)?.frame {
-                        let refreshedDesired = self.clampedContentOffsetY(HMChatScrollPolicy.jumpOffsetY(
-                            frameMinY: refreshed.minY,
-                            topContentInset: self.config.topContentInset,
-                            insetTop: self.collectionView.adjustedContentInset.top
-                        ))
-                        if abs(self.collectionView.contentOffset.y - refreshedDesired) <= 1.0,
-                           self.collectionView.cellForItem(at: indexPath) != nil {
-                            converged = true
-                        }
+                    let refreshedY = self.tableView.convert(
+                        self.tableView.rectForRow(at: indexPath), to: self.view
+                    ).minY
+                    let targetScreenY = self.config.topContentInset + 10
+                    let residual = targetScreenY - refreshedY
+                    // residual 为 0 或目标撞到内容顶/底 clamp 边界（offset 已到边界目标值）均视为定位完成。
+                    let boundaryY = self.maxContentOffsetY()
+                    let bottomY = self.bottomOffsetY()
+                    let hitBoundary = (abs(desired - bottomY) <= 0.5 || abs(desired - boundaryY) <= 0.5)
+                        && abs(self.tableView.contentOffset.y - desired) <= 1.0
+                    if abs(residual) <= 1.0 || hitBoundary {
+                        converged = true
                     }
                 }
                 if converged { break }
-                if attempt < 11 {
+                if attempt < 39 {
                     do {
-                        try await Task.sleep(for: .milliseconds(attempt == 0 ? 32 : 40))
+                        try await Task.sleep(for: .milliseconds(50))
                     } catch {
                         return
                     }
                 }
             }
-            guard !Task.isCancelled, self.sessionChangeGeneration == generation, self.jumpToken == token else { return }
+            guard !Task.isCancelled, self.sessionChangeGeneration == generation,
+                  self.jumpToken == token, self.isJumpScrolling else { return }
+            // 定位后再做最多 3 拍 self-size 稳定校验（图片/Markdown 晚到重排后残差仍按 convert 帧校正）。
+            if foundTarget {
+                for _ in 0..<3 {
+                    do {
+                        try await Task.sleep(for: .milliseconds(40))
+                    } catch {
+                        return
+                    }
+                    guard !Task.isCancelled, self.sessionChangeGeneration == generation,
+                          self.jumpToken == token, self.isJumpScrolling, !self.tableView.isTracking else {
+                        return
+                    }
+                    self.tableView.layoutIfNeeded()
+                    guard let indexPath = self.dataSource.indexPath(for: targetItem),
+                          indexPath.section < self.tableView.numberOfSections,
+                          indexPath.row < self.tableView.numberOfRows(inSection: indexPath.section) else { break }
+                    let convertedY = self.tableView.convert(self.tableView.rectForRow(at: indexPath), to: self.view).minY
+                    let residual = (self.config.topContentInset + 10) - convertedY
+                    guard abs(residual) > 1.0 else { continue }
+                    let desired = HMChatScrollPolicy.jumpOffsetY(
+                        currentOffset: self.tableView.contentOffset.y,
+                        convertedMinY: convertedY,
+                        topContentInset: self.config.topContentInset,
+                        contentHeight: self.tableView.contentSize.height,
+                        boundsHeight: self.tableView.bounds.height,
+                        insetTop: self.tableView.contentInset.top,
+                        insetBottom: self.tableView.contentInset.bottom,
+                        headroom: 10
+                    )
+                    self.moveOffset(to: desired)
+                    self.tableView.layoutIfNeeded()
+                }
+            }
+            guard !Task.isCancelled, self.sessionChangeGeneration == generation,
+                  self.jumpToken == token, self.isJumpScrolling else { return }
             self.finishJump(targetUUID: targetUUID)
+        }
+    }
+
+    func interruptJumpForUser() {
+        guard isJumpScrolling else { return }
+        jumpToken &+= 1
+        jumpTask?.cancel()
+        jumpTask = nil
+        isJumpScrolling = false
+        let interruptedID = activeJumpMessageID
+        activeJumpMessageID = nil
+        execute(policy.noteJumpInterrupted())
+        reportScrollingStateIfNeeded()
+        if let interruptedID {
+            let cb = callbacks.onJumpCompleted
+            DispatchQueue.main.async { cb(interruptedID, false) }
+        }
+        if pendingConfiguration != nil {
+            schedulePendingConfigurationFlush()
         }
     }
 
     func finishJump(targetUUID: UUID) {
         isJumpScrolling = false
         activeJumpMessageID = nil
-        let atBottom = currentBottomDistance() <= HMChatScrollPolicy.bottomThreshold
+        jumpTask = nil
+        let atBottom = HMChatScrollPolicy.isAtBottom(
+            offsetY: tableView.contentOffset.y, insetTop: tableView.contentInset.top
+        )
         execute(policy.noteJumpEnded(atBottom: atBottom))
         if atBottom {
-            pinBottomSynchronously()
+            pinBottomNow()
+        } else {
+            moveOffset(to: clampedContentOffsetY(tableView.contentOffset.y))
+        }
+        reportScrollingStateIfNeeded()
+        if pendingConfiguration != nil {
+            schedulePendingConfigurationFlush()
+        }
+        if !pendingHeightRecheckItems.isEmpty {
+            scheduleHeightRecheck()
         }
         let cb = callbacks.onJumpCompleted
         DispatchQueue.main.async { cb(targetUUID, atBottom) }
     }
 
-    // MARK: - 历史预取（近顶 2.2 屏 lookahead 由 policy 决策；VC 负责单飞/执行/完成反馈）
+    // MARK: - 历史预取（视觉顶 2.8 屏 lookahead；单飞、冷却、空页退避/暂停、错误暂停）
 
     func evaluatePrefetchDirectly() {
-        guard isViewLoaded, !isJumpScrolling, !deferredPrependPending else { return }
+        guard isViewLoaded, !isJumpScrolling, !isApplyingSnapshot else { return }
         let commands = policy.handleScrolled(makeScrollMetrics(offsetDelta: 0), pullOverscroll: 0)
         execute(commands)
     }
@@ -284,30 +435,48 @@ extension HMChatListViewController {
         startOlderLoadTask()
     }
 
+    func triggerManualPullLoad() {
+        guard !prefetchInFlight, !isJumpScrolling, isViewLoaded else { return }
+        // 与手动按钮一致走 manualLoadOlder 回调（plan 侧接 store.loadOlderHistory），并立即记预取节流防双发。
+        policy.notePrefetchStarted(now: Date().timeIntervalSinceReferenceDate)
+        prefetchInFlight = true
+        let generation = sessionChangeGeneration
+        let manual = callbacks.manualLoadOlder
+        Task { @MainActor [weak self] in
+            // manualLoadOlder 返回 Void：给 store 状态（isLoadingOlderHistory）一拍传播时间后释放本地单飞锁。
+            manual()
+            do {
+                try await Task.sleep(for: .milliseconds(450))
+            } catch {
+                return
+            }
+            guard let self, self.sessionChangeGeneration == generation else { return }
+            self.prefetchInFlight = false
+            self.evaluatePrefetchDirectly()
+        }
+    }
+
     func canStartOlderLoadNow() -> Bool {
-        !prefetchInFlight && config.canLoadOlderHistory && !isJumpScrolling
-            && !isInitialLanding && !hasPendingInitialPin && isViewLoaded
-            && !deferredPrependPending
+        !prefetchInFlight && config.canLoadOlderHistory && config.hasMoreHistory
+            && !isJumpScrolling && !isInitialLanding && !hasPendingInitialPin && isViewLoaded
     }
 
     func startOlderLoadTask(forceManual: Bool = false) {
         if forceManual {
-            guard !prefetchInFlight, config.hasMoreHistory, !isJumpScrolling, isViewLoaded else { return }
+            guard !prefetchInFlight, !isJumpScrolling, isViewLoaded else { return }
         } else {
             guard canStartOlderLoadNow() else { return }
         }
         let generation = sessionChangeGeneration
+        let load = callbacks.loadOlderHistory
         prefetchInFlight = true
-        let now = Date().timeIntervalSinceReferenceDate
-        _ = policy.notePrefetchStarted(now: now)
+        _ = policy.notePrefetchStarted(now: Date().timeIntervalSinceReferenceDate)
         Task { @MainActor [weak self] in
-            guard let self else { return }
-            let added = await self.callbacks.loadOlderHistory()
-            guard self.sessionChangeGeneration == generation else { return }
+            let added = await load()
+            guard let self, self.sessionChangeGeneration == generation else { return }
             self.prefetchInFlight = false
             let doneNow = Date().timeIntervalSinceReferenceDate
-            // hasError 经下一次 config.canLoadOlderHistory 传入（error != nil 时 Wave2 置 false）；
-            // 此处 added=false 且无 error 时传 hasError:false 触发策略的空页退避（1.2s），不制造假错误。
+            // 错误态会经 config.canLoadOlderHistory=false 抑制自动预取；added=false 且有 hasMore 走 1.2s 空页退避/2 次暂停兜底。
             _ = self.policy.notePrefetchCompleted(
                 addedRows: added,
                 hasError: false,
@@ -316,134 +485,165 @@ extension HMChatListViewController {
             )
             self.schedulePrefetchReevaluation(generation: generation)
             DispatchQueue.main.async { [weak self] in
-                self?.evaluatePrefetchDirectly()
+                guard let self, self.sessionChangeGeneration == generation else { return }
+                self.evaluatePrefetchDirectly()
             }
         }
     }
 
-    /// 请求完成时若仍在 0.35s 节流/1.2s 空页退避窗口内，完成回调的立即评估会被拒绝；
-    /// 在 nextPrefetchAllowedAt 到期后补一次评估，静止不滚动也能继续把跑道填满（不依赖新手势）。
     func schedulePrefetchReevaluation(generation: Int) {
         prefetchRetryTask?.cancel()
         let now = Date().timeIntervalSinceReferenceDate
         let delay = policy.nextPrefetchAllowedAt - now
         guard delay > 0.01, delay <= 3.0 else { return }
         prefetchRetryTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(Int(delay * 1000) + 20))
+            do {
+                try await Task.sleep(for: .milliseconds(Int(delay * 1000) + 20))
+            } catch {
+                return
+            }
             guard let self, !Task.isCancelled, self.sessionChangeGeneration == generation else { return }
             self.evaluatePrefetchDirectly()
         }
     }
 
-    // MARK: - UIScrollViewDelegate
+    // MARK: - UITableViewDelegate 行高/section header
+
+    func tableView(_ tableView: UITableView, heightForRowAt indexPath: IndexPath) -> CGFloat {
+        UITableView.automaticDimension
+    }
+
+    func tableView(_ tableView: UITableView, estimatedHeightForRowAt indexPath: IndexPath) -> CGFloat {
+        HMChatScrollPolicy.estimatedRowHeight
+    }
+
+    func tableView(_ tableView: UITableView, heightForHeaderInSection section: Int) -> CGFloat { 0 }
+
+    func tableView(_ tableView: UITableView, viewForHeaderInSection section: Int) -> UIView? { nil }
+
+    func tableView(_ tableView: UITableView, heightForFooterInSection section: Int) -> CGFloat { 0 }
+
+    func tableView(_ tableView: UITableView, viewForFooterInSection section: Int) -> UIView? { nil }
+
+    // MARK: - UIScrollViewDelegate（offset 增大=向视觉顶/更早，减小=向视觉底/更新）
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
-        // 手指接管：取消进行中的初始贴底 / 程序化动画滚动；若正在轮次跳转则终止跳转并清外部 jump binding。
         initialPinTask?.cancel()
+        initialPinTask = nil
         hasPendingInitialPin = false
         isInitialLanding = false
-        isProgrammaticScrollAnimating = false
-        collectionView.layer.removeAllAnimations()
+        if isProgrammaticScrollAnimating {
+            isProgrammaticScrollAnimating = false
+            tableView.layer.removeAllAnimations()
+        }
+        tableView.cancelAccessibilityScroll()
 
         if isJumpScrolling {
-            jumpToken &+= 1
-            jumpTask?.cancel()
-            isJumpScrolling = false
-            execute(policy.noteJumpEnded(atBottom: currentBottomDistance() <= HMChatScrollPolicy.bottomThreshold))
-            if let interruptedID = activeJumpMessageID {
-                activeJumpMessageID = nil
-                let cb = callbacks.onJumpCompleted
-                DispatchQueue.main.async { cb(interruptedID, false) }
-            }
+            interruptJumpForUser()
         }
 
         isUserGestureActive = true
-        pendingPrependAnchor = nil
         lastOffsetY = scrollView.contentOffset.y
-        reportScrollingStateIfNeeded()
-
-        if deferredPrependPending {
-            flushPendingConfiguration(force: true)
-        }
+        // 手指拖动中绝不 flush pending 快照；保留到停稳后的 settleUserScroll。
         execute(policy.handleDragBegan(makeScrollMetrics(offsetDelta: 0)))
-        // 保证任意方向手指一开始拖动即收键盘（不依赖 policy 是否发出 dismissKeyboard）。
         dismissKeyboardNow()
+        reportScrollingStateIfNeeded()
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
-        // 顶部渐进模糊揭示：与旧 KVO 桥同口径（offset.y + adjustedContentInset.top），只写小背板订阅的 reveal 对象。
-        headerReveal?.scrolled(
-            scrollView.contentOffset.y + scrollView.adjustedContentInset.top,
-            revealDistance: 24
-        )
+        // header 渐进模糊：视觉顶部时 distanceFromTop=0（揭示归零），贴底时为大值→满模糊；不受 moveOffset guard 影响。
+        headerReveal?.scrolled(currentDistanceFromTop(), revealDistance: 24)
 
         let offsetDelta = scrollView.contentOffset.y - lastOffsetY
         lastOffsetY = scrollView.contentOffset.y
 
-        guard !isMovingOffset, !isApplyingSnapshot, !isStabilizingPrependAnchor, !isUpdatingInsets else { return }
+        guard !isMovingOffset, !isApplyingSnapshot, !isUpdatingInsets, !isUpdatingRowHeights,
+              !isExecutingCommands, !isProgrammaticScrollAnimating, !isJumpScrolling else { return }
         guard isUserScrollingActive || isUserGestureActive else { return }
-        if isProgrammaticScrollAnimating { return }
 
-        // 读者真实接管滚动后，上一轮 prepend 的屏幕坐标锚定不再锁屏（否则 0.45s 内会被拉回旧位置）。
-        if abs(offsetDelta) > 0.5 { pendingPrependAnchor = nil }
-        if offsetDelta < -0.5 {
-            _ = policy.noteUserScrolledUp()
-        }
-        lastRealOffsetDelta = offsetDelta
-        let inset = scrollView.adjustedContentInset
-        let pullOverscroll = max(0, -(scrollView.contentOffset.y + inset.top))
-        execute(policy.handleScrolled(makeScrollMetrics(offsetDelta: offsetDelta), pullOverscroll: pullOverscroll))
+        let pull = scrollView.isTracking ? currentPullOverscroll() : 0
+        execute(policy.handleScrolled(makeScrollMetrics(offsetDelta: offsetDelta), pullOverscroll: pull))
         reportScrollingStateIfNeeded()
     }
 
     func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+        let releaseCommands = policy.handlePullReleased(now: Date().timeIntervalSinceReferenceDate)
+        execute(releaseCommands)
         guard !decelerate else { return }
-        DispatchQueue.main.async { [weak self, weak scrollView] in
-            guard let self, let scrollView else { return }
-            guard !scrollView.isTracking, !scrollView.isDecelerating else { return }
+        scheduleSettle()
+    }
+
+    func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+        scheduleSettle()
+    }
+
+    func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
+        tableView.accessibilityScrollDidEnd()
+        isProgrammaticScrollAnimating = false
+        reportScrollingStateIfNeeded()
+        scheduleSettle()
+    }
+
+    func scheduleSettle() {
+        guard !settleScheduled else { return }
+        settleScheduled = true
+        let generation = sessionChangeGeneration
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.settleScheduled = false
+            guard self.sessionChangeGeneration == generation else { return }
             self.settleUserScroll()
         }
     }
 
-    func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
-        if deferredPrependPending {
-            flushPendingConfiguration(force: true)
-        }
-        settleUserScroll()
-    }
-
-    func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
-        isProgrammaticScrollAnimating = false
-        reportScrollingStateIfNeeded()
-    }
-
     func settleUserScroll() {
-        guard !collectionView.isTracking, !collectionView.isDecelerating else { return }
-        if deferredPrependPending {
-            flushPendingConfiguration(force: true)
-        }
+        guard isViewLoaded, !tableView.isTracking, !tableView.isDragging, !tableView.isDecelerating else { return }
         isUserGestureActive = false
+        // 停稳后统一落掉滚动期间积压的快照更新（跟随则贴底，浏览则恢复阅读锚）。
+        flushPendingConfiguration(force: false)
         execute(policy.handleSettled(makeScrollMetrics(offsetDelta: 0)))
+        if !pendingHeightRecheckItems.isEmpty {
+            performPendingHeightRechecks()
+        }
+        evaluatePrefetchDirectly()
         reportScrollingStateIfNeeded()
     }
 
     func scrollViewShouldScrollToTop(_ scrollView: UIScrollView) -> Bool {
-        // 状态栏点按回顶属于读者主动离开底部：policy 转 browsing（过滤 dismissKeyboard 以便键盘状态由用户手势决定）。
-        let commands = policy.handleDragBegan(makeScrollMetrics(offsetDelta: 0))
-        execute(commands.filter { command in
-            if case .dismissKeyboard = command { return false }
-            return true
-        })
+        // 状态栏点按应去视觉顶部（更早历史），不能走默认的 contentOffset=-insetTop（flipped 下那是视觉底）。
+        if isJumpScrolling {
+            interruptJumpForUser()
+        }
+        tableView.cancelAccessibilityScroll()
+        execute(policy.handleDragBegan(makeScrollMetrics(offsetDelta: 0)))
+        tableView.layoutIfNeeded()
+        let targetY = maxContentOffsetY()
+        isProgrammaticScrollAnimating = true
         reportScrollingStateIfNeeded()
-        return true
+        let generation = sessionChangeGeneration
+        UIView.animate(
+            withDuration: config.reduceMotion ? 0 : 0.25,
+            delay: 0,
+            options: [.curveEaseOut, .beginFromCurrentState, .allowUserInteraction],
+            animations: {
+                self.tableView.contentOffset = CGPoint(x: self.tableView.contentOffset.x, y: targetY)
+            },
+            completion: { [weak self] _ in
+                guard let self, self.sessionChangeGeneration == generation else { return }
+                self.isProgrammaticScrollAnimating = false
+                self.scheduleSettle()
+                self.reportScrollingStateIfNeeded()
+            }
+        )
+        return false
     }
 
     func scrollViewDidChangeAdjustedContentInset(_ scrollView: UIScrollView) {
-        let newBottom = scrollView.adjustedContentInset.bottom
-        let oldBottom = lastAppliedInsetBottom
-        lastAppliedInsetBottom = newBottom
-        guard hasLaidOutContent, !isApplyingSnapshot, !isUpdatingInsets, !isMovingOffset,
-              abs(newBottom - oldBottom) > 0.5 else { return }
-        execute(policy.handleInsetChanged(oldBottom: oldBottom, newBottom: newBottom, makeScrollMetrics(offsetDelta: 0)))
+        let newInsetTop = scrollView.contentInset.top
+        let oldInsetTop = lastAppliedInsetTop
+        lastAppliedInsetTop = newInsetTop
+        guard hasAppliedOnce, !isApplyingSnapshot, !isUpdatingInsets, !isMovingOffset,
+              abs(newInsetTop - oldInsetTop) > 0.5 else { return }
+        execute(policy.handleInsetChanged(oldInsetTop: oldInsetTop, newInsetTop: newInsetTop, makeScrollMetrics(offsetDelta: 0)))
     }
 }

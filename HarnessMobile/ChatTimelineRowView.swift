@@ -365,6 +365,18 @@ enum HMChatRowGap {
 /// - `actions`：复制 / 打开图片回调；`officialTurnChoices`：轮次折叠绑定（nil 时用 `disclosure.turnChoices`）；
 /// - `isFirstVisible` / `isLastVisible` + `appliesLegacyTurnGap`：旧 VStack 路径的 user 行间距；
 /// - `dayStart`：可选共享日切令牌（footer 跨天刷新；nil 时沿用外层环境）。
+/// 容器 plan 阶段预计算的行输入（build 139 掉帧优化；build 140 收窄 richRow）：cell body 求值时不再重复跑 context/flow 映射。
+/// 仅对 `precomputedRowData != nil` 生效；`context` 即使为 nil 也直接使用（不触发回退重算）。
+/// `officialExists` 与 `richRow` 仅在 `context == nil`（非官方行）时预计算并生效；`context != nil` 官方行的
+/// `richRow` 恒为 nil（占位、不消费），由行视图 lazy `store.conversationRow(for:)` 获取，避免 plan O(N) 全量映射。
+struct HMChatPrecomputedRowData {
+    let context: HMChatOfficialMessageContext?
+    /// 仅 context == nil 时有效（与 officialTimelineMessageItem else 分支同公式）；context != nil 行恒传 false。
+    let officialExists: Bool
+    /// 仅 context == nil 时有意义（非官方富行可预计算结果，即使为 nil 也不回退）；context != nil 行恒为 nil，行内 lazy 获取。
+    let richRow: ConversationRow?
+}
+
 struct ChatTimelineRowContentView<Store: ConversationStoreProtocol>: View {
     /// 非观察引用：hosted cell 不逐行订阅 store（避免任一 @Published 广播重算全部可见行）；
     /// 刷新由容器 plan key / HMChatUIKitRowToken diff reconfigure、settings 与 disclosure 驱动。
@@ -386,6 +398,9 @@ struct ChatTimelineRowContentView<Store: ConversationStoreProtocol>: View {
     var appliesLegacyTurnGap: Bool = false
     /// 可选：共享日切令牌（`HMDayChangeClock.dayStart`）。nil 时沿用外层环境（Wave 2 在 decorateContent 注入）。
     var dayStart: Date? = nil
+    /// 可选：plan 预计算的 context / officialExists（仅 context==nil）/ richRow（仅 context==nil）。
+    /// nil 时回退行内现有实时计算（legacy 或未预计算路径）。
+    var precomputedRowData: HMChatPrecomputedRowData? = nil
 
     var body: some View {
         let builder = HMChatRowContextBuilder(store: store,
@@ -394,9 +409,17 @@ struct ChatTimelineRowContentView<Store: ConversationStoreProtocol>: View {
                                               settings: settings,
                                               sessionKey: sessionKey,
                                               officialTurnChoices: resolvedTurnChoices)
-        let context = builder.context(for: message)
+        let context: HMChatOfficialMessageContext?
+        if let precomputedRowData {
+            context = precomputedRowData.context
+        } else {
+            context = builder.context(for: message)
+        }
         return dayScoped(
-            officialTimelineMessageItem(message: message, context: context, builder: builder)
+            officialTimelineMessageItem(message: message,
+                                        context: context,
+                                        builder: builder,
+                                        precomputed: precomputedRowData)
                 .padding(.top, rowGaps.top)
                 .padding(.bottom, rowGaps.bottom)
                 .environment(\.hmStreamTailMessageID, snapshot.lastMessageID)
@@ -426,14 +449,15 @@ struct ChatTimelineRowContentView<Store: ConversationStoreProtocol>: View {
     @ViewBuilder
     private func officialTimelineMessageItem(message: ChatMessage,
                                              context: HMChatOfficialMessageContext?,
-                                             builder: HMChatRowContextBuilder<Store>) -> some View {
+                                             builder: HMChatRowContextBuilder<Store>,
+                                             precomputed: HMChatPrecomputedRowData? = nil) -> some View {
         if let context {
             if !context.hasVisibleContent {
                 EmptyView()
             } else {
                 VStack(alignment: .leading, spacing: HMChatMetrics.clustered) {
                     if context.isUserAnchor {
-                        if context.showCore { legacyTimelineMessageItem(message, suppressLegacyActivity: true, builder: builder) }
+                        if context.showCore { legacyTimelineMessageItem(message, suppressLegacyActivity: true, builder: builder, context: context, precomputed: precomputed) }
                         if context.showHeader, let header = context.header {
                             OfficialTurnHeaderView(state: header,
                                                    choice: builder.choiceBinding(for: context.turn))
@@ -446,7 +470,7 @@ struct ChatTimelineRowContentView<Store: ConversationStoreProtocol>: View {
                         }
                         officialFlowSection(context, builder: builder)
                         if context.showCore {
-                            legacyTimelineMessageItem(message, suppressLegacyActivity: true, builder: builder)
+                            legacyTimelineMessageItem(message, suppressLegacyActivity: true, builder: builder, context: context, precomputed: precomputed)
                         }
                         if context.showSuffix {
                             OfficialFlowItemsView(items: context.suffixItems,
@@ -463,10 +487,11 @@ struct ChatTimelineRowContentView<Store: ConversationStoreProtocol>: View {
             }
         } else {
             let officialExists: Bool = {
+                if let precomputed { return precomputed.officialExists }
                 if let turn = message.turn, snapshot.flow(forTurn: turn, store: store) != nil { return true }
                 return message.role == .user && snapshot.liveFlow(store: store) != nil
             }()
-            legacyTimelineMessageItem(message, suppressLegacyActivity: officialExists, builder: builder)
+            legacyTimelineMessageItem(message, suppressLegacyActivity: officialExists, builder: builder, context: nil, precomputed: precomputed)
         }
     }
 
@@ -498,7 +523,9 @@ struct ChatTimelineRowContentView<Store: ConversationStoreProtocol>: View {
     @ViewBuilder
     private func legacyTimelineMessageItem(_ message: ChatMessage,
                                            suppressLegacyActivity: Bool = false,
-                                           builder: HMChatRowContextBuilder<Store>) -> some View {
+                                           builder: HMChatRowContextBuilder<Store>,
+                                           context: HMChatOfficialMessageContext? = nil,
+                                           precomputed: HMChatPrecomputedRowData? = nil) -> some View {
         let isStreamingMessage = store.isSending && message.role == .assistant
             && message.id == snapshot.lastAssistantID && snapshot.lastMessageID == message.id
         let assistantFooter: HMAssistantTurnFooterConfig? = {
@@ -512,7 +539,15 @@ struct ChatTimelineRowContentView<Store: ConversationStoreProtocol>: View {
         // 行内展开状态外置：按稳定消息 id（旧路径分别是 ConversationRowHost / MessageBubble 的 @State）。
         let activityChoiceKey = HMChatRowDisclosureKey.activityChoice(scope: sessionKey, messageID: message.id)
         let imagesExpandedKey = HMChatRowDisclosureKey.imagesExpanded(scope: sessionKey, messageID: message.id)
-        if let rawRichRow = store.conversationRow(for: message) {
+        let resolvedRichRow: ConversationRow? = {
+            // richRow 仅对 context == nil 的非官方行消费预计算结果（即使为 nil 也不回退）；
+            // context != nil 官方行（precomputed 非 nil 但 richRow 为 nil 占位）必须 lazy 取 store.conversationRow(for:)。
+            if let precomputed, context == nil {
+                return precomputed.richRow
+            }
+            return store.conversationRow(for: message)
+        }()
+        if let rawRichRow = resolvedRichRow {
             let richRow: ConversationRow = {
                 var resolved = suppressLegacyActivity ? builder.rowWithoutActivity(rawRichRow) : rawRichRow
                 if case .message(var richMessage) = resolved {

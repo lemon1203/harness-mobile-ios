@@ -1,38 +1,46 @@
 import Foundation
-// check.py 的 import 白名单不含 XCTest（同 ChatTimelineWindowTests）：`@preconcurrency import` 是合法 Swift（SE-0337），
-// 静态门禁的 import 扫描不识别该属性前缀；unhosted 测试直接编译 HMChatTimelinePolicy.swift，无需 import HarnessMobile。
+// check.py 的 import 白名单不含 XCTest（同其他纯逻辑测试）：`@preconcurrency import` 合法（SE-0337）。
+// unhosted 测试直接编译 HMChatTimelinePolicy.swift（Foundation-only），无需 import HarnessMobile / UIKit。
 @preconcurrency import XCTest
 
-/// HMChatScrollPolicy 纯状态机 + 纯几何公式（build 136 Wave 1-B）。
-/// 源码直接编入测试 target（unhosted），不启动 app / Node / UIKit；与 UIKit 容器（HMChatListViewController）共用同一份策略。
+/// HMChatScrollPolicy（build 140 flipped UITableView 语义）纯状态机 + 纯几何测试。
 final class HMChatTimelinePolicyTests: XCTestCase {
-    // MARK: - 夹具
-
-    /// 默认几何：内容 5000、视口 1000 → 贴底 offset = 4000；lookahead = 2.2 × 1000 = 2200。
-    private func metrics(offsetY: CGFloat = 0,
-                         contentHeight: CGFloat = 5000,
+    // 默认 fixture：内容 8000、视口 1000、table insetTop=100（视觉底遮挡）、insetBottom=80（视觉顶 header）。
+    // 统一贴底 bottomOffsetY = -insetTop - 1 = -101，maxOffset = 8000 + 80 - 1000 = 7080；lookahead = 2800（offset ≥4280）。
+    private func metrics(offsetY: CGFloat = -101,
+                         contentHeight: CGFloat = 8000,
                          boundsHeight: CGFloat = 1000,
-                         insetTop: CGFloat = 0,
-                         insetBottom: CGFloat = 0,
+                         insetTop: CGFloat = 100,
+                         insetBottom: CGFloat = 80,
                          offsetDelta: CGFloat = 0,
                          isUserScrolling: Bool = false,
+                         isUserTracking: Bool = false,
                          canLoadOlder: Bool = true,
                          isJumping: Bool = false,
                          isInitialLanding: Bool = false,
                          prefetchArmed: Bool = false,
                          now: TimeInterval = 0) -> HMChatScrollPolicy.Metrics {
-        HMChatScrollPolicy.Metrics(offsetY: offsetY, contentHeight: contentHeight, boundsHeight: boundsHeight, insetTop: insetTop, insetBottom: insetBottom, offsetDelta: offsetDelta, isUserScrolling: isUserScrolling, canLoadOlder: canLoadOlder, isJumping: isJumping, isInitialLanding: isInitialLanding, prefetchArmed: prefetchArmed, now: now)
+        HMChatScrollPolicy.Metrics(
+            offsetY: offsetY, contentHeight: contentHeight, boundsHeight: boundsHeight,
+            insetTop: insetTop, insetBottom: insetBottom, offsetDelta: offsetDelta,
+            isUserScrolling: isUserScrolling, isUserTracking: isUserTracking,
+            canLoadOlder: canLoadOlder, isJumping: isJumping, isInitialLanding: isInitialLanding,
+            prefetchArmed: prefetchArmed, now: now
+        )
     }
 
-    /// 「browsing + 已由真实上滑武装、但距顶 2600pt（> 2.2 屏）故尚未触发预取」的状态。
-    private func browsingArmed(now: TimeInterval = 0) -> HMChatScrollPolicy {
+    /// browsing + 已真实向视觉顶滚动武装，但停在跑道外（offset 3800，距视觉顶 3280 > 2800）。
+    private func browsingArmedOutsideRunway(now: TimeInterval = 0) -> HMChatScrollPolicy {
         var policy = HMChatScrollPolicy()
-        _ = policy.handleDragBegan(metrics(offsetY: 3000, now: now))
-        _ = policy.handleScrolled(metrics(offsetY: 2600, offsetDelta: -400, isUserScrolling: true, now: now), pullOverscroll: 0)
+        _ = policy.handleDragBegan(metrics(offsetY: 4200, isUserScrolling: true, isUserTracking: true, now: now))
+        _ = policy.handleScrolled(
+            metrics(offsetY: 3800, offsetDelta: 400, isUserScrolling: true, isUserTracking: true, now: now),
+            pullOverscroll: 0
+        )
         return policy
     }
 
-    // MARK: - 默认值与常量
+    // MARK: - 常量、距底/距顶、短内容、inset
 
     func testDefaultsAndThresholds() {
         let policy = HMChatScrollPolicy()
@@ -41,851 +49,679 @@ final class HMChatTimelinePolicyTests: XCTestCase {
         XCTAssertFalse(policy.pullArmed)
         XCTAssertFalse(policy.prefetchArmed)
         XCTAssertFalse(policy.canAutoPrefetch)
-        XCTAssertEqual(policy.lastPrefetchAt, 0)
-        XCTAssertEqual(policy.nextPrefetchAllowedAt, 0)
         XCTAssertEqual(policy.emptyStreak, 0)
         XCTAssertFalse(policy.prefetchPaused)
         XCTAssertFalse(policy.reachedOldest)
-        XCTAssertEqual(policy, HMChatScrollPolicy())
-        // 蓝图阈值：static 常量（容器用 HMChatScrollPolicy.bottomThreshold 等访问）。
         XCTAssertEqual(HMChatScrollPolicy.bottomThreshold, 25)
-        XCTAssertEqual(HMChatScrollPolicy.prefetchLookaheadScreens, 2.2)
+        XCTAssertEqual(HMChatScrollPolicy.prefetchLookaheadScreens, 2.8)
+        XCTAssertEqual(HMChatScrollPolicy.estimatedRowHeight, 120)
         XCTAssertEqual(HMChatScrollPolicy.prefetchMinInterval, 0.35)
         XCTAssertEqual(HMChatScrollPolicy.prefetchEmptyBackoff, 1.2)
         XCTAssertEqual(HMChatScrollPolicy.manualPullThreshold, 56)
         XCTAssertEqual(HMChatScrollPolicy.prefetchEmptyPageLimit, 2)
     }
 
-    // MARK: - handleDragBegan
+    func testFlippedDistanceFromBottomAndTop() {
+        // 贴底：bottomOffsetY(100) = -100 - 1 = -101（比几何 -insetTop 再退 1pt 保证状态栏回调出口）。
+        let bottom = metrics(offsetY: -101)
+        XCTAssertEqual(HMChatScrollPolicy.distanceFromBottom(bottom), 0, accuracy: 0.0001)
+        XCTAssertEqual(HMChatScrollPolicy.distanceFromBottom(offsetY: -101, insetTop: 100), 0)
+        // maxOffset=7080，distanceFromTop = 7080 - (-101) = 7181。
+        XCTAssertEqual(HMChatScrollPolicy.distanceFromTop(bottom), 7181, accuracy: 0.0001)
+        XCTAssertEqual(HMChatScrollPolicy.distanceFromTop(offsetY: -101, contentHeight: 8000,
+                                                         boundsHeight: 1000, insetTop: 100, insetBottom: 80), 7181)
+        // 向视觉顶（更早）移动：offset 增大，距底增大、距顶减小。
+        let away = metrics(offsetY: 100)
+        XCTAssertEqual(HMChatScrollPolicy.distanceFromBottom(away), 201, accuracy: 0.0001)
+        XCTAssertEqual(HMChatScrollPolicy.distanceFromTop(away), 6980, accuracy: 0.0001)
+        // 视觉顶：offset = maxOffset = 7080。
+        let top = metrics(offsetY: 7080)
+        XCTAssertEqual(HMChatScrollPolicy.distanceFromTop(top), 0, accuracy: 0.0001)
+        XCTAssertEqual(HMChatScrollPolicy.distanceFromBottom(top), 7181, accuracy: 0.0001)
+        XCTAssertEqual(HMChatScrollPolicy.bottomOffsetY(insetTop: 100), -101)
+    }
 
-    func testDragBeganEntersBrowsingImmediately() {
+    func testMaxOffsetShortContentEqualsBottomOffset() {
+        // 短内容：content 200 + header 68 - bounds 800 = -532 < bottomOffsetY(-121) → maxOffset 取 -121。
+        let maxY = HMChatScrollPolicy.maxOffsetY(contentHeight: 200, boundsHeight: 800, insetTop: 120, insetBottom: 68)
+        XCTAssertEqual(maxY, -121, accuracy: 0.0001)
+        XCTAssertEqual(maxY, HMChatScrollPolicy.bottomOffsetY(insetTop: 120))
+        XCTAssertEqual(HMChatScrollPolicy.distanceFromTop(offsetY: -121, contentHeight: 200,
+                                                         boundsHeight: 800, insetTop: 120, insetBottom: 68), 0)
+        XCTAssertEqual(HMChatScrollPolicy.pullOverscroll(offsetY: -121, contentHeight: 200,
+                                                        boundsHeight: 800, insetTop: 120, insetBottom: 68), 0)
+    }
+
+    func testZeroInsetBottomOffsetKeepsStatusBarTapExit() {
+        XCTAssertEqual(HMChatScrollPolicy.bottomOffsetY(insetTop: 0), -1)
+        XCTAssertEqual(HMChatScrollPolicy.bottomOffsetY(insetTop: 98), -99)
+        XCTAssertEqual(HMChatScrollPolicy.bottomOffsetY(insetTop: 100), -101)
+        XCTAssertEqual(HMChatScrollPolicy.distanceFromBottom(offsetY: -1, insetTop: 0), 0)
+        XCTAssertEqual(HMChatScrollPolicy.distanceFromBottom(offsetY: -101, insetTop: 100), 0)
+        XCTAssertTrue(HMChatScrollPolicy.isAtBottom(offsetY: -101, insetTop: 100))
+        XCTAssertTrue(HMChatScrollPolicy.isAtBottom(offsetY: -1, insetTop: 0))
+        // 贴底下界统一为 bottomOffsetY（比 -insetTop 低 1pt），不会被 clamp 拉回 -insetTop。
+        XCTAssertEqual(HMChatScrollPolicy.clampedOffset(-1, contentHeight: 8000, boundsHeight: 1000,
+                                                       insetTop: 0, insetBottom: 60), -1)
+        XCTAssertEqual(HMChatScrollPolicy.clampedOffset(-50, contentHeight: 8000, boundsHeight: 1000,
+                                                       insetTop: 0, insetBottom: 60), -1)
+        // 短内容 insetTop=0：maxOffset 也收敛到 -1。
+        XCTAssertEqual(HMChatScrollPolicy.maxOffsetY(contentHeight: 200, boundsHeight: 800,
+                                                    insetTop: 0, insetBottom: 60), -1)
+        // insetTop 0 ↔ 100 切换时 following 精确贴新底点（真实贴底输入）。
+        XCTAssertEqual(HMChatScrollPolicy.offsetAfterBottomInsetChange(
+            oldOffsetY: -101, oldInsetTop: 100, newInsetTop: 0,
+            contentHeight: 5000, boundsHeight: 852, insetBottom: 68, isFollowing: true
+        ), -1)
+        XCTAssertEqual(HMChatScrollPolicy.offsetAfterBottomInsetChange(
+            oldOffsetY: -1, oldInsetTop: 0, newInsetTop: 100,
+            contentHeight: 5000, boundsHeight: 852, insetBottom: 68, isFollowing: true
+        ), -101)
+    }
+
+    func testPullOverscrollFormula() {
+        // 正常内容：offset 超过 maxOffset 7080 才计 pullOverscroll。
+        XCTAssertEqual(HMChatScrollPolicy.pullOverscroll(offsetY: 7140, contentHeight: 8000,
+                                                        boundsHeight: 1000, insetTop: 100, insetBottom: 80), 60)
+        XCTAssertEqual(HMChatScrollPolicy.pullOverscroll(offsetY: 7000, contentHeight: 8000,
+                                                        boundsHeight: 1000, insetTop: 100, insetBottom: 80), 0)
+        // 短内容：maxOffset=-121，offset=-50 时越过视觉顶距离为 -50 - (-121) = 71。
+        XCTAssertEqual(HMChatScrollPolicy.pullOverscroll(offsetY: -50, contentHeight: 200,
+                                                        boundsHeight: 800, insetTop: 120, insetBottom: 68), 71)
+    }
+
+    func testClampedOffsetBounds() {
+        XCTAssertEqual(HMChatScrollPolicy.clampedOffset(-500, contentHeight: 8000, boundsHeight: 1000,
+                                                       insetTop: 100, insetBottom: 80), -101)
+        XCTAssertEqual(HMChatScrollPolicy.clampedOffset(9000, contentHeight: 8000, boundsHeight: 1000,
+                                                       insetTop: 100, insetBottom: 80), 7080)
+        // 短内容下界=上界=-121，任意输入收敛到 -121。
+        XCTAssertEqual(HMChatScrollPolicy.clampedOffset(50, contentHeight: 200, boundsHeight: 800,
+                                                       insetTop: 120, insetBottom: 68), -121)
+        XCTAssertEqual(HMChatScrollPolicy.clampedOffset(-300, contentHeight: 200, boundsHeight: 800,
+                                                       insetTop: 120, insetBottom: 68), -121)
+    }
+
+    func testOffsetAfterBottomInsetChangeFlippedSign() {
+        // bottomObstruction（table contentInset.top）增大 Δ=34：贴底 bottomOffsetY 从 -65 变为 -99（减少 Δ）。
+        // 屏幕视觉 y = offset + H - localY，offset 减 34 使内容同步上移 34 避开升高的 composer。
+        let target = HMChatScrollPolicy.offsetAfterBottomInsetChange(
+            oldOffsetY: -65, oldInsetTop: 64, newInsetTop: 98,
+            contentHeight: 5000, boundsHeight: 852, insetBottom: 68, isFollowing: true
+        )
+        XCTAssertEqual(target, -99, accuracy: 0.0001)
+        XCTAssertEqual(HMChatScrollPolicy.distanceFromBottom(offsetY: target, insetTop: 98), 0)
+
+        // 近底 browsing（距底 +10pt，offset = -65 + 10 = -55）保持距底距离不变：new offset=-89，new distance=-89-(-99)=10。
+        let near = HMChatScrollPolicy.offsetAfterBottomInsetChange(
+            oldOffsetY: -55, oldInsetTop: 64, newInsetTop: 98,
+            contentHeight: 5000, boundsHeight: 852, insetBottom: 68, isFollowing: false
+        )
+        XCTAssertEqual(near, -89, accuracy: 0.0001)
+        XCTAssertEqual(HMChatScrollPolicy.distanceFromBottom(offsetY: near, insetTop: 98), 10, accuracy: 0.0001)
+
+        // 阅读中段（距底 >25）：offset 不变，内容屏幕位置不动。
+        XCTAssertEqual(HMChatScrollPolicy.offsetAfterBottomInsetChange(
+            oldOffsetY: 500, oldInsetTop: 64, newInsetTop: 98,
+            contentHeight: 5000, boundsHeight: 852, insetBottom: 68, isFollowing: false
+        ), 500)
+    }
+
+    func testVerticalScrollIndicatorInsetsFlipped() {
+        let normal = HMChatScrollPolicy.verticalScrollIndicatorInsets(
+            bottomObstruction: 98, headerInset: 68, boundsHeight: 852
+        )
+        XCTAssertEqual(normal.top, 98, accuracy: 0.0001)
+        XCTAssertEqual(normal.bottom, 68, accuracy: 0.0001)
+
+        let tight = HMChatScrollPolicy.verticalScrollIndicatorInsets(
+            bottomObstruction: 350, headerInset: 68, boundsHeight: 390, minTrackLength: 80
+        )
+        XCTAssertEqual(tight.top, 242, accuracy: 0.0001)
+        XCTAssertEqual(390 - tight.top - tight.bottom, 80, accuracy: 0.0001)
+    }
+
+    // MARK: - follow / browse 阈值与方向
+
+    func testDragBeganEntersBrowsingImmediatelyAtBottom() {
         var policy = HMChatScrollPolicy()
-        // 距底 1000pt（远超 25pt）：拖动第一帧即退出跟随，不等越过阈值。
-        let commands = policy.handleDragBegan(metrics(offsetY: 3000, isUserScrolling: true, now: 1))
+        let commands = policy.handleDragBegan(metrics(offsetY: -101, isUserScrolling: true, isUserTracking: true, now: 1))
         XCTAssertEqual(commands, [.setFollowing(false)])
         XCTAssertEqual(policy.mode, .browsing)
         XCTAssertTrue(policy.showsJumpButton)
-        XCTAssertFalse(policy.prefetchArmed) // 拖动本身不武装，要真实上滑
-        // 幂等：已在 browsing 时再来一次仍返回同一命令。
-        let again = policy.handleDragBegan(metrics(offsetY: 3000, now: 2))
-        XCTAssertEqual(again, [.setFollowing(false)])
-        XCTAssertEqual(policy.mode, .browsing)
-    }
-
-    func testDragBeganClearsErrorPauseAndEmptyStreak() {
-        var policy = browsingArmed()
-        let first = policy.handleScrolled(metrics(offsetY: 100, now: 10), pullOverscroll: 0)
-        XCTAssertEqual(first, [.requestOlderHistory])
-        policy.notePrefetchCompleted(addedRows: false, hasError: true, hasMore: true, now: 10.2)
-        XCTAssertTrue(policy.prefetchPaused)
-        XCTAssertFalse(policy.prefetchArmed)
-        XCTAssertEqual(policy.nextPrefetchAllowedAt, 11.4, accuracy: 0.0001)
-        _ = policy.handleDragBegan(metrics(offsetY: 100, now: 12))
-        XCTAssertFalse(policy.prefetchPaused)
-        XCTAssertEqual(policy.emptyStreak, 0)
         XCTAssertFalse(policy.prefetchArmed)
     }
 
-    // MARK: - handleScrolled：模式切换
-
-    func testUserScrollUpWhileFollowingEntersBrowsingAndArms() {
+    func testTowardVisualTopOffsetIncreaseLeavesFollowingBeyond25() {
         var policy = HMChatScrollPolicy()
-        // 无 handleDragBegan（例如惯性）：following 下真实用户上滑且距底 400pt（> 25）→ browsing + 武装。
-        let commands = policy.handleScrolled(metrics(offsetY: 3600, offsetDelta: -200, isUserScrolling: true, now: 1), pullOverscroll: 0)
+        // offset 增大（+200）= 向视觉顶/更早移动；距底从 -100 处的 1pt 变 201 > 25 → browsing + 武装预取。
+        let commands = policy.handleScrolled(
+            metrics(offsetY: 100, offsetDelta: 200, isUserScrolling: true, isUserTracking: true, now: 1)
+        )
         XCTAssertEqual(commands, [.setFollowing(false)])
         XCTAssertEqual(policy.mode, .browsing)
-        XCTAssertTrue(policy.showsJumpButton)
         XCTAssertTrue(policy.prefetchArmed)
-        XCTAssertEqual(policy.lastPrefetchAt, 0) // 距顶 3600 > 2200，不预取
+        XCTAssertFalse(policy.prefetchArmed == false && policy.canAutoPrefetch)
     }
 
-    func testUpwardScrollWithinThresholdKeepsFollowing() {
+    func testUpwardTowardTopWithin25KeepsFollowing() {
         var policy = HMChatScrollPolicy()
-        // 距底 10pt（≤25）内上滑：不够离开跟随。
-        let commands = policy.handleScrolled(metrics(offsetY: 3990, offsetDelta: -10, isUserScrolling: true, now: 1), pullOverscroll: 0)
+        // 距底 10pt（贴底 -101 + 10 = -91）→ 仍 following，handleScrolled 不 pin；停稳距底 10>0.5 补一次 pin。
+        let commands = policy.handleScrolled(
+            metrics(offsetY: -91, offsetDelta: 10, isUserScrolling: true, isUserTracking: true, now: 1)
+        )
         XCTAssertEqual(commands, [])
         XCTAssertEqual(policy.mode, .following)
-        // 停稳仍在 25pt 内：保持 following，并清掉临时武装（不留下跨手势的 armed）。
-        let settled = policy.handleSettled(metrics(offsetY: 3990, now: 1.2))
-        XCTAssertEqual(settled, [])
-        XCTAssertEqual(policy.mode, .following)
-        XCTAssertFalse(policy.prefetchArmed)
-    }
-
-    func testProgrammaticUpwardScrollDoesNotLeaveFollowing() {
-        var policy = HMChatScrollPolicy()
-        // isUserScrolling == false（锚定补偿 / 程序化滚动）：即使 offset 上移、Metrics.prefetchArmed 为 true 也不改意图。
-        let commands = policy.handleScrolled(metrics(offsetY: 3600, offsetDelta: -200, isUserScrolling: false, prefetchArmed: true, now: 1), pullOverscroll: 0)
-        XCTAssertEqual(commands, [])
-        XCTAssertEqual(policy.mode, .following)
-        XCTAssertFalse(policy.prefetchArmed)
-        let settled = policy.handleSettled(metrics(offsetY: 3600, now: 2))
-        XCTAssertEqual(settled, [])
+        let settled = policy.handleSettled(metrics(offsetY: -91, now: 1.2))
+        XCTAssertEqual(settled, [.pinBottom])
         XCTAssertEqual(policy.mode, .following)
     }
 
-    func testBrowsingDownToBottomRestoresFollowingWithoutHardPin() {
-        var policy = browsingArmed()
-        // 向下滚到距底 5pt（≤25）：立即恢复 following、清 armed；不硬 pin（惯性继续，停稳/回底再收口）。
-        let commands = policy.handleScrolled(metrics(offsetY: 3995, offsetDelta: 395, isUserScrolling: true, now: 2), pullOverscroll: 0)
+    func testBrowsingScrollTowardBottomWithin25RestoresFollowingWithoutHardPin() {
+        var policy = browsingArmedOutsideRunway()
+        // 向视觉底（更新）滚动：offsetDelta < 0；offset = -101 + 25 = -76 → 距底 25（边界含等号）。
+        let commands = policy.handleScrolled(
+            metrics(offsetY: -76, offsetDelta: -200, isUserScrolling: true, isUserTracking: true, now: 2)
+        )
         XCTAssertEqual(commands, [.setFollowing(true)])
         XCTAssertEqual(policy.mode, .following)
         XCTAssertFalse(policy.showsJumpButton)
         XCTAssertFalse(policy.prefetchArmed)
+
+        // 距底 26pt（offset=-75）仍 browsing。
+        var above = browsingArmedOutsideRunway()
+        let stay = above.handleScrolled(
+            metrics(offsetY: -75, offsetDelta: -100, isUserScrolling: true, isUserTracking: true, now: 2)
+        )
+        XCTAssertEqual(stay, [])
+        XCTAssertEqual(above.mode, .browsing)
     }
 
-    func testBrowsingDownButAboveThresholdStaysBrowsing() {
-        var policy = browsingArmed()
-        // 向下滚到距底 40pt（> 25）：仍不算回到真正底部。
-        let commands = policy.handleScrolled(metrics(offsetY: 3960, offsetDelta: 40, isUserScrolling: true, now: 2), pullOverscroll: 0)
-        XCTAssertEqual(commands, [])
-        XCTAssertEqual(policy.mode, .browsing)
-        XCTAssertTrue(policy.prefetchArmed)
-    }
-
-    func testJumpingBlocksModeFlipsAndSettle() {
-        var following = HMChatScrollPolicy()
-        let up = following.handleScrolled(metrics(offsetY: 3600, offsetDelta: -200, isUserScrolling: true, isJumping: true, now: 1), pullOverscroll: 0)
+    func testProgrammaticScrollDoesNotChangeModeOrArm() {
+        var policy = HMChatScrollPolicy()
+        let up = policy.handleScrolled(metrics(offsetY: 1000, offsetDelta: 1100, isUserScrolling: false, now: 1))
         XCTAssertEqual(up, [])
-        XCTAssertEqual(following.mode, .following)
-        XCTAssertFalse(following.prefetchArmed)
+        XCTAssertEqual(policy.mode, .following)
+        XCTAssertFalse(policy.prefetchArmed)
 
-        var browsing = browsingArmed()
-        let down = browsing.handleScrolled(metrics(offsetY: 3995, offsetDelta: 395, isUserScrolling: true, isJumping: true, now: 2), pullOverscroll: 0)
+        var browse = browsingArmedOutsideRunway()
+        let down = browse.handleScrolled(metrics(offsetY: -100, offsetDelta: -4000, isUserScrolling: false, now: 2))
         XCTAssertEqual(down, [])
-        XCTAssertEqual(browsing.mode, .browsing)
-
-        let settled = browsing.handleSettled(metrics(offsetY: 3995, isJumping: true, now: 2.1))
-        XCTAssertEqual(settled, [])
-        XCTAssertEqual(browsing.mode, .browsing)
-        XCTAssertTrue(browsing.showsJumpButton)
+        XCTAssertEqual(browse.mode, .browsing)
     }
 
-    // MARK: - handleInsetChanged / handleContentApplied（锚定补偿）
-
-    func testInsetChangedAndContentAppliedFollowRules() {
-        // following：底部 inset 变化（键盘 / composer）→ 无动画贴底；browsing：绝不贴底（容器自行按 anchorDelta 补偿）。
+    func testJumpingBlocksScrolledSettledAndPull() {
         var following = HMChatScrollPolicy()
-        let inset = following.handleInsetChanged(oldBottom: 0, newBottom: 300, metrics(offsetY: 3500, now: 1))
-        XCTAssertEqual(inset, [.pinBottom])
+        XCTAssertEqual(following.handleScrolled(
+            metrics(offsetY: 100, offsetDelta: 200, isUserScrolling: true, isJumping: true, now: 1)
+        ), [])
         XCTAssertEqual(following.mode, .following)
-        // 省略 m 的旧式两参调用同样可用（m 不参与判定）。
-        let insetNoMetrics = following.handleInsetChanged(oldBottom: 300, newBottom: 0)
-        XCTAssertEqual(insetNoMetrics, [.pinBottom])
 
-        var browsing = browsingArmed()
-        XCTAssertTrue(browsing.canAutoPrefetch)
-        let browsingInset = browsing.handleInsetChanged(oldBottom: 0, newBottom: 300, metrics(offsetY: 2000, now: 2))
-        XCTAssertEqual(browsingInset, [])
-        XCTAssertEqual(browsing.mode, .browsing)
-        XCTAssertTrue(browsing.prefetchArmed)
-
-        // 内容应用：following → 贴底（无论 anchorDelta）；browsing → 空命令，offset 补偿由容器负责。
-        var followingContent = HMChatScrollPolicy()
-        let followApplied = followingContent.handleContentApplied(anchorDelta: 120, metrics(offsetY: 3500, now: 3))
-        XCTAssertEqual(followApplied, [.pinBottom])
-        let followAppliedNoMetrics = followingContent.handleContentApplied(anchorDelta: 0)
-        XCTAssertEqual(followAppliedNoMetrics, [.pinBottom])
-        let browsingApplied = browsing.handleContentApplied(anchorDelta: 120, metrics(offsetY: 2000, now: 4))
-        XCTAssertEqual(browsingApplied, [])
-        XCTAssertEqual(browsing.mode, .browsing)
-
-        // 内容应用不武装预取、也不在近顶时自行发请求：预取只由 handleScrolled / handleSettled 判定。
-        var nearTop = HMChatScrollPolicy()
-        _ = nearTop.handleDragBegan(metrics(offsetY: 2200, now: 0))
-        let armedApplied = nearTop.handleContentApplied(anchorDelta: 0, metrics(offsetY: 100, now: 5))
-        XCTAssertEqual(armedApplied, [])
-        XCTAssertFalse(nearTop.prefetchArmed)
-        XCTAssertEqual(nearTop.lastPrefetchAt, 0)
-        // 已 armed 且近顶时：内容应用仍只返回空命令，不消耗节流、不发请求；随后停稳才触发。
-        var armed = browsingArmed()
-        let armedNearTop = armed.handleContentApplied(anchorDelta: 0, metrics(offsetY: 100, now: 5))
-        XCTAssertEqual(armedNearTop, [])
-        XCTAssertEqual(armed.lastPrefetchAt, 0)
-        XCTAssertTrue(armed.prefetchArmed)
-        let settled = armed.handleSettled(metrics(offsetY: 100, now: 6))
-        XCTAssertEqual(settled, [.requestOlderHistory])
-        XCTAssertEqual(armed.lastPrefetchAt, 6)
+        var browse = browsingArmedOutsideRunway()
+        XCTAssertEqual(browse.handleScrolled(
+            metrics(offsetY: 7080, offsetDelta: 100, isUserScrolling: true, isUserTracking: true, isJumping: true, now: 2),
+            pullOverscroll: 80
+        ), [])
+        XCTAssertEqual(browse.handleSettled(metrics(offsetY: 100, isJumping: true, now: 2.1)), [])
+        XCTAssertEqual(browse.mode, .browsing)
     }
 
-    // MARK: - handleSettled
+    func testHandleSettledFollowingPinsOnlyWhenDriftedBeyondEpsilon() {
+        var policy = HMChatScrollPolicy()
+        XCTAssertEqual(policy.handleSettled(metrics(offsetY: -101, now: 1)), [])
+        XCTAssertEqual(policy.handleSettled(metrics(offsetY: -100.7, now: 2)), [])
+        XCTAssertEqual(policy.handleSettled(metrics(offsetY: -95, now: 3)), [.pinBottom])
+        XCTAssertEqual(policy.handleSettled(metrics(offsetY: -110, now: 4)), [.pinBottom])
+        XCTAssertEqual(policy.mode, .following)
+    }
 
-    func testSettledBrowsingAtBottomRestoresFollowingAndPins() {
-        // 25 恰好算底部（旧语义 <= 25），0 与负距离同样恢复。
+    func testHandleSettledBrowsingAtBottomRestoresFollowAndPins() {
         for distance in [CGFloat(25), 0, -3] {
-            var policy = browsingArmed()
-            let commands = policy.handleSettled(metrics(offsetY: 4000 - distance, now: 5))
+            var policy = browsingArmedOutsideRunway()
+            // 统一贴底 bottomOffsetY=-101；目标 offset = -101 + distance。
+            let commands = policy.handleSettled(metrics(offsetY: -101 + distance, now: 5))
             XCTAssertEqual(commands, [.setFollowing(true), .pinBottom], "distance=\(distance)")
-            XCTAssertEqual(policy.mode, .following, "distance=\(distance)")
-            XCTAssertFalse(policy.showsJumpButton)
-            XCTAssertFalse(policy.prefetchArmed)
+            XCTAssertEqual(policy.mode, .following)
         }
     }
 
-    func testSettledBrowsingAboveThresholdStaysBrowsing() {
-        var policy = browsingArmed()
-        // 距离 26pt：停稳但仍在历史中，不恢复；距顶 3974 > lookahead 也不预取。
-        let commands = policy.handleSettled(metrics(offsetY: 3974, now: 5))
+    func testHandleSettledBrowsingFarFromBottomStaysBrowsing() {
+        var policy = browsingArmedOutsideRunway()
+        let commands = policy.handleSettled(metrics(offsetY: 3800, now: 5))
         XCTAssertEqual(commands, [])
         XCTAssertEqual(policy.mode, .browsing)
         XCTAssertTrue(policy.showsJumpButton)
         XCTAssertTrue(policy.prefetchArmed)
     }
 
-    func testSettledBrowsingNearTopTriggersPrefetchWithoutGesture() {
-        var policy = browsingArmed(now: 0.1)
-        let commands = policy.handleSettled(metrics(offsetY: 200, now: 5))
-        XCTAssertEqual(commands, [.requestOlderHistory])
-        XCTAssertEqual(policy.lastPrefetchAt, 5)
-        XCTAssertEqual(policy.nextPrefetchAllowedAt, 5.35, accuracy: 0.0001)
-        XCTAssertEqual(policy.mode, .browsing)
-        XCTAssertEqual(policy.emptyStreak, 0)
+    func testInsetChangedAndContentAppliedFollowRules() {
+        var following = HMChatScrollPolicy()
+        XCTAssertEqual(following.handleInsetChanged(oldInsetTop: 64, newInsetTop: 120), [.pinBottom])
+        XCTAssertEqual(following.handleContentApplied(anchorDelta: 30), [.pinBottom])
+
+        var browsing = browsingArmedOutsideRunway()
+        XCTAssertEqual(browsing.handleInsetChanged(oldInsetTop: 64, newInsetTop: 120), [])
+        XCTAssertEqual(browsing.handleContentApplied(anchorDelta: -30), [])
+        XCTAssertEqual(browsing.mode, .browsing)
     }
 
-    // MARK: - 自动预取的准入 / 边界 / 节流
-
-    func testPrefetchBlockedWhileFollowing() {
-        var policy = HMChatScrollPolicy()
-        // 刚从底部往上滑了一点点（仍在 25pt 内）不会预取：following 绝不后台拉更早历史。
-        policy.noteUserScrolledUp()
-        XCTAssertTrue(policy.prefetchArmed)
-        let commands = policy.handleScrolled(metrics(offsetY: 3990, offsetDelta: -10, isUserScrolling: true, now: 10), pullOverscroll: 0)
-        XCTAssertEqual(commands, [])
+    func testResumeFollowAndSessionReset() {
+        var policy = browsingArmedOutsideRunway(now: 5)
+        _ = policy.handleScrolled(
+            metrics(offsetY: 7160, isUserTracking: true, now: 6), pullOverscroll: 80
+        )
+        XCTAssertTrue(policy.pullArmed)
+        let resumed = policy.resumeFollowFromButton(metrics(offsetY: 100, now: 7))
+        XCTAssertEqual(resumed, [.setFollowing(true), .pinBottom])
         XCTAssertEqual(policy.mode, .following)
-        // 即使人为把 offset 放到顶部，following 仍不预取。
-        let nearTop = policy.handleSettled(metrics(offsetY: 100, now: 11))
-        XCTAssertEqual(nearTop, [])
-        XCTAssertEqual(policy.mode, .following)
-        XCTAssertEqual(policy.lastPrefetchAt, 0)
-    }
-
-    func testPrefetchBlockedWhenNotArmed() {
-        var policy = HMChatScrollPolicy()
-        _ = policy.handleDragBegan(metrics(offsetY: 3900, now: 0))
-        XCTAssertEqual(policy.mode, .browsing)
+        XCTAssertFalse(policy.pullArmed)
         XCTAssertFalse(policy.prefetchArmed)
-        // browsing 但从未真实上滑（例如只是按住 / 向下拖）：近顶、时间充足也不请求。
-        let commands = policy.handleScrolled(metrics(offsetY: 100, now: 10), pullOverscroll: 0)
-        XCTAssertEqual(commands, [])
-        XCTAssertEqual(policy.lastPrefetchAt, 0)
+
+        var dirty = browsingArmedOutsideRunway(now: 8)
+        _ = dirty.handleScrolled(metrics(offsetY: 4400, offsetDelta: 100, isUserScrolling: true, now: 9))
+        dirty.notePrefetchCompleted(addedRows: false, hasError: true, hasMore: true, now: 9.2)
+        let reset = dirty.resetForSessionChange()
+        XCTAssertEqual(reset, [.setFollowing(true), .setPullArmed(false)])
+        XCTAssertEqual(dirty, HMChatScrollPolicy())
     }
 
-    func testPrefetchTriggersInLookaheadWhenBrowsingArmed() {
-        var policy = browsingArmed()
-        let commands = policy.handleScrolled(metrics(offsetY: 100, now: 10), pullOverscroll: 0)
+    // MARK: - apply 钟控与纯 append 分类、锚恢复符号
+
+    func testCanApplySnapshotNeverDuringTrackingOrDragging() {
+        for force in [false, true] {
+            XCTAssertFalse(HMChatScrollPolicy.canApplySnapshot(
+                isTracking: true, isDragging: false, isDecelerating: false, isApplying: false, force: force))
+            XCTAssertFalse(HMChatScrollPolicy.canApplySnapshot(
+                isTracking: false, isDragging: true, isDecelerating: false, isApplying: false, force: force))
+            XCTAssertFalse(HMChatScrollPolicy.canApplySnapshot(
+                isTracking: true, isDragging: false, isDecelerating: true, isApplying: false, force: force))
+        }
+        XCTAssertFalse(HMChatScrollPolicy.canApplySnapshot(
+            isTracking: false, isDragging: false, isDecelerating: false, isApplying: true, force: true))
+    }
+
+    func testCanApplySnapshotConservativeDecelerationAndJumpGating() {
+        // 保守策略：惯性中被动 apply 等停稳（force=false 不 apply），显式命令 force 可越过惯性。
+        XCTAssertFalse(HMChatScrollPolicy.canApplySnapshot(
+            isTracking: false, isDragging: false, isDecelerating: true, isApplying: false, force: false))
+        XCTAssertTrue(HMChatScrollPolicy.canApplySnapshot(
+            isTracking: false, isDragging: false, isDecelerating: true, isApplying: false, force: true))
+        // 跳转中被动 apply 让位给跳转循环的 force flush。
+        XCTAssertFalse(HMChatScrollPolicy.canApplySnapshot(
+            isTracking: false, isDragging: false, isDecelerating: false, isApplying: false, isJumping: true, force: false))
+        XCTAssertTrue(HMChatScrollPolicy.canApplySnapshot(
+            isTracking: false, isDragging: false, isDecelerating: false, isApplying: false, isJumping: true, force: true))
+        XCTAssertTrue(HMChatScrollPolicy.canApplySnapshot(
+            isTracking: false, isDragging: false, isDecelerating: false, isApplying: false, force: false))
+    }
+
+    func testPureHistoryAppendClassifierDisplayOrder() {
+        // newest→oldest：新历史 append 在旧项之后（historyBar 之前），bar 后移不影响分类。
+        let old = ["m3", "m2", "m1", "hm-history-bar"]
+        let appended = ["m3", "m2", "m1", "m0a", "m0b", "hm-history-bar"]
+        XCTAssertTrue(HMChatScrollPolicy.isPureHistoryAppend(oldIDs: old, newIDs: appended))
+        // 在 index 0（视觉底部）插入新消息不属于纯历史 append。
+        let newerAtBottom = ["m4", "m3", "m2", "m1", "hm-history-bar"]
+        XCTAssertFalse(HMChatScrollPolicy.isPureHistoryAppend(oldIDs: old, newIDs: newerAtBottom))
+        // 重排/删除旧行不算纯 append。
+        XCTAssertFalse(HMChatScrollPolicy.isPureHistoryAppend(oldIDs: old, newIDs: ["m2", "m3", "m1"]))
+        XCTAssertFalse(HMChatScrollPolicy.isPureHistoryAppend(oldIDs: [], newIDs: ["m1"]))
+        // chrome 有无变化、内部移动仍按非 chrome 核心前缀判断。
+        XCTAssertTrue(HMChatScrollPolicy.isPureHistoryAppend(oldIDs: ["m3", "m2"], newIDs: ["m3", "m2", "m1", "hm-history-bar"]))
+    }
+
+    func testAnchorRestoredOffsetSignAndClamping() {
+        // convertedY（view 中视觉 minY）随 offset 同向变化：锚行 apply 后屏幕位置从 200 下移到 320（+120），
+        // 要把内容推回上方 120，offset 应从 1000 减到 880。
+        let restored = HMChatScrollPolicy.anchorRestoredOffset(
+            offsetBefore: 1000, oldScreenMinY: 200, newScreenMinY: 320,
+            contentHeight: 8000, boundsHeight: 1000, insetTop: 100, insetBottom: 80
+        )
+        XCTAssertEqual(restored, 880, accuracy: 0.0001)
+        // 验证 self-consistency：newOffset 下 convertedY = 320 + (880 - 1000) = 200 = oldScreenMinY。
+        XCTAssertEqual(320 + (restored - 1000), 200, accuracy: 0.0001)
+
+        // 反向：锚行向上跑了 60（200 → 140）→ offset 加 60。
+        let up = HMChatScrollPolicy.anchorRestoredOffset(
+            offsetBefore: 1000, oldScreenMinY: 200, newScreenMinY: 140,
+            contentHeight: 8000, boundsHeight: 1000, insetTop: 100, insetBottom: 80
+        )
+        XCTAssertEqual(up, 1060, accuracy: 0.0001)
+        // 边界 clamp（insetTop=100 时下界为 bottomOffsetY=-101）。
+        XCTAssertEqual(HMChatScrollPolicy.anchorRestoredOffset(
+            offsetBefore: -80, oldScreenMinY: 200, newScreenMinY: 400,
+            contentHeight: 8000, boundsHeight: 1000, insetTop: 100, insetBottom: 80
+        ), -101)
+    }
+
+    func testJumpOffsetYFormulaAndConvertSign() {
+        // currentOffset=500，convertedMinY=300（目标视觉顶当前在屏幕 y=300），目标视觉 y = topContentInset(56)+10 = 66。
+        // newOffset = 500 + (66 - 300) = 266；模拟换算新屏幕 y = 300 + (266 - 500) = 66。
+        let target = HMChatScrollPolicy.jumpOffsetY(
+            currentOffset: 500, convertedMinY: 300, topContentInset: 56,
+            contentHeight: 8000, boundsHeight: 1000, insetTop: 100, insetBottom: 80
+        )
+        XCTAssertEqual(target, 266, accuracy: 0.0001)
+        XCTAssertEqual(300 + (target - 500), 66, accuracy: 0.0001)
+
+        // 目标行靠近视觉底（convertedMinY 很大），需要往下放很远，offset 不能低于贴底 bottomOffsetY=-101。
+        let nearBottom = HMChatScrollPolicy.jumpOffsetY(
+            currentOffset: 200, convertedMinY: 1200, topContentInset: 56,
+            contentHeight: 8000, boundsHeight: 1000, insetTop: 100, insetBottom: 80
+        )
+        XCTAssertEqual(nearBottom, -101, accuracy: 0.0001)
+        // 未越界自洽例：6900 + (66 - 900) = 6066（< 上界 7080，不夹紧）。
+        let unclampedTop = HMChatScrollPolicy.jumpOffsetY(
+            currentOffset: 6900, convertedMinY: 900, topContentInset: 56,
+            contentHeight: 8000, boundsHeight: 1000, insetTop: 100, insetBottom: 80
+        )
+        XCTAssertEqual(unclampedTop, 6066, accuracy: 0.0001)
+        // 目标行接近已加载视觉顶（maxOffset=7080）：6900 + (66 - (-200)) = 7166 → 夹紧到 7080。
+        let nearTop = HMChatScrollPolicy.jumpOffsetY(
+            currentOffset: 6900, convertedMinY: -200, topContentInset: 56,
+            contentHeight: 8000, boundsHeight: 1000, insetTop: 100, insetBottom: 80
+        )
+        XCTAssertEqual(nearTop, 7080, accuracy: 0.0001)
+    }
+
+    // MARK: - 自动预取阈值、冷却、空页、错误、停止
+
+    func testPrefetchBlockedWhileFollowingEvenIfNearTop() {
+        var policy = HMChatScrollPolicy()
+        policy.noteUserScrolledTowardTop()
+        XCTAssertTrue(policy.prefetchArmed)
+        // following 下即便人在 lookahead 内也不自动预取（mode 必须是 browsing）。
+        let commands = policy.handleScrolled(metrics(offsetY: 4400, offsetDelta: 0, isUserScrolling: false, now: 10))
+        XCTAssertEqual(commands, [])
+        XCTAssertEqual(policy.mode, .following)
+        XCTAssertFalse(policy.canAutoPrefetch)
+    }
+
+    func testPrefetchTriggersWithinLookaheadWhenBrowsing() {
+        var policy = browsingArmedOutsideRunway(now: 0)
+        // offset 4400 → distanceFromTop = 7080 - 4400 = 2680 < 2800。
+        let commands = policy.handleScrolled(
+            metrics(offsetY: 4400, offsetDelta: 50, isUserScrolling: true, isUserTracking: true, now: 10)
+        )
         XCTAssertEqual(commands, [.requestOlderHistory])
         XCTAssertEqual(policy.lastPrefetchAt, 10)
         XCTAssertEqual(policy.nextPrefetchAllowedAt, 10.35, accuracy: 0.0001)
     }
 
-    func testPrefetchLookaheadBoundaryUsesInsetTop() {
-        // 2.2 × 1000 = 2200（精确）；严格小于才触发。
-        var policy = browsingArmed()
-        let atBoundary = policy.handleScrolled(metrics(offsetY: 2200, now: 10), pullOverscroll: 0)
-        XCTAssertEqual(atBoundary, [])
-        let inside = policy.handleScrolled(metrics(offsetY: 2199, now: 10), pullOverscroll: 0)
-        XCTAssertEqual(inside, [.requestOlderHistory])
-        XCTAssertEqual(policy.lastPrefetchAt, 10)
+    func testPrefetchLookaheadBoundaryAndHeaderInset() {
+        // 阈值 <= 2.8 屏：距顶恰好 2800（offset=7080-2800=4280）触发；2800.5（offset=4279.5）不触发。
+        var exact = browsingArmedOutsideRunway()
+        XCTAssertEqual(exact.handleScrolled(metrics(offsetY: 4280, now: 10)), [.requestOlderHistory])
+        var justOutside = browsingArmedOutsideRunway()
+        XCTAssertEqual(justOutside.handleScrolled(metrics(offsetY: 4279.5, now: 10)), [])
 
-        // 计入 insetTop：2100 + 100 = 2200 不触发；2099 + 100 = 2199 触发。
-        var inset = browsingArmed()
-        let insetBoundary = inset.handleScrolled(metrics(offsetY: 2100, insetTop: 100, now: 10), pullOverscroll: 0)
-        XCTAssertEqual(insetBoundary, [])
-        let insetInside = inset.handleScrolled(metrics(offsetY: 2099, insetTop: 100, now: 10), pullOverscroll: 0)
-        XCTAssertEqual(insetInside, [.requestOlderHistory])
-        XCTAssertEqual(inset.lastPrefetchAt, 10)
+        // header inset（insetBottom）计入 maxOffset：同一 offset=4200，header=0 时 maxOffset=7000、距顶2800 触发；
+        // header=80 时 maxOffset=7080、距顶2880 不触发。
+        var noHeader = browsingArmedOutsideRunway()
+        XCTAssertEqual(noHeader.handleScrolled(metrics(offsetY: 4200, insetBottom: 0, now: 10)), [.requestOlderHistory])
+        var withHeader = browsingArmedOutsideRunway()
+        XCTAssertEqual(withHeader.handleScrolled(metrics(offsetY: 4200, insetBottom: 80, now: 10)), [])
     }
 
-    func testPrefetchFlagsBlockTrigger() {
-        var policy = browsingArmed()
-        let cannotLoad = policy.handleScrolled(metrics(offsetY: 100, canLoadOlder: false, now: 10), pullOverscroll: 0)
-        XCTAssertEqual(cannotLoad, [])
-        let jumping = policy.handleScrolled(metrics(offsetY: 100, isJumping: true, now: 10), pullOverscroll: 0)
-        XCTAssertEqual(jumping, [])
-        let landing = policy.handleScrolled(metrics(offsetY: 100, isInitialLanding: true, now: 10), pullOverscroll: 0)
-        XCTAssertEqual(landing, [])
-        let zeroBounds = policy.handleScrolled(metrics(offsetY: 100, contentHeight: 100, boundsHeight: 0, now: 10), pullOverscroll: 0)
-        XCTAssertEqual(zeroBounds, [])
+    func testPrefetchBlockedFlagsBoundsAndNearBottomShortContent() {
+        var policy = browsingArmedOutsideRunway()
+        XCTAssertEqual(policy.handleScrolled(metrics(offsetY: 4400, canLoadOlder: false, now: 10)), [])
+        XCTAssertEqual(policy.handleScrolled(metrics(offsetY: 4400, isJumping: true, now: 10)), [])
+        XCTAssertEqual(policy.handleScrolled(metrics(offsetY: 4400, isInitialLanding: true, now: 10)), [])
+        XCTAssertEqual(policy.handleScrolled(metrics(offsetY: 4400, boundsHeight: 0, now: 10)), [])
         XCTAssertEqual(policy.lastPrefetchAt, 0)
-        // 条件恢复后同一次 now 仍可触发（未触发不消耗节流窗口）。
-        let commands = policy.handleScrolled(metrics(offsetY: 100, now: 10), pullOverscroll: 0)
-        XCTAssertEqual(commands, [.requestOlderHistory])
-        XCTAssertEqual(policy.lastPrefetchAt, 10)
+        // 条件恢复后立即可触发（未发请求不消耗节流）。
+        XCTAssertEqual(policy.handleScrolled(metrics(offsetY: 4400, now: 10)), [.requestOlderHistory])
+
+        // 短内容贴底（距底 ≤25）即便距视觉顶也在 2.8 屏内也不自动预取；离开底部后才允许。
+        var shortPolicy = HMChatScrollPolicy()
+        _ = shortPolicy.handleDragBegan(metrics(offsetY: -101, contentHeight: 1200, isUserScrolling: true, isUserTracking: true))
+        XCTAssertEqual(shortPolicy.handleScrolled(
+            metrics(offsetY: -101, contentHeight: 1200, now: 5), pullOverscroll: 0
+        ), [])
+        XCTAssertEqual(shortPolicy.handleScrolled(
+            metrics(offsetY: 50, contentHeight: 1200, offsetDelta: 150, isUserScrolling: true, isUserTracking: true, now: 6)
+        ), [.requestOlderHistory])
     }
 
-    func testPrefetchThrottleThirtyFiveMilliseconds() {
-        var policy = browsingArmed()
-        let first = policy.handleScrolled(metrics(offsetY: 100, now: 10), pullOverscroll: 0)
-        XCTAssertEqual(first, [.requestOlderHistory])
+    func testPrefetchThrottleInterval() {
+        var policy = browsingArmedOutsideRunway()
+        XCTAssertEqual(policy.handleScrolled(metrics(offsetY: 4400, now: 10)), [.requestOlderHistory])
         policy.notePrefetchCompleted(addedRows: true, hasError: false, hasMore: true, now: 10.1)
-        // 下一帧（0.3s 后）仍被 0.35s 节流挡住。
-        let throttled = policy.handleScrolled(metrics(offsetY: 100, now: 10.3), pullOverscroll: 0)
-        XCTAssertEqual(throttled, [])
-        XCTAssertEqual(policy.lastPrefetchAt, 10)
-        // 超过节流窗口后可续下一页。
-        let next = policy.handleScrolled(metrics(offsetY: 100, now: 10.4), pullOverscroll: 0)
-        XCTAssertEqual(next, [.requestOlderHistory])
-        XCTAssertEqual(policy.lastPrefetchAt, 10.4)
+        XCTAssertEqual(policy.handleScrolled(metrics(offsetY: 4400, now: 10.3)), [])
+        XCTAssertEqual(policy.handleScrolled(metrics(offsetY: 4400, now: 10.4)), [.requestOlderHistory])
         XCTAssertEqual(policy.nextPrefetchAllowedAt, 10.75, accuracy: 0.0001)
     }
 
-    // MARK: - 预取记账：空页 / 暂停 / 错误 / 到最早 / 重试
-
-    func testEmptyPageBacksOffOnePointTwoSeconds() {
-        var policy = browsingArmed()
-        let first = policy.handleScrolled(metrics(offsetY: 100, now: 10), pullOverscroll: 0)
-        XCTAssertEqual(first, [.requestOlderHistory])
+    func testEmptyPageBacksOffAndTwoEmptyPagesPause() {
+        var policy = browsingArmedOutsideRunway()
+        XCTAssertEqual(policy.handleScrolled(metrics(offsetY: 4400, now: 10), pullOverscroll: 0), [.requestOlderHistory])
         policy.notePrefetchCompleted(addedRows: false, hasError: false, hasMore: true, now: 10.2)
         XCTAssertEqual(policy.emptyStreak, 1)
         XCTAssertFalse(policy.prefetchPaused)
         XCTAssertTrue(policy.prefetchArmed)
         XCTAssertEqual(policy.nextPrefetchAllowedAt, 11.4, accuracy: 0.0001)
-        let tooSoon = policy.handleScrolled(metrics(offsetY: 100, now: 11.3), pullOverscroll: 0)
-        XCTAssertEqual(tooSoon, [])
-        let retry = policy.handleScrolled(metrics(offsetY: 100, now: 11.5), pullOverscroll: 0)
-        XCTAssertEqual(retry, [.requestOlderHistory])
-        XCTAssertEqual(policy.lastPrefetchAt, 11.5)
-    }
+        XCTAssertEqual(policy.handleScrolled(metrics(offsetY: 4400, now: 11.3)), [])
+        XCTAssertEqual(policy.handleScrolled(metrics(offsetY: 4400, now: 11.5)), [.requestOlderHistory])
 
-    func testTwoEmptyPagesPauseAutomaticPrefetch() {
-        var policy = browsingArmed()
-        let first = policy.handleScrolled(metrics(offsetY: 100, now: 10), pullOverscroll: 0)
-        XCTAssertEqual(first, [.requestOlderHistory])
-        policy.notePrefetchCompleted(addedRows: false, hasError: false, hasMore: true, now: 10.1)
-        XCTAssertEqual(policy.emptyStreak, 1)
-        let second = policy.handleScrolled(metrics(offsetY: 100, now: 11.5), pullOverscroll: 0)
-        XCTAssertEqual(second, [.requestOlderHistory])
         policy.notePrefetchCompleted(addedRows: false, hasError: false, hasMore: true, now: 11.6)
         XCTAssertEqual(policy.emptyStreak, 2)
         XCTAssertTrue(policy.prefetchPaused)
         XCTAssertFalse(policy.prefetchArmed)
         XCTAssertFalse(policy.canAutoPrefetch)
-        // 之后无论多晚、无论滚动还是停稳都不再自动请求。
-        let late = policy.handleScrolled(metrics(offsetY: 100, now: 100), pullOverscroll: 0)
-        XCTAssertEqual(late, [])
-        let settled = policy.handleSettled(metrics(offsetY: 100, now: 101))
-        XCTAssertEqual(settled, [])
-        XCTAssertEqual(policy.mode, .browsing)
+        XCTAssertEqual(policy.handleScrolled(metrics(offsetY: 4400, offsetDelta: 50, isUserScrolling: true, now: 20)), [])
+        XCTAssertEqual(policy.handleSettled(metrics(offsetY: 4400, now: 21)), [])
         XCTAssertEqual(policy.lastPrefetchAt, 11.5)
     }
 
-    func testNewDragClearsEmptyPauseAndRetriesAfterThrottle() {
-        var policy = browsingArmed()
-        let first = policy.handleScrolled(metrics(offsetY: 100, now: 10), pullOverscroll: 0)
-        XCTAssertEqual(first, [.requestOlderHistory])
-        policy.notePrefetchCompleted(addedRows: false, hasError: false, hasMore: true, now: 10.1)
-        let second = policy.handleScrolled(metrics(offsetY: 100, now: 11.5), pullOverscroll: 0)
-        XCTAssertEqual(second, [.requestOlderHistory])
-        policy.notePrefetchCompleted(addedRows: false, hasError: false, hasMore: true, now: 11.6)
-        XCTAssertTrue(policy.prefetchPaused)
-        XCTAssertEqual(policy.nextPrefetchAllowedAt, 12.8, accuracy: 0.0001)
-
-        // 新手势（用户重新上滑）解除暂停 / 空页计数，但新拖动本身不武装。
-        _ = policy.handleDragBegan(metrics(offsetY: 100, now: 12))
-        XCTAssertFalse(policy.prefetchPaused)
-        XCTAssertEqual(policy.emptyStreak, 0)
-        XCTAssertFalse(policy.prefetchArmed)
-        let noArm = policy.handleScrolled(metrics(offsetY: 100, now: 12.1), pullOverscroll: 0)
-        XCTAssertEqual(noArm, [])
-        // 真实上滑重新武装；退避窗口（到 12.8）过后触发。
-        let tooSoon = policy.handleScrolled(metrics(offsetY: 90, offsetDelta: -10, isUserScrolling: true, now: 12.2), pullOverscroll: 0)
-        XCTAssertEqual(tooSoon, [])
-        XCTAssertTrue(policy.prefetchArmed)
-        let retry = policy.handleScrolled(metrics(offsetY: 90, now: 13.0), pullOverscroll: 0)
-        XCTAssertEqual(retry, [.requestOlderHistory])
-        XCTAssertEqual(policy.lastPrefetchAt, 13.0)
-    }
-
-    func testSuccessfulPageResetsEmptyStreakAndPause() {
-        var policy = browsingArmed()
-        let first = policy.handleScrolled(metrics(offsetY: 100, now: 10), pullOverscroll: 0)
-        XCTAssertEqual(first, [.requestOlderHistory])
-        policy.notePrefetchCompleted(addedRows: false, hasError: false, hasMore: true, now: 10.1)
-        XCTAssertEqual(policy.emptyStreak, 1)
-        // 空页退避期间用户下拉手动加载并成功：清空计数、解除暂停、保留武装。
-        let pull = policy.handleScrolled(metrics(offsetY: -80, now: 10.4), pullOverscroll: 80)
-        XCTAssertEqual(pull, [.setPullArmed(true), .requestOlderHistory])
-        policy.notePrefetchCompleted(addedRows: true, hasError: false, hasMore: true, now: 10.6)
-        XCTAssertEqual(policy.emptyStreak, 0)
-        XCTAssertFalse(policy.prefetchPaused)
-        XCTAssertTrue(policy.prefetchArmed)
-        XCTAssertTrue(policy.pullArmed)
-    }
-
-    func testErrorStopsAutomaticUntilNewGesture() {
-        var policy = browsingArmed()
-        let first = policy.handleScrolled(metrics(offsetY: 100, now: 10), pullOverscroll: 0)
-        XCTAssertEqual(first, [.requestOlderHistory])
+    func testErrorPausesUntilNewGesture() {
+        var policy = browsingArmedOutsideRunway()
+        XCTAssertEqual(policy.handleScrolled(metrics(offsetY: 4400, now: 10)), [.requestOlderHistory])
         policy.notePrefetchCompleted(addedRows: false, hasError: true, hasMore: true, now: 10.2)
         XCTAssertTrue(policy.prefetchPaused)
         XCTAssertFalse(policy.prefetchArmed)
         XCTAssertEqual(policy.emptyStreak, 0)
         XCTAssertEqual(policy.nextPrefetchAllowedAt, 11.4, accuracy: 0.0001)
-        // 错误后继续上滑 / 停稳：不重新武装、不自动重试（错误即停）。
-        let holdingUp = policy.handleScrolled(metrics(offsetY: 90, offsetDelta: -10, isUserScrolling: true, now: 20), pullOverscroll: 0)
-        XCTAssertEqual(holdingUp, [])
+        XCTAssertEqual(policy.handleScrolled(metrics(offsetY: 4450, offsetDelta: 50, isUserScrolling: true, now: 20)), [])
         XCTAssertFalse(policy.prefetchArmed)
-        let settled = policy.handleSettled(metrics(offsetY: 90, now: 21))
-        XCTAssertEqual(settled, [])
-        XCTAssertEqual(policy.lastPrefetchAt, 10)
+        XCTAssertEqual(policy.handleSettled(metrics(offsetY: 4450, now: 21)), [])
 
-        // 新手势：handleDragBegan 清暂停；真实上滑后重试。
-        _ = policy.handleDragBegan(metrics(offsetY: 90, now: 22))
+        _ = policy.handleDragBegan(metrics(offsetY: 4450, now: 22))
         XCTAssertFalse(policy.prefetchPaused)
-        let stillNoArm = policy.handleScrolled(metrics(offsetY: 90, now: 22.5), pullOverscroll: 0)
-        XCTAssertEqual(stillNoArm, [])
-        let retry = policy.handleScrolled(metrics(offsetY: 80, offsetDelta: -10, isUserScrolling: true, now: 23), pullOverscroll: 0)
-        XCTAssertEqual(retry, [.requestOlderHistory])
-        XCTAssertEqual(policy.lastPrefetchAt, 23)
+        XCTAssertFalse(policy.prefetchArmed)
+        XCTAssertEqual(policy.handleScrolled(metrics(offsetY: 4460, offsetDelta: 10, isUserScrolling: true, now: 22.5)), [.requestOlderHistory])
     }
 
-    func testHasMoreFalseStopsRequestsForSession() {
-        var policy = browsingArmed()
-        let first = policy.handleScrolled(metrics(offsetY: 100, now: 10), pullOverscroll: 0)
-        XCTAssertEqual(first, [.requestOlderHistory])
-        policy.notePrefetchCompleted(addedRows: true, hasError: false, hasMore: false, now: 10.2)
+    func testReachedOldestBlocksForSessionAndReloadOrResetClears() {
+        var policy = browsingArmedOutsideRunway()
+        XCTAssertEqual(policy.handleScrolled(metrics(offsetY: 4400, now: 10)), [.requestOlderHistory])
+        policy.notePrefetchCompleted(addedRows: false, hasError: false, hasMore: false, now: 10.2)
         XCTAssertTrue(policy.reachedOldest)
         XCTAssertFalse(policy.prefetchArmed)
-        XCTAssertEqual(policy.emptyStreak, 0)
-        // 到达最早后：继续上滑、停稳、甚至新手势都不再请求（容器仍报 canLoadOlder 也不放行）。
-        let up = policy.handleScrolled(metrics(offsetY: 90, offsetDelta: -10, isUserScrolling: true, now: 20), pullOverscroll: 0)
-        XCTAssertEqual(up, [])
-        XCTAssertFalse(policy.prefetchArmed)
-        let settled = policy.handleSettled(metrics(offsetY: 90, now: 21))
-        XCTAssertEqual(settled, [])
-        _ = policy.handleDragBegan(metrics(offsetY: 90, now: 22))
-        let again = policy.handleScrolled(metrics(offsetY: 80, offsetDelta: -10, isUserScrolling: true, now: 23), pullOverscroll: 0)
-        XCTAssertEqual(again, [])
+        XCTAssertEqual(policy.nextPrefetchAllowedAt, 10.2)
+        _ = policy.handleDragBegan(metrics(offsetY: 4400, now: 20))
+        XCTAssertEqual(policy.handleScrolled(metrics(offsetY: 4450, offsetDelta: 50, isUserScrolling: true, now: 20.5)), [])
         XCTAssertTrue(policy.reachedOldest)
 
-        // 空页 + hasMore == false：同样到达最早，不算空页、不暂停。
-        var emptyFinal = browsingArmed()
-        let request = emptyFinal.handleScrolled(metrics(offsetY: 100, now: 10), pullOverscroll: 0)
-        XCTAssertEqual(request, [.requestOlderHistory])
-        emptyFinal.notePrefetchCompleted(addedRows: false, hasError: false, hasMore: false, now: 10.1)
-        XCTAssertTrue(emptyFinal.reachedOldest)
-        XCTAssertEqual(emptyFinal.emptyStreak, 0)
-        XCTAssertFalse(emptyFinal.prefetchPaused)
-        let after = emptyFinal.handleSettled(metrics(offsetY: 100, now: 20))
-        XCTAssertEqual(after, [])
-    }
-
-    // MARK: - 下拉手动加载
-
-    func testPullThresholdArmRequestAndDisarm() {
-        var policy = HMChatScrollPolicy()
-        _ = policy.handleDragBegan(metrics(offsetY: -60, now: 1))
-        // 未到 56pt：不武装、不请求。
-        let below = policy.handleScrolled(metrics(offsetY: -50, now: 1.1), pullOverscroll: 55)
-        XCTAssertEqual(below, [])
-        XCTAssertFalse(policy.pullArmed)
-        // 越过 56pt：武装 + 请求一次，并记节流基准。
-        let arm = policy.handleScrolled(metrics(offsetY: -60, now: 1.2), pullOverscroll: 56)
-        XCTAssertEqual(arm, [.setPullArmed(true), .requestOlderHistory])
-        XCTAssertTrue(policy.pullArmed)
-        XCTAssertEqual(policy.lastPrefetchAt, 1.2)
-        XCTAssertEqual(policy.nextPrefetchAllowedAt, 1.55, accuracy: 0.0001)
-        // 继续拉：同一次下拉不重复请求。
-        let deeper = policy.handleScrolled(metrics(offsetY: -100, now: 1.3), pullOverscroll: 100)
-        XCTAssertEqual(deeper, [])
-        XCTAssertTrue(policy.pullArmed)
-        XCTAssertEqual(policy.lastPrefetchAt, 1.2)
-        // 拉回阈值以下：只复位指示。
-        let release = policy.handleScrolled(metrics(offsetY: -20, now: 1.4), pullOverscroll: 20)
-        XCTAssertEqual(release, [.setPullArmed(false)])
-        XCTAssertFalse(policy.pullArmed)
-    }
-
-    func testPullBlockedWhenCannotLoadOlderOrJumping() {
-        var policy = HMChatScrollPolicy()
-        _ = policy.handleDragBegan(metrics(offsetY: -80, now: 1))
-        let cannotLoad = policy.handleScrolled(metrics(offsetY: -80, canLoadOlder: false, now: 1.1), pullOverscroll: 80)
-        XCTAssertEqual(cannotLoad, [])
-        XCTAssertFalse(policy.pullArmed)
-        let jumping = policy.handleScrolled(metrics(offsetY: -80, isJumping: true, now: 1.2), pullOverscroll: 80)
-        XCTAssertEqual(jumping, [])
-        XCTAssertFalse(policy.pullArmed)
-        XCTAssertEqual(policy.lastPrefetchAt, 0)
-    }
-
-    func testPullTakesPrecedenceOverAutoPrefetchInSameCall() {
-        var policy = browsingArmed()
-        // 近顶 + 已 armed + 下拉 80：同一拍只发一个 requestOlderHistory（手动优先）。
-        let commands = policy.handleScrolled(metrics(offsetY: -80, offsetDelta: -20, isUserScrolling: true, now: 10), pullOverscroll: 80)
-        XCTAssertEqual(commands, [.setPullArmed(true), .requestOlderHistory])
-        XCTAssertEqual(policy.lastPrefetchAt, 10)
-        XCTAssertEqual(policy.nextPrefetchAllowedAt, 10.35, accuracy: 0.0001)
-        XCTAssertTrue(policy.pullArmed)
-    }
-
-    func testSettledDisarmsPullAndDoesNotFollow() {
-        var policy = browsingArmed()
-        let pull = policy.handleScrolled(metrics(offsetY: -80, now: 10), pullOverscroll: 80)
-        XCTAssertEqual(pull, [.setPullArmed(true), .requestOlderHistory])
-        // 松手停稳：先复位下拉指示；仍在历史中不恢复跟随；节流窗口内不自动续页。
-        let settled = policy.handleSettled(metrics(offsetY: -10, now: 10.3))
-        XCTAssertEqual(settled, [.setPullArmed(false)])
-        XCTAssertFalse(policy.pullArmed)
-        XCTAssertEqual(policy.mode, .browsing)
-        XCTAssertEqual(policy.lastPrefetchAt, 10)
-    }
-
-    func testSyntheticEvaluateCallKeepsPullArmedWhileOverscrolled() {
-        var policy = browsingArmed()
-        let pull = policy.handleScrolled(metrics(offsetY: -80, now: 10), pullOverscroll: 80)
-        XCTAssertEqual(pull, [.setPullArmed(true), .requestOlderHistory])
-        // 预取完成后的评估调用：pullOverscroll 传 0、offset 仍在越界（-80）且节流未过 → 不复位指示、不重复请求。
-        let evaluate = policy.handleScrolled(metrics(offsetY: -80, now: 10.2), pullOverscroll: 0)
-        XCTAssertEqual(evaluate, [])
-        XCTAssertTrue(policy.pullArmed)
-        XCTAssertEqual(policy.lastPrefetchAt, 10)
-        // offset 真实回落到阈值内（-20）后，即便上报值滞后也会复位（此刻仍在 0.35s 节流内，不续页）。
-        let released = policy.handleScrolled(metrics(offsetY: -20, now: 10.3), pullOverscroll: 20)
-        XCTAssertEqual(released, [.setPullArmed(false)])
-        XCTAssertFalse(policy.pullArmed)
-    }
-
-    func testSuccessfulPullKeepsPullArmedUntilRelease() {
-        var policy = browsingArmed()
-        let pull = policy.handleScrolled(metrics(offsetY: -80, now: 10), pullOverscroll: 80)
-        XCTAssertEqual(pull, [.setPullArmed(true), .requestOlderHistory])
-        policy.notePrefetchCompleted(addedRows: true, hasError: false, hasMore: true, now: 10.2)
-        XCTAssertTrue(policy.pullArmed) // 未松手 / 未回弹前保持指示
-        // 回弹到阈值内（此刻仍在 0.35s 节流内）：只复位下拉指示，不额外触发自动续页。
-        let release = policy.handleScrolled(metrics(offsetY: -30, now: 10.3), pullOverscroll: 30)
-        XCTAssertEqual(release, [.setPullArmed(false)])
-        XCTAssertFalse(policy.pullArmed)
-        XCTAssertEqual(policy.lastPrefetchAt, 10)
-    }
-
-    // MARK: - 回底按钮 / 重置 / 跳转 helpers
-
-    func testResumeFollowFromButton() {
-        var policy = browsingArmed()
-        let pull = policy.handleScrolled(metrics(offsetY: -80, now: 10), pullOverscroll: 80)
-        XCTAssertEqual(pull, [.setPullArmed(true), .requestOlderHistory])
-        XCTAssertTrue(policy.pullArmed)
-        let commands = policy.resumeFollowFromButton(metrics(offsetY: 100, now: 11))
-        XCTAssertEqual(commands, [.setFollowing(true), .pinBottom])
-        XCTAssertEqual(policy.mode, .following)
-        XCTAssertFalse(policy.showsJumpButton)
-        XCTAssertFalse(policy.pullArmed)
-        XCTAssertFalse(policy.prefetchArmed)
-        // 恢复跟随后不再自动预取（即使仍停在顶部）。
-        let after = policy.handleSettled(metrics(offsetY: 100, now: 12))
-        XCTAssertEqual(after, [])
-        XCTAssertEqual(policy.lastPrefetchAt, 10)
-    }
-
-    func testResetForSessionChangeClearsEverything() {
-        var policy = browsingArmed()
-        let pull = policy.handleScrolled(metrics(offsetY: -80, now: 10), pullOverscroll: 80)
-        XCTAssertEqual(pull, [.setPullArmed(true), .requestOlderHistory])
-        policy.notePrefetchCompleted(addedRows: false, hasError: false, hasMore: true, now: 10.2)
-        XCTAssertEqual(policy.emptyStreak, 1)
-        XCTAssertTrue(policy.pullArmed)
-        let commands = policy.resetForSessionChange()
-        XCTAssertEqual(commands, [.setFollowing(true), .setPullArmed(false)])
-        XCTAssertEqual(policy, HMChatScrollPolicy())
-        XCTAssertEqual(policy.mode, .following)
-        XCTAssertFalse(policy.showsJumpButton)
-        XCTAssertEqual(policy.lastPrefetchAt, 0)
-        XCTAssertEqual(policy.nextPrefetchAllowedAt, 0)
+        policy.noteHistoryReloaded()
         XCTAssertFalse(policy.reachedOldest)
+        XCTAssertFalse(policy.prefetchPaused)
+        XCTAssertFalse(policy.prefetchArmed)
+        XCTAssertEqual(policy.handleScrolled(metrics(offsetY: 4460, offsetDelta: 10, isUserScrolling: true, now: 21)), [.requestOlderHistory])
     }
 
-    func testReachedOldestClearedByReset() {
-        var policy = browsingArmed()
-        let request = policy.handleScrolled(metrics(offsetY: 100, now: 10), pullOverscroll: 0)
-        XCTAssertEqual(request, [.requestOlderHistory])
-        policy.notePrefetchCompleted(addedRows: false, hasError: false, hasMore: false, now: 10.1)
-        XCTAssertTrue(policy.reachedOldest)
-        let commands = policy.resetForSessionChange()
-        XCTAssertEqual(commands, [.setFollowing(true), .setPullArmed(false)])
-        XCTAssertFalse(policy.reachedOldest)
-        XCTAssertEqual(policy.nextPrefetchAllowedAt, 0)
-        // 新会话重新上滑可再次预取。
-        _ = policy.handleDragBegan(metrics(offsetY: 2600, now: 20))
-        let up = policy.handleScrolled(metrics(offsetY: 100, offsetDelta: -2500, isUserScrolling: true, now: 21), pullOverscroll: 0)
-        XCTAssertEqual(up, [.requestOlderHistory])
-    }
-
-    func testManualPrefetchRetryClearsPauseAndBackoff() {
-        var policy = browsingArmed()
-        let first = policy.handleScrolled(metrics(offsetY: 100, now: 10), pullOverscroll: 0)
-        XCTAssertEqual(first, [.requestOlderHistory])
+    func testManualPrefetchRetryClearsPauseAndBackoffImmediately() {
+        var policy = browsingArmedOutsideRunway()
+        XCTAssertEqual(policy.handleScrolled(metrics(offsetY: 4400, now: 10)), [.requestOlderHistory])
         policy.notePrefetchCompleted(addedRows: false, hasError: true, hasMore: true, now: 10.2)
-        XCTAssertTrue(policy.prefetchPaused)
-        let blocked = policy.handleSettled(metrics(offsetY: 100, now: 10.3))
-        XCTAssertEqual(blocked, [])
-        XCTAssertTrue(policy.prefetchPaused)
+        XCTAssertEqual(policy.handleSettled(metrics(offsetY: 4400, now: 10.3)), [])
         policy.noteManualPrefetchRetry(now: 10.5)
         XCTAssertFalse(policy.prefetchPaused)
         XCTAssertTrue(policy.prefetchArmed)
         XCTAssertEqual(policy.emptyStreak, 0)
         XCTAssertEqual(policy.nextPrefetchAllowedAt, 10.5, accuracy: 0.0001)
-        let retried = policy.handleScrolled(metrics(offsetY: 100, now: 10.5), pullOverscroll: 0)
-        XCTAssertEqual(retried, [.requestOlderHistory])
-        XCTAssertEqual(policy.lastPrefetchAt, 10.5)
+        XCTAssertEqual(policy.handleScrolled(metrics(offsetY: 4400, now: 10.5)), [.requestOlderHistory])
     }
 
-    func testManualPrefetchRetryOverridesReachedOldest() {
-        var policy = browsingArmed()
-        let first = policy.handleScrolled(metrics(offsetY: 100, now: 10), pullOverscroll: 0)
-        XCTAssertEqual(first, [.requestOlderHistory])
-        policy.notePrefetchCompleted(addedRows: false, hasError: false, hasMore: false, now: 10.1)
-        XCTAssertTrue(policy.reachedOldest)
-        let blocked = policy.handleSettled(metrics(offsetY: 100, now: 20))
-        XCTAssertEqual(blocked, [])
-        // 显式手动重试覆盖「已到最早」结论（容器只在可加载时提供重试入口）。
-        policy.noteManualPrefetchRetry(now: 21)
-        XCTAssertFalse(policy.reachedOldest)
-        XCTAssertTrue(policy.prefetchArmed)
-        let retried = policy.handleScrolled(metrics(offsetY: 100, now: 21), pullOverscroll: 0)
-        XCTAssertEqual(retried, [.requestOlderHistory])
-        XCTAssertEqual(policy.lastPrefetchAt, 21)
-    }
-
-    func testHistoryReloadedClearsReachedOldestAndPause() {
-        var policy = browsingArmed()
-        let first = policy.handleScrolled(metrics(offsetY: 100, now: 10), pullOverscroll: 0)
-        XCTAssertEqual(first, [.requestOlderHistory])
-        policy.notePrefetchCompleted(addedRows: false, hasError: false, hasMore: false, now: 10.1)
-        XCTAssertTrue(policy.reachedOldest)
-        let blocked = policy.handleSettled(metrics(offsetY: 100, now: 20))
-        XCTAssertEqual(blocked, [])
-        // 同一会话内刷新 / resync 重新装载历史：解除「已到最早」，但不把程序化刷新当用户上滑（不武装）。
-        policy.noteHistoryReloaded()
-        XCTAssertFalse(policy.reachedOldest)
-        XCTAssertFalse(policy.prefetchPaused)
+    func testSuccessfulPageResetsEmptyStreak() {
+        var policy = browsingArmedOutsideRunway()
+        XCTAssertEqual(policy.handleScrolled(metrics(offsetY: 4400, now: 10)), [.requestOlderHistory])
+        policy.notePrefetchCompleted(addedRows: false, hasError: false, hasMore: true, now: 10.1)
+        XCTAssertEqual(policy.emptyStreak, 1)
+        // 手动重试后成功新增一页 → 清空页计数与暂停。
+        policy.noteManualPrefetchRetry(now: 10.3)
+        policy.notePrefetchCompleted(addedRows: true, hasError: false, hasMore: true, now: 10.4)
         XCTAssertEqual(policy.emptyStreak, 0)
-        XCTAssertEqual(policy.nextPrefetchAllowedAt, 0)
-        XCTAssertFalse(policy.prefetchArmed)
-        XCTAssertEqual(policy.mode, .browsing)
-        // 随后真实上滑重新武装即可续页。
-        let up = policy.handleScrolled(metrics(offsetY: 90, offsetDelta: -10, isUserScrolling: true, now: 21), pullOverscroll: 0)
-        XCTAssertEqual(up, [.requestOlderHistory])
-        XCTAssertEqual(policy.lastPrefetchAt, 21)
+        XCTAssertFalse(policy.prefetchPaused)
     }
 
-    func testJumpHelpers() {
-        var fromFollowing = HMChatScrollPolicy()
-        let started = fromFollowing.noteJumpStarted()
-        XCTAssertEqual(started, [.setFollowing(false)])
-        XCTAssertEqual(fromFollowing.mode, .browsing)
-        XCTAssertTrue(fromFollowing.showsJumpButton)
+    func testSettledAndEvaluateFillRunwayWithoutNewGesture() {
+        var policy = browsingArmedOutsideRunway()
+        XCTAssertEqual(policy.handleScrolled(metrics(offsetY: 4400, now: 10)), [.requestOlderHistory])
+        policy.notePrefetchCompleted(addedRows: true, hasError: false, hasMore: true, now: 10.1)
+        // 静止不动、未重新上滑：10.2 仍在节流内，10.4 节流过后 handleSettled / handleScrolled(0 delta) 都能续页。
+        XCTAssertEqual(policy.handleSettled(metrics(offsetY: 4400, now: 10.2)), [])
+        XCTAssertEqual(policy.handleSettled(metrics(offsetY: 4400, now: 10.4)), [.requestOlderHistory])
+        XCTAssertEqual(policy.handleScrolled(metrics(offsetY: 4400, offsetDelta: 0, now: 10.4), pullOverscroll: 0), [])
+    }
 
-        var policy = browsingArmed()
-        let jumpStart = policy.noteJumpStarted()
-        XCTAssertEqual(jumpStart, [.setFollowing(false)])
+    // MARK: - 下拉手动加载（顶部 overscroll 武装、松手 manualLoadOlder）
+
+    func testPullArmsAt56OnlyWhileTrackingAndWaitsForRelease() {
+        var policy = HMChatScrollPolicy()
+        _ = policy.handleDragBegan(metrics(offsetY: 6900, isUserScrolling: true, isUserTracking: true, now: 1))
+        // 距顶 maxOffset=7080；offset=7135 → overscroll=55 不武装。
+        XCTAssertEqual(policy.handleScrolled(metrics(offsetY: 7135, offsetDelta: 235, isUserScrolling: true, isUserTracking: true, now: 1.1), pullOverscroll: 55), [])
+        // overscroll=56 武装但只发 setPullArmed，不同帧发 load（松手才发）。
+        let arm = policy.handleScrolled(metrics(offsetY: 7136, offsetDelta: 1, isUserScrolling: true, isUserTracking: true, now: 1.2), pullOverscroll: 56)
+        XCTAssertEqual(arm, [.setPullArmed(true)])
+        XCTAssertTrue(policy.pullArmed)
+        XCTAssertEqual(policy.lastPrefetchAt, 0)
+        // 继续深拉不重复发。
+        XCTAssertEqual(policy.handleScrolled(metrics(offsetY: 7200, offsetDelta: 64, isUserScrolling: true, isUserTracking: true, now: 1.3), pullOverscroll: 120), [])
+
+        // 松手：disarm + requestManualPullLoad 一次，并记节流基准。
+        let release = policy.handlePullReleased(now: 1.4)
+        XCTAssertEqual(release, [.setPullArmed(false), .requestManualPullLoad])
+        XCTAssertFalse(policy.pullArmed)
+        XCTAssertEqual(policy.nextPrefetchAllowedAt, 1.75, accuracy: 0.0001)
+        XCTAssertEqual(policy.handlePullReleased(now: 1.5), [])
+    }
+
+    func testPullDisarmsWhenPulledBackBeforeRelease() {
+        var policy = HMChatScrollPolicy()
+        _ = policy.handleDragBegan(metrics(offsetY: 7000, isUserScrolling: true, isUserTracking: true, now: 1))
+        XCTAssertEqual(policy.handleScrolled(
+            metrics(offsetY: 7140, offsetDelta: 140, isUserScrolling: true, isUserTracking: true, now: 1.1), pullOverscroll: 60
+        ), [.setPullArmed(true)])
+        // 拉回 overscroll=20（仍在视觉顶越界区，但手指仍在拖）：只 disarm，不触发手动也不抢自动预取。
+        XCTAssertEqual(policy.handleScrolled(
+            metrics(offsetY: 7100, offsetDelta: -40, isUserScrolling: true, isUserTracking: true, now: 1.2), pullOverscroll: 20
+        ), [.setPullArmed(false)])
+        XCTAssertFalse(policy.pullArmed)
+        XCTAssertEqual(policy.handlePullReleased(now: 1.3), [])
+    }
+
+    func testPullDoesNotRearmDuringInertialBounceAndReleaseNeedsTracking() {
+        var policy = HMChatScrollPolicy()
+        _ = policy.handleDragBegan(metrics(offsetY: 7000, isUserScrolling: true, isUserTracking: true, now: 1))
+        // 惯性回弹越界（isUserTracking=false，即使 isUserScrolling=true）不武装下拉。
+        let inertial = policy.handleScrolled(
+            metrics(offsetY: 7150, offsetDelta: 80, isUserScrolling: true, isUserTracking: false, now: 1.1), pullOverscroll: 70
+        )
+        XCTAssertEqual(inertial, [])
+        XCTAssertFalse(policy.pullArmed)
+        XCTAssertEqual(policy.handlePullReleased(now: 1.2), [])
+    }
+
+    func testPullBlockedWhenCannotLoadOrShortContentPullWorks() {
+        var policy = HMChatScrollPolicy()
+        _ = policy.handleDragBegan(metrics(offsetY: 7000, isUserScrolling: true, isUserTracking: true, now: 1))
+        XCTAssertEqual(policy.handleScrolled(
+            metrics(offsetY: 7160, offsetDelta: 160, isUserScrolling: true, isUserTracking: true, canLoadOlder: false, now: 1.1),
+            pullOverscroll: 80
+        ), [])
+        XCTAssertFalse(policy.pullArmed)
+
+        // 短内容（maxOffset=bottomOffsetY=-121）也能向视觉顶拉出 overscroll 并 armed。
+        var shortPolicy = HMChatScrollPolicy()
+        _ = shortPolicy.handleDragBegan(metrics(offsetY: -121, contentHeight: 200, boundsHeight: 800, insetTop: 120, insetBottom: 68, isUserScrolling: true, isUserTracking: true, now: 1))
+        let arm = shortPolicy.handleScrolled(
+            metrics(offsetY: -61, contentHeight: 200, boundsHeight: 800, insetTop: 120, insetBottom: 68, offsetDelta: 60, isUserScrolling: true, isUserTracking: true, now: 1.1),
+            pullOverscroll: 60
+        )
+        XCTAssertEqual(arm, [.setPullArmed(true)])
+    }
+
+    func testSyntheticEvaluateKeepsPullArmedAndSettleDisarmsStrayPull() {
+        var policy = HMChatScrollPolicy()
+        _ = policy.handleDragBegan(metrics(offsetY: 7000, isUserScrolling: true, isUserTracking: true, now: 1))
+        _ = policy.handleScrolled(
+            metrics(offsetY: 7150, offsetDelta: 150, isUserScrolling: true, isUserTracking: true, now: 1.1), pullOverscroll: 70
+        )
+        XCTAssertTrue(policy.pullArmed)
+        // 合成评估调用（isUserTracking=false、pullOverscroll 传 0，但 offset 仍越界）不复位 armed。
+        XCTAssertEqual(policy.handleScrolled(metrics(offsetY: 7150, offsetDelta: 0, isUserTracking: false, now: 1.2), pullOverscroll: 0), [])
+        XCTAssertTrue(policy.pullArmed)
+        // 异常停稳兜底：handleSettled 清理残留 pullArmed（canLoadOlder=false 隔离预取分支，单测 disarm 行为）。
+        let settled = policy.handleSettled(metrics(offsetY: 7080, canLoadOlder: false, now: 2))
+        XCTAssertEqual(settled, [.setPullArmed(false)])
+        XCTAssertFalse(policy.pullArmed)
+    }
+
+    func testHandleDragBeganClearsStrayPullArmed() {
+        var policy = HMChatScrollPolicy()
+        _ = policy.handleDragBegan(metrics(offsetY: 7000, isUserScrolling: true, isUserTracking: true, now: 1))
+        _ = policy.handleScrolled(
+            metrics(offsetY: 7150, offsetDelta: 150, isUserScrolling: true, isUserTracking: true, now: 1.1), pullOverscroll: 70
+        )
+        XCTAssertEqual(policy.handleDragBegan(metrics(offsetY: 7140, isUserTracking: true, now: 2)), [.setFollowing(false), .setPullArmed(false)])
+        XCTAssertFalse(policy.pullArmed)
+    }
+
+    // MARK: - 跳转状态机与 atBottom
+
+    func testJumpLifecycleHelpers() {
+        var policy = HMChatScrollPolicy()
+        XCTAssertEqual(policy.noteJumpStarted(), [.setFollowing(false)])
         XCTAssertEqual(policy.mode, .browsing)
         XCTAssertFalse(policy.prefetchArmed)
-        let stayed = policy.noteJumpEnded(atBottom: false)
-        XCTAssertEqual(stayed, [])
+        XCTAssertEqual(policy.noteJumpEnded(atBottom: false), [])
         XCTAssertEqual(policy.mode, .browsing)
-        let atBottom = policy.noteJumpEnded(atBottom: true)
-        XCTAssertEqual(atBottom, [.setFollowing(true), .pinBottom])
+        XCTAssertEqual(policy.noteJumpEnded(atBottom: true), [.setFollowing(true), .pinBottom])
         XCTAssertEqual(policy.mode, .following)
-        XCTAssertFalse(policy.showsJumpButton)
     }
 
-    // MARK: - 纯几何公式
-
-    func testDistanceFromBottomFormula() {
-        let mid = metrics(offsetY: 1180, contentHeight: 2000, boundsHeight: 800, insetBottom: 34, now: 0)
-        XCTAssertEqual(HMChatScrollPolicy.distanceFromBottom(mid), 54, accuracy: 0.0001)
-        let bottom = metrics(offsetY: 1234, contentHeight: 2000, boundsHeight: 800, insetBottom: 34)
-        XCTAssertEqual(HMChatScrollPolicy.distanceFromBottom(bottom), 0, accuracy: 0.0001)
-        let past = metrics(offsetY: 1300, contentHeight: 2000, boundsHeight: 800, insetBottom: 34)
-        XCTAssertEqual(HMChatScrollPolicy.distanceFromBottom(past), -66, accuracy: 0.0001)
-        // insetTop 不参与距底公式（lookahead 用的是 offsetY + insetTop）。
-        let withTop = metrics(offsetY: 1180, contentHeight: 2000, boundsHeight: 800, insetTop: 59, insetBottom: 34)
-        XCTAssertEqual(HMChatScrollPolicy.distanceFromBottom(withTop), 54, accuracy: 0.0001)
+    func testJumpInterruptedKeepsBrowsingWithoutPin() {
+        var policy = HMChatScrollPolicy()
+        _ = policy.noteJumpStarted()
+        XCTAssertEqual(policy.noteJumpInterrupted(), [.setFollowing(false)])
+        XCTAssertEqual(policy.mode, .browsing)
+        XCTAssertFalse(policy.pullArmed)
     }
 
-    func testBottomOffsetYClampsToTopInset() {
-        // 长内容：content + insetBottom - bounds。
-        XCTAssertEqual(HMChatScrollPolicy.bottomOffsetY(contentHeight: 2000, boundsHeight: 800, insetBottom: 34, insetTop: 59), 1234)
-        // 短内容：不低于 -insetTop。
-        XCTAssertEqual(HMChatScrollPolicy.bottomOffsetY(contentHeight: 300, boundsHeight: 800, insetBottom: 34, insetTop: 59), -59)
-        XCTAssertEqual(HMChatScrollPolicy.bottomOffsetY(contentHeight: 100, boundsHeight: 800, insetBottom: 0, insetTop: 0), 0)
-        // 与 distanceFromBottom 自洽：贴底 offset 处距离为 0；偏移 20 → 距离 20。
-        let atBottom = metrics(offsetY: 1234, contentHeight: 2000, boundsHeight: 800, insetTop: 59, insetBottom: 34)
-        XCTAssertEqual(HMChatScrollPolicy.distanceFromBottom(atBottom), 0, accuracy: 0.0001)
-        let above = metrics(offsetY: 1214, contentHeight: 2000, boundsHeight: 800, insetTop: 59, insetBottom: 34)
-        XCTAssertEqual(HMChatScrollPolicy.distanceFromBottom(above), 20, accuracy: 0.0001)
+    func testIsAtBottomThresholdBoundary() {
+        // distanceFromBottom = offsetY - (-101)：offset=-101→0；-76→25；-75.9→25.1；-120→-19。
+        XCTAssertTrue(HMChatScrollPolicy.isAtBottom(offsetY: -101, insetTop: 100))
+        XCTAssertTrue(HMChatScrollPolicy.isAtBottom(offsetY: -76, insetTop: 100))
+        XCTAssertFalse(HMChatScrollPolicy.isAtBottom(offsetY: -75.9, insetTop: 100))
+        XCTAssertTrue(HMChatScrollPolicy.isAtBottom(offsetY: -120, insetTop: 100))
     }
 
-    func testShortContentTopInset() {
-        // pinsToBottom：短内容顶部留白 = 视口底 - 内容高（至少 baseTopInset）。
-        XCTAssertEqual(HMChatScrollPolicy.shortContentTopInset(contentHeight: 300, boundsHeight: 800, insetBottom: 0, baseTopInset: 56, pinsToBottom: true), 500)
-        XCTAssertEqual(HMChatScrollPolicy.shortContentTopInset(contentHeight: 300, boundsHeight: 800, insetBottom: 100, baseTopInset: 56, pinsToBottom: true), 400)
-        // 内容够长（或底部让位足够）：保持 baseTopInset。
-        XCTAssertEqual(HMChatScrollPolicy.shortContentTopInset(contentHeight: 1000, boundsHeight: 800, insetBottom: 0, baseTopInset: 56, pinsToBottom: true), 56)
-        XCTAssertEqual(HMChatScrollPolicy.shortContentTopInset(contentHeight: 300, boundsHeight: 800, insetBottom: 500, baseTopInset: 56, pinsToBottom: true), 56)
-        // 不贴底（空态 / 非短内容）：恒为 baseTopInset。
-        XCTAssertEqual(HMChatScrollPolicy.shortContentTopInset(contentHeight: 300, boundsHeight: 800, insetBottom: 0, baseTopInset: 56, pinsToBottom: false), 56)
-    }
-
-    func testJumpOffsetY() {
-        // 目标行 content 坐标 1200；header 56 + 10pt 余量 → offset 1134。
-        XCTAssertEqual(HMChatScrollPolicy.jumpOffsetY(frameMinY: 1200, topContentInset: 56, insetTop: 0), 1134)
-        // 目标贴近内容顶：不超过内容最顶（-insetTop）。
-        XCTAssertEqual(HMChatScrollPolicy.jumpOffsetY(frameMinY: 30, topContentInset: 56, insetTop: 0), 0)
-        XCTAssertEqual(HMChatScrollPolicy.jumpOffsetY(frameMinY: 30, topContentInset: 56, insetTop: 59), -36)
-        XCTAssertEqual(HMChatScrollPolicy.jumpOffsetY(frameMinY: 0, topContentInset: 56, insetTop: 59), -59)
-        // headroom 可调（默认 10）。
-        XCTAssertEqual(HMChatScrollPolicy.jumpOffsetY(frameMinY: 1200, topContentInset: 56, insetTop: 0, headroom: 12), 1132)
-    }
-
-    // MARK: - 顶部 gap 公式
-
-    func testTopGapBasicTurnSpacing() {
-        let items: [HMChatScrollPolicy.GapItem] = [
-            .init(id: "u0", role: .user),
-            .init(id: "a1", role: .assistant),
-            .init(id: "u1", role: .user),
-            .init(id: "a2", role: .assistant),
-        ]
-        // 首项 0；user→assistant = 16 + prevBottomExtra(4) = 20；assistant→user = 16 + curTopExtra(4) = 20。
-        XCTAssertEqual(HMChatScrollPolicy.topGapForItem(at: 0, in: items, firstUserID: "u0", lastUserID: "a2"), 0)
-        XCTAssertEqual(HMChatScrollPolicy.topGapForItem(at: 1, in: items, firstUserID: "u0", lastUserID: "a2"), 20)
-        XCTAssertEqual(HMChatScrollPolicy.topGapForItem(at: 2, in: items, firstUserID: "u0", lastUserID: "a2"), 20)
-        XCTAssertEqual(HMChatScrollPolicy.topGapForItem(at: 3, in: items, firstUserID: "u0", lastUserID: "a2"), 20)
-    }
-
-    func testTopGapConsecutiveUsersIs24() {
-        let items: [HMChatScrollPolicy.GapItem] = [
-            .init(id: "u0", role: .user),
-            .init(id: "u1", role: .user),
-            .init(id: "u2", role: .user),
-            .init(id: "a3", role: .assistant),
-        ]
-        // 连续 user：prev(user) +4 且 cur(user) +4 → 24；其后 assistant 为 16 + 4 = 20。
-        XCTAssertEqual(HMChatScrollPolicy.topGapForItem(at: 0, in: items, firstUserID: "u0", lastUserID: "a3"), 0)
-        XCTAssertEqual(HMChatScrollPolicy.topGapForItem(at: 1, in: items, firstUserID: "u0", lastUserID: "a3"), 24)
-        XCTAssertEqual(HMChatScrollPolicy.topGapForItem(at: 2, in: items, firstUserID: "u0", lastUserID: "a3"), 24)
-        XCTAssertEqual(HMChatScrollPolicy.topGapForItem(at: 3, in: items, firstUserID: "u0", lastUserID: "a3"), 20)
-    }
-
-    func testTopGapChromeAndPlainRows() {
-        // 普通 assistant→assistant：16。
-        let plain: [HMChatScrollPolicy.GapItem] = [
-            .init(id: "a0", role: .assistant),
-            .init(id: "a1", role: .assistant),
-            .init(id: "a2", role: .assistant),
-        ]
-        XCTAssertEqual(HMChatScrollPolicy.topGapForItem(at: 1, in: plain, firstUserID: "a0", lastUserID: "a2"), 16)
-        XCTAssertEqual(HMChatScrollPolicy.topGapForItem(at: 2, in: plain, firstUserID: "a0", lastUserID: "a2"), 16)
-
-        // chrome（header / 分隔 / 尾部占位）不参与 user 额外 4pt；首项仍为 0。
-        let mixed: [HMChatScrollPolicy.GapItem] = [
-            .init(id: "c0", role: .chrome),
-            .init(id: "u0", role: .user),
-            .init(id: "a1", role: .assistant),
-            .init(id: "c2", role: .chrome),
-        ]
-        XCTAssertEqual(HMChatScrollPolicy.topGapForItem(at: 0, in: mixed, firstUserID: "c0", lastUserID: "c2"), 0)
-        XCTAssertEqual(HMChatScrollPolicy.topGapForItem(at: 1, in: mixed, firstUserID: "c0", lastUserID: "c2"), 20) // cur user 非首行
-        XCTAssertEqual(HMChatScrollPolicy.topGapForItem(at: 2, in: mixed, firstUserID: "c0", lastUserID: "c2"), 20) // prev user
-        XCTAssertEqual(HMChatScrollPolicy.topGapForItem(at: 3, in: mixed, firstUserID: "c0", lastUserID: "c2"), 16)
-    }
-
-    func testTopGapBoundaryIDsAndNilDefaults() {
-        let items: [HMChatScrollPolicy.GapItem] = [
-            .init(id: "u0", role: .user),
-            .init(id: "a1", role: .assistant),
-            .init(id: "u1", role: .user),
-            .init(id: "a2", role: .assistant),
-        ]
-        // nil 边界 = items.first / items.last：与显式传首末行 id 等价。
-        XCTAssertEqual(HMChatScrollPolicy.topGapForItem(at: 1, in: items), 20)
-        XCTAssertEqual(HMChatScrollPolicy.topGapForItem(at: 2, in: items), 20)
-        XCTAssertEqual(HMChatScrollPolicy.topGapForItem(at: 3, in: items), 20)
-        XCTAssertEqual(HMChatScrollPolicy.topGapForItem(at: 1, in: items, firstUserID: "u0", lastUserID: "a2"),
-                       HMChatScrollPolicy.topGapForItem(at: 1, in: items))
-        // 边界 id 指向「最后一条 user 消息」（u1）时：u1 的 bottom extra 不加 → 其回复 a2 为 16。
-        XCTAssertEqual(HMChatScrollPolicy.topGapForItem(at: 3, in: items, firstUserID: "u0", lastUserID: "u1"), 16)
-        // 自定义 flowGap / userExtra：assistant→user 仅 curTopExtra → 12 + 6 = 18。
-        XCTAssertEqual(HMChatScrollPolicy.topGapForItem(at: 2, in: items, flowGap: 12, userExtra: 6), 18)
-        // 连续 user 且 firstUserID 指向第二个 user：curTopExtra 不加，只剩 prev 的 +4 → 20。
-        let users: [HMChatScrollPolicy.GapItem] = [
-            .init(id: "u0", role: .user),
-            .init(id: "u1", role: .user),
-        ]
-        XCTAssertEqual(HMChatScrollPolicy.topGapForItem(at: 1, in: users, firstUserID: "u1", lastUserID: "u1"), 20)
-    }
-
-    func testTopGapOutOfRangeAndEmpty() {
-        let items: [HMChatScrollPolicy.GapItem] = [
-            .init(id: "u0", role: .user),
-            .init(id: "a1", role: .assistant),
-        ]
-        XCTAssertEqual(HMChatScrollPolicy.topGapForItem(at: -1, in: items), 0)
-        XCTAssertEqual(HMChatScrollPolicy.topGapForItem(at: 2, in: items), 0)
-        XCTAssertEqual(HMChatScrollPolicy.topGapForItem(at: 0, in: []), 0)
-        XCTAssertEqual(HMChatScrollPolicy.topGapForItem(at: 3, in: []), 0)
-    }
-
-    // MARK: - 前插预补偿位移（build 137 真机“接近顶部卡一下”修复的纯函数）
-
-    func testEstimatedPrependShiftCountsOnlyNewItemsBeforeAnchor() {
-        let old = ["bar", "m1", "m2", "m3"]
-        let new = ["bar", "m0a", "m0b", "m1", "m2", "m3"]
-        // 锚在 m1：bar 已存在不计；m0a/m0b 为新增 → 2 × 120。
-        XCTAssertEqual(HMChatScrollPolicy.estimatedPrependShift(oldIDs: old, newIDs: new, anchorID: "m1"), 240)
-        // 锚在 m2：前面新增仍只有 m0a/m0b → 240（m1 是旧项，不计）。
-        XCTAssertEqual(HMChatScrollPolicy.estimatedPrependShift(oldIDs: old, newIDs: new, anchorID: "m2"), 240)
-        // 锚在首位 bar：其前无新增 → 0。
-        XCTAssertEqual(HMChatScrollPolicy.estimatedPrependShift(oldIDs: old, newIDs: new, anchorID: "bar"), 0)
-        // 锚在 m0a（新项）时也按它前面的新增计数（bar 旧、不计）→ 0。
-        XCTAssertEqual(HMChatScrollPolicy.estimatedPrependShift(oldIDs: old, newIDs: new, anchorID: "m0a"), 0)
-        // 第二次前插：前页的 m0a/m0b 已属旧项，不重复计入。
-        let new2 = ["bar", "older", "m0a", "m0b", "m1", "m2", "m3"]
-        XCTAssertEqual(HMChatScrollPolicy.estimatedPrependShift(oldIDs: new, newIDs: new2, anchorID: "m1"), 120)
-    }
-
-    func testEstimatedPrependShiftEdgeCasesAndCustomHeight() {
-        // nil 锚 / 锚不在新列表中 / 无变化 / 空列表 → 0。
-        XCTAssertEqual(HMChatScrollPolicy.estimatedPrependShift(oldIDs: ["a"], newIDs: ["x", "a"], anchorID: nil), 0)
-        XCTAssertEqual(HMChatScrollPolicy.estimatedPrependShift(oldIDs: ["a"], newIDs: ["x", "a"], anchorID: "gone"), 0)
-        XCTAssertEqual(HMChatScrollPolicy.estimatedPrependShift(oldIDs: ["a", "b"], newIDs: ["a", "b"], anchorID: "a"), 0)
-        XCTAssertEqual(HMChatScrollPolicy.estimatedPrependShift(oldIDs: [], newIDs: [], anchorID: "a"), 0)
-        // 新增前插包含新 chrome 行（historyBar）也按同一估算行高计入；自定义行高生效。
-        XCTAssertEqual(HMChatScrollPolicy.estimatedPrependShift(
-            oldIDs: ["m1", "m2"], newIDs: ["bar", "m0", "m1", "m2"], anchorID: "m1",
-            estimatedRowHeight: 80
-        ), 160)
-        XCTAssertEqual(HMChatScrollPolicy.estimatedPrependShift(
-            oldIDs: ["m1"], newIDs: ["m0", "m1"], anchorID: "m1"
-        ), HMChatScrollPolicy.estimatedRowHeight)
-    }
-
-    // MARK: - 底部遮挡合成 / inset 变化 offset / indicator insets（build 137 底部回归修复）
+    // MARK: - bottomObstruction、topGapForItem 兼容契约、idle repaint 守卫
 
     func testBottomObstructionSameSpaceAndFallbacks() {
-        // build 137 回归复现：列表真实底 = root 底（852），列高 98（列顶 754）；旧 legacyGap 少算 34pt 为 64，
-        // 新遮挡必须回到 98，不能被旧 gap 拉低。
-        let fixed = HMChatScrollPolicy.bottomObstruction(
+        XCTAssertEqual(HMChatScrollPolicy.bottomObstruction(
             rootHeight: 852, columnMinYInRoot: 754, columnHeight: 98, legacyGap: 64
-        )
-        XCTAssertEqual(fixed, 98, accuracy: 0.0001)
-        XCTAssertNotEqual(fixed, 64)
-        // 不变量：列表底（= root 底）− 遮挡 == 列顶（末条消息再扣 19pt 尾部余量，必在胶囊顶列顶+4 之上）。
-        let lastMessageBottomInRoot = 852 - fixed - 19
-        XCTAssertLessThan(lastMessageBottomInRoot, 754 + 4)
-
-        // 列底比 root 底高 34pt（列底 818、列顶 720）的机型：root 底到列顶是 132，不少算底部 34pt。
+        ), 98, accuracy: 0.0001)
         XCTAssertEqual(HMChatScrollPolicy.bottomObstruction(
             rootHeight: 852, columnMinYInRoot: 720, columnHeight: 98, legacyGap: 64
         ), 132, accuracy: 0.0001)
-
-        // 回调乱序：列高已先到 98、minY 仍是旧值（对应高 58），max 兜底不取旧的 58。
+        // 回调乱序：列高已先到 98、minY 仍旧 → 取 max 不被拉低。
         XCTAssertEqual(HMChatScrollPolicy.bottomObstruction(
             rootHeight: 852, columnMinYInRoot: 794, columnHeight: 98, legacyGap: 58
         ), 98, accuracy: 0.0001)
-
-        // 几何未就绪兜底：优先列高与 legacyGap 的较大者；全 0 / 负输入安全归 0。
+        // 几何未就绪 fallback 与全 0。
         XCTAssertEqual(HMChatScrollPolicy.bottomObstruction(
             rootHeight: 0, columnMinYInRoot: -1, columnHeight: 98, legacyGap: 64
         ), 98, accuracy: 0.0001)
@@ -897,126 +733,32 @@ final class HMChatTimelinePolicyTests: XCTestCase {
         ), 0)
     }
 
-    func testOffsetAfterBottomInsetChangeModes() {
-        let contentHeight: CGFloat = 2000
-        let boundsHeight: CGFloat = 852
-        let insetTop: CGFloat = 68
-        let oldInset: CGFloat = 64
-        let newInset: CGFloat = 98 // Δ = 34
-        let oldBottomOffset = HMChatScrollPolicy.bottomOffsetY(
-            contentHeight: contentHeight, boundsHeight: boundsHeight, insetBottom: oldInset, insetTop: insetTop
-        )
-        let newBottomOffset = HMChatScrollPolicy.bottomOffsetY(
-            contentHeight: contentHeight, boundsHeight: boundsHeight, insetBottom: newInset, insetTop: insetTop
-        )
-
-        // 1) following：无论原位置在哪都直接贴新底。
-        let followingTarget = HMChatScrollPolicy.offsetAfterBottomInsetChange(
-            oldOffsetY: oldBottomOffset, oldInsetBottom: oldInset, newInsetBottom: newInset,
-            contentHeight: contentHeight, boundsHeight: boundsHeight, insetTop: insetTop, isFollowing: true
-        )
-        XCTAssertEqual(followingTarget, newBottomOffset, accuracy: 0.0001)
-
-        // 2) 原在近底（恰好贴底）但非 following：补偿 Δ=34，内容底仍落在新遮挡边界上（不被列高增长盖住）。
-        let nearBottomTarget = HMChatScrollPolicy.offsetAfterBottomInsetChange(
-            oldOffsetY: oldBottomOffset, oldInsetBottom: oldInset, newInsetBottom: newInset,
-            contentHeight: contentHeight, boundsHeight: boundsHeight, insetTop: insetTop, isFollowing: false
-        )
-        XCTAssertEqual(nearBottomTarget, newBottomOffset, accuracy: 0.0001)
-        XCTAssertEqual(contentHeight - nearBottomTarget, boundsHeight - newInset, accuracy: 0.0001)
-
-        // 2b) 近底 10pt（≤25）非 following：保持相对列顶间距不被 34pt 顶下去。
-        let slightlyAbove = oldBottomOffset - 10
-        let nearTarget = HMChatScrollPolicy.offsetAfterBottomInsetChange(
-            oldOffsetY: slightlyAbove, oldInsetBottom: oldInset, newInsetBottom: newInset,
-            contentHeight: contentHeight, boundsHeight: boundsHeight, insetTop: insetTop, isFollowing: false
-        )
-        XCTAssertEqual(nearTarget, min(slightlyAbove + 34, newBottomOffset), accuracy: 0.0001)
-
-        // 3) 阅读历史中段（距底 > 25pt）：offset 不动。
-        let browsingOffset = oldBottomOffset - 400
-        XCTAssertEqual(HMChatScrollPolicy.offsetAfterBottomInsetChange(
-            oldOffsetY: browsingOffset, oldInsetBottom: oldInset, newInsetBottom: newInset,
-            contentHeight: contentHeight, boundsHeight: boundsHeight, insetTop: insetTop, isFollowing: false
-        ), browsingOffset)
-
-        // 4) 短内容 inset 增大仍不低于 -insetTop。
-        XCTAssertEqual(HMChatScrollPolicy.offsetAfterBottomInsetChange(
-            oldOffsetY: -insetTop, oldInsetBottom: 64, newInsetBottom: 200,
-            contentHeight: 100, boundsHeight: boundsHeight, insetTop: insetTop, isFollowing: true
-        ), -insetTop)
+    func testTopGapForItemChronologicalContractPreserved() {
+        // plan 侧按时间序（oldest→newest）调用，签名与语义不得改变。
+        let items: [HMChatScrollPolicy.GapItem] = [
+            .init(id: "bar", role: .chrome),
+            .init(id: "u0", role: .user),
+            .init(id: "a1", role: .assistant),
+            .init(id: "u1", role: .user),
+            .init(id: "a2", role: .assistant),
+        ]
+        XCTAssertEqual(HMChatScrollPolicy.topGapForItem(at: 0, in: items, firstUserID: "u0", lastUserID: "a2"), 0)
+        XCTAssertEqual(HMChatScrollPolicy.topGapForItem(at: 1, in: items, firstUserID: "u0", lastUserID: "a2"), 16)
+        XCTAssertEqual(HMChatScrollPolicy.topGapForItem(at: 2, in: items, firstUserID: "u0", lastUserID: "a2"), 20)
+        XCTAssertEqual(HMChatScrollPolicy.topGapForItem(at: 3, in: items, firstUserID: "u0", lastUserID: "a2"), 20)
+        XCTAssertEqual(HMChatScrollPolicy.topGapForItem(at: 4, in: items, firstUserID: "u0", lastUserID: "a2"), 20)
+        // 连续 user 且非首末边界：prev user +4 且 cur user +4 → 24。
+        let users: [HMChatScrollPolicy.GapItem] = [
+            .init(id: "u0", role: .user), .init(id: "u1", role: .user),
+            .init(id: "u2", role: .user), .init(id: "a3", role: .assistant),
+        ]
+        XCTAssertEqual(HMChatScrollPolicy.topGapForItem(at: 1, in: users), 24)
+        XCTAssertEqual(HMChatScrollPolicy.topGapForItem(at: 2, in: users), 24)
+        XCTAssertEqual(HMChatScrollPolicy.topGapForItem(at: -1, in: items), 0)
+        XCTAssertEqual(HMChatScrollPolicy.topGapForItem(at: 0, in: []), 0)
     }
 
-    func testShortContentBottomNeverCrossesBottomInsetBoundary() {
-        let boundsHeight: CGFloat = 800
-        let baseTop: CGFloat = 68
-        for insetBottom in [CGFloat(64), CGFloat(98), CGFloat(132)] {
-            for contentHeight in [CGFloat(0), CGFloat(50), CGFloat(300), CGFloat(600), CGFloat(640), CGFloat(1000), CGFloat(2000)] {
-                let topInset = HMChatScrollPolicy.shortContentTopInset(
-                    contentHeight: contentHeight, boundsHeight: boundsHeight,
-                    insetBottom: insetBottom, baseTopInset: baseTop, pinsToBottom: true
-                )
-                let offset = HMChatScrollPolicy.bottomOffsetY(
-                    contentHeight: contentHeight, boundsHeight: boundsHeight,
-                    insetBottom: insetBottom, insetTop: topInset
-                )
-                // 内容底在列表本地坐标为 contentHeight - offset，不得越过 boundsHeight - insetBottom（遮挡列顶）。
-                XCTAssertLessThanOrEqual(
-                    contentHeight - offset, boundsHeight - insetBottom + 0.5,
-                    "C=\(contentHeight), insetB=\(insetBottom), top=\(topInset), offset=\(offset)"
-                )
-            }
-        }
-    }
-
-    func testVerticalScrollIndicatorInsetsRule() {
-        // 正常：top 固定 baseTopInset（68），bottom 等于遮挡（98）；轨道底 = 852 - 98，与内容底线重合。
-        let normal = HMChatScrollPolicy.verticalScrollIndicatorInsets(
-            baseTopInset: 68, obstruction: 98, boundsHeight: 852
-        )
-        XCTAssertEqual(normal.top, 68, accuracy: 0.0001)
-        XCTAssertEqual(normal.bottom, 98, accuracy: 0.0001)
-        XCTAssertEqual(852 - normal.bottom, 852 - 98, accuracy: 0.0001)
-
-        // 横屏/动态大字极端列高：夹紧 bottom 保证轨道长度至少 minTrackLength，不为负、不翻转。
-        let tight = HMChatScrollPolicy.verticalScrollIndicatorInsets(
-            baseTopInset: 68, obstruction: 350, boundsHeight: 390, minTrackLength: 80
-        )
-        XCTAssertEqual(tight.bottom, 242, accuracy: 0.0001)
-        XCTAssertGreaterThanOrEqual(390 - tight.top - tight.bottom, 80 - 0.0001)
-
-        // 负输入安全归 0；bounds 未就绪仍返回非负原值。
-        let negative = HMChatScrollPolicy.verticalScrollIndicatorInsets(
-            baseTopInset: -10, obstruction: -20, boundsHeight: 0
-        )
-        XCTAssertEqual(negative.top, 0)
-        XCTAssertEqual(negative.bottom, 0)
-    }
-
-    // MARK: - idle repaint 守卫与跨 cell 高度缓存判定（build 138 性能第二批）
-
-    func testIdleRepaintGuardModesAndSpecificBlockers() {
-        // 非滚动 idle（无论 following 还是 browsing）：允许运行。
-        XCTAssertTrue(HMChatScrollPolicy.shouldRunIdleRepaint(
-            isUserScrollingActive: false, isProgrammaticScrollAnimating: false, isJumping: false))
-        // 显式构造 browsing policy：idle 可运行，但 browsing + 拖动/惯性滚动必须 false（修 `||` 优先级 bug）。
-        var policy = HMChatScrollPolicy()
-        _ = policy.handleDragBegan(metrics(offsetY: 3000, isUserScrolling: true, now: 1))
-        XCTAssertEqual(policy.mode, .browsing)
-        XCTAssertTrue(HMChatScrollPolicy.shouldRunIdleRepaint(
-            isUserScrollingActive: false, isProgrammaticScrollAnimating: false, isJumping: false))
-        XCTAssertFalse(HMChatScrollPolicy.shouldRunIdleRepaint(
-            isUserScrollingActive: true, isProgrammaticScrollAnimating: false, isJumping: false))
-        // 程序化滚动 / 跳转 / pending prepend 单独存在时也必须 false。
-        XCTAssertFalse(HMChatScrollPolicy.shouldRunIdleRepaint(
-            isUserScrollingActive: false, isProgrammaticScrollAnimating: true, isJumping: false))
-        XCTAssertFalse(HMChatScrollPolicy.shouldRunIdleRepaint(
-            isUserScrollingActive: false, isProgrammaticScrollAnimating: false, isJumping: true))
-        XCTAssertFalse(HMChatScrollPolicy.shouldRunIdleRepaint(
-            isUserScrollingActive: false, isProgrammaticScrollAnimating: false, isJumping: false, hasPendingPrepend: true))
-    }
-
-    func testIdleRepaintGuardExhaustiveCombinations() {
+    func testShouldRunIdleRepaintExhaustiveCombinations() {
         let flags = [false, true]
         var count = 0
         for a in flags {
@@ -1026,49 +768,15 @@ final class HMChatTimelinePolicyTests: XCTestCase {
                         count += 1
                         XCTAssertEqual(
                             HMChatScrollPolicy.shouldRunIdleRepaint(
-                                isUserScrollingActive: a,
-                                isProgrammaticScrollAnimating: b,
-                                isJumping: c,
-                                hasPendingPrepend: d
+                                isUserScrollingActive: a, isProgrammaticScrollAnimating: b,
+                                isJumping: c, hasDeferredApply: d
                             ),
-                            !(a || b || c || d),
-                            "a=\(a), b=\(b), c=\(c), d=\(d)"
+                            !(a || b || c || d)
                         )
                     }
                 }
             }
         }
         XCTAssertEqual(count, 16)
-    }
-
-    func testCachedRowHeightReuseRules() {
-        XCTAssertEqual(HMChatScrollPolicy.rowHeightCacheMaxEntries, 240)
-        XCTAssertLessThan(HMChatScrollPolicy.rowHeightCachePruneTarget, HMChatScrollPolicy.rowHeightCacheMaxEntries)
-        XCTAssertGreaterThan(HMChatScrollPolicy.rowHeightCachePruneTarget, 0)
-        // 完全匹配：命中（含 0.49pt 宽度容差内）。
-        XCTAssertTrue(HMChatScrollPolicy.shouldReuseCachedRowHeight(
-            entryWidth: 393, offeredWidth: 393, entryEpoch: "e1", currentEpoch: "e1",
-            tokenMatches: true, topGapMatches: true))
-        XCTAssertTrue(HMChatScrollPolicy.shouldReuseCachedRowHeight(
-            entryWidth: 393, offeredWidth: 393.49, entryEpoch: "e1", currentEpoch: "e1",
-            tokenMatches: true, topGapMatches: true))
-        // 宽度差 ≥0.5 或 offeredWidth ≤ 0：不命中。
-        XCTAssertFalse(HMChatScrollPolicy.shouldReuseCachedRowHeight(
-            entryWidth: 393, offeredWidth: 393.5, entryEpoch: "e1", currentEpoch: "e1",
-            tokenMatches: true, topGapMatches: true))
-        XCTAssertFalse(HMChatScrollPolicy.shouldReuseCachedRowHeight(
-            entryWidth: 393, offeredWidth: 0, entryEpoch: "e1", currentEpoch: "e1",
-            tokenMatches: true, topGapMatches: true))
-        // epoch（字号/Dynamic Type/工作过程设置等）变化：不命中。
-        XCTAssertFalse(HMChatScrollPolicy.shouldReuseCachedRowHeight(
-            entryWidth: 393, offeredWidth: 393, entryEpoch: "e1", currentEpoch: "e2",
-            tokenMatches: true, topGapMatches: true))
-        // diffToken 或 topGap 不一致：不命中。
-        XCTAssertFalse(HMChatScrollPolicy.shouldReuseCachedRowHeight(
-            entryWidth: 393, offeredWidth: 393, entryEpoch: "e1", currentEpoch: "e1",
-            tokenMatches: false, topGapMatches: true))
-        XCTAssertFalse(HMChatScrollPolicy.shouldReuseCachedRowHeight(
-            entryWidth: 393, offeredWidth: 393, entryEpoch: "e1", currentEpoch: "e1",
-            tokenMatches: true, topGapMatches: false))
     }
 }

@@ -1,7 +1,6 @@
 // UIKit 时间线桥接层：定义 item/config/callbacks/command 与 UIViewControllerRepresentable 泛型薄壳（VC 本体非泛型）。
 import SwiftUI
 import UIKit
-import Combine
 
 enum HMChatListSection: Hashable {
     case main
@@ -94,10 +93,11 @@ struct HMChatListCallbacks {
 }
 
 /// 不可变输入快照。参数声明顺序即 init 调用顺序（Swift 带默认值的参数仍须按声明顺序传 label）。
-/// - contentBuilder：返回完整一行内容（Wave2 在此构建行视图）。VC 会在外层统一补 topGap、.id(item.swiftIdentity)、高度自报告；
-///   若需追加 R1 环境（environmentObject(settings)、hmDayStart、hmStreamTailMessageID 等），可在 contentBuilder 内完成，
-///   或放进 decorateContent（VC 在 HMChatCellRootView 外层调用 decorateContent，适合放跨行共享环境）。
-/// - canLoadOlderHistory：hasMore && !isLoading && error==nil && pendingBusy 可用（由 Wave2 计算）。
+/// - items：build 140 起为显示顺序 newest→oldest（视觉底→顶；index 0 在视觉底部，historyBar 在数组末尾=视觉顶部）。
+///   `.bottomAnchor` 仅为枚举兼容保留，容器会过滤；`pinsToBottom` 保留兼容但容器不依赖（flipped 表自动让短内容贴底）。
+/// - contentBuilder：返回完整一行内容。VC 在外层统一补 topGap、.id(item.swiftIdentity)、高度自报告；
+///   decorateContent 注入的 R1 环境包在行内容外层（环境向下传递进 HMChatCellRootView）。
+/// - canLoadOlderHistory：hasMore && !isLoading && error==nil && pendingBusy 可用。
 struct HMChatListConfiguration {
     var sessionKey: String
     var items: [HMChatListItem]
@@ -113,10 +113,6 @@ struct HMChatListConfiguration {
     var canLoadOlderHistory: Bool
     var reduceMotion: Bool
     var decorateContent: (AnyView) -> AnyView
-    /// 影响行高的设置/环境签名（会话字号、工作过程档位与收起策略等）；同 epoch + 同宽度 + 同 diffToken 才可复用跨 cell 高度缓存。
-    var layoutEpoch: String
-    /// 行内 disclosure（展开/收起等）变更通知：触发即清空跨 cell 高度缓存，避免行内自观察重排未走 config 重建时复用旧高度。
-    var heightCacheInvalidationPublisher: AnyPublisher<Void, Never>?
 
     init(sessionKey: String,
          items: [HMChatListItem],
@@ -131,9 +127,7 @@ struct HMChatListConfiguration {
          hasMoreHistory: Bool = false,
          canLoadOlderHistory: Bool = false,
          reduceMotion: Bool = false,
-         decorateContent: @escaping (AnyView) -> AnyView = { $0 },
-         layoutEpoch: String = "",
-         heightCacheInvalidationPublisher: AnyPublisher<Void, Never>? = nil) {
+         decorateContent: @escaping (AnyView) -> AnyView = { $0 }) {
         self.sessionKey = sessionKey
         self.items = items
         self.contentBuilder = contentBuilder
@@ -148,8 +142,6 @@ struct HMChatListConfiguration {
         self.canLoadOlderHistory = canLoadOlderHistory
         self.reduceMotion = reduceMotion
         self.decorateContent = decorateContent
-        self.layoutEpoch = layoutEpoch
-        self.heightCacheInvalidationPublisher = heightCacheInvalidationPublisher
     }
 
     static var empty: HMChatListConfiguration {
@@ -190,7 +182,16 @@ struct HMChatTimelineRepresentable<Store: ConversationStoreProtocol>: UIViewCont
                                 headerReveal: headerReveal)
         if let request = commandRequest, request.serial != uiViewController.lastHandledCommandSerial {
             uiViewController.lastHandledCommandSerial = request.serial
-            uiViewController.executeExternalCommand(request.command)
+            let commandSessionKey = configuration.sessionKey
+            let commandGeneration = uiViewController.sessionChangeGeneration
+            // 不在 SwiftUI 更新栈内同步执行 layout/apply/jump/回底；会话切换与命令统一在下一 main 异步拍执行。
+            DispatchQueue.main.async { [weak uiViewController] in
+                uiViewController?.executeExternalCommand(
+                    request.command,
+                    expectedSessionKey: commandSessionKey,
+                    expectedGeneration: commandGeneration
+                )
+            }
         }
     }
 
