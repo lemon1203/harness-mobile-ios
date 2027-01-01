@@ -316,11 +316,13 @@ struct HMNativeTimelineRepresentable<Store: ConversationStoreProtocol>: UIViewCo
             return (model, layout)
         }
 
-        let emptyContent = AnyView(emptyStateContent
-            .environmentObject(currentSettings)
-            .environment(\.hmDayStart, currentDayStart))
-        let makeEmptyStateViewController: () -> UIViewController = {
-            let hosting = UIHostingController(rootView: emptyContent)
+        let makeEmptyContent: () -> AnyView = {
+            AnyView(emptyStateContent
+                .environmentObject(currentSettings)
+                .environment(\.hmDayStart, currentDayStart))
+        }
+        let makeEmptyStateViewController: () -> UIHostingController<AnyView> = {
+            let hosting = UIHostingController(rootView: makeEmptyContent())
             hosting.view.backgroundColor = .clear
             return hosting
         }
@@ -368,6 +370,7 @@ struct HMNativeTimelineRepresentable<Store: ConversationStoreProtocol>: UIViewCo
             makeBundle: makeBundle,
             makeSingleRow: makeSingleRow,
             makeEmptyStateViewController: makeEmptyStateViewController,
+            makeEmptyStateContent: makeEmptyContent,
             preloadedImage: preloadedImage,
             imageData: imageData,
             copyMessage: { id in
@@ -467,7 +470,7 @@ extension ChatView {
             onJumpAborted: { _ in self.isJumpScrolling = false },
             onPullArmedChange: { self.uikitPullArmed = $0 })
 
-        return list
+        let base = list
             .ignoresSafeArea(.container, edges: .bottom)
             .overlay(alignment: .bottomTrailing) {
                 if !followBottom && (!plan.snapshot.messages.isEmpty || store.isSending || store.turnStartedAt != nil) {
@@ -485,35 +488,17 @@ extension ChatView {
             } action: { newBottom in
                 timelineBottom = newBottom
             }
-            .onChange(of: store.currentSessionID) { _, _ in
-                followBottom = true
-                isTimelineScrolling = false
-                isJumpScrolling = false
-                jumpMessageID?.wrappedValue = nil
-                uikitTimelineDisclosure.reset()
-                uikitPullArmed = false
-                uikitCommandRequest = nil
-            }
-            .onChange(of: store.messages.last?.id) { _, _ in
-                if store.messages.last?.role == .user {
-                    followBottom = true
-                    sendUIKitCommand(.scrollToBottom(animated: false))
-                }
-            }
-            .onChange(of: store.isSending) { _, sending in
-                if sending, followBottom { sendUIKitCommand(.scrollToBottom(animated: false)) }
-            }
-            .onChange(of: scrollRequest) { _, _ in
-                if followBottom { sendUIKitCommand(.scrollToBottom(animated: false)) }
-            }
-            .onChange(of: uikitBottomObstruction) { oldGap, newGap in
-                guard followBottom, !isTimelineScrolling, !isKeyboardVisible,
-                      abs(newGap - oldGap) > 0.5 else { return }
-                sendUIKitCommand(.scrollToBottom(animated: false))
-            }
             .onChange(of: runningActive, initial: true) { _, active in
                 syncRunningStatusHold(active: active, startedAt: plan.runningStatus?.startedAt, snapshot: plan.snapshot)
             }
+            .onChange(of: store.currentSessionID) { _, _ in
+                // 共享事件链会清 jump binding；这里同步清掉原生跳转状态，避免跨会话残留 isJumpScrolling。
+                isJumpScrolling = false
+            }
+        // 复用 141 路径已验证的完整事件链：onAppear/onDisappear（草稿聚焦/screenshot/slash/预设）、
+        // 切会话清 runningStatusHold、scenePhase 后台清滚动态、键盘可见性（isKeyboardVisible，统计条/composer/
+        // 48ms 防抖补滚依赖它）、非跳转门禁的 48ms 底部遮挡补滚；原生路径不再手写一套不完整的事件。
+        return uikitTimelineKeyboardEvents(uikitTimelineStateEvents(uikitTimelineBaseEvents(base)))
     }
 
     private var nativeBackToBottomButton: some View {

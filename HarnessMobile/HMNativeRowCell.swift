@@ -337,16 +337,9 @@ final class HMNativeRowCell: UITableViewCell {
 
     // MARK: 内部装配
 
-    /// 空态行：已有非占位宿主时直接复用并同步 frame；否则经 factory 新建（失败放透明占位）。
+    /// 空态行：始终经 factory 询问当前 Host 持有的宿主视图（Host 切会话会重建 hosting；
+    /// 缓存旧的 hosting.view 可能已被 removeFromParent，直接复用会再次触发 UIKit containment 断言）。
     func reuseOrMountEmptyState(rowMessageID: UUID?, action: @escaping (HMNativeRowAction) -> Void) {
-        if let existing = emptyStateView, !emptyStateIsPlaceholder {
-            existing.frame = contentContainer.bounds
-            if existing.superview !== contentContainer {
-                contentContainer.addSubview(existing)
-            }
-            return
-        }
-        removeEmptyStateViewIfNeeded()
         mountEmptyState(rowMessageID: rowMessageID, action: action)
     }
 
@@ -356,19 +349,28 @@ final class HMNativeRowCell: UITableViewCell {
         let host: UIView
         let isPlaceholder: Bool
         if let factory = emptyStateViewFactory, let provided = factory(rowMessageID, action) {
-            provided.removeFromSuperview()
+            if let old = emptyStateView, old !== provided {
+                old.removeFromSuperview()
+            }
+            if provided.superview !== contentContainer {
+                provided.removeFromSuperview()
+                contentContainer.addSubview(provided)
+            }
             provided.translatesAutoresizingMaskIntoConstraints = true
             provided.autoresizingMask = []
             host = provided
             isPlaceholder = false
         } else {
+            emptyStateView?.removeFromSuperview()
             host = makePlaceholderView()
             isPlaceholder = true
         }
         host.frame = contentContainer.bounds
         emptyStateView = host
         emptyStateIsPlaceholder = isPlaceholder
-        contentContainer.addSubview(host)
+        if host.superview !== contentContainer {
+            contentContainer.addSubview(host)
+        }
     }
 
     func removeEmptyStateViewIfNeeded() {

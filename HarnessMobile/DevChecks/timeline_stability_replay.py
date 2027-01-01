@@ -330,7 +330,7 @@ def main() -> None:
         "sendUIKitCommand(.scrollToBottom(animated: false))",
     ], "48ms 防抖补滚")
     can_rescroll = slice_code(uikit_view, "private var canRescrollUIKitForBottomObstruction",
-                              "private func uikitTimelineKeyboardEvents")
+                              "func uikitTimelineKeyboardEvents<Base: View>")
     require_tokens(can_rescroll, [
         "followBottom && !isJumpScrolling && !isKeyboardVisible && !isTimelineScrolling",
         "Date().timeIntervalSince(keyboardLastChangedAt) > 0.6",

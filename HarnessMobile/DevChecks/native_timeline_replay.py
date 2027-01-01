@@ -602,6 +602,60 @@ def main() -> int:
         and not re.search(r"hosting\.didMove\(toParent:\s*self\)", host_code),
         "empty-state hosting VC is parented to listController (not host VC) to satisfy UIKit containment",
     )
+    # build 142 审计修复：空态宿主内容刷新 / stale view 清理 / 141 事件链复用 / 滚动门禁 / 异步 inset 等。
+    bridge_raw = read(HM / "ChatView+NativeTimeline.swift")
+    cell_raw = read(HM / "HMNativeRowCell.swift")
+    uikit_raw = read(HM / "ChatView+UIKitTimeline.swift")
+    member_raw = read(HM / "HMNativeProcessMemberViews.swift")
+    rowmodel_raw = read(HM / "HMNativeRowModel.swift")
+    mapper_raw = read(HM / "HMNativeOfficialFlowMapper.swift")
+    check(
+        "let makeEmptyStateContent" in host_code
+        and "hosting.rootView = newInput.makeEmptyStateContent()" in host_code
+        and "makeEmptyStateContent: makeEmptyContent" in bridge_raw
+        and "UIHostingController<AnyView>" in bridge_raw,
+        "empty-state hosting rootView refreshes from input (welcome/remote-ready state is not frozen)",
+    )
+    check(
+        "cell.removeEmptyStateViewIfNeeded()" in host_code
+        and "func reuseOrMountEmptyState" in cell_raw
+        and "existing.frame = contentContainer.bounds" not in cell_raw,
+        "empty-state cell always re-asks current hosting factory; stale removed hosting view cannot be re-mounted",
+    )
+    check(
+        "func uikitTimelineKeyboardEvents<Base: View>" in uikit_raw
+        and "private func uikitTimelineKeyboardEvents" not in uikit_raw
+        and "uikitTimelineKeyboardEvents(uikitTimelineStateEvents(uikitTimelineBaseEvents(base)))" in bridge_raw
+        and "uikitTimelineBaseEvents(base)" in bridge_raw,
+        "native path reuses the 141 keyboard/base/state event chain (keyboard visibility, scene, draft, clearRunningStatusHold)",
+    )
+    check(
+        re.search(r"if table\.isDragging \|\| table\.isDecelerating \{", host_code) is not None
+        and re.search(r"if table\.isTracking \|\| table\.isDragging", host_code) is None,
+        "scroll rebuild gate uses dragging/deceleration only (tracking alone has no guaranteed end callback)",
+    )
+    check(
+        "self?.listController.updateInsets(bottomObstruction: bottomObstruction" in host_code
+        and "scheduleHeaderReveal(distance)" in host_code
+        and "Timer(timeInterval: 1.0, repeats: true)" in host_code
+        and "selector: #selector(runningTimerFired)" not in host_code,
+        "insets/header reveal are deferred out of SwiftUI stack; shared timer no longer retain-cycles the host",
+    )
+    check(
+        "bodyView.onOpenLink = { url in HMNativeSectionViewFactory.openLink(url) }" in member_raw
+        and "bodyView.onCopyCode = { text in HMNativeSectionViewFactory.copyCode(text) }" in member_raw,
+        "reasoning markdown links/copy route through host link policy + copy feedback",
+    )
+    check(
+        "var needsDetailLoad: Bool = false" in rowmodel_raw
+        and "needsDetailLoad: stepExpanded && !step.detailAvailable && !step.detailLoading" in mapper_raw
+        and "if case .activityGroup(let group) = section.payload, group.isExpanded" in host_code,
+        "expanded non-official activity steps trigger deduped detail loading",
+    )
+    check(
+        "(columnWidth - thumb) / 2" in rowmodel_raw,
+        "assistant 3-column image grid centers 80pt tiles within LazyVGrid flexible columns",
+    )
 
     # 明确本脚本的边界：它不是编译器，也不是布局运行时。
     print("--")

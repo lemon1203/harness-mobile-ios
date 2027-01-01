@@ -640,6 +640,10 @@ final class HMNativeProcessMemberView: UIView {
         // 正文：仅 expanded 时展示（骨架契约）；member 缩进只在这一处加（body 容器 x=24）。
         if model.expanded, Self.bodyExtra(model.body) > 0 {
             bodyView.isHidden = false
+            // 思考正文内的链接/代码复制走宿主注入的链接策略与复制反馈（HMNativeSectionViewFactory 环境），
+            // 不绕过 linkOpenMode 直接 UIApplication.open / 无反馈写粘贴板。
+            bodyView.onOpenLink = { url in HMNativeSectionViewFactory.openLink(url) }
+            bodyView.onCopyCode = { text in HMNativeSectionViewFactory.copyCode(text) }
             bodyView.configure(model.body, stepID: model.id, turn: model.turn,
                                rowMessageID: rowMessageID) { [weak self] rowAction in
                 self?.action?(rowAction)

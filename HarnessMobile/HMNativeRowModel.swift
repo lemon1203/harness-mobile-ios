@@ -155,7 +155,9 @@ struct HMNativeImageGridLayout {
             for idx in items.indices {
                 let row = idx / columns
                 let column = idx % columns
-                frames.append(CGRect(x: CGFloat(column) * (columnWidth + gridSpacing),
+                // LazyVGrid 的 flexible 列默认列内居中；80pt 图片在列宽里居中，不是贴列起点。
+                let x = CGFloat(column) * (columnWidth + gridSpacing) + (columnWidth - thumb) / 2
+                frames.append(CGRect(x: x,
                                      y: CGFloat(row) * (thumb + gridSpacing),
                                      width: thumb, height: thumb))
             }
@@ -309,6 +311,8 @@ struct HMNativeActivityStepRowModel {
     let isInteractive: Bool
     let expanded: Bool
     let detailText: NSAttributedString?
+    /// 展开且无正文、可加载、未在加载、无错误（对齐旧 ConversationActivityGroupView.toggleStep 的请求条件）。
+    var needsDetailLoad: Bool = false
 }
 
 struct HMNativeActivityGroupModel {

@@ -548,7 +548,9 @@ enum HMNativeOfficialFlowMapper {
                 title: step.isThink ? "思考" : toolDisplayName(step.name ?? "工具"),
                 stateLabel: ConversationActivitySupport.stateLabel(step.state),
                 summary: step.summary, isRunningThink: step.isRunning && step.isThink,
-                isInteractive: interactive, expanded: stepExpanded, detailText: detailText))
+                isInteractive: interactive, expanded: stepExpanded, detailText: detailText,
+                needsDetailLoad: stepExpanded && !step.detailAvailable && !step.detailLoading
+                    && step.detailError == nil && step.canLoadDetail))
         }
         _ = detailWidth
 

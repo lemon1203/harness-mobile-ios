@@ -527,7 +527,7 @@ extension ChatView {
 
     // MARK: - 事件链（仅新路径挂载；legacy 分支继续走 TimelineEvents/HistoryJump 原 modifiers）
 
-    private func uikitTimelineBaseEvents<Base: View>(_ base: Base) -> some View {
+    func uikitTimelineBaseEvents<Base: View>(_ base: Base) -> some View {
         base
             .onAppear {
                 screenshotCoordinator.refresh()
@@ -572,7 +572,7 @@ extension ChatView {
             }
     }
 
-    private func uikitTimelineStateEvents<Base: View>(_ base: Base) -> some View {
+    func uikitTimelineStateEvents<Base: View>(_ base: Base) -> some View {
         base
             .onChange(of: scrollRequest) { _, _ in
                 if followBottom { sendUIKitCommand(.scrollToBottom(animated: false)) }
@@ -619,7 +619,7 @@ extension ChatView {
             && Date().timeIntervalSince(keyboardLastChangedAt) > 0.6
     }
 
-    private func uikitTimelineKeyboardEvents<Base: View>(_ base: Base) -> some View {
+    func uikitTimelineKeyboardEvents<Base: View>(_ base: Base) -> some View {
         base
             .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { note in
                 applyUIKitKeyboardVisibility(true, note: note)

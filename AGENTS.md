@@ -18,7 +18,7 @@ $node = 'C:\Users\Administrator\.dsh\dsh-runtimes\dsh-primary-runtime\dependenci
 Push-Location nodejs-project; & $node tests/container-path-repair.test.mjs; Pop-Location  # 必须直跑
 ```
 - Node 测试不要默认 `node --test`（Windows 沙箱 isolation spawn 会 EPERM），直接 `node <file>` 运行。
-- 本地 replay 共 **14 套**（`HarnessMobile/DevChecks/*_replay.py`；`timeline_stability_replay.py` 在 build 140 随倒置时间线重写，覆盖 flipped UITableView 几何与翻转变换、automaticDimension、无高度缓存/无强制 `layoutIfNeeded`、`canApplySnapshot` 保守钟控、分页/下拉/跳转坐标、VoiceOver 分页、禁直接 `tableView.reconfigureRows`/`reloadRows`（diffable 走 `snapshot.reconfigureItems`）与测试计数等源码不变量与数值镜像，**48 checks**，build 142 起该脚本只覆盖 fallback 的 141 flipped UIKit 路径；新增 `native_timeline_replay.py` 覆盖原生固定高度时间线源码契约，现 **83 checks**）。build 141 起强制约束：**使用 `UITableViewDiffableDataSource` 时禁止直接调用 `reconfigureRows(at:)`/`reloadRows`**（会触发 `NSAssertionHandler` 崩溃），必须经 `snapshot.reconfigureItems` 提交（该约束仍适用于 fallback 的 141 路径）。
+- 本地 replay 共 **14 套**（`HarnessMobile/DevChecks/*_replay.py`；`timeline_stability_replay.py` 在 build 140 随倒置时间线重写，覆盖 flipped UITableView 几何与翻转变换、automaticDimension、无高度缓存/无强制 `layoutIfNeeded`、`canApplySnapshot` 保守钟控、分页/下拉/跳转坐标、VoiceOver 分页、禁直接 `tableView.reconfigureRows`/`reloadRows`（diffable 走 `snapshot.reconfigureItems`）与测试计数等源码不变量与数值镜像，**48 checks**，build 142 起该脚本只覆盖 fallback 的 141 flipped UIKit 路径；新增 `native_timeline_replay.py` 覆盖原生固定高度时间线源码契约，现 **92 checks**）。build 141 起强制约束：**使用 `UITableViewDiffableDataSource` 时禁止直接调用 `reconfigureRows(at:)`/`reloadRows`**（会触发 `NSAssertionHandler` 崩溃），必须经 `snapshot.reconfigureItems` 提交（该约束仍适用于 fallback 的 141 路径）。
 - 跑完清理临时自检脚本与 `__pycache__`；Windows 无 `swiftc`/Xcode，Swift 真编译靠 CI 与独立审查。
 
 ## 命名与文件约定

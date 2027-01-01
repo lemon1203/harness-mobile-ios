@@ -462,6 +462,12 @@ final class HMNativeRowLayoutTests: XCTestCase {
         XCTAssertEqual(assistantGrid.itemFrames.count, 5)
         XCTAssertFalse(assistantGrid.isExpanded)
         XCTAssertEqual(assistantGrid.moreCount, 0)
+        // 助手 3 列 flexible：80pt 图片在列内居中（LazyVGrid 默认列对齐），不是贴列起点。
+        let assistantColumnWidth = (assistantGrid.size.width - 8) / 3
+        XCTAssertEqual(assistantGrid.itemFrames[0].minX,
+                       (assistantColumnWidth - 80) / 2, accuracy: 0.01)
+        XCTAssertEqual(assistantGrid.itemFrames[1].minX,
+                       assistantColumnWidth + 4 + (assistantColumnWidth - 80) / 2, accuracy: 0.01)
         let userItems = (0..<5).map { imageItem("user-img-\($0)", state: .loading) }
         let userCollapsed = HMNativeImageGridLayout.make(
             items: userItems, isUser: true, expanded: false, maxGridWidth: 252

@@ -42,7 +42,9 @@ struct HMNativeTimelineHostInput {
     /// 增量补丁单行（参数：messageID, revealSettled 覆盖值, viewportWidth），用于 reveal 同步后 settled 翻转的行。
     let makeSingleRow: (UUID, Bool?, CGFloat) -> (model: HMNativeRowModel, layout: HMNativeRowLayout)?
 
-    let makeEmptyStateViewController: () -> UIViewController
+    let makeEmptyStateViewController: () -> UIHostingController<AnyView>
+    /// 欢迎页/空态内容随 store 变化重建；Host 会把它更新进已存在的 hosting.rootView（防首帧后冻结）。
+    let makeEmptyStateContent: () -> AnyView
     let preloadedImage: (String) -> UIImage?
     let imageData: (String) -> Data?
     let copyMessage: (UUID) -> Void
@@ -92,6 +94,8 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
     private var appliedFontScale: CGFloat = -1
     private var appliedViewportWidth: CGFloat = -1
     private var hasAppliedFirstBundle = false
+    private var pendingHeaderRevealDistance: CGFloat?
+    private var headerRevealScheduled = false
     private var localFlags: [String: Bool] = [:]
     private var localChoices: [String: Bool] = [:]
     private var localActivitySteps: [String: Bool] = [:]
@@ -102,7 +106,7 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
     private var inFlightImageIDs = Set<String>()
     private var lastCommandSerial: Int?
     private var runningTimer: Timer?
-    private var emptyStateHosting: UIViewController?
+    private var emptyStateHosting: UIHostingController<AnyView>?
     private var historyLoadTask: Task<Void, Never>?
 
     // 跳转泵状态
@@ -140,7 +144,7 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
             self?.ensureEmptyStateHosting()?.view
         }
         listController.onHeaderReveal = { [weak self] distance in
-            self?.input?.onHeaderScrolled(distance)
+            self?.scheduleHeaderReveal(distance)
         }
 
         revealCoordinator.onRevealUpdate = { [weak self] messageID, state in
@@ -174,6 +178,12 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
         cancelJumpPump(notifyBinding: false)
         revealCoordinator.reset()
         clearEmptyStateHosting()
+        pendingHeaderRevealDistance = nil
+        headerRevealScheduled = false
+        listController.cancel()
+        if presentedViewController != nil {
+            dismiss(animated: false)
+        }
     }
 
     // MARK: 外部输入
@@ -197,12 +207,30 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
             lastObservedBindingJumpID = nil
         }
         syncFactoryEnvironment()
+        // 空态/欢迎页内容跟随 store（isReady、预设/工作区异步到达、选中态等）刷新；
+        // hosting 可以复用，但 rootView 不能停在首帧快照上。
+        if !sessionChanged, let hosting = emptyStateHosting {
+            hosting.rootView = newInput.makeEmptyStateContent()
+        }
 
         listController.reducesMotion = newInput.listReduceMotion
         listController.fontScale = newInput.fontScale
-        listController.updateInsets(bottomObstruction: newInput.bottomObstruction,
-                                    topContentInset: newInput.topContentInset,
-                                    topPaddingConstant: 12)
+        let bottomObstruction = newInput.bottomObstruction
+        let topContentInset = newInput.topContentInset
+        if hasAppliedFirstBundle {
+            // updateUIViewController 正处在 SwiftUI 视图更新栈内：inset/offset 改动静默到下一 main 拍，
+            // 与 applyRows/updateRows 的 main.async flush 同口径，避免同步触发 UIKit 重排/重入。
+            DispatchQueue.main.async { [weak self] in
+                self?.listController.updateInsets(bottomObstruction: bottomObstruction,
+                                                  topContentInset: topContentInset,
+                                                  topPaddingConstant: 12)
+            }
+        } else {
+            // 首帧必须在首次布局/贴底前拿到 inset。
+            listController.updateInsets(bottomObstruction: bottomObstruction,
+                                        topContentInset: topContentInset,
+                                        topPaddingConstant: 12)
+        }
         listController.updateHistoryAvailability(hasMoreHistory: newInput.hasMoreHistory,
                                                  canLoadOlderHistory: newInput.canLoadOlderHistory)
         revealCoordinator.rate = newInput.revealRate
@@ -265,14 +293,30 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
         }
     }
 
+    /// headerReveal 是 SwiftUI 状态；不在 table offset 写入/滚动回调栈内同步发布，按 main 拍合并一次。
+    private func scheduleHeaderReveal(_ distance: CGFloat) {
+        pendingHeaderRevealDistance = distance
+        guard !headerRevealScheduled else { return }
+        headerRevealScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.headerRevealScheduled = false
+            guard let pending = self.pendingHeaderRevealDistance else { return }
+            self.pendingHeaderRevealDistance = nil
+            self.input?.onHeaderScrolled(pending)
+        }
+    }
+
     private func performRebuild() {
         guard let input, isViewLoaded else { return }
         let table = listController.tableView
-        // 用户手指跟踪/拖动/惯性期间跳过全量模型量高与揭示文档同步（input 已更新、命令与跳转泵不受影响）。
+        // 用户拖动/惯性期间跳过全量模型量高与揭示文档同步（input 已更新、命令与跳转泵不受影响）。
         // 揭示游标由协调器自带 CADisplayLink 继续推进；恢复时 HMStreamRevealQueue.sync 按 unit 身份+单元内进度
         // reanchor 到新全文，继续匀速打字，不 snap 全文也不卡在旧半截。会话切换/首帧不限流。
+        // 注意不能用 isTracking：手指仅按下未拖动时不会触发 scrollViewWillBeginDragging/结束回调，
+        // 若因此置位 scrollDeferredRebuild 将可能永久没有 didChangeScrolling(false) 来恢复重建。
         if hasAppliedFirstBundle, input.sessionKey == appliedSessionKey, appliedViewportWidth > 0.5 {
-            if table.isTracking || table.isDragging || table.isDecelerating {
+            if table.isDragging || table.isDecelerating {
                 scrollDeferredRebuild = true
                 return
             }
@@ -398,6 +442,17 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
                         needed.insert(key)
                         if !detailRequestedKeys.contains(key) {
                             if input.loadStepDetail(member.id, member.turn, row.messageUUID) {
+                                detailRequestedKeys.insert(key)
+                            }
+                        }
+                    }
+                }
+                if case .activityGroup(let group) = section.payload, group.isExpanded {
+                    for step in group.steps where step.expanded && step.needsDetailLoad {
+                        let key = detailKey(stepID: step.id, turn: nil)
+                        needed.insert(key)
+                        if !detailRequestedKeys.contains(key) {
+                            if input.loadStepDetail(step.id, nil, row.messageUUID) {
                                 detailRequestedKeys.insert(key)
                             }
                         }
@@ -717,6 +772,13 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
     }
 
     private func clearEmptyStateHosting() {
+        // 先让已挂载的 cell 放弃对旧 hosting.view 的强引用，避免 session 切换/空态重建时
+        // 旧 cell 又把已经 removeFromParent 的 view 塞回视图树（UIKit containment 断言）。
+        if isViewLoaded {
+            for case let cell as HMNativeRowCell in listController.tableView.visibleCells {
+                cell.removeEmptyStateViewIfNeeded()
+            }
+        }
         if let hosting = emptyStateHosting {
             hosting.willMove(toParent: nil)
             hosting.view.removeFromSuperview()
@@ -725,7 +787,7 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
         }
     }
 
-    private func ensureEmptyStateHosting() -> UIViewController? {
+    private func ensureEmptyStateHosting() -> UIHostingController<AnyView>? {
         if let existing = emptyStateHosting { return existing }
         guard let input else { return nil }
         let hosting = input.makeEmptyStateViewController()
@@ -748,8 +810,10 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
             }
         }
         if needsClock && runningTimer == nil {
-            let timer = Timer(timeInterval: 1.0, target: self,
-                              selector: #selector(runningTimerFired), userInfo: nil, repeats: true)
+            // block + weak self：target/selector 版会让 RunLoop → Timer → self 形成强引用环，tearDown 前不会 deinit。
+            let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
+                Task { @MainActor [weak self] in self?.runningTimerFired() }
+            }
             timer.tolerance = 0.05
             RunLoop.main.add(timer, forMode: .common)
             runningTimer = timer
@@ -890,7 +954,12 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
             }
             guard !effectiveGroupKey.isEmpty else { return }
             let compound = "\(effectiveGroupKey)#\(stepID)"
-            localActivitySteps[compound] = !(localActivitySteps[compound] ?? false)
+            let nowExpanded = !(localActivitySteps[compound] ?? false)
+            localActivitySteps[compound] = nowExpanded
+            if nowExpanded {
+                // 下次 rebuild 后 runAutoDetailLoads 会按展开状态 + needsDetailLoad 自动拉详情（旧 Activity 行为）。
+                detailRequestedKeys.remove(detailKey(stepID: stepID, turn: nil))
+            }
             scheduleRebuild()
 
         case .toggleImagesExpanded(let messageID):
