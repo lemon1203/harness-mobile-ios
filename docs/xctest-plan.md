@@ -1,7 +1,7 @@
 # XCTest 基建与第一批纯逻辑单测（task-51）
 
-状态：已落地 `HarnessMobileTests` unhosted 测试 target + **17 个测试文件（329 个用例）**（build 141 口径）+
-CI 独立 `test` job。本机（Windows）无 swiftc/Xcode，未实际编译；首次编译验证在 CI。
+状态：已落地 `HarnessMobileTests` unhosted 测试 target + **20 个测试文件（365 个用例）**（build 142 口径）+
+CI 独立 `test` job。本机（Windows）无 swiftc/Xcode，未实际编译；模拟器表控制器集成测试 `HMNativeTableControllerTests.swift` **已落盘，CI 模拟器编译/运行待验**；build 142 的 30 源闭包编译与 365 个 XCTest 运行**待最新推送后的 CI 验证**（不写全绿）。
 
 ## 1. 架构决策：unhosted 逻辑测试 target（不依赖 app target）
 
@@ -31,7 +31,7 @@ arm64/x86_64 runner 均可（测试代码本身不含 NodeMobile 引用）。
 必须重复该核对。参考工程 `_ref/opencode-mobile/ios` 用的是 hosted +
 `@testable import OpenCode`（TCA、无 Node 框架），与本项目约束不同，未照搬。
 
-## 2. 编入测试 target 的 app 源文件闭包（22 个，只读不改）
+## 2. 编入测试 target 的 app 源文件闭包（30 个，只读不改）
 
 | 文件 | 引入原因 / 依赖 |
 | --- | --- |
@@ -57,17 +57,24 @@ arm64/x86_64 runner 均可（测试代码本身不含 NodeMobile 引用）。
 | `AIHubGoalRules.swift` | 被测（build 135）：`AIHubGoalRef`/`AIHubGoalSummary`/`AIHubGoalTodo`/`AIHubGoalAction`（pause/resume/edit/clear，无 complete）/`AIHubGoalActionError`/`AIHubGoalFailureKind`；`AIHubGoalRules`（parseGoal/parseTodos/parseActionGoalResponse/parseProjectionFrame/actionBody/错误分类与文案/刷新策略/`cursorAdvancingSeq`）；`AIHubGoalProjectionState` 纯状态机（stats 基线 seq 守卫、SSE 整帧 null 覆盖、seq 单调、动作响应仅无新帧生效、在途令牌）。仅 `import Foundation` + `JSONObject`（`WebEngine.swift` 已在闭包），自洽 |
 | `TypewriterSpeed.swift` | 被测（build 135）：`TypewriterSpeed` 四档（slow/standard/fast/instant）、`rate`/`revealRate`/`isInstant`/`title`/`detail`/`defaultsKey`、`resolved(rawValue:)`；仅 `import Foundation`，自洽 |
 | `HMSessionDeepLink.swift` | 被测（build 134）：`HMSessionDeepLink`（`sessionID(from:)` / `makeURL(sessionID:)` + `scheme`/`host`/`idQueryName`；`harnessmobile://session?id=…` 解析/生成，Foundation-only 自洽） |
+| `HMNativeMarkdownLayout.swift` | 被测（build 142，供 `HMNativeRowLayoutTests`）：TextKit 1 文档/行内/表格/引用/代码/规则布局与测量 `HMNativeMarkdownDocumentLayout`（`.make`、`size`、frame/revealUnits）、`HMNativeRevealLayoutManager` 裁剪绘制状态等。`import Foundation` + `import UIKit`（TextKit，不 import SwiftUI）；依赖 `HMMarkdownParser` 类型（已在闭包），随测试 bundle 一起编译 |
+| `HMNativeRowModel.swift` | 被测（build 142，供 `HMNativeRowLayoutTests`）：`HMNativeRowID`/`HMNativeRowModel`/`HMNativeRowSection`（**13 类** payload）/`HMNativeRowHeightCalculator` 固定高度与内部 frame 计算、行动作/`needsDetailLoad`/`fontScale` 缓存隔离键。`import Foundation` + `import UIKit`（不 import SwiftUI）；核心类型自洽，依赖 `HMNativeMarkdownLayout.swift`（同在闭包） |
+| `HMNativeTimelineGeometry.swift` | 被测（build 142，供 `HMNativeTimelineGeometryTests`）：`HMNativeTimelineGeometry` 前缀和/边界/翻转屏幕 Y 换算、高度账本与事务 planner 纯几何。仅 `import Foundation`，依赖 `HMNativeRowID`（`HMNativeRowModel.swift` 在闭包），自洽 |
+| `HMNativeRevealCoordinator.swift` | 入闭包（build 142）：`HMNativeRevealCoordinator` 流式揭示协调器（每消息 `HMStreamRevealBox` 字典快照、原子块防二次淡入语义、`tick(now:)`/`drivesDisplayLink: false` 测试入口）。`import Foundation` + `import UIKit`（含 `CADisplayLink`），不 import SwiftUI、不依赖 Store；盘上当前无独立同名 `HMNativeRevealCoordinatorTests.swift` |
+| `HMNativeRowCell.swift` | 入闭包（build 142，供模拟器集成测试 `HMNativeTableControllerTests`）：固定高度 cell（389 行），按 rowID+内容类型复用 section、复用已有 section 走原地 updater/移除过期 section/换 rowID 清理、`contentContainer` 越界命中与 `layoutSubviews` 兜底。`import Foundation`/`UIKit`，代码级自定义类型依赖均在 30 源闭包内（已粗查核对） |
+| `HMNativeTimelineTableController.swift` | 入闭包（build 142，供 `HMNativeTableControllerTests`）：表控制器主文件（1158 行），翻转 `HMNativeFlippedTableView`、固定高度只读几何账本与 `heightForRowAt`/`estimatedHeightForRowAt`、无 diffable/`automaticDimension`、`.inPlace` 高度事务与 `heightsOnlyFallbackCount`/`changedRowIDs`/`refreshRowIDs` 等。`import Foundation`/`UIKit`，代码级自定义类型依赖均在 30 源闭包内 |
+| `HMNativeTimelineTableController+Scrolling.swift` | 入闭包（build 142，主表控制器滚动扩展，697 行）：翻转表锚点补偿/贴底/回顶/跳转/VO/inset 与手势状态；依赖 `HMChatScrollPolicy`（`HMChatTimelinePolicy.swift` 已在闭包）及主文件/同 extension 类型（均在闭包） |
+| `HMNativeTimelineTableController+DataSource.swift` | 入闭包（build 142，主表控制器 DataSource 薄扩展，79 行）：`UITableViewDataSource` 行数/cell 提供桥接至主表控制器固定高度账本与复用配置；类型依赖均在闭包内 |
 
 注意：`ChatTimelineViewport`/`ChatScrollViewFinder`（UIKit）随
 `ChatTimelineWindow.swift` 一起编译但**不被测试执行**；测试只触碰纯 struct
 `ChatTimelineWindow`（非 `@MainActor`）。`ChatTimelineWindow.swift` 与
-`ChatTimelineWindowTests.swift` 自 build 136 起为 legacy 暂留（新默认路径是 UIKit
-`HMChatListViewController` + `HMChatScrollPolicy`；`HMChatTimelinePolicy.swift` 为
-新路径纯逻辑，入闭包；legacy 代码/旧测试下一批清理，期间两份并存）。全部测试方法
-均非隔离上下文，无需 `@MainActor`；未使用 `@testable import`（同 module 直接编译，
-internal 可见）。
+`ChatTimelineWindowTests.swift` 自 build 136 起为 legacy 暂留（build 142 默认路径是原生固定高度时间线；
+`HMChatListViewController` + `HMChatScrollPolicy` 为保留的 141 UIKit 回退路径；`HMChatTimelinePolicy.swift` 仍在闭包）。
+build 142 新增 `HMNativeRowLayoutTests`（UIKit/TextKit 测量，不建 window/table）与 `HMNativeTableControllerTests`（真实 UIWindow + flipped UITableView 集成测试）两类均标注 `@MainActor`，
+其余原纯逻辑测试方法保持非隔离上下文；未使用 `@testable import`（同 module 直接编译，internal 可见）。
 
-## 3. 测试清单（17 文件 / 329 用例）
+## 3. 测试清单（20 文件 / 365 用例）
 
 | 文件 | 用例数 | 覆盖点 |
 | --- | --- | --- |
@@ -88,8 +95,11 @@ internal 可见）。
 | `HMSessionDeepLinkTests.swift` | 23 | **build 134 新增**：合法（普通/UUID/percent-encoded/UTF-8/空白 trim）；非法/缺失（空 id、缺 id、无 `=`、其它 scheme/host、空 authority、子路径、query 名大小写敏感、额外 query/fragment、first-wins、`+` 字面量）；`makeURL` 规范/编码/roundtrip/trim+blank 拒绝/常量契约 |
 | `AIHubGoalRulesTests.swift` | 26 | **build 135 新增**：parseGoal 嵌套/扁平/complete/缺字段；parseTodos 过滤非法项与 null；parseActionGoalResponse 归一 GoalView/clear/complete；parseProjectionFrame 保留 seq+whole values、拒绝畸形/负 seq；状态机：SSE 整帧覆盖+null 覆盖、旧 seq 丢弃/等 seq 幂等、它会话/畸形忽略、切会话清旧投影并报告清除、stats 基线仅在无更新帧时应用（请求期间 SSE 推进则丢弃、seq 未变后应用）、动作响应仅无新帧时生效（期间投影帧则忽略）、clear 置 nil 与在途令牌守卫；actionBody pause/resume/clear 与 edit trim、非法输入拒绝；失败分类按 error.code/状态兜底/Error 值；错误文案与刷新策略；cursorAdvancingSeq 排除 session/projection |
 | `TypewriterSpeedTests.swift` | 5 | **build 135 新增**：默认 standard 与四档 picker 顺序；档位速率映射（12/18/26/instant nil）；速率单调且满足 30fps 每帧 ≤1 字；每档经 defaultsKey 持久化/恢复；缺失或非法存储值回退 standard |
+| `HMNativeRowLayoutTests.swift` | 14 | **build 142 新增**（488 行，`@MainActor` UIKit/TextKit 测量测试，不建 window/table）：代表行 `topGap+contentH` 行高、section frame 不重叠且覆盖内容、其余 payload 正高一致、视觉偏移只改 frame 不改行高、空态视口高、同输入确定性、高度缓存 key 隔离宽度/fontScale/layoutVersion、fontScale 改变文档高、揭示游标遍历不改文档高与 frame、UTF16 边界为 grapheme 边界、代码块不折行跨宽高度稳定、表格行测量高与边界、图片 frame 不依赖解码态且未知宽高比兜底稳定、用户气泡高与文本 frame 匹配 |
+| `HMNativeTimelineGeometryTests.swift` | 13 | **build 142 新增**（477 行，纯几何）：前缀和与局部边界、负高夹紧/不等长输入截断、空几何、screenY 对照独立翻转参考、随机补偿 offset 对照旧锚公式、纯更早历史尾 append 浏览 offset 不变、底部 insert/delete following pin 与 browsing 补偿、删除锚行回退不变 offset、短内容无可滚区间夹紧贴底、初始落地 following/browsing、inset 边界变化与同几何事务、planner 跳转公式与边界夹紧 |
+| `HMNativeTableControllerTests.swift` | 9 | **build 142 新增、已落盘，CI 模拟器编译/运行待验**（769 行，`@MainActor`，真实 `UIWindow`(390×844) + flipped `UITableView` + `HMNativeRowCell` + `HMNativeTimelineTableController`，unhosted 不启动 app/Node/store/SwiftUI；主 RunLoop 转拍 + `layoutIfNeeded` 驱动、无动画、defer 清理窗口）：① 初始提交把固定高度账本发布给 UIKit（rectForRow/contentSize 等于 geometry）；② `heightForRowAt`/`estimatedHeightForRowAt` 原样返回注入账本高度不重测量；③ 同 rowID 内容更新复用 cell 并经 section updater 原地更新（实例不变、factory 不重调）；④ `HMNativeRowCell` 复用匹配 section、移除过期 section、换 rowID 清空；⑤ 换 rowIDs 重建可见 section 不走 updater；⑥ 高度增加默认 `.inPlace`（`beginUpdates/endUpdates`、`heightsOnlyFallbackCount==0`、browsing 阅读锚漂移 ≤1pt、不走 `.reloadRows`/`.reloadData`）；⑦ 历史尾部 append 走 insertRows 不 reload 且账本一致/贴底不跳；⑧ `rowHeight != automaticDimension`、`estimatedRowHeight == 0` 与翻转 transform；⑨ 空态行铺满可用视口高并挂载 factory 视图 |
 
-> 合计（build 140）：**17 文件 / 329 用例** = HMChatTimelinePolicyTests 47（build 140 flipped 重写；较 build 139 的 55 减少 8，比 build 136 原 47 同为 47 但内容已按 flipped 重做）+ HMStreamReveal 三文件 58（Policy 28 + Queue 20 + Box 10）+ TypewriterSpeed 5 + AIHubGoalRules 26 + HMMarkdownParseTests 21 + ChatTimelineWindowTests 22（legacy 暂留）+ 其余 10 文件 150。
+> 合计（build 142）：**20 文件 / 365 用例** = HMChatTimelinePolicyTests 47（build 140 flipped 重写，141 回退路径仍测）+ HMNativeRowLayoutTests 14 + HMNativeTimelineGeometryTests 13 + HMNativeTableControllerTests 9（模拟器集成测试已落盘）+ HMStreamReveal 三文件 58（Policy 28 + Queue 20 + Box 10）+ TypewriterSpeed 5 + AIHubGoalRules 26 + HMMarkdownParseTests 21 + ChatTimelineWindowTests 22（legacy 暂留）+ 其余 10 文件 150 = 365。
 
 断言口径：边界值、空输入、非法输入、幂等/等价、精确错误枚举；固定密码学向量
 （SHA256("x)、base64url(0xAB×32)）已用本地 Python hashlib/base64 复核。
@@ -114,12 +124,12 @@ xcodebuild test \
 ```
 
 **本 Windows 机**：无 swiftc，只做静态门禁：
-`python tools/dev_checks/check.py --root .` + 13 套 `HarnessMobile/DevChecks/` replay（本地/门禁手跑，CI 不跑）+ YAML 解析。
+`python tools/dev_checks/check.py --root .` + 14 套 `HarnessMobile/DevChecks/` replay（含 `native_timeline_replay.py`；本地/门禁手跑，CI 不跑）+ YAML 解析。
 
 ## 5. XcodeGen 配置要点（project.yml）
 
 - `targets.HarnessMobileTests`：`type: bundle.unit-test`、`platform: iOS`；
-  `sources` = `HarnessMobileTests/` + §2 的 22 个 app 文件（单文件 path，默认
+  `sources` = `HarnessMobileTests/` + §2 的 30 个 app 文件（单文件 path，默认
   sources build phase）。无 `dependencies` → XcodeGen 不设置 `TEST_HOST`/
   `BUNDLE_LOADER`，即 unhosted。`GENERATE_INFOPLIST_FILE: YES`（无需手写 plist）。
 - 顶层 `schemes.HarnessMobileTests`：`build.targets: {HarnessMobileTests: all}`，
@@ -204,6 +214,10 @@ xcodebuild test \
 
 16. **build 141（P0 启动即崩热修：diffable dataSource 下禁直接 `reconfigureRows`；无新增 XCTest）**：根因是 build 140 在 `UITableViewDiffableDataSource` 列表直接调用 `tableView.reconfigureRows(at:)`（行高重核 `performPendingHeightRechecks` 与空态 `handleAsyncLayoutFollowUp`），真机启动约 4.4s 触发 `NSAssertionHandler` → `reconfigureRowsAtIndexPaths:` 崩溃（`040d5d9` 虽 CI #142 全绿但真机不可用）。修复改为 `snapshot.reconfigureItems` + `applySnapshotWithPositionRestore`（高度重核收集 `targetItems` 并预写 `lastHeightRecheckValue` 防重入），全仓 App 无直接 `reconfigureRows`/`reloadRows`。测试仍 **17 文件 / 329 用例**（PolicyTests **47**，闭包 **22** 不变，`project.yml`=141）；UIKit 接线修复由更新后的 `HarnessMobile/DevChecks/timeline_stability_replay.py`（`1124` 行，**`48` checks**）源码不变量覆盖，本地 replay **13 套全过**。复核：141 的 P0 修复经编译/API 与逻辑复核（Windows 无 swiftc，CI/真机待验）；本地完成，待授权推送。
 
+17. **build 142（原生固定高度时间线默认路径；闭包与测试两轮扩展后最终为闭包 22→30、测试 17 文件 329→20 文件 365）**：`project.yml` 的 `HarnessMobileTests.sources` 先后加入 4 个原生骨架源（`HMNativeMarkdownLayout.swift`/`HMNativeRowModel.swift`/`HMNativeTimelineGeometry.swift`/`HMNativeRevealCoordinator.swift`）与 4 个 cell/表控制器源（`HMNativeRowCell.swift`/`HMNativeTimelineTableController.swift`/`+Scrolling`/`+DataSource`），闭包共 **30** 个 App 源；测试新增 `HMNativeRowLayoutTests.swift`（488 行，14 用例）、`HMNativeTimelineGeometryTests.swift`（477 行，13 用例）与 `HMNativeTableControllerTests.swift`（769 行，9 用例），全库 **20 文件 / 365 用例**（`HMChatTimelinePolicyTests` 仍 47，供保留的 141 UIKit 回退路径使用）。`native_timeline_replay.py` 已同步至 **608 行 / 83 checks**（含新表控制器测试覆盖与 unhosted 依赖检查）；`timeline_stability_replay.py` 保留 build 141 翻转/diffable 禁令检查（旧路径仍保留回退）并核对 **20/365**，本地 replay 为 **14 套**。`project.yml` 版本为 **142**；Windows 无 swiftc，30 源闭包与 365 XCTest 的 Swift 真编译/运行**待最新推送 CI 验证**。
+
+18. **build 142 模拟器表控制器集成测试（已落盘，CI 模拟器编译/运行待验）**：`HMNativeTableControllerTests.swift`（**769 行 / 9 用例**，`@MainActor`）已落盘并连同 `HMNativeRowCell` 与 `HMNativeTimelineTableController*.swift` 4 个源进入 unhosted 闭包（共 **30** 源）；测试使用真实 `UIWindow` + 翻转 `UITableView` + `HMNativeRowCell` + `HMNativeTimelineTableController`，代码级自定义类型依赖均在闭包内，不启动 app/Node/store。覆盖固定高度账本/不重测回调、cell 与 section 复用原地更新、`.inPlace` 高度变化与阅读锚、历史 append 不 reload、空态视口高与禁自动测量。**仍未入闭包**的部分：`HMNativeTimelineHostViewController.swift`（当前 930 行，含滚动/惯性期间跳过 rebuild 门禁 `scrollDeferredRebuild`）、各 `HMNative*Mapper`/`HMNativeStoreRowAdapter`/其余 `HMNative*Views`/`ChatView+NativeTimeline` 等适配层与宿主/视图代码；`HMNativeRevealCoordinator` 虽在闭包内仍暂无独立同名 XCTest 文件。**待验边界**：9 个模拟器集成测试的 CI 编译与实际运行结果以最新推送为准；真机滚动手感、`.inPlace` 真机动画表现、VoiceOver 分页/焦点、键盘/inset/回顶与深历史跳转仍须真机验收。
+
 ## 9. 首次 CI 失败可能点与排查
 
 | 风险 | 现象 | 排查 |
@@ -214,7 +228,7 @@ xcodebuild test \
 | XcodeGen 版本差异 | generate 报 unknown key/scheme 缺失 | 看 xcodegen --version；对照 ProjectSpec.md |
 | 断言失败 | Failing tests 列表 | 断言含精确期望值；窗口逻辑可对照 timeline_window_replay.py |
 
-另注：本地 `check.py --root .` 当前基线为 PASS（build 141 工作树 **208** 个 Swift 文件 =
-**191** App + **17** Test，即 208 = 191 + 17；JS/JSON/YAML 全部通过，0 FAIL）；测试目标闭包源 **22** 个 App 文件；
-17 文件 **329** 用例（`HMChatTimelinePolicyTests.swift` 47 + `HMMarkdownParseTests.swift` 21）。
-CI 仍只跑 `check.py` + `xcodebuild test`；13 套 Python replay 为本地/门禁手跑（build 141 工作树：**13 套全过**，`queue_actions_replay.py` 已同步 build 141 / 329 口径）。
+另注：本地 `check.py --root .` 当前基线为 PASS（build 142 工作树 **232** 个 Swift 文件 =
+**212** App + **20** Test，即 232 = 212 + 20；JS/JSON/YAML 全部通过，0 FAIL）；测试目标闭包源 **30** 个 App 文件；
+20 文件 **365** 用例（`HMChatTimelinePolicyTests.swift` 47 + `HMNativeRowLayoutTests.swift` 14 + `HMNativeTimelineGeometryTests.swift` 13 + `HMNativeTableControllerTests.swift` 9 + `HMMarkdownParseTests.swift` 21 等）。
+CI 仍只跑 `check.py` + `xcodebuild test`；14 套 Python replay 为本地/门禁手跑（build 142 本地核对 **14 套全过**，`queue_actions_replay.py` 已同步 build 142 / 365 / 212 口径）。

@@ -107,6 +107,10 @@ targets:
       - path: HarnessMobile/HMNativeRowModel.swift
       - path: HarnessMobile/HMNativeTimelineGeometry.swift
       - path: HarnessMobile/HMNativeRevealCoordinator.swift
+      - path: HarnessMobile/HMNativeRowCell.swift
+      - path: HarnessMobile/HMNativeTimelineTableController.swift
+      - path: HarnessMobile/HMNativeTimelineTableController+Scrolling.swift
+      - path: HarnessMobile/HMNativeTimelineTableController+DataSource.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.lemon1203.harnessmobile.tests

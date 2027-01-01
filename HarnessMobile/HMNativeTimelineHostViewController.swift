@@ -87,6 +87,7 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
     private var currentModels: [HMNativeRowModel] = []
     private var rowCache: [HMNativeRowID: HMNativeCachedRow] = [:]
     private var rebuildScheduled = false
+    private var scrollDeferredRebuild = false
     private var appliedSessionKey: String?
     private var appliedFontScale: CGFloat = -1
     private var appliedViewportWidth: CGFloat = -1
@@ -189,6 +190,7 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
             revealSettledByID.removeAll()
             rowCache.removeAll()
             detailRequestedKeys.removeAll()
+            scrollDeferredRebuild = false
             revealCoordinator.reset()
             clearEmptyStateHosting()
             cancelJumpPump(notifyBinding: false)
@@ -266,6 +268,16 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
     private func performRebuild() {
         guard let input, isViewLoaded else { return }
         let table = listController.tableView
+        // 用户手指跟踪/拖动/惯性期间跳过全量模型量高与揭示文档同步（input 已更新、命令与跳转泵不受影响）。
+        // 揭示游标由协调器自带 CADisplayLink 继续推进；恢复时 HMStreamRevealQueue.sync 按 unit 身份+单元内进度
+        // reanchor 到新全文，继续匀速打字，不 snap 全文也不卡在旧半截。会话切换/首帧不限流。
+        if hasAppliedFirstBundle, input.sessionKey == appliedSessionKey, appliedViewportWidth > 0.5 {
+            if table.isTracking || table.isDragging || table.isDecelerating {
+                scrollDeferredRebuild = true
+                return
+            }
+        }
+        if scrollDeferredRebuild { scrollDeferredRebuild = false }
         guard table.bounds.width > 1, view.bounds.width > 1 else {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.016) { [weak self] in self?.scheduleRebuild() }
             return
@@ -718,9 +730,11 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
         guard let input else { return nil }
         let hosting = input.makeEmptyStateViewController()
         emptyStateHosting = hosting
-        addChild(hosting)
+        // 空态宿主视图最终被挂进表格 cell；cell 的视图层级归 listController（tableView 的 owner），
+        // UIKit 要求子 VC 的 parent 必须是实际承载其视图的 VC，因此挂到 listController 而不是 Host。
+        listController.addChild(hosting)
         hosting.view.backgroundColor = .clear
-        hosting.didMove(toParent: self)
+        hosting.didMove(toParent: listController)
         return hosting
     }
 
@@ -768,7 +782,13 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
 
     func didTrigger(_ action: HMNativeRowAction) { handleAction(action) }
     func didChangeFollowing(_ following: Bool) { input?.onFollowBottomChange(following) }
-    func didChangeScrolling(_ scrolling: Bool) { input?.onScrollingChange(scrolling) }
+    func didChangeScrolling(_ scrolling: Bool) {
+        input?.onScrollingChange(scrolling)
+        if !scrolling, scrollDeferredRebuild {
+            scrollDeferredRebuild = false
+            scheduleRebuild()
+        }
+    }
 
     func didCompleteJump(id: UUID, atBottom: Bool) {
         jumpPumpTask?.cancel()

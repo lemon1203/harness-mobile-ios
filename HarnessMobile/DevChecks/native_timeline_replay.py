@@ -552,6 +552,45 @@ def main() -> int:
     check("UITableView.automaticDimension" not in re.sub(r"\s+", " ", vc_code),
           "controller: no UITableView.automaticDimension code token")
 
+    # build 142：原生固定高度表/Cell/控制器的模拟器 UIKit 行为测试（CI test job 编译运行；Windows 无 swiftc）。
+    # 只做存在性/覆盖 token 契约；真正布局断言仍以 XCTest CI 结果为准。
+    table_test_path = ROOT / "HarnessMobileTests" / "HMNativeTableControllerTests.swift"
+    table_test_raw = read(table_test_path)
+    table_test_code = mask_swift(table_test_raw)
+    table_test_tokens = [
+        "final class HMNativeTableControllerTests",
+        "UIWindow(",
+        "rectForRow(at:",
+        "cellForRow(at:",
+        "sectionViewFactory",
+        "sectionViewUpdater",
+        "emptyStateViewFactory",
+        "heightsOnlyInPlaceUpdateCount",
+        "heightsOnlyFallbackCount",
+        "estimatedHeightForRowAt",
+        "contentSize",
+    ]
+    missing_tokens = [t for t in table_test_tokens if t not in table_test_code]
+    table_test_cases = len(re.findall(r"(?m)^\s*func test[A-Za-z0-9_]+\s*\(", table_test_code))
+    table_test_lines = len(table_test_raw.splitlines())
+    check(
+        table_test_path.is_file()
+        and not missing_tokens
+        and 6 <= table_test_cases <= 10
+        and table_test_lines < MAX_LINES,
+        "native table controller UIKit XCTest covers fixed-height ledger/reuse/in-place/append/empty-state",
+        f"missing={missing_tokens}, cases={table_test_cases}, lines={table_test_lines}",
+    )
+    forbidden_test_deps = [
+        token for token in ("NodeHost", "AppSettings", "ChatStore", "import SwiftUI")
+        if token in table_test_code
+    ]
+    check(
+        not forbidden_test_deps,
+        "native table controller XCTest stays unhosted (no app/Node/store/SwiftUI dependency)",
+        f"hits={forbidden_test_deps}",
+    )
+
     # 明确本脚本的边界：它不是编译器，也不是布局运行时。
     print("--")
     print("Scope note: source-contract replay only; Swift compile and UIKit layout need the XCTest CI job.")

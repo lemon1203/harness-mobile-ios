@@ -142,6 +142,29 @@ struct HMNativeImageGridLayout {
                 moreTileFrame: moreFrame, moreCount: count, collapseButtonFrame: nil,
                 isExpanded: false, size: CGSize(width: thumb * 3 + spacing * 2, height: thumb))
         }
+        // 助手多图（ConversationRows.swift:447-453）：LazyVGrid 3 个 flexible 列、spacing 4、格子固定 80×80，
+        // 网格占满内容列宽（格子对齐各列起点），与旧 SwiftUI 视觉/行高一致。
+        if !isUser {
+            let gridSpacing: CGFloat = 4
+            let columns = 3
+            let gridWidth = max(maxGridWidth, thumb * CGFloat(columns) + gridSpacing * 2)
+            let columnWidth = (gridWidth - gridSpacing * 2) / CGFloat(columns)
+            let rowCount = (items.count + columns - 1) / columns
+            var frames: [CGRect] = []
+            frames.reserveCapacity(items.count)
+            for idx in items.indices {
+                let row = idx / columns
+                let column = idx % columns
+                frames.append(CGRect(x: CGFloat(column) * (columnWidth + gridSpacing),
+                                     y: CGFloat(row) * (thumb + gridSpacing),
+                                     width: thumb, height: thumb))
+            }
+            let height = CGFloat(rowCount) * thumb + CGFloat(max(0, rowCount - 1)) * gridSpacing
+            return HMNativeImageGridLayout(
+                itemFrames: frames, items: items, moreTileFrame: nil, moreCount: 0,
+                collapseButtonFrame: nil, isExpanded: expanded,
+                size: CGSize(width: gridWidth, height: height))
+        }
         // 展开网格（用户展开或助手多图）：每行 3 列 80×80，间距 6。
         let gridRows = stride(from: 0, to: items.count, by: 3).map { Array($0..<min($0 + 3, items.count)) }
         var frames: [CGRect] = []

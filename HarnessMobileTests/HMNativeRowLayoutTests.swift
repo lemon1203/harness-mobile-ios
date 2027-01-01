@@ -385,7 +385,11 @@ final class HMNativeRowLayoutTests: XCTestCase {
         XCTAssertGreaterThan(narrowCode.codeScrollContentSize.width, 300,
                              "long code line should overflow horizontally and scroll, not wrap")
         XCTAssertGreaterThan(narrowCode.frame.width, 300 - 0.5) // outer code card follows available width
-        XCTAssertEqual(narrowCode.frame.height, ceil(narrowCode.frame.height), accuracy: 0.01)
+        // hairlines 为 0.5pt，卡片高度允许半像素；总高 = 头 + 分割线 + 非换行代码高度 + 上下内边距。
+        XCTAssertEqual(narrowCode.frame.height,
+                       HMNativeMarkdownStyle.codeHeaderHeight + HMNativeMarkdownStyle.hairlineHeight
+                           + narrowCode.textRect.height + HMNativeMarkdownStyle.codePadding * 2,
+                       accuracy: 0.01)
         XCTAssertEqual(wideCode.frame.width, 700, accuracy: 0.5)
     }
 

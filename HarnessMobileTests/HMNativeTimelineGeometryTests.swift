@@ -85,7 +85,6 @@ final class HMNativeTimelineGeometryTests: XCTestCase {
             heights: [120, 80.5, 300, 44, 67.25]
         )
         let offset: CGFloat = 123.5
-        let constantC: CGFloat = 700
         let boundsH: CGFloat = 852
         for row in 0..<g.items.count {
             // 独立参考：视觉顶边 = offset + boundsH - prefix[row+1]（C=boundsH 时）。
@@ -94,7 +93,7 @@ final class HMNativeTimelineGeometryTests: XCTestCase {
                 offsetY: offset, constantC: boundsH, localY: g.localTopBoundary(ofRow: row)
             )
             XCTAssertEqual(actual, ref, accuracy: 1e-12)
-            XCTAssertEqual(actual, offset + constantC - g.prefixHeights[row + 1], accuracy: 1e-12)
+            XCTAssertEqual(actual, offset + boundsH - g.prefixHeights[row + 1], accuracy: 1e-12)
         }
         // 随 offset 增大，屏幕 y 同向增大（翻转表视觉顶更靠下），不是旧非翻转的 −Δ。
         let before = HMNativeTimelineGeometry.screenY(offsetY: 100, constantC: boundsH, localY: 200)
