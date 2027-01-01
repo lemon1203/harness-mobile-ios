@@ -30,10 +30,6 @@ final class HMChatHostingCell: UICollectionViewCell {
         fatalError("init(coder:) has not been implemented")
     }
 
-    override var contentConfiguration: (any UIContentConfiguration)? {
-        didSet { invalidateMeasurement() }
-    }
-
     func invalidateMeasurement() {
         measurement = nil
     }

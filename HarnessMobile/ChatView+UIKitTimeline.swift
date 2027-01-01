@@ -374,7 +374,6 @@ extension ChatView {
             decorateContent: { [self] content in
                 AnyView(content
                     .environmentObject(self.settings)
-                    .environment(\.accessibilityReduceMotion, self.reduceMotion)
                     .environment(\.hmDayStart, self.dayClock.dayStart))
             }
         )
