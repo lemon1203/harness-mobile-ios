@@ -7,12 +7,17 @@ final class HMChatHostingCell: UICollectionViewCell {
     var measurement: (width: CGFloat, size: CGSize)?
     /// 增量 apply 中由 VC 对未改动可见 cell 临时置 true：直接复用 measurement，避免 O(可见数) 次 SwiftUI 重测。
     var reusesMeasurement = false
+    /// VC 跨 cell 高度缓存命中时预填 measurement 后置 true：一次性消费，首次命中返回后即复位（保留 measurement），
+    /// 下次 sizing 走 super 实测以立即响应 disclosure/内容变化；与 apply 窗口的 reusesMeasurement 相互独立、互不覆盖。
+    var reusesPrefilledMeasurement = false
     /// 防测量重入（SwiftUI 布局过程中触发二次 sizing 时直接返回原 attributes，避免无限递归）。
     var isMeasuring = false
     /// 当前 cell 承载的 item；用于高度自报告校验归属（旧行延迟回调不会改到新行高度）。
     var representedItem: HMChatListItem?
     var lastReportedHeight: CGFloat = 0
     var onSelfHeightChange: ((HMChatHostingCell, CGFloat) -> Void)?
+    /// super 实测完成回调（VC 用来把最新 SwiftUI 尺寸回写到跨 cell 高度缓存）。参数：cell、实测尺寸、测量宽度。
+    var onMeasuredSize: ((HMChatHostingCell, CGSize, CGFloat) -> Void)?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -32,16 +37,19 @@ final class HMChatHostingCell: UICollectionViewCell {
 
     func invalidateMeasurement() {
         measurement = nil
+        reusesPrefilledMeasurement = false
     }
 
     override func prepareForReuse() {
         super.prepareForReuse()
         measurement = nil
         reusesMeasurement = false
+        reusesPrefilledMeasurement = false
         isMeasuring = false
         representedItem = nil
         lastReportedHeight = 0
         onSelfHeightChange = nil
+        onMeasuredSize = nil
         alpha = 1
         contentView.alpha = 1
         clipsToBounds = false
@@ -54,17 +62,22 @@ final class HMChatHostingCell: UICollectionViewCell {
             return attributes.copy() as? UICollectionViewLayoutAttributes ?? attributes
         }
         let offeredWidth = attributes.frame.width
-        if reusesMeasurement,
+        if (reusesMeasurement || reusesPrefilledMeasurement),
            let cached = measurement,
            abs(cached.width - offeredWidth) < 0.5,
            let copy = attributes.copy() as? UICollectionViewLayoutAttributes {
             copy.frame.size = cached.size
+            // 预填标记一次性消费：首次返回缓存高度后即清除（不动 reusesMeasurement 的 apply 窗口语义），
+            // 避免后续 disclosure/行内变化再次 sizing 仍返回旧预填高度或 apply 期间回调被丢弃而卡住。
+            reusesPrefilledMeasurement = false
             return copy
         }
         isMeasuring = true
         defer { isMeasuring = false }
         let measured = super.preferredLayoutAttributesFitting(attributes)
         measurement = (offeredWidth, measured.frame.size)
+        reusesPrefilledMeasurement = false
+        onMeasuredSize?(self, measured.frame.size, offeredWidth)
         return measured
     }
 }

@@ -860,4 +860,215 @@ final class HMChatTimelinePolicyTests: XCTestCase {
             oldIDs: ["m1"], newIDs: ["m0", "m1"], anchorID: "m1"
         ), HMChatScrollPolicy.estimatedRowHeight)
     }
+
+    // MARK: - 底部遮挡合成 / inset 变化 offset / indicator insets（build 137 底部回归修复）
+
+    func testBottomObstructionSameSpaceAndFallbacks() {
+        // build 137 回归复现：列表真实底 = root 底（852），列高 98（列顶 754）；旧 legacyGap 少算 34pt 为 64，
+        // 新遮挡必须回到 98，不能被旧 gap 拉低。
+        let fixed = HMChatScrollPolicy.bottomObstruction(
+            rootHeight: 852, columnMinYInRoot: 754, columnHeight: 98, legacyGap: 64
+        )
+        XCTAssertEqual(fixed, 98, accuracy: 0.0001)
+        XCTAssertNotEqual(fixed, 64)
+        // 不变量：列表底（= root 底）− 遮挡 == 列顶（末条消息再扣 19pt 尾部余量，必在胶囊顶列顶+4 之上）。
+        let lastMessageBottomInRoot = 852 - fixed - 19
+        XCTAssertLessThan(lastMessageBottomInRoot, 754 + 4)
+
+        // 列底比 root 底高 34pt（列底 818、列顶 720）的机型：root 底到列顶是 132，不少算底部 34pt。
+        XCTAssertEqual(HMChatScrollPolicy.bottomObstruction(
+            rootHeight: 852, columnMinYInRoot: 720, columnHeight: 98, legacyGap: 64
+        ), 132, accuracy: 0.0001)
+
+        // 回调乱序：列高已先到 98、minY 仍是旧值（对应高 58），max 兜底不取旧的 58。
+        XCTAssertEqual(HMChatScrollPolicy.bottomObstruction(
+            rootHeight: 852, columnMinYInRoot: 794, columnHeight: 98, legacyGap: 58
+        ), 98, accuracy: 0.0001)
+
+        // 几何未就绪兜底：优先列高与 legacyGap 的较大者；全 0 / 负输入安全归 0。
+        XCTAssertEqual(HMChatScrollPolicy.bottomObstruction(
+            rootHeight: 0, columnMinYInRoot: -1, columnHeight: 98, legacyGap: 64
+        ), 98, accuracy: 0.0001)
+        XCTAssertEqual(HMChatScrollPolicy.bottomObstruction(
+            rootHeight: 852, columnMinYInRoot: -1, columnHeight: 0, legacyGap: 64
+        ), 64, accuracy: 0.0001)
+        XCTAssertEqual(HMChatScrollPolicy.bottomObstruction(
+            rootHeight: 0, columnMinYInRoot: -1, columnHeight: 0, legacyGap: 0
+        ), 0)
+    }
+
+    func testOffsetAfterBottomInsetChangeModes() {
+        let contentHeight: CGFloat = 2000
+        let boundsHeight: CGFloat = 852
+        let insetTop: CGFloat = 68
+        let oldInset: CGFloat = 64
+        let newInset: CGFloat = 98 // Δ = 34
+        let oldBottomOffset = HMChatScrollPolicy.bottomOffsetY(
+            contentHeight: contentHeight, boundsHeight: boundsHeight, insetBottom: oldInset, insetTop: insetTop
+        )
+        let newBottomOffset = HMChatScrollPolicy.bottomOffsetY(
+            contentHeight: contentHeight, boundsHeight: boundsHeight, insetBottom: newInset, insetTop: insetTop
+        )
+
+        // 1) following：无论原位置在哪都直接贴新底。
+        let followingTarget = HMChatScrollPolicy.offsetAfterBottomInsetChange(
+            oldOffsetY: oldBottomOffset, oldInsetBottom: oldInset, newInsetBottom: newInset,
+            contentHeight: contentHeight, boundsHeight: boundsHeight, insetTop: insetTop, isFollowing: true
+        )
+        XCTAssertEqual(followingTarget, newBottomOffset, accuracy: 0.0001)
+
+        // 2) 原在近底（恰好贴底）但非 following：补偿 Δ=34，内容底仍落在新遮挡边界上（不被列高增长盖住）。
+        let nearBottomTarget = HMChatScrollPolicy.offsetAfterBottomInsetChange(
+            oldOffsetY: oldBottomOffset, oldInsetBottom: oldInset, newInsetBottom: newInset,
+            contentHeight: contentHeight, boundsHeight: boundsHeight, insetTop: insetTop, isFollowing: false
+        )
+        XCTAssertEqual(nearBottomTarget, newBottomOffset, accuracy: 0.0001)
+        XCTAssertEqual(contentHeight - nearBottomTarget, boundsHeight - newInset, accuracy: 0.0001)
+
+        // 2b) 近底 10pt（≤25）非 following：保持相对列顶间距不被 34pt 顶下去。
+        let slightlyAbove = oldBottomOffset - 10
+        let nearTarget = HMChatScrollPolicy.offsetAfterBottomInsetChange(
+            oldOffsetY: slightlyAbove, oldInsetBottom: oldInset, newInsetBottom: newInset,
+            contentHeight: contentHeight, boundsHeight: boundsHeight, insetTop: insetTop, isFollowing: false
+        )
+        XCTAssertEqual(nearTarget, min(slightlyAbove + 34, newBottomOffset), accuracy: 0.0001)
+
+        // 3) 阅读历史中段（距底 > 25pt）：offset 不动。
+        let browsingOffset = oldBottomOffset - 400
+        XCTAssertEqual(HMChatScrollPolicy.offsetAfterBottomInsetChange(
+            oldOffsetY: browsingOffset, oldInsetBottom: oldInset, newInsetBottom: newInset,
+            contentHeight: contentHeight, boundsHeight: boundsHeight, insetTop: insetTop, isFollowing: false
+        ), browsingOffset)
+
+        // 4) 短内容 inset 增大仍不低于 -insetTop。
+        XCTAssertEqual(HMChatScrollPolicy.offsetAfterBottomInsetChange(
+            oldOffsetY: -insetTop, oldInsetBottom: 64, newInsetBottom: 200,
+            contentHeight: 100, boundsHeight: boundsHeight, insetTop: insetTop, isFollowing: true
+        ), -insetTop)
+    }
+
+    func testShortContentBottomNeverCrossesBottomInsetBoundary() {
+        let boundsHeight: CGFloat = 800
+        let baseTop: CGFloat = 68
+        for insetBottom in [CGFloat(64), CGFloat(98), CGFloat(132)] {
+            for contentHeight in [CGFloat(0), CGFloat(50), CGFloat(300), CGFloat(600), CGFloat(640), CGFloat(1000), CGFloat(2000)] {
+                let topInset = HMChatScrollPolicy.shortContentTopInset(
+                    contentHeight: contentHeight, boundsHeight: boundsHeight,
+                    insetBottom: insetBottom, baseTopInset: baseTop, pinsToBottom: true
+                )
+                let offset = HMChatScrollPolicy.bottomOffsetY(
+                    contentHeight: contentHeight, boundsHeight: boundsHeight,
+                    insetBottom: insetBottom, insetTop: topInset
+                )
+                // 内容底在列表本地坐标为 contentHeight - offset，不得越过 boundsHeight - insetBottom（遮挡列顶）。
+                XCTAssertLessThanOrEqual(
+                    contentHeight - offset, boundsHeight - insetBottom + 0.5,
+                    "C=\(contentHeight), insetB=\(insetBottom), top=\(topInset), offset=\(offset)"
+                )
+            }
+        }
+    }
+
+    func testVerticalScrollIndicatorInsetsRule() {
+        // 正常：top 固定 baseTopInset（68），bottom 等于遮挡（98）；轨道底 = 852 - 98，与内容底线重合。
+        let normal = HMChatScrollPolicy.verticalScrollIndicatorInsets(
+            baseTopInset: 68, obstruction: 98, boundsHeight: 852
+        )
+        XCTAssertEqual(normal.top, 68, accuracy: 0.0001)
+        XCTAssertEqual(normal.bottom, 98, accuracy: 0.0001)
+        XCTAssertEqual(852 - normal.bottom, 852 - 98, accuracy: 0.0001)
+
+        // 横屏/动态大字极端列高：夹紧 bottom 保证轨道长度至少 minTrackLength，不为负、不翻转。
+        let tight = HMChatScrollPolicy.verticalScrollIndicatorInsets(
+            baseTopInset: 68, obstruction: 350, boundsHeight: 390, minTrackLength: 80
+        )
+        XCTAssertEqual(tight.bottom, 242, accuracy: 0.0001)
+        XCTAssertGreaterThanOrEqual(390 - tight.top - tight.bottom, 80 - 0.0001)
+
+        // 负输入安全归 0；bounds 未就绪仍返回非负原值。
+        let negative = HMChatScrollPolicy.verticalScrollIndicatorInsets(
+            baseTopInset: -10, obstruction: -20, boundsHeight: 0
+        )
+        XCTAssertEqual(negative.top, 0)
+        XCTAssertEqual(negative.bottom, 0)
+    }
+
+    // MARK: - idle repaint 守卫与跨 cell 高度缓存判定（build 138 性能第二批）
+
+    func testIdleRepaintGuardModesAndSpecificBlockers() {
+        // 非滚动 idle（无论 following 还是 browsing）：允许运行。
+        XCTAssertTrue(HMChatScrollPolicy.shouldRunIdleRepaint(
+            isUserScrollingActive: false, isProgrammaticScrollAnimating: false, isJumping: false))
+        // 显式构造 browsing policy：idle 可运行，但 browsing + 拖动/惯性滚动必须 false（修 `||` 优先级 bug）。
+        var policy = HMChatScrollPolicy()
+        _ = policy.handleDragBegan(metrics(offsetY: 3000, isUserScrolling: true, now: 1))
+        XCTAssertEqual(policy.mode, .browsing)
+        XCTAssertTrue(HMChatScrollPolicy.shouldRunIdleRepaint(
+            isUserScrollingActive: false, isProgrammaticScrollAnimating: false, isJumping: false))
+        XCTAssertFalse(HMChatScrollPolicy.shouldRunIdleRepaint(
+            isUserScrollingActive: true, isProgrammaticScrollAnimating: false, isJumping: false))
+        // 程序化滚动 / 跳转 / pending prepend 单独存在时也必须 false。
+        XCTAssertFalse(HMChatScrollPolicy.shouldRunIdleRepaint(
+            isUserScrollingActive: false, isProgrammaticScrollAnimating: true, isJumping: false))
+        XCTAssertFalse(HMChatScrollPolicy.shouldRunIdleRepaint(
+            isUserScrollingActive: false, isProgrammaticScrollAnimating: false, isJumping: true))
+        XCTAssertFalse(HMChatScrollPolicy.shouldRunIdleRepaint(
+            isUserScrollingActive: false, isProgrammaticScrollAnimating: false, isJumping: false, hasPendingPrepend: true))
+    }
+
+    func testIdleRepaintGuardExhaustiveCombinations() {
+        let flags = [false, true]
+        var count = 0
+        for a in flags {
+            for b in flags {
+                for c in flags {
+                    for d in flags {
+                        count += 1
+                        XCTAssertEqual(
+                            HMChatScrollPolicy.shouldRunIdleRepaint(
+                                isUserScrollingActive: a,
+                                isProgrammaticScrollAnimating: b,
+                                isJumping: c,
+                                hasPendingPrepend: d
+                            ),
+                            !(a || b || c || d),
+                            "a=\(a), b=\(b), c=\(c), d=\(d)"
+                        )
+                    }
+                }
+            }
+        }
+        XCTAssertEqual(count, 16)
+    }
+
+    func testCachedRowHeightReuseRules() {
+        XCTAssertEqual(HMChatScrollPolicy.rowHeightCacheMaxEntries, 240)
+        XCTAssertLessThan(HMChatScrollPolicy.rowHeightCachePruneTarget, HMChatScrollPolicy.rowHeightCacheMaxEntries)
+        XCTAssertGreaterThan(HMChatScrollPolicy.rowHeightCachePruneTarget, 0)
+        // 完全匹配：命中（含 0.49pt 宽度容差内）。
+        XCTAssertTrue(HMChatScrollPolicy.shouldReuseCachedRowHeight(
+            entryWidth: 393, offeredWidth: 393, entryEpoch: "e1", currentEpoch: "e1",
+            tokenMatches: true, topGapMatches: true))
+        XCTAssertTrue(HMChatScrollPolicy.shouldReuseCachedRowHeight(
+            entryWidth: 393, offeredWidth: 393.49, entryEpoch: "e1", currentEpoch: "e1",
+            tokenMatches: true, topGapMatches: true))
+        // 宽度差 ≥0.5 或 offeredWidth ≤ 0：不命中。
+        XCTAssertFalse(HMChatScrollPolicy.shouldReuseCachedRowHeight(
+            entryWidth: 393, offeredWidth: 393.5, entryEpoch: "e1", currentEpoch: "e1",
+            tokenMatches: true, topGapMatches: true))
+        XCTAssertFalse(HMChatScrollPolicy.shouldReuseCachedRowHeight(
+            entryWidth: 393, offeredWidth: 0, entryEpoch: "e1", currentEpoch: "e1",
+            tokenMatches: true, topGapMatches: true))
+        // epoch（字号/Dynamic Type/工作过程设置等）变化：不命中。
+        XCTAssertFalse(HMChatScrollPolicy.shouldReuseCachedRowHeight(
+            entryWidth: 393, offeredWidth: 393, entryEpoch: "e1", currentEpoch: "e2",
+            tokenMatches: true, topGapMatches: true))
+        // diffToken 或 topGap 不一致：不命中。
+        XCTAssertFalse(HMChatScrollPolicy.shouldReuseCachedRowHeight(
+            entryWidth: 393, offeredWidth: 393, entryEpoch: "e1", currentEpoch: "e1",
+            tokenMatches: false, topGapMatches: true))
+        XCTAssertFalse(HMChatScrollPolicy.shouldReuseCachedRowHeight(
+            entryWidth: 393, offeredWidth: 393, entryEpoch: "e1", currentEpoch: "e1",
+            tokenMatches: true, topGapMatches: false))
+    }
 }

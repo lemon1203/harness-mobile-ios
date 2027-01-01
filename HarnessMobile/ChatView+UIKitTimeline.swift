@@ -56,6 +56,8 @@ struct HMChatUIKitRowToken: Equatable {
     var dayStart: Date
     var isSending: Bool
     var hasTurnStarted: Bool
+    /// G1（task-5 联动）：仅 `context == nil` 行计算的富行/历史活动组；覆盖「加载更早步骤」/步骤详情后 message/context 不变但 activity 变化的场景。
+    var nonOfficialActivity: ConversationActivityGroup?
 }
 
 struct HMChatUIKitBarToken: Equatable {
@@ -200,6 +202,10 @@ final class HMChatTimelinePlanCache<Store: ConversationStoreProtocol> {
             }
             let isStreaming = store.isSending && message.role == .assistant
                 && message.id == snapshot.lastAssistantID && snapshot.lastMessageID == message.id
+            // G1：仅 context == nil 的非官方行读取 legacy activity（官方行短路传 nil，不引入全局 revision，避免流式活动全量 reconfigure）。
+            let nonOfficialActivity: ConversationActivityGroup? = context == nil
+                ? (store.conversationRow(for: message)?.messageActivity ?? store.activityGroup(for: message))
+                : nil
             let token = HMChatUIKitRowToken(
                 message: message,
                 context: context,
@@ -211,7 +217,8 @@ final class HMChatTimelinePlanCache<Store: ConversationStoreProtocol> {
                 waitingApproval: store.pendingApproval != nil,
                 dayStart: dayStart,
                 isSending: store.isSending,
-                hasTurnStarted: store.turnStartedAt != nil
+                hasTurnStarted: store.turnStartedAt != nil,
+                nonOfficialActivity: nonOfficialActivity
             )
             diffKeys[.message(message.id)] = HMChatRowDiffToken(token)
         }
@@ -322,7 +329,7 @@ extension ChatView {
         let runningActive = plan.runningStatus != nil
         // build 137：UIViewControllerRepresentable 默认会按 safeAreaInset 收缩到 composer 上方，
         // 导致列表内容画不到输入栏下面（底部渐进模糊只剩黑底）。显式忽略容器底部安全区，
-        // 让列表与旧 SwiftUI ScrollView 一样全高铺到屏幕底，bottomColumnGap / 内容 inset 仍由几何回传计算。
+        // 让列表与旧 SwiftUI ScrollView 一样全高铺到屏幕底；底部遮挡由 uikitBottomObstruction（统一命名空间几何）计算。
         let listView = HMChatTimelineRepresentable(store: store,
                                                    configuration: makeUIKitListConfiguration(plan: plan),
                                                    callbacks: makeUIKitListCallbacks(),
@@ -336,7 +343,7 @@ extension ChatView {
             if !followBottom && (!plan.snapshot.messages.isEmpty || store.isSending || store.turnStartedAt != nil) {
                 uikitBackToBottomButton
                     .padding(.trailing, 14)
-                    .padding(.bottom, bottomColumnGap + 12)
+                    .padding(.bottom, uikitBottomObstruction + 12)
                     .opacity(isTimelineScrolling ? 0 : 1)
                     .allowsHitTesting(!isTimelineScrolling)
                     .accessibilityHidden(isTimelineScrolling)
@@ -368,7 +375,7 @@ extension ChatView {
             pinsToBottom: plan.pinsToBottom,
             topContentInset: topContentInset,
             topPaddingConstant: 12,
-            bottomObstruction: bottomColumnGap,
+            bottomObstruction: uikitBottomObstruction,
             hasMoreHistory: store.hasMoreHistory,
             canLoadOlderHistory: store.hasMoreHistory && !store.isLoadingOlderHistory
                 && (store.olderHistoryError?.isEmpty ?? true) && store.pendingBusySends.isEmpty
@@ -378,8 +385,24 @@ extension ChatView {
                 AnyView(content
                     .environmentObject(self.settings)
                     .environment(\.hmDayStart, self.dayClock.dayStart))
-            }
+            },
+            layoutEpoch: makeUIKitLayoutEpoch(),
+            heightCacheInvalidationPublisher: uikitTimelineDisclosure.objectWillChange.eraseToAnyPublisher()
         )
+    }
+
+    /// 影响行高但未全部进入 `itemDiffKeys` 的设置签名（chatFontScale 不在行 token 内；过程档位/收起策略全量纳入以防 context 未覆盖字段漏变）。
+    /// Dynamic Type / 粗体 legibility / displayScale 由 VC 在 `currentHeightCacheEpoch()` 叠加；宽度由缓存 entry 单独匹配。
+    private func makeUIKitLayoutEpoch() -> String {
+        let backend = store.activityDisplayBackend
+        return [
+            settings.chatTextSize.rawValue,
+            String(Double(settings.chatFontScale).bitPattern),
+            settings.showsWorkProcess(for: backend) ? "wp1" : "wp0",
+            settings.workStepsMode(for: backend).rawValue,
+            settings.collapseTiming(for: backend).rawValue,
+            settings.foldedReplies(for: backend).rawValue,
+        ].joined(separator: "|")
     }
 
     private func makeUIKitListCallbacks() -> HMChatListCallbacks {
@@ -558,6 +581,26 @@ extension ChatView {
                     screenshotCoordinator.refresh()
                 }
             }
+            // 底部列高/顶边变化（统计条增减、composer 多行 morph 停稳等）后的 48ms 防抖补滚：
+            // 只跟随且键盘不在显隐窗口时补一次无动画贴底，上滑读历史不介入，也不与键盘跟随抢 offset。
+            .onChange(of: uikitBottomObstruction) { oldGap, newGap in
+                guard canRescrollUIKitForBottomObstruction, abs(newGap - oldGap) > 0.5 else { return }
+                bottomColumnRescrollToken &+= 1
+                let token = bottomColumnRescrollToken
+                Task { @MainActor in
+                    do { try await Task.sleep(for: .milliseconds(48)) } catch { return }
+                    guard !Task.isCancelled, token == bottomColumnRescrollToken,
+                          canRescrollUIKitForBottomObstruction else { return }
+                    sendUIKitCommand(.scrollToBottom(animated: false))
+                }
+            }
+    }
+
+    /// UIKit 列高补滚条件：跟随且非跳转/非键盘窗口，且用户不在拖动/惯性滚动中（滚动中不发 scrollToBottom，
+    /// 避免经 executeExternalCommand force flush 惯性中暂挂的前插配置）。
+    private var canRescrollUIKitForBottomObstruction: Bool {
+        followBottom && !isJumpScrolling && !isKeyboardVisible && !isTimelineScrolling
+            && Date().timeIntervalSince(keyboardLastChangedAt) > 0.6
     }
 
     private func uikitTimelineKeyboardEvents<Base: View>(_ base: Base) -> some View {

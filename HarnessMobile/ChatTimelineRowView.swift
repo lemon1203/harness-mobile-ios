@@ -366,7 +366,9 @@ enum HMChatRowGap {
 /// - `isFirstVisible` / `isLastVisible` + `appliesLegacyTurnGap`：旧 VStack 路径的 user 行间距；
 /// - `dayStart`：可选共享日切令牌（footer 跨天刷新；nil 时沿用外层环境）。
 struct ChatTimelineRowContentView<Store: ConversationStoreProtocol>: View {
-    @ObservedObject var store: Store
+    /// 非观察引用：hosted cell 不逐行订阅 store（避免任一 @Published 广播重算全部可见行）；
+    /// 刷新由容器 plan key / HMChatUIKitRowToken diff reconfigure、settings 与 disclosure 驱动。
+    let store: Store
     @ObservedObject var disclosure: HMChatRowDisclosureStore
     @EnvironmentObject private var settings: AppSettings
 

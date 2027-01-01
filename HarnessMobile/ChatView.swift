@@ -86,6 +86,20 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
     @State internal var timelineBottom: CGFloat = 0
     /// 底部浮动列在全局坐标中的顶边。
     @State internal var bottomColumnTop: CGFloat = 0
+    /// UIKit 底部遮挡专用几何（与 legacy bottomColumnGap 解耦）：同一命名坐标空间 `hmChatRoot` 的根高与列顶 minY，
+    /// 加 bottomColumn 实测列高兜底；避免外层 onGeometryChange 与内层 ignoresSafeArea 后列表真实底边相差 34pt 安全区。
+    @State internal var chatRootHeight: CGFloat = 0
+    @State internal var bottomColumnMinYInRoot: CGFloat = -1
+    @State internal var bottomColumnHeight: CGFloat = 0
+    /// UIKit 列表底部遮挡（= 列表真实底到 bottomColumn 顶的距离），供 bottomObstruction / 回底钮上浮 / 防抖补滚使用。
+    internal var uikitBottomObstruction: CGFloat {
+        HMChatScrollPolicy.bottomObstruction(
+            rootHeight: chatRootHeight,
+            columnMinYInRoot: bottomColumnMinYInRoot,
+            columnHeight: bottomColumnHeight,
+            legacyGap: bottomColumnGap
+        )
+    }
     /// 远程显式翻页：下拉越过阈值、等待松手的状态。
     @State internal var remoteOlderPullArmed = false
     /// 用户滚动停止序号：每次手势停下递增一次，历史展开触发器据此做到一次手势只展开一段。
@@ -225,7 +239,11 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
                 }
         }
         // 只忽略 container 底部安全区，让输入栏/统计条贴近屏幕底部；键盘安全区仍由系统正常上推 composer。
+        .coordinateSpace(name: "hmChatRoot")
         .ignoresSafeArea(.container, edges: .bottom)
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { newHeight in
+            chatRootHeight = newHeight
+        }
         .tint(HMColor.accent)
         .sheet(isPresented: $showModelPanel) {
             ModelPanelView(store: store) {
@@ -396,6 +414,12 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
         // 仍只忽略容器底部安全区，键盘高度由 safeAreaInset / 滚动 inset 正常避让。
         .background { HMComposerBackdrop().ignoresSafeArea(.container, edges: .bottom) }
         .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { bottomColumnTop = $0 }
+        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named("hmChatRoot")).minY } action: { newMinY in
+            bottomColumnMinYInRoot = newMinY
+        }
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { newHeight in
+            bottomColumnHeight = newHeight
+        }
     }
 
     /// 权限选择 sheet（图 4，本机/远程共用的唯一 composer 入口）：远程注入真实档位名/选中值，

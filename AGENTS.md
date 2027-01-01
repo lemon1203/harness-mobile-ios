@@ -18,6 +18,7 @@ $node = 'C:\Users\Administrator\.dsh\dsh-runtimes\dsh-primary-runtime\dependenci
 Push-Location nodejs-project; & $node tests/container-path-repair.test.mjs; Pop-Location  # 必须直跑
 ```
 - Node 测试不要默认 `node --test`（Windows 沙箱 isolation spawn 会 EPERM），直接 `node <file>` 运行。
+- 本地 replay 共 **13 套**（`HarnessMobile/DevChecks/*_replay.py`；build 138 新增 `timeline_stability_replay.py` 覆盖时间线底部几何/inset offset/indicator、idleRepaint 守卫、跨 cell 高度缓存与测试计数等源码不变量与数值镜像，34 checks）。
 - 跑完清理临时自检脚本与 `__pycache__`；Windows 无 `swiftc`/Xcode，Swift 真编译靠 CI 与独立审查。
 
 ## 命名与文件约定
@@ -31,7 +32,7 @@ Push-Location nodejs-project; & $node tests/container-path-repair.test.mjs; Pop-
 
 ## 测试目标
 - `HarnessMobileTests` 为 **unhosted** `bundle.unit-test`：被测纯逻辑 Swift 直接编入测试 bundle，不依赖 app target、不链 NodeMobile、不启动 app/NodeHost，**不打包进 app**。
-- 计划、用例与「22 个被测源文件闭包（17 个测试文件 / 331 用例）」清单见 `docs/xctest-plan.md`；新增被测文件须同步 `project.yml` 的 `HarnessMobileTests.sources` 与该文档。CI 独立 `test` job 跑 `xcodebuild test -scheme HarnessMobileTests`。build 136 起默认时间线为 UIKit 列表（`ChatView+UIKitTimeline.swift` 等）；`ChatTimelineWindow.swift` 与 `ChatTimelineWindowTests.swift` 为 `-legacyTimeline` 回退暂留，下一批清理。
+- 计划、用例与「22 个被测源文件闭包（17 个测试文件 / 338 用例）」清单见 `docs/xctest-plan.md`；新增被测文件须同步 `project.yml` 的 `HarnessMobileTests.sources` 与该文档。CI 独立 `test` job 跑 `xcodebuild test -scheme HarnessMobileTests`。build 136 起默认时间线为 UIKit 列表（`ChatView+UIKitTimeline.swift` 等）；`ChatTimelineWindow.swift` 与 `ChatTimelineWindowTests.swift` 为 `-legacyTimeline` 回退暂留，下一批清理。
 
 ## WIP 永不提交清单（4 项）
 1. `nodejs-project/patches/plugins/ios-runtime/node-cli.mjs` — **已跟踪文件的本地修改**

@@ -474,6 +474,89 @@ struct HMChatScrollPolicy: Equatable, Sendable {
         return max(baseTopInset, boundsHeight - insetBottom - contentHeight)
     }
 
+    /// UIKit 时间线底部遮挡高度（contentInset.bottom / bottomObstruction）合成：
+    /// 列表忽略 container 底部安全区铺到根容器底，因此遮挡 = 根容器底 − 列顶 = `rootHeight - columnMinYInRoot`
+    /// （两者必须来自同一命名坐标空间）。与列高 `columnHeight` 取 max 避免几何回调先后更新时少算；
+    /// 旧 `legacyGap` 仅在命名空间几何尚未就绪时作兜底（不混入稳态 max，避免旧 .global 值污染）。
+    static func bottomObstruction(rootHeight: CGFloat,
+                                  columnMinYInRoot: CGFloat,
+                                  columnHeight: CGFloat,
+                                  legacyGap: CGFloat = 0) -> CGFloat {
+        let heightPart = max(0, columnHeight)
+        guard rootHeight > 0.5, columnMinYInRoot >= 0, columnMinYInRoot < rootHeight else {
+            return max(heightPart, max(0, legacyGap))
+        }
+        return max(rootHeight - columnMinYInRoot, heightPart)
+    }
+
+    /// 底部 inset（遮挡）变化后的目标 contentOffset.y：
+    /// - `isFollowing`：贴底 `bottomOffsetY`；
+    /// - 非 following 但改动前距底 `<= bottomThreshold`（近底）：按 inset 增量补偿并夹在 `[-insetTop, bottomOffset]`，
+    ///   保证列高增加 Δ 时内容同步上移 Δ，不被新升起的 composer 顶边盖住；
+    /// - 阅读历史中（距底 > bottomThreshold）：保持 `oldOffsetY` 不动。
+    static func offsetAfterBottomInsetChange(oldOffsetY: CGFloat,
+                                             oldInsetBottom: CGFloat,
+                                             newInsetBottom: CGFloat,
+                                             contentHeight: CGFloat,
+                                             boundsHeight: CGFloat,
+                                             insetTop: CGFloat,
+                                             isFollowing: Bool) -> CGFloat {
+        let bottomOffset = bottomOffsetY(contentHeight: contentHeight,
+                                         boundsHeight: boundsHeight,
+                                         insetBottom: newInsetBottom,
+                                         insetTop: insetTop)
+        guard boundsHeight > 0 else { return bottomOffset }
+        if isFollowing { return bottomOffset }
+        let distanceBefore = contentHeight + oldInsetBottom - (oldOffsetY + boundsHeight)
+        guard distanceBefore <= bottomThreshold else { return oldOffsetY }
+        let proposed = oldOffsetY + (newInsetBottom - oldInsetBottom)
+        return min(max(proposed, -insetTop), bottomOffset)
+    }
+
+    /// 底部纵向滚动指示条 insets：top 固定 `baseTopInset`（不随短内容 `shortContentTopInset` 放大），
+    /// bottom 随底部遮挡；极端横屏/大字号下列高过大时夹紧 bottom，保证轨道至少 `minTrackLength` 不翻转。
+    static func verticalScrollIndicatorInsets(baseTopInset: CGFloat,
+                                              obstruction: CGFloat,
+                                              boundsHeight: CGFloat,
+                                              minTrackLength: CGFloat = 80) -> (top: CGFloat, bottom: CGFloat) {
+        let top = max(0, baseTopInset)
+        let rawBottom = max(0, obstruction)
+        guard boundsHeight > 0 else { return (top, rawBottom) }
+        let maxBottom = max(0, boundsHeight - top - minTrackLength)
+        return (top, min(rawBottom, maxBottom))
+    }
+
+    // MARK: - idle repaint 守卫与跨 cell 高度缓存判定（build 138 性能第二批纯函数）
+
+    /// 跨 cell 高度缓存容量上限与裁剪目标（达到上限时一次性按最近使用时间裁到目标值，摊还 O(1)）。
+    static let rowHeightCacheMaxEntries: Int = 240
+    static let rowHeightCachePruneTarget: Int = 180
+
+    /// idle repaint（600ms 延迟 `reloadItems`）准入：与 `policy.mode` 无关——following 和 browsing 下，
+    /// 只要用户拖动/惯性减速、程序化动画滚动、轮次跳转或前插暂挂/锚点稳定进行中就不执行，避免 reload 丢测量缓存并在滚动中写 offset。
+    static func shouldRunIdleRepaint(isUserScrollingActive: Bool,
+                                     isProgrammaticScrollAnimating: Bool,
+                                     isJumping: Bool,
+                                     hasPendingPrepend: Bool = false) -> Bool {
+        !isUserScrollingActive
+            && !isProgrammaticScrollAnimating
+            && !isJumping
+            && !hasPendingPrepend
+    }
+
+    /// 跨 cell 高度缓存命中条件（纯值判定，token 比较由调用方完成后传入）：
+    /// 宽度差 < 0.5pt、布局 epoch 完全一致、内容 diffToken 等价、topGap 一致。
+    static func shouldReuseCachedRowHeight(entryWidth: CGFloat,
+                                           offeredWidth: CGFloat,
+                                           entryEpoch: String,
+                                           currentEpoch: String,
+                                           tokenMatches: Bool,
+                                           topGapMatches: Bool) -> Bool {
+        guard tokenMatches, topGapMatches else { return false }
+        guard offeredWidth > 0, abs(entryWidth - offeredWidth) < 0.5 else { return false }
+        return entryEpoch == currentEpoch
+    }
+
     /// 跳转到目标行的 contentOffset.y：让目标行顶部落在 header 下方约 `headroom`（默认 10pt），不高于内容最顶 `-insetTop`。
     /// 等价旧 `applyRemoteAnchorScroll` 的 `max(-insetTop, frameMinY - (topContentInset + 10))`。
     static func jumpOffsetY(frameMinY: CGFloat,

@@ -14,6 +14,14 @@ extension HMChatListViewController {
 
     func pinBottomSynchronously() {
         guard isViewLoaded, collectionView.bounds.height > 0 else { return }
+        // 纯 offset 写入、不嵌套 layout：viewDidLayoutSubviews 等布局回调内调用绝对安全。
+        moveOffset(to: bottomOffsetY())
+    }
+
+    /// 非布局回调入口（外部回底命令 / 动画 completion 等）专用：先 flush 布局拿到最新 contentSize 再贴底。
+    func layoutAndPinBottom() {
+        guard isViewLoaded, collectionView.bounds.height > 0 else { return }
+        collectionView.layoutIfNeeded()
         moveOffset(to: bottomOffsetY())
     }
 
@@ -109,7 +117,7 @@ extension HMChatListViewController {
         if animated {
             animateToBottom()
         } else {
-            pinBottomSynchronously()
+            layoutAndPinBottom()
         }
     }
 
@@ -129,7 +137,7 @@ extension HMChatListViewController {
                 guard let self, self.sessionChangeGeneration == generation else { return }
                 self.isProgrammaticScrollAnimating = false
                 if self.policy.mode == .following, !self.isUserScrollingActive, !self.isJumpScrolling {
-                    self.pinBottomSynchronously()
+                    self.layoutAndPinBottom()
                 }
                 self.reportScrollingStateIfNeeded()
             }
@@ -147,6 +155,9 @@ extension HMChatListViewController {
             isInitialLanding = false
             return
         }
+        // bounds 尚未撑开时不误判 distance≈0 贴底成功，也不清 pending/landing 锁：
+        // viewDidLayoutSubviews 在 boundsChanged 到非零高度时下一 runloop 异步重启本 reveal（不在布局回调内嵌套 layout）。
+        guard isViewLoaded, collectionView.bounds.height > 0 else { return }
         let generation = sessionChangeGeneration
         collectionView.layoutIfNeeded()
         syncShortContentTopInset()

@@ -9,6 +9,16 @@ import SwiftUI
 import UIKit
 import Combine
 
+/// 跨 cell 高度缓存条目：绑定 item 宽度、topGap、布局 epoch 与内容 diffToken，带最近使用时间供有界裁剪。
+struct HMChatRowHeightCacheEntry {
+    var width: CGFloat
+    var size: CGSize
+    var topGap: CGFloat
+    var layoutEpoch: String
+    var diffToken: HMChatRowDiffToken?
+    var lastUsedAt: UInt64
+}
+
 @MainActor
 final class HMChatListViewController: UIViewController, UICollectionViewDelegate {
 
@@ -64,6 +74,12 @@ final class HMChatListViewController: UIViewController, UICollectionViewDelegate
     var heightInvalidationScheduled = false
     var recentlyReconfiguredAt: [HMChatListItem: CFTimeInterval] = [:]
     var pendingHeightInvalidationItems = Set<HMChatListItem>()
+
+    /// VC 级跨 cell SwiftUI 高度缓存（同 item + 同宽度 + 同 layoutEpoch + 同 diffToken + 同 topGap 才命中）。
+    var rowHeightCache: [HMChatListItem: HMChatRowHeightCacheEntry] = [:]
+    var rowHeightCacheClock: UInt64 = 0
+    var resolvedHeightCacheEpoch = ""
+    var heightCacheInvalidationCancellable: AnyCancellable?
 
     var pendingPrependAnchor: HMChatPendingPrependAnchor?
     var notificationObservers: [NSObjectProtocol] = []
@@ -123,6 +139,11 @@ final class HMChatListViewController: UIViewController, UICollectionViewDelegate
                 self?.handleWillEnterForeground()
             }
         })
+        registerForTraitChanges([UITraitPreferredContentSizeCategory.self, UITraitLegibilityWeight.self]) {
+            (controller: HMChatListViewController, _: UITraitCollection) in
+            controller.refreshHeightCacheEpochIfNeeded()
+        }
+        resolvedHeightCacheEpoch = currentHeightCacheEpoch()
     }
 
     deinit {
@@ -156,6 +177,15 @@ final class HMChatListViewController: UIViewController, UICollectionViewDelegate
                 pinBottomSynchronously()
             }
         }
+        if boundsChanged, collectionView.bounds.height > 0, hasPendingInitialPin {
+            // 0 尺寸时 startInitialBottomReveal 保留了 pending；bounds 到位后在下一 runloop（布局外）重启 reveal。
+            let generation = sessionChangeGeneration
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.sessionChangeGeneration == generation,
+                      self.hasPendingInitialPin else { return }
+                self.startInitialBottomReveal()
+            }
+        }
     }
 
     func configureDataSource() {
@@ -171,6 +201,8 @@ final class HMChatListViewController: UIViewController, UICollectionViewDelegate
 
     func configureCell(_ cell: HMChatHostingCell, for item: HMChatListItem) {
         cell.invalidateMeasurement()
+        cell.reusesMeasurement = false
+        refreshHeightCacheEpochIfNeeded()
         cell.representedItem = item
         cell.lastReportedHeight = 0
         cell.alpha = 1
@@ -183,6 +215,8 @@ final class HMChatListViewController: UIViewController, UICollectionViewDelegate
             self?.noteReportedRowHeight(height, from: cellRef)
         }
         let topGap = config.topGaps[item] ?? 0
+        let token = config.itemDiffKeys[item]
+        let epoch = resolvedHeightCacheEpoch
         let content = config.decorateContent(config.contentBuilder(item))
         cell.contentConfiguration = UIHostingConfiguration {
             HMChatCellRootView(item: item, topGap: topGap, content: content) { [weak cell] height in
@@ -190,6 +224,35 @@ final class HMChatListViewController: UIViewController, UICollectionViewDelegate
                 cell.onSelfHeightChange?(cell, height)
             }
         }.margins(.all, 0)
+        cell.onMeasuredSize = { [weak self] cellRef, size, measuredWidth in
+            guard let self, cellRef.representedItem == item else { return }
+            self.storeRowHeightMeasurement(
+                size, width: measuredWidth, for: item, topGap: topGap, epoch: epoch, token: token
+            )
+        }
+
+        // 跨 cell 高度缓存命中：预填 measurement 并置独立标记，preferredLayoutAttributesFitting 直接复用、不调 super。
+        // 不影响 reusesMeasurement（apply 窗口临时标志）；未命中或宽度/epoch/token/topGap 不符则照常 super 实测并回写。
+        let offeredWidth = collectionView.bounds.width
+        if offeredWidth > 0.5, let entry = rowHeightCache[item] {
+            let tokenMatches = entry.diffToken?.isEqual(to: token) ?? (token == nil)
+            let topGapMatches = abs(entry.topGap - topGap) < 0.5
+            if HMChatScrollPolicy.shouldReuseCachedRowHeight(
+                entryWidth: entry.width,
+                offeredWidth: offeredWidth,
+                entryEpoch: entry.layoutEpoch,
+                currentEpoch: epoch,
+                tokenMatches: tokenMatches,
+                topGapMatches: topGapMatches
+            ) {
+                cell.measurement = (width: entry.width, size: entry.size)
+                cell.reusesPrefilledMeasurement = true
+                rowHeightCacheClock &+= 1
+                var touched = entry
+                touched.lastUsedAt = rowHeightCacheClock
+                rowHeightCache[item] = touched
+            }
+        }
     }
 
     // MARK: - 外部更新入口
@@ -222,11 +285,9 @@ final class HMChatListViewController: UIViewController, UICollectionViewDelegate
             applyConfigurationNow(configuration, isInitialForSession: true)
             return
         }
-        let bottomChanged = abs(configuration.bottomObstruction - config.bottomObstruction) > 0.5
         self.config = configuration
-        if bottomChanged {
-            applyBottomObstructionImmediately()
-        }
+        // 内部按 bottom/indicator 实际变化自守卫；baseTopInset 变化而遮挡未变时也立即同步 indicator top。
+        applyBottomObstructionImmediately()
         // 同会话普通更新合并到下一 runloop 一次 apply：合并 store 同帧多次发布与 topGap/config 抖动。
         pendingConfiguration = configuration
         guard !updateScheduled else { return }
@@ -271,6 +332,8 @@ final class HMChatListViewController: UIViewController, UICollectionViewDelegate
 
     func applyConfigurationNow(_ configuration: HMChatListConfiguration, isInitialForSession: Bool) {
         loadViewIfNeeded()
+        refreshHeightCacheEpochIfNeeded()
+        bindHeightCacheInvalidation(from: configuration)
         // 首帧/切会话时 viewDidLoad 里的 config 还是旧值（.empty 的 bottomObstruction=0）：
         // 在布局前先按新 config 同步底部 inset，避免首帧贴底按 composer 之下计算后再闪回。
         applyBottomObstructionImmediately()
@@ -301,6 +364,10 @@ final class HMChatListViewController: UIViewController, UICollectionViewDelegate
                 }
             }
         }
+        // reconfigure / reload 对应 item 的跨 cell 高度缓存一律先失效，待本次布局 super 实测后回写新高度。
+        for item in Set(reconfigured).union(configuration.reloadItems) {
+            rowHeightCache.removeValue(forKey: item)
+        }
 
         let structuralChange = !orderUnchanged || isInitialForSession
             || !oldSet.symmetricDifference(newSet).isEmpty
@@ -330,7 +397,9 @@ final class HMChatListViewController: UIViewController, UICollectionViewDelegate
         } else {
             // items 与 diff key 均未变，但 bottomObstruction/可见性短内容状态可能变化：仍需同步 inset 与贴底。
             collectionView.layoutIfNeeded()
-            syncShortContentTopInset()
+            if syncShortContentTopInset() {
+                collectionView.layoutIfNeeded()
+            }
         }
 
         lastAppliedInsetBottom = collectionView.adjustedContentInset.bottom
@@ -360,19 +429,65 @@ final class HMChatListViewController: UIViewController, UICollectionViewDelegate
 
     // MARK: - 底部 obstruction 与短内容 inset
 
+    /// indicator 轨道 top 固定 baseTopInset（不随短内容 contentInset.top 放大），bottom 随当前底部遮挡。
+    private func currentVerticalScrollIndicatorInsets(bottom: CGFloat? = nil) -> UIEdgeInsets {
+        let pair = HMChatScrollPolicy.verticalScrollIndicatorInsets(
+            baseTopInset: baseTopInset(),
+            obstruction: bottom ?? collectionView.contentInset.bottom,
+            boundsHeight: collectionView.bounds.height
+        )
+        return UIEdgeInsets(top: pair.top, left: 0, bottom: pair.bottom, right: 0)
+    }
+
     func applyBottomObstructionImmediately() {
         guard isViewLoaded else { return }
         let targetBottom = max(0, config.bottomObstruction)
         let inset = collectionView.contentInset
-        guard abs(inset.bottom - targetBottom) > 0.5 else { return }
-        isUpdatingInsets = true
-        collectionView.contentInset = UIEdgeInsets(top: inset.top, left: inset.left, bottom: targetBottom, right: inset.right)
-        collectionView.verticalScrollIndicatorInsets = collectionView.contentInset
-        isUpdatingInsets = false
-        lastAppliedInsetBottom = collectionView.adjustedContentInset.bottom
-        if policy.mode == .following, !isUserScrollingActive, hasLaidOutContent, !isJumpScrolling {
-            pinBottomSynchronously()
+        let oldBottom = inset.bottom
+        let targetIndicator = currentVerticalScrollIndicatorInsets(bottom: targetBottom)
+        let indicatorNow = collectionView.verticalScrollIndicatorInsets
+        let bottomChanged = abs(oldBottom - targetBottom) > 0.5
+        let indicatorChanged = abs(indicatorNow.top - targetIndicator.top) > 0.5
+            || abs(indicatorNow.bottom - targetIndicator.bottom) > 0.5
+        guard bottomChanged || indicatorChanged else { return }
+
+        // 先 flush 未提交布局再读 contentSize / 距底，避免按过期高度贴底或误判近底；offset 决策走纯函数策略。
+        collectionView.layoutIfNeeded()
+        let freshInset = collectionView.contentInset
+        let offsetBefore = collectionView.contentOffset.y
+        let contentHeight = collectionView.contentSize.height
+        let boundsHeight = collectionView.bounds.height
+        let insetTop = freshInset.top
+        let shouldAdjustOffset = bottomChanged && boundsHeight > 0
+            && !isUserScrollingActive && !isJumpScrolling
+        let targetOffsetY = shouldAdjustOffset
+            ? HMChatScrollPolicy.offsetAfterBottomInsetChange(
+                oldOffsetY: offsetBefore,
+                oldInsetBottom: oldBottom,
+                newInsetBottom: targetBottom,
+                contentHeight: contentHeight,
+                boundsHeight: boundsHeight,
+                insetTop: insetTop,
+                isFollowing: policy.mode == .following
+            )
+            : nil
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        UIView.performWithoutAnimation {
+            self.isUpdatingInsets = true
+            self.collectionView.contentInset = UIEdgeInsets(
+                top: freshInset.top, left: freshInset.left, bottom: targetBottom, right: freshInset.right
+            )
+            self.collectionView.verticalScrollIndicatorInsets = targetIndicator
+            self.isUpdatingInsets = false
+            self.collectionView.layoutIfNeeded()
+            if let targetOffsetY {
+                self.moveOffset(to: targetOffsetY)
+            }
         }
+        CATransaction.commit()
+        lastAppliedInsetBottom = collectionView.adjustedContentInset.bottom
     }
 
     /// 同步短内容顶部留白；返回是否真的改了 contentInset（调用方据此决定是否还要再 layout 一次）。
@@ -391,7 +506,7 @@ final class HMChatListViewController: UIViewController, UICollectionViewDelegate
         guard abs(inset.top - targetTop) > 0.5 else { return false }
         isUpdatingInsets = true
         collectionView.contentInset = UIEdgeInsets(top: targetTop, left: inset.left, bottom: inset.bottom, right: inset.right)
-        collectionView.verticalScrollIndicatorInsets = collectionView.contentInset
+        collectionView.verticalScrollIndicatorInsets = currentVerticalScrollIndicatorInsets()
         isUpdatingInsets = false
         lastAppliedInsetTop = collectionView.adjustedContentInset.top
         return true
@@ -424,6 +539,8 @@ final class HMChatListViewController: UIViewController, UICollectionViewDelegate
         pendingHeightInvalidationItems.removeAll()
         heightInvalidationScheduled = false
         recentlyReconfiguredAt.removeAll()
+        rowHeightCache.removeAll()
+        rowHeightCacheClock = 0
         activeJumpMessageID = nil
         lastRealOffsetDelta = 0
         lastReportedScrolling = false
@@ -452,7 +569,7 @@ final class HMChatListViewController: UIViewController, UICollectionViewDelegate
         lastTopGaps = [:]
         lastAppliedInsetTop = baseTopInset()
         collectionView.contentInset = UIEdgeInsets(top: baseTopInset(), left: 0, bottom: max(0, config.bottomObstruction), right: 0)
-        collectionView.verticalScrollIndicatorInsets = collectionView.contentInset
+        collectionView.verticalScrollIndicatorInsets = currentVerticalScrollIndicatorInsets()
         moveOffset(to: -collectionView.adjustedContentInset.top)
     }
 
@@ -465,6 +582,8 @@ final class HMChatListViewController: UIViewController, UICollectionViewDelegate
         guard let indexPath = dataSource.indexPath(for: item),
               let frame = collectionView.collectionViewLayout.layoutAttributesForItem(at: indexPath)?.frame,
               abs(frame.height - height) > 0.5 else { return }
+        // 实际行高已偏离 layout frame（图片加载/异步块/disclosure 等）：旧跨 cell 缓存一并作废，待 super 实测回写。
+        rowHeightCache.removeValue(forKey: item)
         cell.invalidateMeasurement()
         pendingHeightInvalidationItems.insert(item)
         guard !heightInvalidationScheduled else { return }
@@ -484,6 +603,7 @@ final class HMChatListViewController: UIViewController, UICollectionViewDelegate
         pendingHeightInvalidationItems.removeAll()
         var indexPaths: [IndexPath] = []
         for item in items {
+            rowHeightCache.removeValue(forKey: item)
             for case let cell as HMChatHostingCell in collectionView.visibleCells where cell.representedItem == item {
                 cell.invalidateMeasurement()
             }
@@ -516,6 +636,65 @@ final class HMChatListViewController: UIViewController, UICollectionViewDelegate
 
     // MARK: - 闲置近屏 reload（修 reconfigure 残影 / 无障碍旧像素，OpenCode 生产经验）
 
+    // MARK: - 跨 cell 高度缓存维护（epoch / 失效 / 有界裁剪）
+
+    /// 布局 epoch：settings 布局签名（ChatView 侧计算）+ 当前 trait 动态字号类别 / 粗体 legibility / 屏幕缩放。
+    func currentHeightCacheEpoch() -> String {
+        let category = traitCollection.preferredContentSizeCategory.rawValue
+        let legibility = String(describing: traitCollection.legibilityWeight)
+        let scale = traitCollection.displayScale
+        return "\(config.layoutEpoch)|\(category)|\(legibility)|\(scale)"
+    }
+
+    func refreshHeightCacheEpochIfNeeded() {
+        let epoch = currentHeightCacheEpoch()
+        guard epoch != resolvedHeightCacheEpoch else { return }
+        let hadEpoch = !resolvedHeightCacheEpoch.isEmpty
+        resolvedHeightCacheEpoch = epoch
+        // 首次建立 epoch 时缓存尚为空；后续 epoch 变化（字号/动态类型/粗体/过程策略等）清全量缓存与可见 cell 预填状态。
+        guard hadEpoch else { return }
+        rowHeightCache.removeAll()
+        for case let cell as HMChatHostingCell in collectionView.visibleCells {
+            cell.invalidateMeasurement()
+        }
+    }
+
+    func bindHeightCacheInvalidation(from configuration: HMChatListConfiguration) {
+        heightCacheInvalidationCancellable = configuration.heightCacheInvalidationPublisher?.sink { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.rowHeightCache.removeAll()
+                // 可见 cell 若上一轮来自跨 cell 预填，撤掉预填复用标记让它下次 sizing 走 super 实测；
+                // 保留 cell.measurement 与 reusesMeasurement，不额外清空、不主动触发布局或 offset 写入。
+                guard self.isViewLoaded else { return }
+                for case let cell as HMChatHostingCell in self.collectionView.visibleCells {
+                    cell.reusesPrefilledMeasurement = false
+                }
+            }
+        }
+    }
+
+    func storeRowHeightMeasurement(_ size: CGSize,
+                                   width: CGFloat,
+                                   for item: HMChatListItem,
+                                   topGap: CGFloat,
+                                   epoch: String,
+                                   token: HMChatRowDiffToken?) {
+        guard width > 0.5, size.height > 0.5, epoch == resolvedHeightCacheEpoch else { return }
+        rowHeightCacheClock &+= 1
+        rowHeightCache[item] = HMChatRowHeightCacheEntry(
+            width: width, size: size, topGap: topGap,
+            layoutEpoch: epoch, diffToken: token, lastUsedAt: rowHeightCacheClock
+        )
+        let maxEntries = HMChatScrollPolicy.rowHeightCacheMaxEntries
+        guard rowHeightCache.count > maxEntries else { return }
+        let target = HMChatScrollPolicy.rowHeightCachePruneTarget
+        let oldestFirst = rowHeightCache.sorted { $0.value.lastUsedAt < $1.value.lastUsedAt }.map(\.key)
+        for key in oldestFirst.prefix(max(0, rowHeightCache.count - target)) {
+            rowHeightCache.removeValue(forKey: key)
+        }
+    }
+
     func markRecentlyReconfigured(_ items: [HMChatListItem]) {
         guard !items.isEmpty else { return }
         let now = CACurrentMediaTime()
@@ -525,20 +704,34 @@ final class HMChatListViewController: UIViewController, UICollectionViewDelegate
         scheduleIdleRepaint()
     }
 
-    func scheduleIdleRepaint() {
+    func scheduleIdleRepaint(delay: TimeInterval = 0.6) {
         idleRepaintTask?.cancel()
         idleRepaintTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(600))
+            try? await Task.sleep(for: .milliseconds(Int(delay * 1000)))
             guard !Task.isCancelled, let self else { return }
             self.performIdleRepaint()
         }
     }
 
     func performIdleRepaint() {
-        guard isViewLoaded, !isApplyingSnapshot, !isJumpScrolling else { return }
+        guard isViewLoaded, !isApplyingSnapshot else { return }
         let now = CACurrentMediaTime()
+        let hasActivePrependAnchor = pendingPrependAnchor.map { $0.expiresAt > now } ?? false
+        guard HMChatScrollPolicy.shouldRunIdleRepaint(
+            isUserScrollingActive: isUserScrollingActive || isUserGestureActive,
+            isProgrammaticScrollAnimating: isProgrammaticScrollAnimating,
+            isJumping: isJumpScrolling,
+            hasPendingPrepend: deferredPrependPending || hasActivePrependAnchor
+        ) else {
+            // 滚动/动画/跳转/前插锚定中：刷新待刷条目时间戳（防 >2s 持续阻塞被 TTL 丢弃），0.45s 后短重试直至空闲一次处理。
+            recentlyReconfiguredAt = recentlyReconfiguredAt.mapValues { _ in now }
+            if !recentlyReconfiguredAt.isEmpty {
+                scheduleIdleRepaint(delay: 0.45)
+            }
+            return
+        }
         recentlyReconfiguredAt = recentlyReconfiguredAt.filter { now - $0.value < 2.0 }
-        guard !recentlyReconfiguredAt.isEmpty, policy.mode != .following || !isUserScrollingActive else { return }
+        guard !recentlyReconfiguredAt.isEmpty else { return }
         let inset = collectionView.adjustedContentInset
         let visibleRect = CGRect(
             x: 0,
@@ -562,6 +755,7 @@ final class HMChatListViewController: UIViewController, UICollectionViewDelegate
         }
         for item in staleItems {
             recentlyReconfiguredAt.removeValue(forKey: item)
+            rowHeightCache.removeValue(forKey: item)
         }
         guard !reloadTargets.isEmpty else { return }
         for item in reloadTargets {
@@ -570,6 +764,10 @@ final class HMChatListViewController: UIViewController, UICollectionViewDelegate
         var snapshot = currentSnapshot
         let present = reloadTargets.filter { snapshot.indexOfItem($0) != nil }
         guard !present.isEmpty else { return }
+        // idle reload 的目的就是刷新像素与高度：对应 item 不走跨 cell 预填，强制 super 实测。
+        for item in present {
+            rowHeightCache.removeValue(forKey: item)
+        }
         snapshot.reloadItems(present)
         applyPreservingPosition(snapshot, reconfigured: [], reloaded: present, isInitialForSession: false)
     }

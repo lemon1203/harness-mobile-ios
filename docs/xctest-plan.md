@@ -1,6 +1,6 @@
 # XCTest 基建与第一批纯逻辑单测（task-51）
 
-状态：已落地 `HarnessMobileTests` unhosted 测试 target + **17 个测试文件（331 个用例）**（build 137 口径）+
+状态：已落地 `HarnessMobileTests` unhosted 测试 target + **17 个测试文件（338 个用例）**（build 138 口径）+
 CI 独立 `test` job。本机（Windows）无 swiftc/Xcode，未实际编译；首次编译验证在 CI。
 
 ## 1. 架构决策：unhosted 逻辑测试 target（不依赖 app target）
@@ -36,7 +36,7 @@ arm64/x86_64 runner 均可（测试代码本身不含 NodeMobile 引用）。
 | 文件 | 引入原因 / 依赖 |
 | --- | --- |
 | `ChatTimelineWindow.swift` | 被测：窗口状态机（**legacy**：build 136 起默认路径改用 UIKit 列表，该文件仅 `-legacyTimeline` 回退；测试暂留，下一批随 legacy 清理重写/移除）。依赖 `HMChatMetrics` |
-| `HMChatTimelinePolicy.swift` | 被测（build 136 新增）：`HMChatScrollPolicy` 纯状态机与纯几何——`Mode`（following/browsing）、常量 `bottomThreshold=25`/`prefetchLookaheadScreens=2.2`/`prefetchMinInterval=0.35`/`prefetchEmptyBackoff=1.2`/`manualPullThreshold=56`、`Metrics`/`Command`/`ItemRole`/`GapItem`、`handleDragBegan`/`handleScrolled`/`handleSettled`/`handleInsetChanged`/`handleContentApplied`/`resumeFollowFromButton`/`resetForSessionChange`/`notePrefetchStarted`/`notePrefetchCompleted`/`noteUserScrolledUp`/`noteJumpStarted`/`noteJumpEnded`/`noteManualPrefetchRetry`/`noteHistoryReloaded`、静态 `distanceFromBottom`/`bottomOffsetY`/`shortContentTopInset`/`jumpOffsetY`/`topGapForItem`（16/20/24）。仅 `import Foundation`（CGFloat/TimeInterval），不 import SwiftUI/UIKit、不依赖 `ChatMessage`/`ChatMetrics`，自洽 |
+| `HMChatTimelinePolicy.swift` | 被测（build 136 新增）：`HMChatScrollPolicy` 纯状态机与纯几何——`Mode`（following/browsing）、常量 `bottomThreshold=25`/`prefetchLookaheadScreens=2.2`/`prefetchMinInterval=0.35`/`prefetchEmptyBackoff=1.2`/`manualPullThreshold=56`、`Metrics`/`Command`/`ItemRole`/`GapItem`、`handleDragBegan`/`handleScrolled`/`handleSettled`/`handleInsetChanged`/`handleContentApplied`/`resumeFollowFromButton`/`resetForSessionChange`/`notePrefetchStarted`/`notePrefetchCompleted`/`noteUserScrolledUp`/`noteJumpStarted`/`noteJumpEnded`/`noteManualPrefetchRetry`/`noteHistoryReloaded`、静态 `distanceFromBottom`/`bottomOffsetY`/`shortContentTopInset`/`jumpOffsetY`/`topGapForItem`（16/20/24）；build 138 新增纯函数/常量：`bottomObstruction(rootHeight:columnMinYInRoot:columnHeight:legacyGap:)`、`offsetAfterBottomInsetChange(...)`、`verticalScrollIndicatorInsets(baseTopInset:obstruction:boundsHeight:minTrackLength:)`（默认轨道 ≥80）、`shouldRunIdleRepaint(...)`、`shouldReuseCachedRowHeight(...)` 与 `rowHeightCacheMaxEntries=240`/`rowHeightCachePruneTarget=180`。仅 `import Foundation`（CGFloat/TimeInterval），不 import SwiftUI/UIKit、不依赖 `ChatMessage`/`ChatMetrics`，自洽 |
 | `ChatMetrics.swift` | `HMChatMetrics.flowGap` 等。依赖 `HMMetrics` |
 | `Theme.swift` | `HMMetrics`/`HMColor`（自洽，SwiftUI+UIKit） |
 | `SessionSearchRules.swift` | 被测：标签/搜索规则（仅 Foundation） |
@@ -67,12 +67,12 @@ arm64/x86_64 runner 均可（测试代码本身不含 NodeMobile 引用）。
 均非隔离上下文，无需 `@MainActor`；未使用 `@testable import`（同 module 直接编译，
 internal 可见）。
 
-## 3. 测试清单（17 文件 / 331 用例）
+## 3. 测试清单（17 文件 / 338 用例）
 
 | 文件 | 用例数 | 覆盖点 |
 | --- | --- | --- |
 | `ChatTimelineWindowTests.swift` | 22 | **legacy 暂留（build 136）**：`back` 默认/加权边界；`range` 空/新窗尾窗回退/会话不匹配/首 ID 消失回退；`hold` 非法下标/空表幂等；`isAtHead`；`focus` 中段有界窗/贴尾/非法；`expandUp` 只向上/守卫；`expandDown` 分段到尾后停止；`trimTail`/`trimHead` 48 行上限与幂等；裁剪后再展开回尾 |
-| `HMChatTimelinePolicyTests.swift` | 49 | **build 136 新增；build 137 +2（前插预补偿）**：默认值/阈值；`handleDragBegan` 立即 browsing 并清错误暂停/空页连击；真实上滑出 25pt 才离开跟随并武装、阈值内/程序化滚动不离开；browsing 向下滚到底或停稳在底恢复 following 与 pin、高于阈值保持 browsing；`isJumping` 不翻转；inset 变化/`handleContentApplied`（following→pin、browsing 交容器 `anchorDelta`）；停稳在顶无手势可预取；跟随/未武装/预取开关/边界（含 insetTop）/0.35s 节流/空页 1.2s 退避/连续 2 空页暂停/新拖动清暂停/成功页复位/错误停自动/`hasMore=false` 停；56pt 下拉武装/不回跟随/松手复位/合成回调保持/成功保留到松手；回底按钮恢复；`resetForSessionChange` 清全部（含 reachedOldest）；手动重试/历史刷新清理；跳转 helper 与 `distanceFromBottom`/`bottomOffsetY`/`shortContentTopInset`/`jumpOffsetY`/`topGapForItem`（16/20/24、首末/越界/空/nil） |
+| `HMChatTimelinePolicyTests.swift` | 56 | **build 136 新增 47；build 137 +2（前插预补偿）；build 138 +7（底部几何/inset offset/indicator/idle 守卫/高度缓存）**：默认值/阈值；`handleDragBegan` 立即 browsing 并清错误暂停/空页连击；真实上滑出 25pt 才离开跟随并武装、阈值内/程序化滚动不离开；browsing 向下滚到底或停稳在底恢复 following 与 pin、高于阈值保持 browsing；`isJumping` 不翻转；inset 变化/`handleContentApplied`（following→pin、browsing 交容器 `anchorDelta`）；停稳在顶无手势可预取；跟随/未武装/预取开关/边界（含 insetTop）/0.35s 节流/空页 1.2s 退避/连续 2 空页暂停/新拖动清暂停/成功页复位/错误停自动/`hasMore=false` 停；56pt 下拉武装/不回跟随/松手复位/合成回调保持/成功保留到松手；回底按钮恢复；`resetForSessionChange` 清全部（含 reachedOldest）；手动重试/历史刷新清理；跳转 helper 与 `distanceFromBottom`/`bottomOffsetY`/`shortContentTopInset`/`jumpOffsetY`/`topGapForItem`（16/20/24、首末/越界/空/nil）；`estimatedPrependShift`（build 137）；**build 138 新增 7 方法**：`testBottomObstructionSameSpaceAndFallbacks`（修 137 34pt 回归复现 64→98、列表底−遮挡=列顶、列底高 34pt 机型、回调乱序 max 兜底、未就绪 legacyGap/零负输入兜底）、`testOffsetAfterBottomInsetChangeModes`（following 贴新底 / 非 following 近底 ≤25pt 含恰贴底与 10pt 补偿 Δ / 阅读中段 >25pt 不动 / 短内容不低于 `-insetTop` 夹紧）、`testShortContentBottomNeverCrossesBottomInsetBoundary`（内容底不越过遮挡列顶边界）、`testVerticalScrollIndicatorInsetsRule`（top 固定 baseTopInset、bottom 随遮挡、轨道底与内容底线重合、极端列高夹紧 ≥80 轨道不翻转、负输入与 bounds=0）、`testIdleRepaintGuardModesAndSpecificBlockers`（following/browsing 非滚动均允许、browsing 滚动 false 修 `||` 优先级 bug、程序化/跳转/pending prepend 单独阻断）、`testIdleRepaintGuardExhaustiveCombinations`（4 布尔参数 16 组合穷举）、`testCachedRowHeightReuseRules`（精确命中与 0.49pt 宽度容差 / ≥0.5 或 offeredWidth≤0 不命中 / epoch 变不命中 / diffToken 或 topGap 不符不命中） |
 | `SessionSearchRulesTests.swift` | 16 | 作用域命名/可置顶判定；标签中英文逗号/空白/`#` 前缀/大小写去重保序；搜索 `#tag` AND + 自由词 AND、大小写不敏感、标题/预览/工作区/标签四字段 |
 | `AIHubCryptoTests.swift` | 19 | hex/base64/base64url 严格编解码（字母表混用/padding/余 1/空串）；HKDF 确定性与 salt 敏感；AES-GCM roundtrip/错 AAD/篡改/长度校验；规范串固定向量；HMAC 签名验证与拒绝；upBody 精确字节；AAD 串 |
 | `AIHubPairingInviteTests.swift` | 17 | 基址规范化（trim/尾斜杠/部署前缀/scheme 小写/拒绝 user/query/fragment/非 http）；hostPort 展示含 IPv6；配对解析候选优先级 lan→direct→ipv6→relay→cloudflare、去重、标签；dshpair://v1 与原始 JSON 等价；默认名；relayUrl 单数优先；description 不泄露票据；8 类错误精确分类 |
@@ -89,7 +89,7 @@ internal 可见）。
 | `AIHubGoalRulesTests.swift` | 26 | **build 135 新增**：parseGoal 嵌套/扁平/complete/缺字段；parseTodos 过滤非法项与 null；parseActionGoalResponse 归一 GoalView/clear/complete；parseProjectionFrame 保留 seq+whole values、拒绝畸形/负 seq；状态机：SSE 整帧覆盖+null 覆盖、旧 seq 丢弃/等 seq 幂等、它会话/畸形忽略、切会话清旧投影并报告清除、stats 基线仅在无更新帧时应用（请求期间 SSE 推进则丢弃、seq 未变后应用）、动作响应仅无新帧时生效（期间投影帧则忽略）、clear 置 nil 与在途令牌守卫；actionBody pause/resume/clear 与 edit trim、非法输入拒绝；失败分类按 error.code/状态兜底/Error 值；错误文案与刷新策略；cursorAdvancingSeq 排除 session/projection |
 | `TypewriterSpeedTests.swift` | 5 | **build 135 新增**：默认 standard 与四档 picker 顺序；档位速率映射（12/18/26/instant nil）；速率单调且满足 30fps 每帧 ≤1 字；每档经 defaultsKey 持久化/恢复；缺失或非法存储值回退 standard |
 
-> 合计（build 137）：**17 文件 / 331 用例** = HMChatTimelinePolicyTests 49（build 136 的 47 + build 137 新增 2 个 `estimatedPrependShift` 方法）+ HMStreamReveal 三文件 58（Policy 28 + Queue 20 + Box 10）+ TypewriterSpeed 5 + AIHubGoalRules 26 + HMMarkdownParseTests 21（+2）+ ChatTimelineWindowTests 22（legacy 暂留）+ 其余 10 文件 150。
+> 合计（build 138）：**17 文件 / 338 用例** = HMChatTimelinePolicyTests 56（build 136 的 47 + build 137 新增 2 个 `estimatedPrependShift` 方法 + build 138 新增 7 个底部/idle/缓存方法）+ HMStreamReveal 三文件 58（Policy 28 + Queue 20 + Box 10）+ TypewriterSpeed 5 + AIHubGoalRules 26 + HMMarkdownParseTests 21（+2）+ ChatTimelineWindowTests 22（legacy 暂留）+ 其余 10 文件 150。
 
 断言口径：边界值、空输入、非法输入、幂等/等价、精确错误枚举；固定密码学向量
 （SHA256("x)、base64url(0xAB×32)）已用本地 Python hashlib/base64 复核。
@@ -114,7 +114,7 @@ xcodebuild test \
 ```
 
 **本 Windows 机**：无 swiftc，只做静态门禁：
-`python tools/dev_checks/check.py --root .` + 12 套 `HarnessMobile/DevChecks/` replay（本地/门禁手跑，CI 不跑）+ YAML 解析。
+`python tools/dev_checks/check.py --root .` + 13 套 `HarnessMobile/DevChecks/` replay（本地/门禁手跑，CI 不跑）+ YAML 解析。
 
 ## 5. XcodeGen 配置要点（project.yml）
 
@@ -196,6 +196,8 @@ xcodebuild test \
 
 12. **build 137（真机反馈修复：预取/前插卡顿 + 输入栏渐进模糊）**：未新增测试文件；`HMChatTimelinePolicy.swift` 新增 `estimatedRowHeight=120` 与 `estimatedPrependShift(oldIDs:newIDs:anchorID:estimatedRowHeight:)` 纯函数，`HMChatTimelinePolicyTests.swift` 47→**49 用例**（2 个新方法），总 **17 文件 / 331 用例**；`project.yml`=137；App 侧改动不新增文件（`ChatView+UIKitTimeline.swift` / `ChatView.swift` / `HMChatListViewController.swift` / `HMChatListViewController+Anchoring.swift`）。
 
+13. **build 138（修 137 底部遮挡/滚动条回归 + 滚动卡顿第一批 + 跨 cell 高度缓存 + idle 守卫）**：闭包仍 **22 个 App 源文件**不变（新增纯函数/常量均在已在闭包的 `HMChatTimelinePolicy.swift`）；`HMChatTimelinePolicyTests.swift` 49→**56 用例**（新增 `testBottomObstructionSameSpaceAndFallbacks` / `testOffsetAfterBottomInsetChangeModes` / `testShortContentBottomNeverCrossesBottomInsetBoundary` / `testVerticalScrollIndicatorInsetsRule` / `testIdleRepaintGuardModesAndSpecificBlockers` / `testIdleRepaintGuardExhaustiveCombinations` / `testCachedRowHeightReuseRules` 7 个方法），全库 **17 文件 / 338 用例**；`project.yml`=138。未入 unhosted target 的 UIKit/SwiftUI 部分（`ChatView` 命名坐标空间几何合成 `uikitBottomObstruction`、VC inset 与 indicator 原子更新及 layout→offset 顺序、`pinBottomSynchronously`/`layoutAndPinBottom` 分离、首次 reveal bounds=0 延迟重启、非结构分支 shortContent top inset 二次 layout、`ChatTimelineRowContentView` 去逐 cell store 订阅与 `nonOfficialActivity` token、VC 跨 cell 高度缓存预填/回写与失效矩阵、`HMChatHostingCell` `reusesPrefilledMeasurement` 一次性消费（命中 return copy 前清、保留 measurement）/`onMeasuredSize` 与 `configureCell` 清 `reusesMeasurement`、`HMChatRowDiffToken.isEqual` self 短路、`canRescrollUIKitForBottomObstruction` 加 `!isTimelineScrolling`、`performIdleRepaint` 调 `shouldRunIdleRepaint`（仅未过期 `pendingPrependAnchor` 阻断；守卫未过时刷新条目时间戳并 `scheduleIdleRepaint(delay: 0.45)` 重试不丢 >2s 待刷项，常规 `scheduleIdleRepaint(delay: 0.6)`））由新增 `HarnessMobile/DevChecks/timeline_stability_replay.py`（945 行，**34 checks**）的源码不变量 + 数值镜像覆盖，本地 replay 12→**13 套**。复核：编译/API（Kimi）无 P0/P1；交叉逻辑复核两路（trae DS、DeepSeek 第二路）无 P0，P1（idleRepaint 不重排/过期锚点阻断、预填 sticky、补滚抢滚动）已修并第二路复核通过；键盘下遮挡与横屏/大字 indicator 留真机验收。
+
 ## 9. 首次 CI 失败可能点与排查
 
 | 风险 | 现象 | 排查 |
@@ -206,7 +208,7 @@ xcodebuild test \
 | XcodeGen 版本差异 | generate 报 unknown key/scheme 缺失 | 看 xcodegen --version；对照 ProjectSpec.md |
 | 断言失败 | Failing tests 列表 | 断言含精确期望值；窗口逻辑可对照 timeline_window_replay.py |
 
-另注：本地 `check.py --root .` 当前基线为 PASS（build 137 工作树 **208** 个 Swift 文件 =
+另注：本地 `check.py --root .` 当前基线为 PASS（build 138 工作树 **208** 个 Swift 文件 =
 **191** App + **17** Test，即 208 = 191 + 17；JS/JSON/YAML 全部通过，0 FAIL）；测试目标闭包源 **22** 个 App 文件；
-17 文件 **331** 用例（`HMChatTimelinePolicyTests.swift` 49 + `HMMarkdownParseTests.swift` 21）。
-CI 仍只跑 `check.py` + `xcodebuild test`；12 套 Python replay 为本地/门禁手跑（build 137 工作树：**12 套全过**，`queue_actions_replay.py` 已同步 build 137 / 331 口径）。
+17 文件 **338** 用例（`HMChatTimelinePolicyTests.swift` 56 + `HMMarkdownParseTests.swift` 21）。
+CI 仍只跑 `check.py` + `xcodebuild test`；13 套 Python replay 为本地/门禁手跑（build 138 工作树：**13 套全过**，`queue_actions_replay.py` 已同步 build 138 / 338 口径）。

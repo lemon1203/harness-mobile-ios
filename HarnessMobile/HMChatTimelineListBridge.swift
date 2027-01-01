@@ -1,6 +1,7 @@
 // UIKit 时间线桥接层：定义 item/config/callbacks/command 与 UIViewControllerRepresentable 泛型薄壳（VC 本体非泛型）。
 import SwiftUI
 import UIKit
+import Combine
 
 enum HMChatListSection: Hashable {
     case main
@@ -46,6 +47,7 @@ final class HMChatRowDiffToken {
 
     func isEqual(to other: HMChatRowDiffToken?) -> Bool {
         guard let other else { return false }
+        if self === other { return true }
         return compare(other.box)
     }
 }
@@ -111,6 +113,10 @@ struct HMChatListConfiguration {
     var canLoadOlderHistory: Bool
     var reduceMotion: Bool
     var decorateContent: (AnyView) -> AnyView
+    /// 影响行高的设置/环境签名（会话字号、工作过程档位与收起策略等）；同 epoch + 同宽度 + 同 diffToken 才可复用跨 cell 高度缓存。
+    var layoutEpoch: String
+    /// 行内 disclosure（展开/收起等）变更通知：触发即清空跨 cell 高度缓存，避免行内自观察重排未走 config 重建时复用旧高度。
+    var heightCacheInvalidationPublisher: AnyPublisher<Void, Never>?
 
     init(sessionKey: String,
          items: [HMChatListItem],
@@ -125,7 +131,9 @@ struct HMChatListConfiguration {
          hasMoreHistory: Bool = false,
          canLoadOlderHistory: Bool = false,
          reduceMotion: Bool = false,
-         decorateContent: @escaping (AnyView) -> AnyView = { $0 }) {
+         decorateContent: @escaping (AnyView) -> AnyView = { $0 },
+         layoutEpoch: String = "",
+         heightCacheInvalidationPublisher: AnyPublisher<Void, Never>? = nil) {
         self.sessionKey = sessionKey
         self.items = items
         self.contentBuilder = contentBuilder
@@ -140,6 +148,8 @@ struct HMChatListConfiguration {
         self.canLoadOlderHistory = canLoadOlderHistory
         self.reduceMotion = reduceMotion
         self.decorateContent = decorateContent
+        self.layoutEpoch = layoutEpoch
+        self.heightCacheInvalidationPublisher = heightCacheInvalidationPublisher
     }
 
     static var empty: HMChatListConfiguration {
