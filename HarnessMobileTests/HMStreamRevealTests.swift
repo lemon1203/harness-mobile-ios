@@ -232,8 +232,8 @@ final class HMStreamRevealPolicyTests: XCTestCase {
     }
     func testFinishWithZeroBacklogGoesIdle() {
         var policy = primed(5)
-        var now = 100.0
-        _ = run(&policy, frames: 8, now: &now)
+        var now = 100.0  // base 18/30fps=0.6 字/帧：9 帧=5.4→5 字（原写 8 帧只到 4 字，off-by-one）
+        _ = run(&policy, frames: 9, now: &now)
         XCTAssertEqual(policy.revealed, 5)
         policy.finish(received: 5, messageID: "m1", reduceMotion: false)
         XCTAssertFalse(policy.isActive)
