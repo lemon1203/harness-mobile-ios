@@ -54,9 +54,8 @@ final class HMNativeActivityGroupSectionView: UIView {
     }
 
     private func rebuild() {
-        subviews.removeAll { view in
-            view.removeFromSuperview()
-            return true
+        for subview in subviews {
+            subview.removeFromSuperview()
         }
         stepControls.removeAll()
         summaryControl = nil
@@ -264,11 +263,11 @@ final class HMNativeActivityGroupSectionView: UIView {
         return HMNativePalette.textPrimary
     }
 
-    private func chevronImage(pointSize: CGFloat, weight: UIFont.Weight) -> UIImage? {
+    private func chevronImage(pointSize: CGFloat, weight: UIImage.SymbolWeight) -> UIImage? {
         symbolImage(named: "chevron.down", pointSize: pointSize, weight: weight)
     }
 
-    private func symbolImage(named name: String, pointSize: CGFloat, weight: UIFont.Weight) -> UIImage? {
+    private func symbolImage(named name: String, pointSize: CGFloat, weight: UIImage.SymbolWeight) -> UIImage? {
         UIImage(systemName: name, withConfiguration: UIImage.SymbolConfiguration(pointSize: pointSize, weight: weight))
     }
 

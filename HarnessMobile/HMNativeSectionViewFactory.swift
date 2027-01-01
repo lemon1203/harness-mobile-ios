@@ -13,8 +13,19 @@ enum HMNativeSectionViewFactory {
     // 由宿主的桥接配置一次（主线程），供无闭包参数的静态 makeView/configureExisting 使用。
     static var scale: CGFloat = 1
     static var imageProvider: (HMNativeImageItem) -> UIImage? = { _ in nil }
-    static var openLink: (URL) -> Void = { url in UIApplication.shared.open(url) }
+    static var openLink: (URL) -> Void = { url in
+        DispatchQueue.main.async { UIApplication.shared.open(url) }
+    }
     static var copyCode: (String) -> Void = { text in UIPasteboard.general.string = text }
+    /// 由宿主注入：按 messageID 查询 revealCoordinator 当前揭示字典（仅对已 tracked 流式行非 nil）。
+    static var markdownRevealProvider: ((UUID) -> [String: Int]?)? = nil
+    /// 记录每个 markdown container 上次配置的 layout 实例（weak key，container 释放自动清理；主线程使用）。
+    private static let lastMarkdownLayouts = NSMapTable<UIView, HMNativeMarkdownDocumentLayout>(
+        keyOptions: .weakMemory, valueOptions: .strongMemory)
+
+    static func configureMarkdownRevealProvider(_ provider: ((UUID) -> [String: Int]?)?) {
+        markdownRevealProvider = provider
+    }
 
     static func configureEnvironment(scale: CGFloat,
                                      imageProvider: @escaping (HMNativeImageItem) -> UIImage?,
@@ -66,6 +77,7 @@ enum HMNativeSectionViewFactory {
             view.onOpenLink = openLink
             view.onCopyCode = copyCode
             view.configure(layout: document, reveal: nil)
+            lastMarkdownLayouts.setObject(document, forKey: view)
             return view
 
         case .images(let grid, let isUser):
@@ -150,7 +162,23 @@ enum HMNativeSectionViewFactory {
             guard let typed = view as? HMNativeMarkdownContainerView else { return false }
             typed.onOpenLink = openLink
             typed.onCopyCode = copyCode
-            typed.configure(layout: document, reveal: nil)
+            // 同一 layout 实例（文本未变，如复制态/行内其它 section 更新）：
+            // 完全不调 container.configure —— 避免 applyReveal(nil) 清空 appearedAtomicIDs 导致原子块重播淡入、也避免重建子视图。
+            if let previous = lastMarkdownLayouts.object(forKey: typed), previous === document {
+                return true
+            }
+            // layout 实例变化（流式追加等）：传非 nil reveal 字典，让 container 走字典分支而不执行
+            // `applyReveal(nil)` 里的 `appearedAtomicIDs.removeAll()`；未 tracked 的行传全量完成字典保持全显。
+            let trackedReveal = rowMessageID.flatMap { id -> [String: Int]? in
+                markdownRevealProvider?(id) ?? nil
+            }
+            let fullDict: [String: Int] = Dictionary(
+                uniqueKeysWithValues: document.revealUnits.map { unit in
+                    (unit.id, unit.isRevealable ? unit.charCount : 0)
+                })
+            let nonNilReveal: [String: Int] = trackedReveal ?? fullDict
+            typed.configure(layout: document, reveal: nonNilReveal)
+            lastMarkdownLayouts.setObject(document, forKey: typed)
             return true
 
         case .images(let grid, let isUser):

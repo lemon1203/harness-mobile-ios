@@ -351,7 +351,7 @@ final class HMNativeTimelineGeometryTests: XCTestCase {
         let tall = HMNativeGeometryTransactionPlanner.maxOffsetY(
             contentHeight: 900, boundsHeight: boundsH, insetTop: insetTop, insetBottom: insetBottom
         )
-        XCTAssertEqual(tall, -121 + (900 - (boundsH - insetTop - insetBottom)), accuracy: 1e-9)
+        XCTAssertEqual(tall, 900 + insetBottom - boundsH, accuracy: 1e-9)
         XCTAssertGreaterThan(tall, bottom)
     }
 

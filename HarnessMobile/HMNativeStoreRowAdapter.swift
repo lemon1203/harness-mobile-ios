@@ -141,6 +141,13 @@ struct HMNativeStoreRowAdapter<Store: ConversationStoreProtocol> {
         let disclosure = HMNativeExpansionSnapshot(
             flags: disclosureFlags, choices: disclosureChoices,
             turnChoices: officialTurnChoices, activityStepExpanded: activityStepExpanded)
+        // 展开/收起状态哈希一次算好：任何 flags/choices/activityStepExpanded 变化都进入每行 extrasHash，
+        // 确保折叠/图片展开/重试展开/活动选择/子步骤展开后对应行 token 必变并触发重映射。
+        var disclosureHasher = Hasher()
+        disclosureHasher.combine(disclosureFlags)
+        disclosureHasher.combine(disclosureChoices)
+        disclosureHasher.combine(activityStepExpanded)
+        let disclosureStateHash = disclosureHasher.finalize()
 
         var outListItems: [HMChatListItem] = []
         var outRowIDs: [HMNativeRowID] = []
@@ -253,6 +260,7 @@ struct HMNativeStoreRowAdapter<Store: ConversationStoreProtocol> {
             var hasher = Hasher()
             hasher.combine(env.fontScale.bitPattern)
             hasher.combine(env.sessionKey)
+            hasher.combine(disclosureStateHash)
             hasher.combine(copiedMessageID == rowMessage?.id)
             if let turn = rowContext?.turn {
                 hasher.combine(officialTurnChoices["\(env.sessionKey)|\(turn)"])

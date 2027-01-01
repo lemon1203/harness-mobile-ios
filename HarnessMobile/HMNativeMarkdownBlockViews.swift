@@ -138,7 +138,7 @@ final class HMNativeMarkdownTextItemView: UIView {
                 imageView.tintColor = item.markerColor ?? HMNativePalette.textSecondary
                 imageView.contentMode = .right
                 imageView.frame = item.markerRect
-                imageView.accessibilityHidden = true
+                imageView.accessibilityElementsHidden = true
                 marker = imageView
             } else if !item.markerText.isEmpty {
                 let label = UILabel()
@@ -147,7 +147,7 @@ final class HMNativeMarkdownTextItemView: UIView {
                 label.textColor = item.markerColor ?? HMNativePalette.textSecondary
                 label.textAlignment = .right
                 label.frame = item.markerRect
-                label.accessibilityHidden = true
+                label.accessibilityElementsHidden = true
                 marker = label
             }
         }
@@ -159,7 +159,7 @@ final class HMNativeMarkdownTextItemView: UIView {
             barView.layer.cornerRadius = HMNativeMarkdownStyle.quoteBarCornerRadius
             barView.frame = item.quoteBarRect
             barView.isUserInteractionEnabled = false
-            barView.accessibilityHidden = true
+            barView.accessibilityElementsHidden = true
             bar = barView
         }
         quoteBarView = bar
@@ -315,7 +315,7 @@ final class HMNativeMarkdownCodeItemView: HMNativeMarkdownCardView {
         hairline.frame = CGRect(x: 0, y: headerHeight, width: width,
                                 height: HMNativeMarkdownStyle.hairlineHeight)
         hairline.isUserInteractionEnabled = false
-        hairline.accessibilityHidden = true
+        hairline.accessibilityElementsHidden = true
         addSubview(hairline)
 
         codeTextView.revealAll()
@@ -379,7 +379,7 @@ final class HMNativeMarkdownTableItemView: HMNativeMarkdownCardView {
                 rule.backgroundColor = HMNativePalette.hairline
                 rule.frame = row.ruleRect
                 rule.isUserInteractionEnabled = false
-                rule.accessibilityHidden = true
+                rule.accessibilityElementsHidden = true
                 content.addSubview(rule)
             }
             let cellHeight = max(1, row.frame.height
@@ -421,7 +421,7 @@ final class HMNativeMarkdownRuleItemView: UIView {
                      height: HMNativeMarkdownStyle.hairlineHeight)
             : item.quoteBarRect
         line.isUserInteractionEnabled = false
-        line.accessibilityHidden = true
+        line.accessibilityElementsHidden = true
         addSubview(line)
         isAccessibilityElement = false
     }

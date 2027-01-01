@@ -351,6 +351,8 @@ final class HMNativeOlderStepsView: UIView {
     private let buttonControl = HMNativeActionControl()
     private let spinner = UIActivityIndicatorView(style: .medium)
     private let buttonLabel = UILabel()
+    private var errorCachedHeight: CGFloat = -1
+    private var errorCacheWidth: CGFloat = -1
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -416,6 +418,7 @@ final class HMNativeOlderStepsView: UIView {
                 .font: UIFont.systemFont(ofSize: 13 * fontScale, weight: .medium),
                 .foregroundColor: HMNativePalette.textSecondary
             ])
+        if bounds.width > 1 { refreshErrorHeightCache(width: bounds.width) }
         setNeedsLayout()
     }
 
@@ -425,15 +428,28 @@ final class HMNativeOlderStepsView: UIView {
         action?(.loadOlderSteps(messageID: rowMessageID))
     }
 
+    /// P2 审计：错误文本 TextKit 测量只在宽度变化时执行一次并缓存。
+    private func refreshErrorHeightCache(width: CGFloat) {
+        guard let attributed = errorLabel.attributedText, attributed.length > 0 else {
+            errorCachedHeight = 0
+            errorCacheWidth = width
+            return
+        }
+        guard errorCacheWidth != width || errorCachedHeight < 0 else { return }
+        errorCacheWidth = width
+        errorCachedHeight = HMNativeTextMeasurer.measure(attributed: attributed,
+                                                         width: max(1, width), lineSpacing: 0).height
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
         let width = bounds.width
         var y: CGFloat = 0
-        if let attributed = errorLabel.attributedText, attributed.length > 0 {
+        if errorLabel.attributedText?.length ?? 0 > 0 {
             // 与 height calculator olderSteps 分支同公式（error 12.5 danger，全宽测量）。
-            let measured = HMNativeTextMeasurer.measure(attributed: attributed, width: max(1, width), lineSpacing: 0)
-            errorLabel.frame = CGRect(x: 0, y: 0, width: width, height: measured.height)
-            y = measured.height
+            refreshErrorHeightCache(width: width)
+            errorLabel.frame = CGRect(x: 0, y: 0, width: width, height: max(0, errorCachedHeight))
+            y = max(0, errorCachedHeight)
         } else {
             errorLabel.frame = .zero
         }
@@ -482,15 +498,13 @@ final class HMNativeFlowItemView: UIView {
 
     func configure(_ model: HMNativeFlowItemModel, rowMessageID: UUID?, action: @escaping (HMNativeRowAction) -> Void) {
         currentPayload = model
-        // rowMessageID 目前仅 olderSteps 语义使用；保留参数以匹配 cell section 工厂签名。
-        _ = rowMessageID
         groupView.isHidden = true
         retryView.isHidden = true
         noticeView.isHidden = true
         switch model {
         case .group(let group):
             groupView.isHidden = false
-            groupView.configure(group, action: action)
+            groupView.configure(group, rowMessageID: rowMessageID, action: action)
         case .retry(let retry):
             retryView.isHidden = false
             retryView.configure(retry, action: action)

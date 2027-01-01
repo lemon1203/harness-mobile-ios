@@ -107,6 +107,7 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
     // 跳转泵状态
     private var jumpPumpTask: Task<Void, Never>?
     private var activeJumpTarget: UUID?
+    private var jumpOriginalTargetID: UUID?
     private var jumpRunSerial = 0
     private var lastObservedBindingJumpID: UUID?
 
@@ -196,6 +197,7 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
         syncFactoryEnvironment()
 
         listController.reducesMotion = newInput.listReduceMotion
+        listController.fontScale = newInput.fontScale
         listController.updateInsets(bottomObstruction: newInput.bottomObstruction,
                                     topContentInset: newInput.topContentInset,
                                     topPaddingConstant: 12)
@@ -244,6 +246,9 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
                 UIPasteboard.general.string = text
                 HMHaptics.success()
             })
+        HMNativeSectionViewFactory.configureMarkdownRevealProvider { [weak self] messageID in
+            self?.revealCoordinator.revealState(for: messageID)
+        }
     }
 
     // MARK: 模型增量重建与提交（异步 main 拍合并）
@@ -340,6 +345,7 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
         let firstBuild = !hasAppliedFirstBundle
         let scaleChanged = (abs(appliedFontScale - input.fontScale) > 0.001 || forceReloadAll) && !firstBuild
         let previousIDs = listController.rows.map { $0.id }
+        let newIDs = bundle.models.map { $0.id }
 
         appliedSessionKey = input.sessionKey
         appliedFontScale = input.fontScale
@@ -468,18 +474,12 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
         jumpRunSerial &+= 1
         let runID = jumpRunSerial
         activeJumpTarget = targetID
+        jumpOriginalTargetID = targetID
         input?.onJumpBegan()
 
         jumpPumpTask = Task { @MainActor [weak self] in
             guard let self, let startInput = self.input else { return }
             let sessionAtStart = startInput.sessionKey
-
-            func isValid() -> Bool {
-                guard let input = self.input, !Task.isCancelled, self.jumpRunSerial == runID,
-                      input.sessionKey == sessionAtStart, self.activeJumpTarget == targetID else { return false }
-                if bindingDriven { return input.isJumpBindingActive(targetID) }
-                return true
-            }
 
             var pages = 0
             var noProgressStreak = 0
@@ -487,7 +487,8 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
 
             // 阶段 1：把目标消息加载进 store（若已加载直接跳过）。
             while !startInput.jumpTargetInStore(targetID) {
-                if !isValid() {
+                if !self.isJumpValid(targetID: targetID, sessionAtStart: sessionAtStart,
+                                     runID: runID, bindingDriven: bindingDriven) {
                     await self.finishJumpAborted(targetID: targetID, runID: runID, showError: nil, clearBinding: true)
                     return
                 }
@@ -514,7 +515,8 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
                         return
                     }
                     let loaded = await startInput.jumpLoadOlderPage()
-                    if !isValid() {
+                    if !self.isJumpValid(targetID: targetID, sessionAtStart: sessionAtStart,
+                                         runID: runID, bindingDriven: bindingDriven) {
                         await self.finishJumpAborted(targetID: targetID, runID: runID, showError: nil, clearBinding: true)
                         return
                     }
@@ -541,7 +543,8 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
             let anchor = startInput.jumpResolveAnchor(targetID) ?? targetID
             var visibleInTable = self.listController.rows.contains { $0.id == HMNativeRowID.message(anchor) }
             for _ in 0..<60 where !visibleInTable {
-                if !isValid() {
+                if !self.isJumpValid(targetID: targetID, sessionAtStart: sessionAtStart,
+                                     runID: runID, bindingDriven: bindingDriven) {
                     await self.finishJumpAborted(targetID: targetID, runID: runID, showError: nil, clearBinding: true)
                     return
                 }
@@ -549,7 +552,8 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
                 visibleInTable = self.listController.rows.contains { $0.id == HMNativeRowID.message(anchor) }
             }
 
-            guard isValid() else {
+            guard self.isJumpValid(targetID: targetID, sessionAtStart: sessionAtStart,
+                                   runID: runID, bindingDriven: bindingDriven) else {
                 await self.finishJumpAborted(targetID: targetID, runID: runID, showError: nil, clearBinding: true)
                 return
             }
@@ -567,15 +571,26 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
         }
     }
 
+    @MainActor
+    private func isJumpValid(targetID: UUID, sessionAtStart: String, runID: Int,
+                             bindingDriven: Bool) -> Bool {
+        guard let input = self.input, !Task.isCancelled, self.jumpRunSerial == runID,
+              input.sessionKey == sessionAtStart, self.activeJumpTarget == targetID else { return false }
+        if bindingDriven { return input.isJumpBindingActive(targetID) }
+        return true
+    }
+
     private func cancelJumpPump(notifyBinding: Bool) {
         jumpRunSerial &+= 1
         jumpPumpTask?.cancel()
         jumpPumpTask = nil
         let oldTarget = activeJumpTarget
+        let oldOriginal = jumpOriginalTargetID
         activeJumpTarget = nil
-        if let oldTarget, notifyBinding {
-            input?.clearJumpRequest(oldTarget)
-            input?.onJumpAborted(oldTarget)
+        jumpOriginalTargetID = nil
+        if let clearID = oldOriginal ?? oldTarget {
+            if notifyBinding { input?.clearJumpRequest(clearID) }
+            if notifyBinding, let oldTarget { input?.onJumpAborted(oldTarget) }
         }
     }
 
@@ -587,9 +602,12 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
         let sessionChanged = input?.sessionKey != appliedSessionKey
         jumpPumpTask = nil
         activeJumpTarget = nil
+        let original = jumpOriginalTargetID
+        jumpOriginalTargetID = nil
         input?.onJumpAborted(targetID)
         if clearBinding && !sessionChanged {
-            input?.clearJumpRequest(targetID)
+            input?.clearJumpRequest(original ?? targetID)
+            if original != nil { input?.clearJumpRequest(targetID) }
         }
         if let showError, !sessionChanged, viewIfLoaded?.window != nil {
             let alert = UIAlertController(title: "无法跳转", message: showError, preferredStyle: .alert)
@@ -756,6 +774,9 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
         jumpPumpTask?.cancel()
         jumpPumpTask = nil
         activeJumpTarget = nil
+        let original = jumpOriginalTargetID
+        jumpOriginalTargetID = nil
+        if let original { input?.clearJumpRequest(original) }
         input?.onJumpCompleted(id, atBottom)
         if UIAccessibility.isVoiceOverRunning,
            let cell = listController.tableView.visibleCells.first(where: {

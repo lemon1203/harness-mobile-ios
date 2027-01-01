@@ -338,14 +338,14 @@ enum HMNativeTextMeasurer {
 final class HMNativeRevealLayoutManager: NSLayoutManager {
     var revealedUTF16Length: Int = -1
 
-    private func clippedGlyphRange(_ glyphRange: NSRange) -> NSRange {
-        guard revealedUTF16Length >= 0 else { return glyphRange }
-        let charRange = characterRange(forGlyphRange: glyphRange, actualGlyphRange: nil)
+    private func clippedGlyphRange(_ range: NSRange) -> NSRange {
+        guard revealedUTF16Length >= 0 else { return range }
+        let charRange = characterRange(forGlyphRange: range, actualGlyphRange: nil)
         let lower = charRange.location
         let upper = min(NSMaxRange(charRange), revealedUTF16Length)
         guard lower < upper else { return NSRange(location: 0, length: 0) }
-        return glyphRange(forCharacterRange: NSRange(location: lower, length: upper - lower),
-                          actualCharacterRange: nil)
+        return self.glyphRange(forCharacterRange: NSRange(location: lower, length: upper - lower),
+                               actualCharacterRange: nil)
     }
 
     override func drawGlyphs(forGlyphRange glyphsToShow: NSRange, at origin: CGPoint) {
@@ -356,11 +356,10 @@ final class HMNativeRevealLayoutManager: NSLayoutManager {
 
     override func fillBackgroundRectArray(_ rectArray: UnsafePointer<CGRect>,
                                           count rectCount: Int,
-                                          forGlyphRange glyphRange: NSRange,
-                                          color: UIColor) {
-        let clipped = clippedGlyphRange(glyphRange)
-        guard clipped.length > 0 else { return }
-        super.fillBackgroundRectArray(rectArray, count: rectCount, forGlyphRange: clipped, color: color)
+                                          forCharacterRange charRange: NSRange,
+                                          color color: UIColor) {
+        super.fillBackgroundRectArray(rectArray, count: rectCount,
+                                      forCharacterRange: charRange, color: color)
     }
 }
 

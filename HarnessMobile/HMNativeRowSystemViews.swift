@@ -66,7 +66,7 @@ final class HMNativeBadgeView: UIView {
         textLabel.numberOfLines = 1
         textLabel.textAlignment = .center
         addSubview(textLabel)
-        isAccessibilityHidden = true
+        accessibilityElementsHidden = true
         clipsToBounds = true
     }
 
@@ -730,7 +730,7 @@ final class HMNativeHistoryBarView: UIView {
     }
 
     private func hideAll(except visible: [UIView]) {
-        let visibleSet = Set(ObjectIdentifier(visible))
+        let visibleSet = Set(visible.map { ObjectIdentifier($0) })
         for view in subviews where !visibleSet.contains(ObjectIdentifier(view)) {
             view.frame = .zero
         }
@@ -762,7 +762,7 @@ final class HMNativeRunningStatusView: UIView {
         statusLabel.textColor = HMNativeSystemPalette.runningBase
         divider.backgroundColor = HMNativePalette.hairline
         divider.isUserInteractionEnabled = false
-        divider.isAccessibilityHidden = true
+        divider.accessibilityElementsHidden = true
 
         addSubview(glyphView)
         addSubview(statusLabel)

@@ -206,6 +206,8 @@ struct HMNativeTimelineRepresentable<Store: ConversationStoreProtocol>: UIViewCo
     let commandRequest: HMChatListCommandRequest?
     let headerReveal: HMChatHeaderReveal?
     let emptyStateContent: AnyView
+    let onCopyMessageText: (ChatMessage) -> Void
+    let onOpenSessionImage: (ChatImageAttachment) -> Void
     let jumpBinding: Binding<UUID?>?
     let onFollowBottomChange: (Bool) -> Void
     let onScrollingChange: (Bool) -> Void
@@ -362,11 +364,11 @@ struct HMNativeTimelineRepresentable<Store: ConversationStoreProtocol>: UIViewCo
             imageData: imageData,
             copyMessage: { id in
                 guard let message = currentStore.messages.first(where: { $0.id == id }) else { return }
-                self.copyMessageText(message)
+                onCopyMessageText(message)
             },
             openImage: { imageID, _ in
                 guard let attachment = attachmentByImageID[imageID] else { return }
-                self.openSessionImage(attachment)
+                onOpenSessionImage(attachment)
             },
             setFlag: { key, value in currentDisclosure.setFlag(value, for: key) },
             setChoice: { key, value in currentDisclosure.setChoice(value, for: key) },
@@ -440,6 +442,8 @@ extension ChatView {
             effectiveReduceMotion: reduceMotion || settings.typewriterSpeed.isInstant,
             commandRequest: uikitCommandRequest, headerReveal: headerReveal,
             emptyStateContent: emptyContent,
+            onCopyMessageText: { self.copyMessageText($0) },
+            onOpenSessionImage: { self.openSessionImage($0) },
             jumpBinding: jumpMessageID,
             onFollowBottomChange: { self.followBottom = $0 },
             onScrollingChange: { self.isTimelineScrolling = $0 },

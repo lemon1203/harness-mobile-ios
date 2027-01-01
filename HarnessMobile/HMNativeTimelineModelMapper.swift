@@ -362,7 +362,7 @@ enum HMNativeTimelineModelMapper {
                 return [systemSection(system, scale: env.fontScale)]
             case .message(let richMessage):
                 if richMessage.role == .user {
-                    return richUserSections(richMessage, input: input, env: env,
+                    return richUserSections(message: richMessage, input: input, env: env,
                                             disclosure: disclosure, width: width)
                 }
                 return richAssistantSections(

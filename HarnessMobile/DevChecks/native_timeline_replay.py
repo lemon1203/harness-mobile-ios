@@ -499,6 +499,19 @@ def main() -> int:
           "configureCell injects sectionViewUpdater before configure and still replays reveal",
           f"updater@{upd_idx}, configure@{cfg_idx}, reveal@{reveal_idx}")
 
+    # fontScale：controller 暴露注入属性；所有 HMNativeRowHeightCalculator.layout 调用必须带 fontScale，
+    # 预计算/缓存命中必须校验 fontScale，避免字号≠1 时行高按 1 测量而视图按实际 scale 渲染。
+    check("var fontScale: CGFloat = 1" in flat_controller,
+          "controller exposes fontScale injection")
+    layout_calls = re.findall(r"HMNativeRowHeightCalculator\.layout\([^)]*\)", re.sub(r"\s+", " ", vc_code))
+    check(len(layout_calls) >= 3 and all("fontScale: fontScale" in call for call in layout_calls),
+          "all controller layout calls pass fontScale",
+          f"calls={len(layout_calls)}")
+    check("abs(precomputed.fontScale - fontScale) <= 0.0001" in flat_controller
+          and "abs(cached.fontScale - fontScale) <= 0.0001" in flat_controller
+          and "abs(pre.fontScale - fontScale) <= 0.0001" in flat_controller,
+          "precomputed/layoutsByID hits validate fontScale")
+
     def case_segment(body: str, label: str) -> str:
         marker = "case ." + label + ":"
         start = body.find(marker)

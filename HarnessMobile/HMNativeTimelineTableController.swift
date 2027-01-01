@@ -127,6 +127,8 @@ final class HMNativeTimelineTableController: UIViewController, UITableViewDataSo
     var revealApplier: ((UIView, HMNativeRowSection.Payload, [String: Int]?) -> Void)?
     /// 空态行（sections 为空）的宿主视图工厂：HMNativeRowCell 在 emptyStateViewportHeight>0.5 且 sectionFrames 为空时使用；未注入则 cell 放透明占位。
     var emptyStateViewFactory: ((UUID?, @escaping (HMNativeRowAction) -> Void) -> UIView?)?
+    /// 字号缩放（Host applyInput 注入）：行高测量与 section 视图渲染必须同一 scale；预计算/缓存按此校验。
+    var fontScale: CGFloat = 1
     /// 拖动开始时收起键盘（旧 141 行为；桥接可关）。
     var dismissKeyboardOnDrag = true
     /// 惯性减速期间允许“布局中性”的纯插入（视觉不动）；关闭后一律等停稳再提交。
@@ -647,13 +649,15 @@ final class HMNativeTimelineTableController: UIViewController, UITableViewDataSo
             return makeEmptyStateLayout(for: row, viewportWidth: viewportWidth)
         }
         if let precomputed, precomputed.model.id == row.id,
-           abs(precomputed.viewportWidth - viewportWidth) <= 0.5 {
+           abs(precomputed.viewportWidth - viewportWidth) <= 0.5,
+           abs(precomputed.fontScale - fontScale) <= 0.0001 {
             return precomputed
         }
-        if allowCached, !force, let cached = layoutsByID[row.id] {
+        if allowCached, !force, let cached = layoutsByID[row.id],
+           abs(cached.fontScale - fontScale) <= 0.0001 {
             return cached
         }
-        return HMNativeRowHeightCalculator.layout(model: row, viewportWidth: viewportWidth)
+        return HMNativeRowHeightCalculator.layout(model: row, viewportWidth: viewportWidth, fontScale: fontScale)
     }
 
     /// 空态行高 = max(可用视口高, 自然高)；HMNativeRowHeightCalculator 对 emptyStateViewportHeight>0 直接采用该值，
@@ -666,7 +670,7 @@ final class HMNativeTimelineTableController: UIViewController, UITableViewDataSo
             contentVisualOffsetY: row.contentVisualOffsetY, sections: row.sections,
             emptyStateViewportHeight: effective
         )
-        return HMNativeRowHeightCalculator.layout(model: model, viewportWidth: viewportWidth)
+        return HMNativeRowHeightCalculator.layout(model: model, viewportWidth: viewportWidth, fontScale: fontScale)
     }
 
     /// 旧 rows 是否为 newRows 的保序子序列（只插入、不删除/重排）。
@@ -1055,10 +1059,11 @@ final class HMNativeTimelineTableController: UIViewController, UITableViewDataSo
             let layout: HMNativeRowLayout
             if id == .emptyState {
                 layout = makeEmptyStateLayout(for: row, viewportWidth: width)
-            } else if let pre = update.precomputed, pre.model.id == id, abs(pre.viewportWidth - width) <= 0.5 {
+            } else if let pre = update.precomputed, pre.model.id == id, abs(pre.viewportWidth - width) <= 0.5,
+                      abs(pre.fontScale - fontScale) <= 0.0001 {
                 layout = pre
             } else {
-                layout = HMNativeRowHeightCalculator.layout(model: row, viewportWidth: width)
+                layout = HMNativeRowHeightCalculator.layout(model: row, viewportWidth: width, fontScale: fontScale)
             }
             if abs(layout.rowHeight - newLayouts[idx].rowHeight) > 0.5 {
                 heightChangedIndices.append(idx)

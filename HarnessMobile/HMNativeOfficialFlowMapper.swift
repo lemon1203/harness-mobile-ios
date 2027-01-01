@@ -80,7 +80,7 @@ enum HMNativeOfficialFlowMapper {
         for item in items {
             switch item {
             case .group(let group):
-                let model = processGroup(group, timelineIsOpen: timelineIsOpen,
+                let model = processGroup(group: group, timelineIsOpen: timelineIsOpen,
                                          stepDeferCollapse: stepDeferCollapse, policy: policy,
                                          disclosureScope: disclosureScope, disclosure: disclosure,
                                          contentWidth: contentWidth, scale: scale,
@@ -88,7 +88,7 @@ enum HMNativeOfficialFlowMapper {
                 sections.append(HMNativeRowSection(id: "\(idPrefix)-\(item.id)", payload: .flowItem(.group(model))))
 
             case .retry(let chain):
-                let model = retryRow(chain, disclosureScope: disclosureScope,
+                let model = retryRow(chain: chain, disclosureScope: disclosureScope,
                                      disclosure: disclosure, now: now)
                 sections.append(HMNativeRowSection(id: "\(idPrefix)-\(item.id)", payload: .flowItem(.retry(model))))
 
@@ -151,12 +151,12 @@ enum HMNativeOfficialFlowMapper {
         for entry in group.members {
             switch entry {
             case .reasoning(let step):
-                members.append(reasoningMember(step, turnOpen: timelineIsOpen, policy: policy,
+                members.append(reasoningMember(step: step, turnOpen: timelineIsOpen, policy: policy,
                                                disclosureScope: disclosureScope, disclosure: disclosure,
                                                contentWidth: contentWidth, scale: scale,
                                                documentCache: documentCache))
             case .tool(let record):
-                members.append(toolMember(record, policy: policy,
+                members.append(toolMember(record: record, policy: policy,
                                           disclosureScope: disclosureScope, disclosure: disclosure,
                                           contentWidth: contentWidth, scale: scale))
             case .context(let context):
@@ -556,7 +556,7 @@ enum HMNativeOfficialFlowMapper {
             id: messageKey,
             headline: headline,
             timingText: nil,
-            summaryTintKind: isRunning ? nil : (isFailed ? .error : .success),
+            summaryTintKind: isRunning ? nil : (isFailed ? .error : nil),
             isSuccessTint: !isRunning && !isFailed,
             isInteractive: isInteractive,
             isExpanded: isExpanded,

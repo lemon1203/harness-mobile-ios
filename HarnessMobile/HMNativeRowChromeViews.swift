@@ -10,7 +10,7 @@ import UIKit
 
 /// 模板 SF Symbol 图标（tint 在使用处设置）。
 enum HMNativeChromeIcon {
-    static func image(_ systemName: String, size: CGFloat, weight: UIFont.Weight) -> UIImage? {
+    static func image(_ systemName: String, size: CGFloat, weight: UIImage.SymbolWeight) -> UIImage? {
         let config = UIImage.SymbolConfiguration(pointSize: size, weight: weight)
         return UIImage(systemName: systemName, withConfiguration: config)
     }
@@ -122,7 +122,7 @@ final class HMNativeImageGridView: UIView {
         }
     }
 
-    override func prepareForReuse() {
+    func prepareForReuse() {
         subviews.forEach { $0.removeFromSuperview() }
         imageViews.removeAll()
         placeholders.removeAll()
@@ -147,7 +147,7 @@ final class HMNativeImageGridView: UIView {
         imageView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         imageView.contentMode = singleMode ? .scaleAspectFit : .scaleAspectFill
         imageView.clipsToBounds = true
-        imageView.accessibilityHidden = true
+        imageView.accessibilityElementsHidden = true
         cell.addSubview(imageView)
         imageViews[item.id] = imageView
         states[item.id] = item.state
@@ -237,7 +237,7 @@ final class HMNativeImageGridView: UIView {
             bg.contentMode = .scaleAspectFill
             bg.clipsToBounds = true
             bg.alpha = 0.45
-            bg.accessibilityHidden = true
+            bg.accessibilityElementsHidden = true
             tile.addSubview(bg)
         }
 
@@ -414,7 +414,9 @@ final class HMNativeUserBubbleView: UIView {
 
     /// 入参 rect 必须从 (0,0) 起算（layer.frame = background.bounds）。
     private func bubblePath(in bounds: CGRect) -> CGPath {
-        let radii = layout?.cornerRadii ?? (18, 18, 6, 18)
+        // 显式带标签类型：无标签字面量 fallback 会把 ?? 结果推断成无标签 tuple，成员访问编译错。
+        let radii: (topLeading: CGFloat, bottomLeading: CGFloat, bottomTrailing: CGFloat, topTrailing: CGFloat)
+            = layout?.cornerRadii ?? (18, 18, 6, 18)
         // 四角半径不同（18/18/6/18）：逐角绘制，不能用 layer.cornerRadius。
         let path2 = UIBezierPath()
         let topLeft = radii.topLeading
@@ -438,7 +440,7 @@ final class HMNativeUserBubbleView: UIView {
         return path2.cgPath
     }
 
-    override func prepareForReuse() {
+    func prepareForReuse() {
         subviews.forEach { $0.removeFromSuperview() }
         bubbleShapeLayer?.removeFromSuperlayer()
         bubbleBackground = nil
@@ -513,16 +515,19 @@ final class HMNativeFooterView: UIView {
         }
 
         // 时间文本：12pt medium monospacedDigit tertiary（与 AssistantTurnFooter.swift:167-170 对齐）。
-        let time = UILabel()
-        time.text = model.clockText
-        time.font = UIFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
-        time.textColor = HMNativePalette.textTertiary
-        time.isUserInteractionEnabled = false
-        let timeSize = model.clockText.size(withAttributes: [.font: time.font])
-        time.frame = CGRect(x: 0, y: (frame.height - ceil(timeSize.height)) / 2,
-                            width: ceil(timeSize.width), height: ceil(timeSize.height))
-        addSubview(time)
-        timeLabel = time
+        // copyOnly 行（hasTurnFooter == false，footer==nil）不画时间，避免伪造 Date()（模型契约）。
+        if model.hasTurnFooter {
+            let time = UILabel()
+            time.text = model.clockText
+            time.font = UIFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+            time.textColor = HMNativePalette.textTertiary
+            time.isUserInteractionEnabled = false
+            let timeSize = model.clockText.size(withAttributes: [.font: time.font])
+            time.frame = CGRect(x: 0, y: (frame.height - ceil(timeSize.height)) / 2,
+                                width: ceil(timeSize.width), height: ceil(timeSize.height))
+            addSubview(time)
+            timeLabel = time
+        }
 
         applyRevealState(model.revealed)
     }
@@ -611,7 +616,7 @@ final class HMNativeFooterView: UIView {
         accessibilityElementsHidden = !revealed
     }
 
-    override func prepareForReuse() {
+    func prepareForReuse() {
         subviews.forEach { $0.removeFromSuperview() }
         model = nil
         rowMessageID = nil
@@ -657,7 +662,7 @@ final class HMNativeMetadataView: UIView {
         textView = view
     }
 
-    override func prepareForReuse() {
+    func prepareForReuse() {
         subviews.forEach { $0.removeFromSuperview() }
         textView = nil
     }
@@ -734,7 +739,7 @@ final class HMNativeUnsupportedView: UIView {
         }
     }
 
-    override func prepareForReuse() {
+    func prepareForReuse() {
         subviews.forEach { $0.removeFromSuperview() }
     }
 }

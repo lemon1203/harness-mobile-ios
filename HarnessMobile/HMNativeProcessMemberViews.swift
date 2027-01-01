@@ -250,6 +250,8 @@ final class HMNativeNoticeRowView: UIView {
         dotView.backgroundColor = dotColor(for: model.kind)
         for label in textLabels { label.removeFromSuperview() }
         textLabels.removeAll()
+        noticeCachedHeights = []
+        noticeCacheWidth = -1
         var combined = ""
         func appendLabel(_ attr: NSAttributedString) {
             let label = UILabel()
@@ -530,6 +532,7 @@ final class HMNativeProcessMemberView: UIView {
     }
 
     private var model: HMNativeProcessMemberModel?
+    private var rowMessageID: UUID?
     private var action: ((HMNativeRowAction) -> Void)?
     private let headerControl = HMNativeActionControl()
     private let iconView = UIImageView()
@@ -571,14 +574,18 @@ final class HMNativeProcessMemberView: UIView {
         }
     }
 
-    func configure(_ model: HMNativeProcessMemberModel, action: @escaping (HMNativeRowAction) -> Void) {
+    func configure(_ model: HMNativeProcessMemberModel,
+                   rowMessageID: UUID? = nil,
+                   action: @escaping (HMNativeRowAction) -> Void) {
         self.model = model
+        self.rowMessageID = rowMessageID
         self.action = action
         applyModel()
     }
 
     func prepareForReuse() {
         model = nil
+        rowMessageID = nil
         action = nil
         shimmer.prepareForReuse()
         spinner.stopAnimating()
@@ -633,7 +640,8 @@ final class HMNativeProcessMemberView: UIView {
         // 正文：仅 expanded 时展示（骨架契约）；member 缩进只在这一处加（body 容器 x=24）。
         if model.expanded, Self.bodyExtra(model.body) > 0 {
             bodyView.isHidden = false
-            bodyView.configure(model.body, stepID: model.id, turn: model.turn) { [weak self] rowAction in
+            bodyView.configure(model.body, stepID: model.id, turn: model.turn,
+                               rowMessageID: rowMessageID) { [weak self] rowAction in
                 self?.action?(rowAction)
             }
         } else {
@@ -704,6 +712,7 @@ final class HMNativeProcessGroupView: UIView {
     }
 
     private var model: HMNativeProcessGroupModel?
+    private var rowMessageID: UUID?
     private var action: ((HMNativeRowAction) -> Void)?
     private let headerControl = HMNativeActionControl()
     private let headerIcon = UIImageView()
@@ -767,14 +776,18 @@ final class HMNativeProcessGroupView: UIView {
         group.bodyIsFlat || (group.showsHeader && group.expanded)
     }
 
-    func configure(_ model: HMNativeProcessGroupModel, action: @escaping (HMNativeRowAction) -> Void) {
+    func configure(_ model: HMNativeProcessGroupModel,
+                   rowMessageID: UUID? = nil,
+                   action: @escaping (HMNativeRowAction) -> Void) {
         self.model = model
+        self.rowMessageID = rowMessageID
         self.action = action
         applyModel()
     }
 
     func prepareForReuse() {
         model = nil
+        rowMessageID = nil
         action = nil
         headerShimmer.prepareForReuse()
         for member in memberViews { member.prepareForReuse() }
@@ -825,7 +838,7 @@ final class HMNativeProcessGroupView: UIView {
             let height = HMNativeProcessMemberView.contentHeight(for: memberModel)
             let member = HMNativeProcessMemberView(frame: CGRect(x: 0, y: y, width: memberWidth, height: height))
             member.fontScale = fontScale
-            member.configure(memberModel) { [weak self] rowAction in
+            member.configure(memberModel, rowMessageID: rowMessageID) { [weak self] rowAction in
                 self?.action?(rowAction)
             }
             membersContent.addSubview(member)
