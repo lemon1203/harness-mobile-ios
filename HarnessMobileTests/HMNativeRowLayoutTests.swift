@@ -53,10 +53,10 @@ final class HMNativeRowLayoutTests: XCTestCase {
                                              images: nil, maxBubbleWidth: 280)
     }
 
-    private func imageGrid(count: Int) -> HMNativeImageGridLayout {
+    private func imageGrid(count: Int, maxGridWidth: CGFloat = 260) -> HMNativeImageGridLayout {
         let items = (0..<count).map { imageItem("img-\($0)", width: 1200, height: 900, state: .loading) }
         return HMNativeImageGridLayout.make(items: items, isUser: false, expanded: false,
-                                            maxGridWidth: 260)
+                                            maxGridWidth: maxGridWidth)
     }
 
     private func processGroup() -> HMNativeProcessGroupModel {
@@ -84,7 +84,8 @@ final class HMNativeRowLayoutTests: XCTestCase {
                                         expanded: true, isFailed: false, isStopped: false))),
             HMNativeRowSection(id: "md", payload: .markdown(doc, isStreaming: false)),
             HMNativeRowSection(id: "bubble", payload: .userBubble(userBubble(text: "用户气泡消息，带图片与多行文本用于固定高度校验。"))),
-            HMNativeRowSection(id: "images", payload: .images(imageGrid(count: 3), isUser: false)),
+            // 海报/助手图片网格在真实 mapper 里以内容列宽为 maxGridWidth，铺满 section 宽度。
+            HMNativeRowSection(id: "images", payload: .images(imageGrid(count: 3, maxGridWidth: contentWidth), isUser: false)),
             HMNativeRowSection(id: "flow", payload: .flowItem(.group(processGroup()))),
             HMNativeRowSection(id: "footer", payload: .footer(footer())),
             HMNativeRowSection(id: "bar", payload: .historyBar(

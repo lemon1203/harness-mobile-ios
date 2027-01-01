@@ -591,6 +591,18 @@ def main() -> int:
         f"hits={forbidden_test_deps}",
     )
 
+    # build 142 真机 P0：空态 SwiftUI hosting VC 的 view 会被挂进表格 cell，属于 listController 的视图层级；
+    # UIKit 要求子 VC 的 parent 必须是实际承载其视图的 VC（listController），否则空会话首屏直接
+    # "child view controller should have parent view controller" 崩溃。此不变量防回归。
+    host_code = read(ROOT / "HarnessMobile" / "HMNativeTimelineHostViewController.swift")
+    check(
+        "listController.addChild(hosting)" in host_code
+        and "hosting.didMove(toParent: listController)" in host_code
+        and not re.search(r"(?m)^\s*addChild\(hosting\)", host_code)
+        and not re.search(r"hosting\.didMove\(toParent:\s*self\)", host_code),
+        "empty-state hosting VC is parented to listController (not host VC) to satisfy UIKit containment",
+    )
+
     # 明确本脚本的边界：它不是编译器，也不是布局运行时。
     print("--")
     print("Scope note: source-contract replay only; Swift compile and UIKit layout need the XCTest CI job.")
