@@ -214,6 +214,9 @@ final class HMNativeTimelineTableController: UIViewController, UITableViewDataSo
     var drainRetryScheduled = false
     var isPerformingInternalUpdate = false
     var settleScheduled = false
+    /// 历史页加载完成后的自动续拉泵（近顶时继续补页）与本次手势最多连续补页数。
+    var prefetchPumpScheduled = false
+    var consecutiveHistoryPages = 0
     var lastOffsetY: CGFloat = 0
 
     /// 程序化滚动动画（回底/状态栏回顶/VO 翻页）的唯一所有者；state/存在性即“程序化动画中”。
@@ -411,6 +414,19 @@ final class HMNativeTimelineTableController: UIViewController, UITableViewDataSo
         for cell in tableView.visibleCells {
             guard let rowCell = cell as? HMNativeRowCell, rowCell.representedRowID == targetRowID else { continue }
             rowCell.applyReveal(reveal, sectionID: sectionID)
+        }
+    }
+
+    /// 清除某个已不再由协调器揭示的消息的缓存快照，并把可见 markdown 容器恢复全显。
+    /// 防止静止/被淘汰/整段完成的消息被旧的部分揭示字典长期遮住（表现为大块空白或只露前几字）。
+    func clearCachedReveal(messageID: UUID) {
+        guard revealByMessage[messageID] != nil else { return }
+        revealByMessage.removeValue(forKey: messageID)
+        guard isViewLoaded else { return }
+        let targetRowID = HMNativeRowID.message(messageID)
+        for cell in tableView.visibleCells {
+            guard let rowCell = cell as? HMNativeRowCell, rowCell.representedRowID == targetRowID else { continue }
+            rowCell.applyReveal(nil, sectionID: nil)
         }
     }
 

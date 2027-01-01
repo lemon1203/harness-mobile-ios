@@ -645,7 +645,10 @@ final class HMNativeHistoryBarView: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
         guard let model, bounds.width > 0, bounds.height > 0 else {
-            for view in subviews { view.frame = .zero }
+            for view in subviews {
+                view.isHidden = true
+                view.frame = .zero
+            }
             return
         }
         let centerX = bounds.width / 2
@@ -731,8 +734,10 @@ final class HMNativeHistoryBarView: UIView {
 
     private func hideAll(except visible: [UIView]) {
         let visibleSet = Set(visible.map { ObjectIdentifier($0) })
-        for view in subviews where !visibleSet.contains(ObjectIdentifier(view)) {
-            view.frame = .zero
+        for view in subviews {
+            let show = visibleSet.contains(ObjectIdentifier(view))
+            view.isHidden = !show
+            if !show { view.frame = .zero }
         }
     }
 }

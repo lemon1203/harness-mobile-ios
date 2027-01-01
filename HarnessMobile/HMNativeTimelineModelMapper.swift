@@ -1,4 +1,5 @@
 import Foundation
+import ImageIO
 import UIKit
 
 // HMNativeTimelineModelMapper.swift — 非泛型时间线行映射主入口（不引用 Store 泛型、不 import SwiftUI）。
@@ -639,8 +640,12 @@ enum HMNativeTimelineModelMapper {
             if attachment.failed { state = .unavailable }
             else if attachment.isLoading { state = .loading }
             else { state = .ready }
+            // 发送瞬间 attachment.width/height 还是 nil（ChatImageAttachment.local）：若不从数据读真实像素尺寸，
+            // 单图首帧会按 4:3 默认框测量，竖屏截图被缩得很小；切会话后从历史拿到宽高才“变正常”。
+            let dims = resolvedPixelSize(width: attachment.width, height: attachment.height,
+                                         data: attachment.data, fallback: nil)
             return HMNativeImageItem(
-                id: attachment.id, pixelWidth: attachment.width, pixelHeight: attachment.height,
+                id: attachment.id, pixelWidth: dims.width, pixelHeight: dims.height,
                 name: attachment.name, mediaType: attachment.mediaType, bytes: attachment.bytes, state: state)
         }
     }
@@ -652,10 +657,35 @@ enum HMNativeTimelineModelMapper {
             else if image.localLoading { state = .loading }
             else if image.uiImage != nil { state = .ready }
             else { state = .unavailable }
+            let fallback: (Int, Int)? = image.uiImage.map { ui in
+                (max(1, Int((ui.size.width * ui.scale).rounded())),
+                 max(1, Int((ui.size.height * ui.scale).rounded())))
+            }
+            let dims = resolvedPixelSize(width: image.width, height: image.height,
+                                         data: nil, fallback: fallback)
             return HMNativeImageItem(
-                id: image.id, pixelWidth: image.width, pixelHeight: image.height,
+                id: image.id, pixelWidth: dims.width, pixelHeight: dims.height,
                 name: image.name, mediaType: image.mediaType, bytes: image.bytes, state: state)
         }
+    }
+
+    /// 解析图片真实像素尺寸（优先元数据，其次原始数据 ImageIO 头部，再次调用方提供的 fallback）。
+    /// 仅读头部属性，不做完整解码；用于首帧固定外框与气泡/网格高度和后续真实比例一致。
+    private static func resolvedPixelSize(width: Int?, height: Int?, data: Data?,
+                                          fallback: (Int, Int)?) -> (width: Int?, height: Int?) {
+        if let w = width, let h = height, w > 0, h > 0 { return (w, h) }
+        if let data, !data.isEmpty,
+           let source = CGImageSourceCreateWithData(data as CFData, nil),
+           let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] {
+            var w = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
+            var h = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
+            if let raw = (props[kCGImagePropertyOrientation] as? NSNumber)?.intValue, (5...8).contains(raw) {
+                swap(&w, &h)
+            }
+            if w > 0, h > 0 { return (w, h) }
+        }
+        if let fallback { return (fallback.0, fallback.1) }
+        return (width, height)
     }
 
     // MARK: 活动组 section 包装

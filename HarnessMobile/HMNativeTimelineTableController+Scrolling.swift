@@ -29,6 +29,7 @@ extension HMNativeTimelineTableController {
             isUserScrolling: isUserScrolling,
             isUserTracking: isViewLoaded && tableView.isTracking,
             canLoadOlder: canLoadOlderHistory,
+            canManualLoadOlder: hasMoreHistory,
             isJumping: jumpSession != nil,
             isInitialLanding: initialPinPending,
             prefetchArmed: policy.prefetchArmed,
@@ -137,6 +138,7 @@ extension HMNativeTimelineTableController {
     }
 
     func handleRetryLoadOlder() {
+        consecutiveHistoryPages = 0
         let now = Date().timeIntervalSinceReferenceDate
         policy.noteManualPrefetchRetry(now: now)
         delegate?.requestOlderHistory(manual: true)
@@ -473,6 +475,33 @@ extension HMNativeTimelineTableController {
         executePolicyCommands(commands, allowPin: false)
     }
 
+    /// 历史页加载完成后回写策略（允许空页继续泵、错误暂停、到底标记），并启动一次近顶续拉。
+    func reportHistoryLoadOutcome(hasError: Bool, hasMore: Bool, allowPump: Bool = true) {
+        let now = Date().timeIntervalSinceReferenceDate
+        // addedRows: true：页面即使没有新增可见行，也继续由泵补下一页；错误/到底由 hasError/hasMore 处理。
+        policy.notePrefetchCompleted(addedRows: true, hasError: hasError, hasMore: hasMore, now: now)
+        consecutiveHistoryPages += 1
+        if allowPump { schedulePrefetchPumpIfNeeded() }
+    }
+
+    /// 每次用户手势最多连续自动补 8 页；防止极端“每页几乎无可见内容”时无限拉历史。
+    func resetHistoryPumpBudget() {
+        consecutiveHistoryPages = 0
+    }
+
+    /// 历史页到达后，若用户仍停在近顶跑道内，等策略节流窗口过去再评估一次自动预取；
+    /// 这样一次上翻/下拉可以连续补齐多页，而不是每页都需要再拉一次。
+    func schedulePrefetchPumpIfNeeded() {
+        guard consecutiveHistoryPages < 8, !prefetchPumpScheduled else { return }
+        prefetchPumpScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(420)) { [weak self] in
+            guard let self else { return }
+            self.prefetchPumpScheduled = false
+            guard !self.isUserScrolling, self.activeAnimator == nil, self.jumpSession == nil else { return }
+            self.evaluatePrefetchIfNeeded()
+        }
+    }
+
     // MARK: - Settle（拖动/惯性/动画结束后的唯一收口；幂等）
 
     func scheduleSettle() {
@@ -510,6 +539,7 @@ extension HMNativeTimelineTableController {
     // MARK: - UIScrollViewDelegate
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        consecutiveHistoryPages = 0
         clearInitialPinPending()
         // 拖动取消正在等待的跳转（目标未到）与排队中的跳转命令。
         if jumpSession != nil {

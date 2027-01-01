@@ -34,6 +34,8 @@ struct HMChatScrollPolicy: Equatable, Sendable {
         /// 手指正在屏幕上跟踪（区别于惯性），用于下拉武装。
         var isUserTracking: Bool
         var canLoadOlder: Bool
+        /// 手动下拉是否允许尝试补页：默认沿用 canLoadOlder；原生路径在有历史但暂时报错/忙时可单独放行重试。
+        var canManualLoadOlder: Bool? = nil
         var isJumping: Bool
         var isInitialLanding: Bool
         var prefetchArmed: Bool
@@ -48,6 +50,7 @@ struct HMChatScrollPolicy: Equatable, Sendable {
              isUserScrolling: Bool = false,
              isUserTracking: Bool = false,
              canLoadOlder: Bool = true,
+             canManualLoadOlder: Bool? = nil,
              isJumping: Bool = false,
              isInitialLanding: Bool = false,
              prefetchArmed: Bool = false,
@@ -61,6 +64,7 @@ struct HMChatScrollPolicy: Equatable, Sendable {
             self.isUserScrolling = isUserScrolling
             self.isUserTracking = isUserTracking
             self.canLoadOlder = canLoadOlder
+            self.canManualLoadOlder = canManualLoadOlder
             self.isJumping = isJumping
             self.isInitialLanding = isInitialLanding
             self.prefetchArmed = prefetchArmed
@@ -183,7 +187,7 @@ struct HMChatScrollPolicy: Equatable, Sendable {
             Self.pullOverscroll(offsetY: m.offsetY, contentHeight: m.contentHeight,
                                 boundsHeight: m.boundsHeight, insetTop: m.insetTop, insetBottom: m.insetBottom)
         )
-        let pullAllowed = m.canLoadOlder && m.isUserTracking
+        let pullAllowed = (m.canManualLoadOlder ?? m.canLoadOlder) && m.isUserTracking
         if overscroll >= Self.manualPullThreshold, pullAllowed {
             if !pullArmed {
                 pullArmed = true

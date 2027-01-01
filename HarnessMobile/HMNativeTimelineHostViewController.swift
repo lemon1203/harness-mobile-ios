@@ -358,6 +358,10 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
                                                     isStreaming: isStreaming, isTail: isTail, now: now)
                     let afterSettled = revealCoordinator.isSettled(messageID)
                     revealSettledByID[messageID] = afterSettled
+                    if revealCoordinator.revealState(for: messageID) == nil {
+                        // 已落定/未跟踪：清掉控制器里可能残留的部分揭示快照，避免旧消息被永久遮住。
+                        listController.clearCachedReveal(messageID: messageID)
+                    }
                     if beforeSettled != afterSettled { settledDeltaIDs.append(messageID) }
                     break
                 }
@@ -692,9 +696,18 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
         } else {
             guard input.hasMoreHistory else { return }
         }
+        let sessionAtStart = input.sessionKey
         historyLoadTask = Task { @MainActor [weak self] in
-            _ = await input.loadOlderPageAsync(manual)
-            self?.historyLoadTask = nil
+            let loaded = await input.loadOlderPageAsync(manual)
+            guard let self else { return }
+            self.historyLoadTask = nil
+            guard self.input?.sessionKey == sessionAtStart else { return }
+            let hasMore = input.jumpHasMoreHistory()
+            let reason = input.jumpErrorReason() ?? ""
+            // 只有 store 明确写入错误才算失败；busy/取消/无进展的空页不要误判成错误去暂停自动续拉。
+            let hasError = !reason.isEmpty
+            self.listController.reportHistoryLoadOutcome(hasError: hasError, hasMore: hasMore,
+                                                         allowPump: loaded)
         }
     }
 
@@ -870,7 +883,10 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
         }
     }
 
-    func requestOlderHistory(manual: Bool) { runHistoryLoad(manual: manual) }
+    func requestOlderHistory(manual: Bool) {
+        if manual { listController.resetHistoryPumpBudget() }
+        runHistoryLoad(manual: manual)
+    }
     func didChangePullArmed(_ armed: Bool) { input?.onPullArmedChange(armed) }
     func requestLoadForJump(id: UUID) {
         if activeJumpTarget != id { startJumpFlow(targetID: id, bindingDriven: input?.isJumpBindingActive(id) ?? false) }
@@ -992,7 +1008,7 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
             presentCompactionSheet(text: text)
 
         case .loadOlderHistory:
-            runHistoryLoad(manual: true)
+            requestOlderHistory(manual: true)
 
         case .retryLoadOlderHistory:
             listController.executeExternalCommand(.retryLoadOlder)

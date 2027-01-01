@@ -158,7 +158,8 @@ final class HMNativeImageGridView: UIView {
 
         let currentImage = imageProvider?(item)
         imageView.image = currentImage
-        placeholder.isHidden = currentImage != nil && item.state == .ready
+        // 未拿到图前一律显示占位（.ready 也可能在异步解码/解码失败中）；否则空白图片框会被误认为漏渲染。
+        placeholder.isHidden = currentImage != nil
 
         let tap = HMNativeChromeButton(frame: cell.bounds)
         tap.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -178,7 +179,8 @@ final class HMNativeImageGridView: UIView {
         container.backgroundColor = HMNativePalette.surfaceMuted
 
         switch item.state {
-        case .loading:
+        case .loading, .ready:
+            // .ready 但 imageProvider 暂未返回图（异步解码中/解码失败）：先显示加载占位，image 到达后隐藏。
             let spinner = UIActivityIndicatorView(style: .medium)
             spinner.color = HMNativePalette.textTertiary
             spinner.frame = CGRect(x: (bounds.width - 20) / 2, y: (bounds.height - 20) / 2, width: 20, height: 20)
@@ -216,8 +218,6 @@ final class HMNativeImageGridView: UIView {
             }
             container.accessibilityLabel = "历史图片暂不可用"
 
-        case .ready:
-            container.isHidden = true
         }
         return container
     }

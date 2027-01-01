@@ -656,6 +656,40 @@ def main() -> int:
         "(columnWidth - thumb) / 2" in rowmodel_raw,
         "assistant 3-column image grid centers 80pt tiles within LazyVGrid flexible columns",
     )
+    policy_raw = read(HM / "HMChatTimelinePolicy.swift")
+    controller_raw = read(HM / "HMNativeTimelineTableController.swift")
+    scrolling_raw = read(HM / "HMNativeTimelineTableController+Scrolling.swift")
+    mapper_code = read(HM / "HMNativeTimelineModelMapper.swift")
+    chrome_raw = read(HM / "HMNativeRowChromeViews.swift")
+    check(
+        "CGImagePropertyPixelWidth" in mapper_code
+        and "resolvedPixelSize(width: attachment.width" in mapper_code
+        and "placeholder.isHidden = currentImage != nil" in chrome_raw
+        and "case .loading, .ready:" in chrome_raw,
+        "sent-image first frame derives real pixel size; pending/failed image shows placeholder instead of blank",
+    )
+    check(
+        "canManualLoadOlder" in policy_raw
+        and "canManualLoadOlder: hasMoreHistory" in scrolling_raw
+        and "func reportHistoryLoadOutcome" in scrolling_raw
+        and "schedulePrefetchPumpIfNeeded" in scrolling_raw
+        and "reportHistoryLoadOutcome(hasError: hasError" in host_code
+        and "func schedulePrefetchPumpIfNeeded" in scrolling_raw,
+        "history pagination reports completion, keeps pumping pages near top and allows manual retry after error/busy",
+    )
+    check(
+        "func clearCachedReveal(messageID: UUID)" in controller_raw
+        and "listController.clearCachedReveal(messageID: messageID)" in host_code
+        and "revealCoordinator.revealState(for: messageID) == nil" in host_code,
+        "settled/untracked messages clear stale partial reveal caches (no permanently hidden old content)",
+    )
+    system_raw = read(HM / "HMNativeRowSystemViews.swift")
+    check(
+        "view.isHidden = !show" in system_raw
+        and "view.isHidden = true" in system_raw
+        and "if let hiddenCheck" not in system_raw,
+        "history-bar icons are hidden (not just zero-framed) when not in the current mode (no stray yellow half-triangle)",
+    )
 
     # 明确本脚本的边界：它不是编译器，也不是布局运行时。
     print("--")
