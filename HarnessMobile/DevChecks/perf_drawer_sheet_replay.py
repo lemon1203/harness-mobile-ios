@@ -347,7 +347,7 @@ def main() -> None:
     check(".onChange(of: dragActive)" not in root_code, "root body must not observe dragActive")
     check("motion.updateDrag" not in root_code and "motion.finishDrag" not in root_code
           and "motion.cancelDrag" not in root_code, "root body must not contain drag callbacks")
-    check(root_code.count("HMDrawerHosted(HMDrawerHostedBox(AnyView(") == 2,
+    check(root_code.count("HMDrawerHosted(box: HMDrawerHostedBox(AnyView(") == 2,
           "both hosts must be built once inside reference boxes")
     check(root_code.count("motion: motion") == 3,
           "both hosts + the surface must receive motion (hosts for the scroll gate)")

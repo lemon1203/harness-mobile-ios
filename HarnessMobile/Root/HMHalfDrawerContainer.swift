@@ -361,7 +361,7 @@ struct HMHalfDrawerContainer<Content: View, Drawer: View>: View {
         // 不再逐帧触发 updateUIViewController → UIHostingController.rootView 重设（整棵抽屉列表/聊天页重排）。
         // 宿主 safeAreaRegions = .container：只排除 keyboard，容器安全区由 UIKit 原生提供；
         // 不再手动 padding(insets)，避免与 ChatView 的 .ignoresSafeArea(.container, .bottom) 双算抬高统计条。
-        let drawerHosted = HMDrawerHosted(HMDrawerHostedBox(AnyView(
+        let drawerHosted = HMDrawerHosted(box: HMDrawerHostedBox(AnyView(
             HMDrawerHostingView(
                 root: drawer
                     .environmentObject(settings)
@@ -373,7 +373,7 @@ struct HMHalfDrawerContainer<Content: View, Drawer: View>: View {
                 motion: motion
             )
         )))
-        let contentHosted = HMDrawerHosted(HMDrawerHostedBox(AnyView(
+        let contentHosted = HMDrawerHosted(box: HMDrawerHostedBox(AnyView(
             HMDrawerHostingView(
                 root: content
                     .environmentObject(settings)
