@@ -13,12 +13,20 @@ enum HMNativeTimelineFeature {
 
     static var isEnabled: Bool {
         let args = ProcessInfo.processInfo.arguments
-        if args.contains("-legacyNativeTimeline") || args.contains("-legacyUIKitTimeline") { return false }
+        // build 142 起原生固定高度时间线为默认路径；旧 UIKit/legacy SwiftUI 路径仅作回退保留。
+        if args.contains("-legacyTimeline")
+            || args.contains("-legacyUIKitTimeline")
+            || args.contains("-legacyNativeTimeline") { return false }
         if args.contains("-nativeTimeline") { return true }
         if UserDefaults.standard.object(forKey: defaultsKey) != nil {
             return UserDefaults.standard.bool(forKey: defaultsKey)
         }
-        return false
+        // 兼容此前显式关闭 UIKit 时间线的本机设置（uikit-timeline=false 仍走 legacy）。
+        if UserDefaults.standard.object(forKey: HMChatTimelineFeature.defaultsKey) != nil,
+           UserDefaults.standard.bool(forKey: HMChatTimelineFeature.defaultsKey) == false {
+            return false
+        }
+        return true
     }
 }
 

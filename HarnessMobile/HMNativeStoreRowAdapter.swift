@@ -227,6 +227,13 @@ struct HMNativeStoreRowAdapter<Store: ConversationStoreProtocol> {
         let disclosure = HMNativeExpansionSnapshot(
             flags: disclosureFlags, choices: disclosureChoices,
             turnChoices: officialTurnChoices, activityStepExpanded: activityStepExpanded)
+        // 展开/收起状态哈希一次算好并进入每行 extrasHash：任何 flags/choices/activityStepExpanded
+        // 变化都必须使对应行 token 变化，否则增量缓存会吞掉展开/折叠动作。
+        var disclosureHasher = Hasher()
+        disclosureHasher.combine(disclosureFlags)
+        disclosureHasher.combine(disclosureChoices)
+        disclosureHasher.combine(activityStepExpanded)
+        let disclosureStateHash = disclosureHasher.finalize()
 
         var outModels: [HMNativeRowModel] = []
         var outLayouts: [HMNativeRowLayout] = []
