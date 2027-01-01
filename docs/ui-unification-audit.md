@@ -316,6 +316,8 @@
 11. **build 135 残留/边界**：远程 Goal 动作契约无 complete（不提供“标记完成”入口；完成后由投影消失/phase=complete 归零）；同一时间仅一个目标动作在途（令牌），期间其他动作不发；打字机速度仅影响流式回复的逐字显示（历史消息不逐字；「直接显示」档走 reduceMotion-effective snap，不挂 30fps 时钟），不修改电脑端 DSH 设置；上滑历史自动连续展开仍需真实手指拖动武装（松手惯性保持、停稳解除），静置不会自动铺完，手动下拉/按钮/错误重试保留；归档瞬时失败只静默重取 archived 一次（仍失败保留旧数据，仅在「已归档」筛选无可用数据时给原因+重试），权限不足不自动重试；抽屉滚动闸门只恢复自己关闭的 pan，`drawerOwnsKeyboard` 语义不变。
 12. **build 136 过渡态/遗留**：legacy 时间线（`ChatTimelineWindow.swift`、`ChatView+Timeline.swift`、`ChatView+TimelineEvents.swift`、`ChatView+HistoryJump.swift` 及 `ChatTimelineWindowTests.swift` 22 例）本批保留为 `-legacyTimeline` 回退，默认路径不再使用；下一批（Wave 3）清理 legacy/窗口/gate/trigger 并改写 `timeline_window_replay.py`；`ConversationRowHost` 富行流式 `revealBox` 未注入（富行流式逐字仍按旧行为，不引入新视觉）；idle repaint 仅跳过 presenting sheet 等保守条件；UIKit 容器（`UIHostingConfiguration` 自撑开高度、键盘/底部 inset、短内容 topInset、跳转定位、首屏 6×40ms 贴底、prepend 锚定 0.45s 二次稳定）在 CI/真机验收前以 `-legacyTimeline` 作视觉对照；以上均不改变 v1.14 冻结规范，无新令牌。
 
+13. **build 137 修复（真机反馈；不改视觉规范 v1.14）**：① 预取/前插卡顿：`isLoadingOlderHistory` 不再进入 `HMChatTimelinePlanKey` / 顶部历史栏 diff token（加载栏仍 `@ObservedObject store` 实时更新，预取开始不整表重建 plan）；前插前按估算行高预补偿 `contentOffset`（`estimatedPrependShift`）、未改动可见行全部复用测量缓存、锚定收敛跳过已对齐布局；② 输入栏下方渐进模糊恢复：`HMChatTimelineRepresentable` 与 `HMComposerBackdrop` 背景显式 `.ignoresSafeArea(.container, edges: .bottom)`（列表全高延伸到 composer 下方）；③ 添加内容页（`ComposerAttachmentSheet`）的媒体行、斜杠命令行与图片质量块由 build 135 的深色 `HMSettingsGroup` 卡片改为与 `SessionInfoSheet` 一致的 `HMSheetRowFill` 灰色行胶囊（r20；`HMSegmentedPicker` 灰底用 `usesElevatedSelection` 提亮选中态），入口/顺序/文案/功能不变。视觉规范仍 v1.14。
+
 ## 9. 冻结声明（自 build 122 / v1.7 起）
 
 1. **UI frozen**：全 App 视觉语言、页面结构、控件位置顺序、字号/圆角/分隔线/热区、文案模板与交互形态以本规范 **v1.14** 为准（v1.7 起冻结，v1.8–v1.14 为同冻结框架下的修订）；之后只允许 **bug 修复、一致性回归修复、按 §6 槽位接入已冻结功能的真实数据/交互**。

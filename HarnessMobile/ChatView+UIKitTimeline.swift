@@ -28,7 +28,6 @@ struct HMChatTimelinePlanKey: Equatable {
     var isSending: Bool
     var turnStartedAt: Date?
     var hasMoreHistory: Bool
-    var isLoadingOlderHistory: Bool
     var olderHistoryError: String?
     var isReady: Bool
     var showsLiveActivityBlock: Bool
@@ -60,7 +59,6 @@ struct HMChatUIKitRowToken: Equatable {
 }
 
 struct HMChatUIKitBarToken: Equatable {
-    var isLoading: Bool
     var error: String?
     var hasMore: Bool
     var isReady: Bool
@@ -123,7 +121,6 @@ final class HMChatTimelinePlanCache<Store: ConversationStoreProtocol> {
             isSending: store.isSending,
             turnStartedAt: store.turnStartedAt,
             hasMoreHistory: store.hasMoreHistory,
-            isLoadingOlderHistory: store.isLoadingOlderHistory,
             olderHistoryError: store.olderHistoryError,
             isReady: store.isReady,
             showsLiveActivityBlock: store.showsLiveActivityBlock,
@@ -219,9 +216,11 @@ final class HMChatTimelinePlanCache<Store: ConversationStoreProtocol> {
             diffKeys[.message(message.id)] = HMChatRowDiffToken(token)
         }
         if showBar {
+            // `isLoadingOlderHistory` 故意不入 token / plan key：加载栏自己 @ObservedObject store
+            // 实时更新；预取开始时它通常还在屏外，若因此重建整份 plan / reconfigure 顶部栏，
+            // 会在“取前面消息”的瞬间卡一下（build 137 真机回传）。
             diffKeys[.historyBar] = HMChatRowDiffToken(
-                HMChatUIKitBarToken(isLoading: store.isLoadingOlderHistory,
-                                    error: store.olderHistoryError,
+                HMChatUIKitBarToken(error: store.olderHistoryError,
                                     hasMore: store.hasMoreHistory,
                                     isReady: store.isReady,
                                     pullArmed: pullArmed)
@@ -321,11 +320,15 @@ extension ChatView {
     internal var uikitMessagesArea: some View {
         let plan = uikitPlan
         let runningActive = plan.runningStatus != nil
+        // build 137：UIViewControllerRepresentable 默认会按 safeAreaInset 收缩到 composer 上方，
+        // 导致列表内容画不到输入栏下面（底部渐进模糊只剩黑底）。显式忽略容器底部安全区，
+        // 让列表与旧 SwiftUI ScrollView 一样全高铺到屏幕底，bottomColumnGap / 内容 inset 仍由几何回传计算。
         let listView = HMChatTimelineRepresentable(store: store,
                                                    configuration: makeUIKitListConfiguration(plan: plan),
                                                    callbacks: makeUIKitListCallbacks(),
                                                    headerReveal: headerReveal,
                                                    commandRequest: uikitCommandRequest)
+            .ignoresSafeArea(.container, edges: .bottom)
         return uikitTimelineKeyboardEvents(
             uikitTimelineStateEvents(uikitTimelineBaseEvents(listView))
         )

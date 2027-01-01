@@ -826,4 +826,38 @@ final class HMChatTimelinePolicyTests: XCTestCase {
         XCTAssertEqual(HMChatScrollPolicy.topGapForItem(at: 0, in: []), 0)
         XCTAssertEqual(HMChatScrollPolicy.topGapForItem(at: 3, in: []), 0)
     }
+
+    // MARK: - 前插预补偿位移（build 137 真机“接近顶部卡一下”修复的纯函数）
+
+    func testEstimatedPrependShiftCountsOnlyNewItemsBeforeAnchor() {
+        let old = ["bar", "m1", "m2", "m3"]
+        let new = ["bar", "m0a", "m0b", "m1", "m2", "m3"]
+        // 锚在 m1：bar 已存在不计；m0a/m0b 为新增 → 2 × 120。
+        XCTAssertEqual(HMChatScrollPolicy.estimatedPrependShift(oldIDs: old, newIDs: new, anchorID: "m1"), 240)
+        // 锚在 m2：前面新增仍只有 m0a/m0b → 240（m1 是旧项，不计）。
+        XCTAssertEqual(HMChatScrollPolicy.estimatedPrependShift(oldIDs: old, newIDs: new, anchorID: "m2"), 240)
+        // 锚在首位 bar：其前无新增 → 0。
+        XCTAssertEqual(HMChatScrollPolicy.estimatedPrependShift(oldIDs: old, newIDs: new, anchorID: "bar"), 0)
+        // 锚在 m0a（新项）时也按它前面的新增计数（bar 旧、不计）→ 0。
+        XCTAssertEqual(HMChatScrollPolicy.estimatedPrependShift(oldIDs: old, newIDs: new, anchorID: "m0a"), 0)
+        // 第二次前插：前页的 m0a/m0b 已属旧项，不重复计入。
+        let new2 = ["bar", "older", "m0a", "m0b", "m1", "m2", "m3"]
+        XCTAssertEqual(HMChatScrollPolicy.estimatedPrependShift(oldIDs: new, newIDs: new2, anchorID: "m1"), 120)
+    }
+
+    func testEstimatedPrependShiftEdgeCasesAndCustomHeight() {
+        // nil 锚 / 锚不在新列表中 / 无变化 / 空列表 → 0。
+        XCTAssertEqual(HMChatScrollPolicy.estimatedPrependShift(oldIDs: ["a"], newIDs: ["x", "a"], anchorID: nil), 0)
+        XCTAssertEqual(HMChatScrollPolicy.estimatedPrependShift(oldIDs: ["a"], newIDs: ["x", "a"], anchorID: "gone"), 0)
+        XCTAssertEqual(HMChatScrollPolicy.estimatedPrependShift(oldIDs: ["a", "b"], newIDs: ["a", "b"], anchorID: "a"), 0)
+        XCTAssertEqual(HMChatScrollPolicy.estimatedPrependShift(oldIDs: [], newIDs: [], anchorID: "a"), 0)
+        // 新增前插包含新 chrome 行（historyBar）也按同一估算行高计入；自定义行高生效。
+        XCTAssertEqual(HMChatScrollPolicy.estimatedPrependShift(
+            oldIDs: ["m1", "m2"], newIDs: ["bar", "m0", "m1", "m2"], anchorID: "m1",
+            estimatedRowHeight: 80
+        ), 160)
+        XCTAssertEqual(HMChatScrollPolicy.estimatedPrependShift(
+            oldIDs: ["m1"], newIDs: ["m0", "m1"], anchorID: "m1"
+        ), HMChatScrollPolicy.estimatedRowHeight)
+    }
 }

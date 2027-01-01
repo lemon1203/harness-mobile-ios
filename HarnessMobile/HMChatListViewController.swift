@@ -27,6 +27,8 @@ final class HMChatListViewController: UIViewController, UICollectionViewDelegate
 
     var pendingConfiguration: HMChatListConfiguration?
     var updateScheduled = false
+    /// 惯性减速期间到达的前插配置暂挂：写 offset 会打断减速，等 settle / 手指接管再一次性应用。
+    var deferredPrependPending = false
 
     var isApplyingSnapshot = false
     var isMovingOffset = false
@@ -88,7 +90,7 @@ final class HMChatListViewController: UIViewController, UICollectionViewDelegate
         UICollectionViewCompositionalLayout { (_: Int, _: NSCollectionLayoutEnvironment) -> NSCollectionLayoutSection? in
             let itemSize = NSCollectionLayoutSize(
                 widthDimension: .fractionalWidth(1.0),
-                heightDimension: .estimated(120)
+                heightDimension: .estimated(HMChatScrollPolicy.estimatedRowHeight)
             )
             let item = NSCollectionLayoutItem(layoutSize: itemSize)
             item.edgeSpacing = NSCollectionLayoutEdgeSpacing(
@@ -96,7 +98,7 @@ final class HMChatListViewController: UIViewController, UICollectionViewDelegate
             )
             let groupSize = NSCollectionLayoutSize(
                 widthDimension: .fractionalWidth(1.0),
-                heightDimension: .estimated(120)
+                heightDimension: .estimated(HMChatScrollPolicy.estimatedRowHeight)
             )
             let group = NSCollectionLayoutGroup.vertical(layoutSize: groupSize, subitems: [item])
             let section = NSCollectionLayoutSection(group: group)
@@ -234,11 +236,36 @@ final class HMChatListViewController: UIViewController, UICollectionViewDelegate
         }
     }
 
-    func flushPendingConfiguration() {
+    /// 新配置是否在旧列表前方插入了新行（本机/远程更早历史页）。用于判断是否需要在惯性中暂挂。
+    func configurationPrepends(_ configuration: HMChatListConfiguration) -> Bool {
+        guard lastAppliedItems.contains(where: { $0.messageID != nil }) else { return false }
+        let newItems = deduplicatedItems(configuration.items)
+        let newSet = Set(newItems)
+        guard let oldAnchor = lastAppliedItems.first(where: { $0.messageID != nil && newSet.contains($0) }) else { return false }
+        return HMChatScrollPolicy.estimatedPrependShift(
+            oldIDs: lastAppliedItems.map(\.swiftIdentity),
+            newIDs: newItems.map(\.swiftIdentity),
+            anchorID: oldAnchor.swiftIdentity
+        ) > 0
+    }
+
+    func flushPendingConfiguration(force: Bool = false) {
         updateScheduled = false
         guard let pending = pendingConfiguration else { return }
         pendingConfiguration = nil
-        guard pending.sessionKey == currentSessionKey else { return }
+        guard pending.sessionKey == currentSessionKey else {
+            deferredPrependPending = false
+            return
+        }
+        // 惯性减速中：diffable apply / 预补偿 / 锚定都要写 offset，会打断减速。只挂起「前插」，
+        // 用户拖动中（isTracking）仍即时应用以保证连续取历史；前插以外的流式/配置更新照旧。
+        if !force, collectionView.isDecelerating, !collectionView.isTracking,
+           configurationPrepends(pending) {
+            pendingConfiguration = pending
+            deferredPrependPending = true
+            return
+        }
+        deferredPrependPending = false
         applyConfigurationNow(pending, isInitialForSession: false)
     }
 
@@ -348,8 +375,10 @@ final class HMChatListViewController: UIViewController, UICollectionViewDelegate
         }
     }
 
-    func syncShortContentTopInset() {
-        guard isViewLoaded, collectionView.bounds.height > 0, !isUpdatingInsets else { return }
+    /// 同步短内容顶部留白；返回是否真的改了 contentInset（调用方据此决定是否还要再 layout 一次）。
+    @discardableResult
+    func syncShortContentTopInset() -> Bool {
+        guard isViewLoaded, collectionView.bounds.height > 0, !isUpdatingInsets else { return false }
         let baseTop = baseTopInset()
         let targetTop = HMChatScrollPolicy.shortContentTopInset(
             contentHeight: collectionView.contentSize.height,
@@ -359,12 +388,13 @@ final class HMChatListViewController: UIViewController, UICollectionViewDelegate
             pinsToBottom: config.pinsToBottom
         )
         let inset = collectionView.contentInset
-        guard abs(inset.top - targetTop) > 0.5 else { return }
+        guard abs(inset.top - targetTop) > 0.5 else { return false }
         isUpdatingInsets = true
         collectionView.contentInset = UIEdgeInsets(top: targetTop, left: inset.left, bottom: inset.bottom, right: inset.right)
         collectionView.verticalScrollIndicatorInsets = collectionView.contentInset
         isUpdatingInsets = false
         lastAppliedInsetTop = collectionView.adjustedContentInset.top
+        return true
     }
 
     // MARK: - 会话重置
@@ -399,6 +429,7 @@ final class HMChatListViewController: UIViewController, UICollectionViewDelegate
         lastReportedScrolling = false
         pendingConfiguration = nil
         updateScheduled = false
+        deferredPrependPending = false
         callbacks.onScrollingChange(false)
 
         _ = policy.resetForSessionChange()

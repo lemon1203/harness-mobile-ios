@@ -122,6 +122,8 @@ struct HMChatScrollPolicy: Equatable, Sendable {
     static let bottomThreshold: CGFloat = 25
     /// 自动预取触发距离：距内容顶 < 2.2 屏（boundsHeight 倍数）。
     static let prefetchLookaheadScreens: CGFloat = 2.2
+    /// compositional layout 的估算行高（新插入、尚未测量的行按此估算；与容器 layout 的 `.estimated` 一致）。
+    static let estimatedRowHeight: CGFloat = 120
     /// 两次自动预取请求的最小间隔（秒）。
     static let prefetchMinInterval: TimeInterval = 0.35
     /// 空页 / 出错后的退避（秒）；出错时同时置 `prefetchPaused`。
@@ -429,6 +431,24 @@ struct HMChatScrollPolicy: Equatable, Sendable {
     }
 
     // MARK: - 纯几何（static，不依赖策略状态）
+
+    /// 前插预补偿位移（纯函数）：阅读锚之前、本次新增的 item 按 `estimatedRowHeight` 累加。
+    /// 容器在 diffable apply 前先把 contentOffset 加上该位移，使尚未测量的前插行在首次布局时
+    /// 就落在视口上方，而不是落进视口被创建/测量、随后又被锚定补偿丢弃。
+    /// - oldIDs/newIDs：apply 前后有序 item 的稳定 id（`HMChatListItem.swiftIdentity`）
+    /// - anchorID：apply 后仍在列表中的阅读锚 id；nil / 不在新列表中 / 已在首位时返回 0
+    static func estimatedPrependShift(oldIDs: [String],
+                                      newIDs: [String],
+                                      anchorID: String?,
+                                      estimatedRowHeight: CGFloat = HMChatScrollPolicy.estimatedRowHeight) -> CGFloat {
+        guard let anchorID, let anchorIndex = newIDs.firstIndex(of: anchorID) else { return 0 }
+        let oldSet = Set(oldIDs)
+        var inserted = 0
+        for id in newIDs[..<anchorIndex] where !oldSet.contains(id) {
+            inserted += 1
+        }
+        return CGFloat(inserted) * estimatedRowHeight
+    }
 
     /// 距内容底部的距离：0 = 正好贴底；>0 = 在底部上方；<0 = 内容底高于视口底（短内容 / 视口变高 / overscroll）。
     static func distanceFromBottom(_ m: Metrics) -> CGFloat {

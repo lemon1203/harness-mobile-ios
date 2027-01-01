@@ -392,7 +392,9 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
                 .transition(.opacity)
             }
         }
-        .background { HMComposerBackdrop() }
+        // build 137：背板延伸到屏幕底（含 home indicator 安全区），与输入栏下方全宽模糊一致；
+        // 仍只忽略容器底部安全区，键盘高度由 safeAreaInset / 滚动 inset 正常避让。
+        .background { HMComposerBackdrop().ignoresSafeArea(.container, edges: .bottom) }
         .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { bottomColumnTop = $0 }
     }
 

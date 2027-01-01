@@ -591,6 +591,8 @@ struct HMSegmentedPicker<Option: Hashable & Identifiable>: View {
     @Binding var selection: Option
     let title: (Option) -> String
     var icon: ((Option) -> String)? = nil
+    /// 置于灰色行胶囊上时，选中项使用更亮的填充（否则 `accentSoft` 与灰底接近，像黑色凹块）。
+    var usesElevatedSelection: Bool = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -617,7 +619,12 @@ struct HMSegmentedPicker<Option: Hashable & Identifiable>: View {
                     .foregroundStyle(active ? HMColor.accent : HMColor.textSecondary)
                     .frame(maxWidth: .infinity)
                     .frame(height: 34)
-                    .background(active ? AnyShapeStyle(HMColor.accentSoft) : AnyShapeStyle(Color.clear), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .background(
+                        active
+                            ? AnyShapeStyle(usesElevatedSelection ? HMColor.fillStrong : HMColor.accentSoft)
+                            : AnyShapeStyle(Color.clear),
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    )
                     .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
                 .buttonStyle(HMScaleButtonStyle())

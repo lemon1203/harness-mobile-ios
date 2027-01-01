@@ -62,6 +62,12 @@ extension HMChatListViewController {
         isMovingOffset = false
     }
 
+    /// 前插预补偿目标：不能按旧 contentSize 的 max 夹紧——旧内容即将因前插变高，按旧 max 夹会先跳到旧内容底，
+    /// 反而创建一屏无关 cell。下界仍守住顶部 inset，上界交给 apply 后的真实 contentSize 与锚定收敛。
+    func preShiftOffsetY(offsetBefore: CGFloat, shift: CGFloat) -> CGFloat {
+        max(-collectionView.adjustedContentInset.top, offsetBefore + shift)
+    }
+
     func layoutMinY(forItem item: HMChatListItem) -> CGFloat? {
         guard let indexPath = dataSource.indexPath(for: item) else { return nil }
         return collectionView.collectionViewLayout.layoutAttributesForItem(at: indexPath)?.frame.minY
@@ -93,6 +99,7 @@ extension HMChatListViewController {
     }
 
     /// 按内容坐标差把锚行收敛回捕获位置（同一布局事务内多次 layoutIfNeeded，抵消估算高度挂载修正）。
+    /// 若上一轮已经对齐（例如前插前预补偿已经命中估计高度），跳过重复 move/layout。
     @discardableResult
     func convergeOffsetPreservingAnchor(_ anchor: HMChatPositionAnchor,
                                         offsetBefore: CGFloat,
@@ -102,14 +109,20 @@ extension HMChatListViewController {
             guard let resolved = anchor.resolved(using: layoutMinY(forItem:)) else { break }
             let delta = resolved.currentMinY - resolved.oldMinY
             lastDelta = delta
-            moveOffset(to: clampedContentOffsetY(offsetBefore + delta))
-            collectionView.layoutIfNeeded()
+            let target = clampedContentOffsetY(offsetBefore + delta)
+            if abs(collectionView.contentOffset.y - target) > 0.01 {
+                moveOffset(to: target)
+                collectionView.layoutIfNeeded()
+            }
             guard let next = anchor.resolved(using: layoutMinY(forItem:)) else { break }
             let nextDelta = next.currentMinY - next.oldMinY
             lastDelta = nextDelta
             if abs(nextDelta - delta) <= 0.5 {
                 // 最后一遍按收敛后的 delta 再对齐一次 offset，保证偏移精确。
-                moveOffset(to: clampedContentOffsetY(offsetBefore + nextDelta))
+                let finalTarget = clampedContentOffsetY(offsetBefore + nextDelta)
+                if abs(collectionView.contentOffset.y - finalTarget) > 0.01 {
+                    moveOffset(to: finalTarget)
+                }
                 break
             }
         }
@@ -132,7 +145,8 @@ extension HMChatListViewController {
         pendingPrependAnchor = nil
 
         let touched = Set(reconfigured).union(reloaded)
-        let untouchedCells: [HMChatHostingCell] = (!isInitialForSession && !touched.isEmpty)
+        // 任何未改动的可见行（前插时全部可见旧行）都复用上次 SwiftUI 测量结果，避免 apply 布局时重测。
+        let untouchedCells: [HMChatHostingCell] = (!isInitialForSession)
             ? collectionView.visibleCells.compactMap { cell in
                 guard let hosted = cell as? HMChatHostingCell,
                       let item = hosted.representedItem, !touched.contains(item) else { return nil }
@@ -140,6 +154,23 @@ extension HMChatListViewController {
             }
             : []
         for cell in untouchedCells { cell.reusesMeasurement = true }
+
+        // 前插预补偿：按 layout 的估算行高先把 offset 推到「前插行全部位于视口上方」的位置，
+        // 这样首次 layoutIfNeeded 只会复用仍可见的旧 cell（含测量缓存），不会先把新行拉进视口
+        // 创建/测量一顿、再被下面的锚定收敛丢回回收池。纯删除 / 无新增前插时为 0。
+        let preShift: CGFloat = {
+            guard !isInitialForSession, let anchor else { return 0 }
+            let newItems = newSnapshot.itemIdentifiers
+            var candidates: [HMChatListItem] = []
+            if let primary = anchor.primary { candidates.append(primary.item) }
+            candidates.append(contentsOf: anchor.fallbacks.map(\.item))
+            guard let anchorItem = candidates.first(where: { newItems.contains($0) }) else { return 0 }
+            return HMChatScrollPolicy.estimatedPrependShift(
+                oldIDs: lastAppliedItems.map(\.swiftIdentity),
+                newIDs: newItems.map(\.swiftIdentity),
+                anchorID: anchorItem.swiftIdentity
+            )
+        }()
 
         isApplyingSnapshot = true
         defer {
@@ -151,14 +182,23 @@ extension HMChatListViewController {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         UIView.performWithoutAnimation {
+            if preShift > 0 {
+                // apply 前的第一次布局（若 diffable apply 内部触发）也落在预补偿后的位置。
+                moveOffset(to: preShiftOffsetY(offsetBefore: offsetBefore, shift: preShift))
+            }
             dataSource.apply(newSnapshot, animatingDifferences: false)
+            if preShift > 0 {
+                // apply 可能夹紧过 offset：布局前再对齐一次。
+                moveOffset(to: preShiftOffsetY(offsetBefore: offsetBefore, shift: preShift))
+            }
             guard collectionView.bounds.width > 0, collectionView.bounds.height > 0 else {
                 collectionView.setNeedsLayout()
                 return
             }
             collectionView.layoutIfNeeded()
-            syncShortContentTopInset()
-            collectionView.layoutIfNeeded()
+            if syncShortContentTopInset() {
+                collectionView.layoutIfNeeded()
+            }
 
             if isInitialForSession {
                 if policy.mode == .following {

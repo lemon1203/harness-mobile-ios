@@ -79,10 +79,11 @@ extension HMChatListViewController {
     // MARK: - 外部一次性命令（回底按钮 / 发送 scrollRequest / 跳转）
 
     func executeExternalCommand(_ command: HMChatListCommand) {
+        // 回底 / 跳转 / 重试等显式命令前，先强制落掉惯性中暂挂的前插配置，避免命令作用在旧 items 上。
+        flushPendingConfiguration(force: true)
         switch command {
         case .scrollToBottom(let animated):
             // 先同步落掉同一轮 store 更新（如刚发送的用户消息），再算目标底部，避免先滚旧底再等下一拍补滚。
-            flushPendingConfiguration()
             requestScrollToBottom(animated: animated && !config.reduceMotion)
         case .revealInitialBottom:
             startInitialBottomReveal()
@@ -262,7 +263,7 @@ extension HMChatListViewController {
     // MARK: - 历史预取（近顶 2.2 屏 lookahead 由 policy 决策；VC 负责单飞/执行/完成反馈）
 
     func evaluatePrefetchDirectly() {
-        guard isViewLoaded, !isJumpScrolling else { return }
+        guard isViewLoaded, !isJumpScrolling, !deferredPrependPending else { return }
         let commands = policy.handleScrolled(makeScrollMetrics(offsetDelta: 0), pullOverscroll: 0)
         execute(commands)
     }
@@ -275,6 +276,7 @@ extension HMChatListViewController {
     func canStartOlderLoadNow() -> Bool {
         !prefetchInFlight && config.canLoadOlderHistory && !isJumpScrolling
             && !isInitialLanding && !hasPendingInitialPin && isViewLoaded
+            && !deferredPrependPending
     }
 
     func startOlderLoadTask(forceManual: Bool = false) {
@@ -349,6 +351,9 @@ extension HMChatListViewController {
         lastOffsetY = scrollView.contentOffset.y
         reportScrollingStateIfNeeded()
 
+        if deferredPrependPending {
+            flushPendingConfiguration(force: true)
+        }
         execute(policy.handleDragBegan(makeScrollMetrics(offsetDelta: 0)))
         // 保证任意方向手指一开始拖动即收键盘（不依赖 policy 是否发出 dismissKeyboard）。
         dismissKeyboardNow()
@@ -390,6 +395,9 @@ extension HMChatListViewController {
     }
 
     func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+        if deferredPrependPending {
+            flushPendingConfiguration(force: true)
+        }
         settleUserScroll()
     }
 
@@ -400,6 +408,9 @@ extension HMChatListViewController {
 
     func settleUserScroll() {
         guard !collectionView.isTracking, !collectionView.isDecelerating else { return }
+        if deferredPrependPending {
+            flushPendingConfiguration(force: true)
+        }
         isUserGestureActive = false
         execute(policy.handleSettled(makeScrollMetrics(offsetDelta: 0)))
         reportScrollingStateIfNeeded()
