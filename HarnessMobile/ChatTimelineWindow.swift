@@ -13,49 +13,58 @@ internal struct ChatRowExtent: Equatable {
 }
 
 /// 上行历史加载闸门（纯状态机，`timeline_window_replay.py` 有镜像回放用例）。
+/// **build 135 无缝上滑**：不再要求「每次重新起手势 / 等滚动完全停稳」——一手势、一段冷却可连续展开多段。
 /// - `near`：上行触发器进入离视口 `lead` 屏内；near 由 false→true 本身不武装（挂载 / 首屏 /
 ///   跳转聚焦时 near 可能天生为 true，不能自动展开）。
-/// - `armed`：**仅新一次手指拖动（`.interacting`）时武装**；`near` 只登记状态，不武装
-///   （触发器卸载/替换时几何值 false→true 抖动不会在无手势的情况下自动触发下一页）；
-/// - `settled`：滚动相位为 `.idle`（挂载默认 true，手势期间为 false）；
-/// - `takeFire`：near && armed && settled && !isJumping && !isLoading && 无错误才消费一次武装，
-///   一手势 / 一次停稳最多加载一段或一页；内容键变化不影响闸门。
+/// - `armed`：**仅真实用户拖动**产生——`.interacting`（手指按住拖动）武装；松手后的 `.decelerating`
+///   惯性滚动保持武装（快滑到顶也能继续加载）；`.idle`（停稳）与 `.animating`（程序化滚动）立即解除。
+///   `near` 只登记、不武装：触发器装卸/替换、几何值 false→true 抖动都不会在无手势时自动触发。
+/// - `cooling`：一次成功触发后进入短冷却（约 160ms，由 `ChatTimelineViewport` 定时解除），防同帧/过密
+///   连续展开；冷却结束时若仍 near && armed（用户还在拖或在惯性中）可继续触发下一段，**不需要新手势、
+///   也不要求 `.idle`**。
+/// - `takeFire`：near && armed && !cooling && !isJumping && !isLoading && 无错误才消费一次；消费只进入冷却、
+///   不解除武装。用户停稳（`.idle`）后 armed 清零 → 静置不会自己把历史铺完；每次展开后顶部触发器随锚定
+///   上移、offset-from-top 变大，near 自然变 false，连续续摊有界。内容键变化不影响闸门。
 internal struct ChatOlderLoadGate: Equatable {
     private(set) var near = false
     private(set) var armed = false
-    private(set) var settled = true
+    private(set) var cooling = false
 
     mutating func reset() {
         // 不清 near：清掉它会让已经挂载的触发器在下一次几何值变化前读不到 near（吞掉第一下手势）。
         armed = false
-        settled = true
+        cooling = false
     }
 
-    /// 新一次手指拖动：武装并离开停稳态。
-    mutating func beginGesture() {
-        armed = true
-        settled = false
+    /// 滚动相位：`.interacting` 武装；`.decelerating` 保持武装（用户惯性是拖动的延续）；
+    /// `.idle` / `.animating` 解除武装（停稳静置不自动续载；程序化滚动不加载）。
+    mutating func notePhase(interacting: Bool, decelerating: Bool) {
+        if interacting {
+            armed = true
+        } else if !decelerating {
+            armed = false
+        }
     }
 
-    /// 滚动相位：仅 `.idle` 视为停稳。
-    mutating func setSettled(_ idle: Bool) {
-        settled = idle
-    }
-
-    /// 触发器 near 变化：只登记，不武装（离开/重新进入 near 区都必须等新一次手指拖动才可加载）。
+    /// 触发器 near 变化：只登记，不武装（离开/重新进入 near 区都必须等真实手指拖动才可加载）。
     mutating func setNear(_ value: Bool) {
         near = value
     }
 
-    func canFire(isJumping: Bool, isLoading: Bool, hasError: Bool) -> Bool {
-        near && armed && settled && !isJumping && !isLoading && !hasError
+    /// 短冷却结束（视口定时器调用）：允许下一次连续触发。
+    mutating func noteCooldownElapsed() {
+        cooling = false
     }
 
-    /// 消费一次触发资格；成功后立即解除武装，必须等下一次手势或再次离开 near 区。
+    func canFire(isJumping: Bool, isLoading: Bool, hasError: Bool) -> Bool {
+        near && armed && !cooling && !isJumping && !isLoading && !hasError
+    }
+
+    /// 消费一次触发资格：成功只进入冷却（armed 保留）；冷却结束后用户仍在拖/惯性中可继续触发。
     @discardableResult
     mutating func takeFire(isJumping: Bool, isLoading: Bool, hasError: Bool) -> Bool {
         guard canFire(isJumping: isJumping, isLoading: isLoading, hasError: hasError) else { return false }
-        armed = false
+        cooling = true
         return true
     }
 }
@@ -197,13 +206,17 @@ struct ChatTimelineWindow: Equatable {
 @MainActor
 final class ChatTimelineViewport: ObservableObject {
     @Published var window = ChatTimelineWindow()
-    /// 上行历史加载统一闸门（本机/远程、普通/跳转后一致；一手势/一次停稳最多一段/一页）。
+    /// 上行历史加载统一闸门（本机/远程、普通/跳转后一致；真实拖动期内按约 160ms 短冷却连续展开多段，
+    /// 停稳/静置即停）。
     @Published var olderGate = ChatOlderLoadGate()
     /// 已画行是否短于一屏：短时间线无需保持阅读位置，可以立即补下一段。
     var short = false
     weak var scrollView: UIScrollView?
     private var sizeWatch: NSKeyValueObservation?
     private var openedAt: TimeInterval = 0
+    /// 上行加载短冷却定时器（一次 fire 后约 160ms 自动解除 cooling 并发布 olderGate 续上下一次触发）。
+    private var olderCooldownTask: Task<Void, Never>?
+    private static let olderCooldown: Duration = .milliseconds(160)
     /// 已画行在内容坐标中的上下沿（由行内 onGeometryChange 上报，不发布）。
     private var rowExtents: [String: ChatRowExtent] = [:]
     private var anchorTask: Task<Void, Never>?
@@ -215,14 +228,15 @@ final class ChatTimelineViewport: ObservableObject {
 
     /// 当前窗口是否仍是轮次跳转刚聚焦的初始窗口（窗口首行仍是跳转目标、用户尚未上滑展开）。
     /// 仅用于 focus 窗口保护语义（`trimHeadIfNeeded` 等）；上行加载闸门已统一放到 `olderGate`，
-    /// 不再依赖本值开关（跳转静止时不自动展开、展开后也保持一手势一段）。
+    /// 不再依赖本值开关（跳转静止时不自动展开；跳转后仍需真实拖动才连续展开）。
     /// `hold`（切会话/回尾窗）清空 `focusedFirst`，同 false。
     var hasFocusAnchor: Bool {
         guard let anchor = focusedFirst else { return false }
         return window.first == anchor
     }
 
-    /// 首次布局是否已稳定（参考 Fish Pocket 的 0.6s；避免打开时底部锚点尚未生效就预取）。
+    /// 首次布局是否已稳定（参考 Fish Pocket 的 0.6s）。build 135 起上行加载不再依赖它（闸门只需真实拖动），
+    /// 保留供短内容补窗/其它历史判定读取。
     var settled: Bool {
         window.session != nil && Date().timeIntervalSinceReferenceDate - openedAt > 0.6
     }
@@ -241,37 +255,50 @@ final class ChatTimelineViewport: ObservableObject {
         return atEnd
     }
 
-    // MARK: - 上行历史加载闸门（手势 + 停稳；所有上行加载共用）
+    // MARK: - 上行历史加载闸门（真实拖动 + 短冷却；所有上行加载共用）
 
-    /// 滚动相位变化（`.onScrollPhaseChange`）：`.interacting` 视为新一次手指拖动（武装）；
-    /// 仅 `.idle` 视为停稳，`.interacting/.decelerating/.animating` 都不允许触发。
-    func noteScrollPhase(idle: Bool, interacting: Bool) {
+    /// 滚动相位变化（`.onScrollPhaseChange`）：`.interacting` 武装（真实手指拖动）；
+    /// `.decelerating` 保持武装（松手后的惯性仍是用户滚动，继续上滑可连续展开）；
+    /// `.idle` / `.animating` 解除武装（停稳静置不自动续载；程序化滚动不加载）。
+    func noteScrollPhase(interacting: Bool, decelerating: Bool) {
         var gate = olderGate
-        if interacting {
-            gate.beginGesture()
-        } else {
-            gate.setSettled(idle)
-        }
+        gate.notePhase(interacting: interacting, decelerating: decelerating)
         if gate != olderGate { olderGate = gate }
     }
 
-    /// 上行触发器几何变化：只更新 near（near false→true、true→false 都不武装；只有新 `.interacting` 手势武装）。
+    /// 上行触发器几何变化：只更新 near（near false→true、true→false 都不武装；只有真实拖动武装）。
     func noteOlderTriggerNear(_ near: Bool) {
         var gate = olderGate
         gate.setNear(near)
         if gate != olderGate { olderGate = gate }
     }
 
-    /// 触发器向闸门领取一次触发资格（复核 near/armed/settled + 调用方状态），成功即解除武装。
+    /// 触发器向闸门领取一次触发资格（复核 near/armed/冷却 + 调用方状态）。成功进入约 160ms 短冷却并安排解除；
+    /// 冷却结束发布 olderGate，触发器在仍 near && armed 时继续连续展开（无需新手势、不要求 `.idle`）。
     func takeOlderFire(isJumping: Bool, isLoading: Bool, hasError: Bool) -> Bool {
         var gate = olderGate
         guard gate.takeFire(isJumping: isJumping, isLoading: isLoading, hasError: hasError) else { return false }
         olderGate = gate
+        scheduleOlderCooldownEnd()
         return true
     }
 
-    /// 切会话 / 轮次跳转开始与结束时清闸门：不自动武装，需用户新的上滑手势。
+    /// 短冷却结束：清 cooling 并发布 olderGate（只有变化才发布），让在拖/惯性中的触发器续上下一次展开。
+    private func scheduleOlderCooldownEnd() {
+        olderCooldownTask?.cancel()
+        olderCooldownTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: Self.olderCooldown) } catch { return }
+            guard let self else { return }
+            var gate = self.olderGate
+            gate.noteCooldownElapsed()
+            if gate != self.olderGate { self.olderGate = gate }
+        }
+    }
+
+    /// 切会话 / 轮次跳转开始与结束时清闸门：不自动武装，需用户新的上滑手势（并取消未到期的冷却定时器）。
     func resetOlderGate() {
+        olderCooldownTask?.cancel()
+        olderCooldownTask = nil
         var gate = olderGate
         gate.reset()
         if gate != olderGate { olderGate = gate }
@@ -340,10 +367,10 @@ final class ChatTimelineViewport: ObservableObject {
     }
 
     /// 向上展开一段（远程/有界窗口 / 本机尾窗）：锚定硬保——在 rows 上方只插入更早内容，
-    /// 变更前窗口首行（旧 window.first）的屏幕位置保持不动。
-    func expandUp(to index: Int, in ids: [String], session: String, force: Bool = false) {
+    /// 变更前窗口首行（`anchorID` 缺省为旧 window.first；可见首行无几何时由 observeGrowth 兜底）的屏幕位置保持不动。
+    func expandUp(to index: Int, in ids: [String], session: String, force: Bool = false, anchorID: String? = nil) {
         guard window.session == session else { return }
-        anchoredAbove(anchorID: window.first) {
+        anchoredAbove(anchorID: anchorID ?? window.first) {
             window.expandUp(to: index, in: ids, session: session)
         }
     }
@@ -580,7 +607,8 @@ final class HMChatHeaderReveal: ObservableObject {
 /// 轻量写入 `HMChatHeaderReveal`。不新开 SwiftUI 每帧发布源：KVO 只写一个被小背板订阅的
 /// ObservableObject，且距离钳制后静止不再发布。切会话/ScrollView 重建时重新挂接。
 /// 同时复用这条 KVO 链区分「用户真实滚动」与程序化补偿：只在用户拖动结束时（90ms 后）
-/// 递增 `scrollSettled`，供历史加载触发器做到一次手势只展开一段。
+/// 递增 `scrollSettled`，供向下展开触发器（`ChatWindowMoreTrigger`）做到一次手势只展开一段；
+/// 上行加载已改为真实拖动 + 短冷却的连续展开，不依赖本值。
 struct HMChatScrollRevealBridge: UIViewRepresentable {
     let reveal: HMChatHeaderReveal?
     var revealDistance: CGFloat = 24

@@ -323,6 +323,19 @@ struct HMMarkdownText: View {
 
     private var bodySize: CGFloat { HMChatMetrics.scaled(HMChatMetrics.bodySize, by: settings.chatFontScale) }
 
+    /// 揭示是否按「立即对齐全文」处理（build 135）：系统减弱动态效果，或「打字机速度 = 直接显示」。
+    /// 传给 revealBox.sync / 揭示参数 / 原子块淡入：队列直接 snap（不逐字、不挂 30fps 时钟），
+    /// 与 reduceMotion 同一路径，不额外增加时钟或状态。
+    private var effectiveReduceMotion: Bool {
+        reduceMotion || settings.typewriterSpeed.isInstant
+    }
+
+    /// 当前「打字机速度」档位的逐字速率（字符/秒）：慢 12 / 标准 18 / 快 26。
+    /// 「直接显示」档 rate 为 nil → 回退标准速率仅作参数占位（该档已由 effectiveReduceMotion 强制 snap）。
+    private var typewriterRate: Double {
+        settings.typewriterSpeed.revealRate
+    }
+
     /// 时间线尾条判定：`@Entry hmStreamTailMessageID` 与 trackedTailID 不等（新消息到达）→ 立即对齐全文。
     private var streamIsTail: Bool {
         guard let tail = streamTailMessageID, let tracked = trackedTailID else { return true }
@@ -662,7 +675,7 @@ struct HMMarkdownText: View {
                 } else {
                     // 只有原子块（code/table/rule，charCount=0 轮到才整块出现）做一次性 arrival 淡入。
                     HMBlockArrivalFade(arriving: arrivals.arrive(entry.id, streaming: arrivalStreaming),
-                                       reduceMotion: reduceMotion) {
+                                       reduceMotion: effectiveReduceMotion) {
                         itemView(entry, plan: plan, progress: snapshot.progress)
                     }
                 }
@@ -683,13 +696,15 @@ struct HMMarkdownText: View {
     }
 
     /// 同步整个揭示队列（幂等）：流式保留进度；完成进入 / 继续排水；
-    /// reduceMotion / 非尾条（新消息到达）/ 历史 / 消息身份变化 → 立即对齐全文。
+    /// reduceMotion（含「直接显示」档）/ 非尾条（新消息到达）/ 历史 / 消息身份变化 → 立即对齐全文。
+    /// 每次 body 同步都传入当前档位速率（build 135：设置修改立即生效，不重置游标 / 首帧基准）。
     private func revealSnapshot(_ plan: RenderPlan) -> RevealSnapshot {
         revealBox.sync(units: plan.units,
                        revealID: revealID,
                        isStreaming: isStreaming,
-                       reduceMotion: reduceMotion,
-                       isTail: streamIsTail)
+                       reduceMotion: effectiveReduceMotion,
+                       isTail: streamIsTail,
+                       rate: typewriterRate)
         // body 级 snap（排水期间切 reduceMotion / 新消息到达 / 消息身份变化 / 重分类追平）没有
         // isStreaming 变化也没有 revealTick：消费一次「revealing → 落定」边沿，异步补 onRevealSettled。
         if revealBox.consumeSettledEdge() { notifySettledIfNeeded() }
@@ -753,7 +768,7 @@ struct HMMarkdownText: View {
                                     startOffset: resolved.startOffset,
                                     charCount: resolved.unit.charCount,
                                     isStreaming: isStreaming,
-                                    reduceMotion: reduceMotion,
+                                    reduceMotion: effectiveReduceMotion,
                                     onBoundary: { revealTick &+= 1 },
                                     onFinished: { revealTick &+= 1 })
     }

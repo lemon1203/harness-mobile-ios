@@ -11,8 +11,10 @@ struct RemotePermissionSnapshot: Equatable {
 /// `kind:"command", name:"permission", status:"done"` 行解析结果。不记录命令正文/凭据日志。
 enum RemotePermissionSupport {
     private static let historyLimit = 20
-    private static let pollAttempts = 12
-    private static let pollIntervalNanoseconds: UInt64 = 150_000_000
+    /// build 135：冷启动/弱网下电脑端回写 permission 命令行可能慢于 1.8s，轮询窗口延长到 20×200ms=4s；
+    /// 其它请求/解析逻辑不变（首轮立即读取，命中即返回，不额外等待）。
+    private static let pollAttempts = 20
+    private static let pollIntervalNanoseconds: UInt64 = 200_000_000
     private static let maxPresetLength = 120
     private static let maxErrorLength = 300
 

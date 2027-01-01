@@ -1,7 +1,8 @@
 import SwiftUI
 
-/// 输入栏「＋」的附件/模式托盘：单一原生 sheet 表面 + 原生 NavigationStack toolbar，不再叠自绘玻璃容器。
-/// 顺序：统一媒体/附件入口（拍照 → 相册 → 文件）→ 图片质量 → 斜杠命令 → 底部说明。
+/// 输入栏「＋」的附件/模式托盘：原生 sheet 表面 + inline 标题 + leading `HMSheetCloseButton`。
+/// 统一使用 `HMSettingsGroup` / `HMSettingGlyph` 选项行 / `HMSettingControlBlock` + `HMSegmentedPicker`
+/// 与 14pt secondary 脚注；顺序：添加附件（拍照 → 相册 → 文件）→ 图片质量 → 斜杠命令 → 底部说明。
 struct ComposerAttachmentSheet<Store: ConversationStoreProtocol>: View {
     @ObservedObject var store: Store
     @EnvironmentObject private var settings: AppSettings
@@ -14,24 +15,26 @@ struct ComposerAttachmentSheet<Store: ConversationStoreProtocol>: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: HMSheetMetrics.sectionSpacing) {
                     mediaCard
                     qualityCard
                     if !store.slashCommands.isEmpty, !store.isSending {
                         commandsCard
                     }
                     Text(footerNote)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(HMColor.textTertiary)
-                        .lineSpacing(2)
+                        .font(.system(size: 14, weight: .regular))
+                        .foregroundStyle(HMColor.textSecondary)
+                        .lineSpacing(3)
+                        .fixedSize(horizontal: false, vertical: true)
                         .padding(.horizontal, 4)
                 }
-                .padding(.horizontal, HMMetrics.pagePadding)
-                .padding(.top, 10)
-                .padding(.bottom, 24)
-                .frame(maxWidth: 640)
+                .padding(.horizontal, HMSheetMetrics.pageHorizontalPadding)
+                .padding(.top, HMSheetMetrics.pageTopPadding)
+                .padding(.bottom, HMSheetMetrics.pageBottomPadding + 12)
+                .frame(maxWidth: HMSheetMetrics.maxWidth)
                 .frame(maxWidth: .infinity)
             }
+            .scrollBounceBehavior(.basedOnSize)
             .navigationTitle("添加内容")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -43,27 +46,23 @@ struct ComposerAttachmentSheet<Store: ConversationStoreProtocol>: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .tint(HMColor.accent)
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
     }
 
     /// 媒体/附件入口统一分组：拍照 → 从相册选择图片 → 添加文件（附件），三行同样式。
     private var mediaCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HMSettingRowHeader(icon: "paperclip",
-                               title: "添加附件",
-                               subtitle: fileAttachmentSubtitle,
-                               tint: HMColor.accent)
-            VStack(spacing: 8) {
-                actionRow(icon: "camera", title: "拍照", subtitle: "按当前图片质量处理后加入草稿", action: onTakePhoto)
-                actionRow(icon: "photo.on.rectangle", title: "从相册选择图片", subtitle: "最多选择 20 张，按下方图片质量预处理", action: onPickPhoto)
-                if store.capabilities.supportsFileAttachments {
-                    // 文件选择器由 UIKit 从附件 sheet 之上呈现，关闭后统一收起本 sheet，避免同链 dismiss 竞态。
-                    actionRow(icon: "paperclip", title: "添加文件（附件）", subtitle: fileRowSubtitle, dismissBeforeAction: false, action: onPickFile)
-                }
+        HMSettingsGroup(header: "添加附件") {
+            actionRow(icon: "camera", title: "拍照", subtitle: "按当前图片质量处理后加入草稿", action: onTakePhoto)
+            HMSettingsDivider(inset: .row)
+            actionRow(icon: "photo.on.rectangle", title: "从相册选择图片", subtitle: "最多 20 张，按所选图片质量处理", action: onPickPhoto)
+            if store.capabilities.supportsFileAttachments {
+                HMSettingsDivider(inset: .row)
+                // 文件选择器由 UIKit 从附件 sheet 之上呈现，关闭后统一收起本 sheet，避免同链 dismiss 竞态。
+                actionRow(icon: "paperclip", title: "添加文件（附件）", subtitle: fileRowSubtitle, dismissBeforeAction: false, action: onPickFile)
             }
         }
-        .padding(.vertical, 8)
     }
 
     private var footerNote: String {
@@ -82,83 +81,64 @@ struct ComposerAttachmentSheet<Store: ConversationStoreProtocol>: View {
         return "拍照/相册图片按所选质量压缩后加入草稿，发送到当前远程电脑端会话；\(busySuffix)"
     }
 
-    private var fileAttachmentSubtitle: String {
-        guard store.capabilities.supportsFileAttachments else { return "拍照与相册图片" }
-        return store.capabilities.supportsLocalFileUpload ? "拍照、相册与本地文件" : "拍照、相册与文件（上传到电脑端）"
-    }
-
     private var fileRowSubtitle: String {
         store.capabilities.supportsLocalFileUpload ? "复制到工作区 uploads/，可多选" : "上传到电脑端会话收件箱，可多选"
     }
 
     private var qualityCard: some View {
-        VStack(alignment: .leading, spacing: 11) {
-            HMSettingRowHeader(icon: "photo.on.rectangle.angled",
-                               title: "图片质量",
-                               subtitle: "拍照和相册图片会按此质量预处理 · \(settings.imageSendQuality.detail)",
-                               tint: HMColor.accent)
-            HMSegmentedPicker(options: ImageSendQuality.allCases,
-                              selection: $settings.imageSendQuality,
-                              title: { $0.title })
-            Text("标准：≤1600px / 约 420KB；高质量：≤2000px / 约 720KB（默认）。")
-                .font(.system(size: 11.5))
-                .foregroundStyle(HMColor.textTertiary)
-                .lineSpacing(2)
+        HMSettingsGroup(footer: "标准：≤1600px / 约 420KB；高质量：≤2000px / 约 720KB（默认）。") {
+            HMSettingControlBlock(title: "图片质量", subtitle: settings.imageSendQuality.detail) {
+                HMSegmentedPicker(options: ImageSendQuality.allCases,
+                                  selection: $settings.imageSendQuality,
+                                  title: { $0.title })
+            }
         }
-        .padding(.vertical, 8)
     }
 
     private var commandsCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HMSettingRowHeader(icon: "terminal", title: "斜杠命令", subtitle: "轻点填入输入栏，再由发送执行官方命令", tint: HMColor.accentDeep)
-            VStack(spacing: 0) {
-                ForEach(Array(store.slashCommands.prefix(8))) { command in
-                    Button {
-                        HMHaptics.select()
-                        dismiss()
-                        onInsertCommand(command)
-                    } label: {
-                        HStack(alignment: .top, spacing: 9) {
-                            Image(systemName: slashCommandSymbol(command.name))
-                                .font(.system(size: 12.5, weight: .semibold))
-                                .foregroundStyle(HMColor.accent)
-                                .frame(width: 22, height: 22)
-                                .background(HMColor.accentSoft, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("/\(command.name)\(command.hint.map { " \($0)" } ?? "")")
-                                    .font(.system(size: 13.5, weight: .semibold))
-                                    .foregroundStyle(HMColor.textPrimary)
+        HMSettingsGroup(header: "斜杠命令", footer: "轻点填入输入栏，再由发送执行官方命令") {
+            ForEach(Array(store.slashCommands.prefix(8))) { command in
+                Button {
+                    HMHaptics.select()
+                    dismiss()
+                    onInsertCommand(command)
+                } label: {
+                    HStack(alignment: .center, spacing: HMSettingsTokens.glyphSpacing) {
+                        HMSettingGlyph(systemName: slashCommandSymbol(command.name), tint: HMColor.accent)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("/\(command.name)\(command.hint.map { " \($0)" } ?? "")")
+                                .font(.system(size: 16.5, weight: .medium))
+                                .foregroundStyle(HMColor.textPrimary)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                            if !command.description.isEmpty {
+                                Text(command.description)
+                                    .font(.system(size: 14, weight: .regular))
+                                    .foregroundStyle(HMColor.textSecondary)
+                                    .lineSpacing(1.5)
                                     .lineLimit(2)
                                     .multilineTextAlignment(.leading)
-                                if !command.description.isEmpty {
-                                    Text(command.description)
-                                        .font(.system(size: 11.5, weight: .medium))
-                                        .foregroundStyle(HMColor.textSecondary)
-                                        .lineLimit(2)
-                                        .multilineTextAlignment(.leading)
-                                }
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
-                            Spacer(minLength: 4)
-                            Image(systemName: "arrow.down.left")
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundStyle(HMColor.textTertiary)
-                                .padding(.top, 4)
                         }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 9)
-                        .contentShape(Rectangle())
+                        Spacer(minLength: 8)
+                        Image(systemName: "arrow.down.left")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(HMColor.textTertiary)
+                            .accessibilityHidden(true)
                     }
-                    .buttonStyle(HMScaleButtonStyle(pressedScale: 0.99))
-                    .accessibilityLabel("填入命令 /\(command.name)：\(command.description)")
-                    if command.name != (store.slashCommands.prefix(8).last?.name ?? "") {
-                        HMDivider(leadingInset: 41)
-                    }
+                    .padding(.horizontal, HMSettingsTokens.horizontalPadding)
+                    .padding(.vertical, 10)
+                    .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(HMScaleButtonStyle(pressedScale: 0.99))
+                .accessibilityLabel("填入命令 /\(command.name)：\(command.description)")
+                if command.name != (store.slashCommands.prefix(8).last?.name ?? "") {
+                    HMSettingsDivider(inset: .row)
                 }
             }
-            .background(HMColor.fillSoft.opacity(0.55), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(HMColor.hairline, lineWidth: 0.8))
         }
-        .padding(.vertical, 8)
     }
 
     private func actionRow(icon: String, title: String, subtitle: String,
@@ -170,33 +150,34 @@ struct ComposerAttachmentSheet<Store: ConversationStoreProtocol>: View {
             if dismissBeforeAction { dismiss() }
             action()
         } label: {
-            HStack(spacing: 10) {
-                Image(systemName: icon)
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(HMColor.accent)
-                    .frame(width: 22)
+            HStack(alignment: .center, spacing: HMSettingsTokens.glyphSpacing) {
+                HMSettingGlyph(systemName: icon, tint: HMColor.accent)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
-                        .font(.system(size: 13.5, weight: .semibold))
+                        .font(.system(size: 16.5, weight: .medium))
                         .foregroundStyle(HMColor.textPrimary)
                     Text(subtitle)
-                        .font(.system(size: 11.5, weight: .medium))
+                        .font(.system(size: 14, weight: .regular))
                         .foregroundStyle(HMColor.textSecondary)
-                        .lineLimit(1)
+                        .lineSpacing(1.5)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                Spacer(minLength: 4)
+                .layoutPriority(1)
+                Spacer(minLength: 8)
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 10.5, weight: .bold))
+                    .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(HMColor.textTertiary)
+                    .accessibilityHidden(true)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            .frame(minHeight: 48)
-            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .padding(.horizontal, HMSettingsTokens.horizontalPadding)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, minHeight: 60, alignment: .leading)
+            .contentShape(Rectangle())
         }
-        .buttonStyle(HMScaleButtonStyle())
+        .buttonStyle(HMScaleButtonStyle(pressedScale: 0.99))
         .disabled(!enabled)
         .opacity(enabled ? 1 : 0.5)
         .accessibilityLabel(title)
+        .accessibilityHint(subtitle)
     }
 }

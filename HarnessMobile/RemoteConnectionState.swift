@@ -16,6 +16,17 @@ final class RemoteConnectionState: ObservableObject {
     /// 活跃 + 已归档合并后按 `/workspaces` 的 sessionIds 分组：归档行留在原工作区原位，未归属才进「未分组」。
     @Published internal(set) var combinedWorkspaceGroups: [RemoteWorkspaceGroup] = []
     @Published private(set) var archivedGroupingNotice: String?
+    /// build 135：归档是次要数据——瞬时失败保留上次成功列表、不弹全宽警告，静默补取一次（只重取 archived）。
+    /// 非发布：补偿任务/令牌/在途标记；新权威刷新或重新配对即作废；权限不足不自动重试。
+    private var archivedRetryTask: Task<Void, Never>?
+    private var archivedRetryToken = UUID()
+    private var archivedRetryInFlight = false
+    /// 最近一次权威刷新用的工作区回复：archived 补偿成功后按同一口径重建 `combinedWorkspaceGroups`。
+    private var archivedRetryWorkspaceReply: JSONObject?
+    /// 补偿沿用触发那一轮的 fresh 语义（写后刷新 fresh=1 的失败补偿也 fresh=1；用户显式重试恒 fresh=1）。
+    private var archivedRetryFresh = false
+    /// 归档补偿/用户重试在途：仅驱动「已归档」区域的重试进行态（主列表无感）。
+    @Published private(set) var isRetryingArchived = false
     /// `/workspaces` 的权威工作区项（含无会话工作区、sessionIds 与可用目录）；由每次 listWorkspaces 结果更新。
     @Published internal(set) var workspaceItems: [RemoteWorkspaceItem] = []
     /// 已保存凭据的权限位；nil 表示未知（旧宿主/旧凭据无 permissions 字段），不得据此画假能力；不写日志。
@@ -36,6 +47,10 @@ final class RemoteConnectionState: ObservableObject {
     @Published private(set) var isAutoSelecting = false
     @Published private(set) var bestAutoProbe: RemoteLineProbeState = .idle
     @Published private(set) var autoSelectionNotice: String?
+    /// build 135：聊天页实时上报的「正在生成」会话（live 运行覆盖）。根页行运行环 = 列表快照 `row.running` || 此集合；
+    /// 离开会话时若仍在生成则保留（远程还在跑），由 `state.load` 权威列表校正/清理 stale 项；
+    /// 重新配对/凭据失效时清空。
+    @Published internal(set) var liveRunningSessionIDs: Set<String> = []
 
     private static let latencyWindow = 3
 
@@ -64,6 +79,128 @@ final class RemoteConnectionState: ObservableObject {
     /// 查询某工作区是否有远程写动作在途。
     func isWritePending(workspaceID: String) -> Bool {
         pendingWriteKeys.contains(.workspace(workspaceID))
+    }
+
+    // MARK: - live 运行覆盖（build 135：根页运行环实时同步）
+
+    /// 聊天页上报真实生成态：仅值变化时发布，避免状态刷新时无谓触发整页重算。
+    func setLiveRunning(_ running: Bool, sessionID: String) {
+        guard !sessionID.isEmpty else { return }
+        if running {
+            if !liveRunningSessionIDs.contains(sessionID) { liveRunningSessionIDs.insert(sessionID) }
+        } else if liveRunningSessionIDs.contains(sessionID) {
+            liveRunningSessionIDs.remove(sessionID)
+        }
+    }
+
+    /// 根页行合并运行态：列表快照 running（state.load 权威）或聊天页实时上报。
+    func isLiveRunning(_ sessionID: String) -> Bool {
+        liveRunningSessionIDs.contains(sessionID)
+    }
+
+    /// 权威列表刷新后校准 live 覆盖：只保留权威 running=true 的会话（已结束/归档/删除的 stale 项清掉）。
+    private func reconcileLiveRunningAfterAuthoritativeLoad(_ rows: [RemoteSessionRow]) {
+        guard !liveRunningSessionIDs.isEmpty else { return }
+        let runningIDs = Set(rows.filter(\.running).map(\.id))
+        let next = liveRunningSessionIDs.intersection(runningIDs)
+        if next != liveRunningSessionIDs { liveRunningSessionIDs = next }
+    }
+
+    /// 根页重新可见（从会话返回/抽屉打开）时的轻量刷新：不切 `.connecting`、不覆盖现有错误提示，
+    /// 只经串行队列重读权威列表以校准 running（含 live 覆盖清理）；失败保留现状，下次显式刷新再试。
+    func refreshListQuietly(profile: ConnectionProfile) async {
+        guard !isLoading, status == .online, !needsRepair, !isAutoSelecting, client != nil else { return }
+        _ = await enqueueRefresh(profile: profile,
+                                 validity: .write(sessionGeneration),
+                                 fresh: false,
+                                 mode: .writeRefresh)
+    }
+
+    // MARK: - 归档列表瞬时失败恢复（build 135：次要数据不清空、不弹全宽警告、静默补取一次）
+
+    /// 归档列表瞬时失败（非权限不足）的固定原因；仅在「已归档」筛选且确实无可用归档数据时展示。
+    private static let archivedTransientFailureText = "归档列表暂不可用，请稍后重试。"
+
+    /// 作废尚未执行/在途的归档补偿（新一轮权威刷新、重新配对、凭据失效时调用）。
+    private func cancelArchivedRetry() {
+        archivedRetryTask?.cancel()
+        archivedRetryTask = nil
+        archivedRetryToken = UUID()
+        archivedRetryInFlight = false
+        isRetryingArchived = false
+    }
+
+    /// 瞬时失败后只补取一次 archived（600ms 后、只重取归档、不动主列表/工作区降级提示/动作错误）。
+    private func scheduleArchivedRetryIfNeeded(fresh: Bool) {
+        archivedRetryTask?.cancel()
+        archivedRetryTask = nil
+        archivedRetryToken = UUID()
+        archivedRetryFresh = fresh
+        guard status == .online, !needsRepair, client != nil else { return }
+        let token = archivedRetryToken
+        archivedRetryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(600))
+            guard !Task.isCancelled, let self else { return }
+            await self.performArchivedRetry(token: token)
+        }
+    }
+
+    /// 用户显式重试归档列表（归档区域「重试」）：仅重取 archived（fresh=1），不切 `.connecting`、不动主列表。
+    func retryArchivedList() async {
+        guard !isLoading, status == .online, !needsRepair, client != nil, !archivedRetryInFlight else { return }
+        archivedRetryTask?.cancel()
+        archivedRetryTask = nil
+        archivedRetryToken = UUID()
+        archivedRetryFresh = true
+        await performArchivedRetry(token: archivedRetryToken)
+    }
+
+    /// 只重取 archived 并更新归档列表/合并分组：成功清原因；失败保留上次成功归档（确实无数据时才留原因给归档区域）。
+    private func performArchivedRetry(token: UUID) async {
+        guard archivedRetryToken == token, !archivedRetryInFlight, !isLoading, !needsRepair,
+              status == .online, let client = self.client else { return }
+        archivedRetryInFlight = true
+        isRetryingArchived = true
+        defer {
+            if archivedRetryToken == token {
+                archivedRetryInFlight = false
+                archivedRetryTask = nil
+                isRetryingArchived = false
+            }
+        }
+        let generation = sessionGeneration
+        do {
+            let reply = try await client.listSessions(archived: true, fresh: archivedRetryFresh)
+            guard archivedRetryToken == token, sessionGeneration == generation, !Task.isCancelled else { return }
+            let parsed = try RemoteSessionRow.rows(from: reply)
+            let activeIDs = Set(sessions.map(\.id))
+            let archivedRows = parsed.filter { !activeIDs.contains($0.id) }
+            archivedSessions = archivedRows
+            archivedGroupingNotice = nil
+            combinedWorkspaceGroups = RemoteWorkspaceGroup.groups(sessions: sessions + archivedRows,
+                                                                 workspaceReply: archivedRetryWorkspaceReply).groups
+        } catch let hub as AIHubDirectError {
+            guard archivedRetryToken == token, sessionGeneration == generation, !Task.isCancelled else { return }
+            if hub.requiresRepair {
+                applyUnrepairableCredentialFailure(hub)
+                return
+            }
+            if case .permissionDenied(let required, let granted, let message) = hub {
+                if let granted { grantedPermissions = Set(granted) }
+                archivedSessions = []
+                archivedGroupingNotice = "归档列表暂不可用：\(Self.permissionDeniedText(required: required, message: message))"
+                // 权限降级时同步重建合并分组：否则旧归档行仍留在 combinedWorkspaceGroups 里，
+                // 而 archivedIDs 已空，会被根页当作活跃会话显示，直到下一次权威刷新。
+                combinedWorkspaceGroups = RemoteWorkspaceGroup.groups(sessions: sessions,
+                                                                     workspaceReply: archivedRetryWorkspaceReply).groups
+                return
+            }
+            if archivedSessions.isEmpty { archivedGroupingNotice = Self.archivedTransientFailureText }
+        } catch {
+            guard archivedRetryToken == token, sessionGeneration == generation, !Task.isCancelled else { return }
+            // 只补这一次：仍失败时保留上次成功归档；确实无可用归档数据才把原因留给「已归档」区域展示。
+            if archivedSessions.isEmpty { archivedGroupingNotice = Self.archivedTransientFailureText }
+        }
     }
 
     /// 某项权限是否已知具备；nil 表示未知（旧凭据/未载入），调用方应保守处理。
@@ -141,6 +278,9 @@ final class RemoteConnectionState: ObservableObject {
         pendingWriteKeys = []
         sessionActivePrompt = nil
         forkRetryTokens = [:]
+        liveRunningSessionIDs = []
+        cancelArchivedRetry()
+        archivedRetryWorkspaceReply = nil
         sessions = []
         workspaceItems = []
         workspaceGroups = []
@@ -334,6 +474,9 @@ final class RemoteConnectionState: ObservableObject {
 
     private func applyLocalCredentialFailure(message: String?) {
         client = nil
+        liveRunningSessionIDs = []
+        cancelArchivedRetry()
+        archivedRetryWorkspaceReply = nil
         sessions = []
         workspaceItems = []
         workspaceGroups = []
@@ -350,6 +493,9 @@ final class RemoteConnectionState: ObservableObject {
 
     internal func applyUnrepairableCredentialFailure(_ error: AIHubDirectError) {
         client = nil
+        liveRunningSessionIDs = []
+        cancelArchivedRetry()
+        archivedRetryWorkspaceReply = nil
         sessions = []
         workspaceItems = []
         workspaceGroups = []
@@ -403,6 +549,8 @@ final class RemoteConnectionState: ObservableObject {
                                 mode: RemoteRefreshMode,
                                 validity: RefreshValidity) async -> RemoteRefreshOutcome {
         guard isRefreshValid(validity), !Task.isCancelled else { return .stale }
+        // 新一轮权威刷新接管归档：作废上一轮尚未执行/在途的 archived 补偿，避免与本次结果竞态。
+        cancelArchivedRetry()
         guard let client = self.client else {
             let message = "尚未连接电脑。"
             switch mode {
@@ -442,6 +590,7 @@ final class RemoteConnectionState: ObservableObject {
 
             var archivedRows: [RemoteSessionRow] = []
             var archivedFailure: String?
+            var archivedPermissionDenied = false
             do {
                 let archivedReply = try await client.listSessions(archived: true, fresh: fresh)
                 guard isRefreshValid(validity), !Task.isCancelled else { return .stale }
@@ -453,21 +602,43 @@ final class RemoteConnectionState: ObservableObject {
                 guard isRefreshValid(validity), !Task.isCancelled else { return .stale }
                 if case .permissionDenied(let required, _, let message) = error {
                     archivedFailure = "归档列表暂不可用：\(Self.permissionDeniedText(required: required, message: message))"
+                    archivedPermissionDenied = true
                 } else {
-                    archivedFailure = "归档列表暂不可用，请稍后重试。"
+                    // 瞬时失败（网络/5xx/解析）：次要数据，不改主列表；由下方保留旧归档 + 静默补取一次。
+                    archivedFailure = Self.archivedTransientFailureText
                 }
             } catch {
                 guard isRefreshValid(validity), !Task.isCancelled else { return .stale }
-                archivedFailure = "归档列表暂不可用，请稍后重试。"
+                archivedFailure = Self.archivedTransientFailureText
             }
             guard isRefreshValid(validity), !Task.isCancelled else { return .stale }
 
+            // 归档是次要数据（build 135）：瞬时失败保留上次成功列表、不弹全宽警告，合并分组按保留数据重建；
+            // 权限不足沿用既有明示口径（清空归档并给出原因，但只在「已归档」筛选区域展示，不影响主列表）。
+            let archivedDisplayRows: [RemoteSessionRow]
+            let archivedDisplayNotice: String?
+            if let archivedFailure {
+                if archivedPermissionDenied {
+                    archivedDisplayRows = []
+                    archivedDisplayNotice = archivedFailure
+                } else {
+                    archivedDisplayRows = archivedSessions
+                    // 有上次成功数据就不提示（保留数据继续展示）；确实无数据才留原因给「已归档」区域。
+                    archivedDisplayNotice = archivedSessions.isEmpty ? archivedFailure : nil
+                }
+            } else {
+                archivedDisplayRows = archivedRows
+                archivedDisplayNotice = nil
+            }
+
             let grouping = RemoteWorkspaceGroup.groups(sessions: rows, workspaceReply: workspacesReply)
             let parsedItems = workspacesReply.flatMap { RemoteWorkspaceItem.items(from: $0) } ?? []
-            let combined = RemoteWorkspaceGroup.groups(sessions: rows + archivedRows, workspaceReply: workspacesReply)
+            let combined = RemoteWorkspaceGroup.groups(sessions: rows + archivedDisplayRows, workspaceReply: workspacesReply)
             guard isRefreshValid(validity), !Task.isCancelled else { return .stale }
 
             sessions = rows
+            // 权威列表（running 为电脑端真实状态）校准 live 覆盖：清理已结束/归档/删除会话的 stale 运行环。
+            reconcileLiveRunningAfterAuthoritativeLoad(rows)
             workspaceItems = parsedItems
             workspaceGroups = grouping.groups
             if let workspaceFailure {
@@ -477,12 +648,19 @@ final class RemoteConnectionState: ObservableObject {
             } else {
                 workspaceGroupingNotice = nil
             }
-            archivedSessions = archivedRows
-            archivedGroupingNotice = archivedFailure
+            archivedSessions = archivedDisplayRows
+            archivedGroupingNotice = archivedDisplayNotice
             combinedWorkspaceGroups = combined.groups
+            archivedRetryWorkspaceReply = workspacesReply
             status = .online
             errorMessage = nil
             needsRepair = false
+            // 归档瞬时失败：只补取 archived 一次（沿用本轮 fresh 语义）；权限不足/成功则作废旧的待触发补偿。
+            if archivedFailure != nil, !archivedPermissionDenied {
+                scheduleArchivedRetryIfNeeded(fresh: fresh)
+            } else {
+                cancelArchivedRetry()
+            }
 
             if let workspaceFailure {
                 return .partial(workspaceFailure)
@@ -490,7 +668,8 @@ final class RemoteConnectionState: ObservableObject {
             if grouping.degraded {
                 return .partial("工作区列表暂不可用，已按「未分组」显示会话。")
             }
-            if let archivedFailure {
+            // 仅权限不足沿用 partial 明示（写后刷新会带出原因）；瞬时失败由静默补偿/「已归档」区域承接，不打扰主列表。
+            if archivedPermissionDenied, let archivedFailure {
                 return .partial(archivedFailure)
             }
             return .success

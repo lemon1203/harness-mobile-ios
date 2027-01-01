@@ -24,7 +24,11 @@ extension RemoteConversationStore {
                     if Task.isCancelled || streamTaskToken != token { return }
                     receivedAny = true
                     if let retry = event.retryMs, retry > 0 { serverRetryMs = retry }
-                    if let seq = event.seq, seq > streamCursor { streamCursor = seq }
+                    // build 135 不变量：只有真实会话事件的 seq 才能推进续传游标。`session/projection` 顶层 seq 是
+                    // 投影 asOfSeq（控制流独立下发），不是本连接已交付的事件水位；推进它会让重连跳过真实事件。
+                    if let seq = AIHubGoalRules.cursorAdvancingSeq(type: event.type, payloadSeq: event.seq), seq > streamCursor {
+                        streamCursor = seq
+                    }
                     clearStreamNotice()
                     let result = applyStreamEvent(event)
                     if result == .resyncRequired {
@@ -135,6 +139,8 @@ extension RemoteConversationStore {
         queuedBusyItems = []
         clearBusyQueueActionError()
         isQueueFeedReady = false
+        // 目标/待办投影同为实时投影：resync 清空旧值并作废在途目标动作令牌；重连后由新投影帧/统计基线权威重建。
+        resetGoalProjection(reason: "resync")
         steerInterruptBaselineTurn = nil
         bumpActivityRevision()
         resetStreamingDraftText()
@@ -505,6 +511,11 @@ extension RemoteConversationStore {
             guard let sid = stringValue(payload["sessionId"]), sid == sessionID else { break }
             applyBusyQueueFrame(payload["items"])
 
+        case "session/projection":
+            // 插件整帧 `{type, sessionId, seq, values}`：seq 为投影 asOfSeq，不推进 streamCursor（见上）。
+            // 只认本会话、seq 单调；整帧覆盖 values.goal / values.todos（null 覆盖成 nil/空）。
+            applyGoalProjectionFrame(payload)
+
         case "tool/result":
             applyLiveToolResult(data)
 
@@ -732,11 +743,8 @@ extension RemoteConversationStore {
                                                         hasOtherBlocks: false)
         case .steer:
             // 与忙时插话发送（acceptBusySend）同一保护：旧轮迟到的 turn/end 不得关闭已开始的新轮流式状态。
-            let currentTurn = [rawLiveActivityGroup?.turn, streamingDraftTurn].compactMap { $0 }.max()
-            // 无轮号时不设基线：原 `?? Int.max` 会让保护永久残留（后续重叠轮次收口被误判旧轮迟到）。
-            if let currentTurn {
-                steerInterruptBaselineTurn = max(steerInterruptBaselineTurn ?? 0, currentTurn)
-            }
+            // build 135：直接复用 recordSteerInterruptBaseline（同口径：无轮号时不设基线，避免 Int.max 残留）。
+            recordSteerInterruptBaseline()
             queuedBusyItems.removeAll { $0.id == itemID }
         case .remove:
             queuedBusyItems.removeAll { $0.id == itemID }

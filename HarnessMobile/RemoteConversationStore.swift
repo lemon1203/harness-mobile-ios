@@ -118,6 +118,11 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     @Published internal(set) var modelErrorText: String?
     /// 远程会话智能体团队协作开关（来自 `/session/stats` projections.agentTeam.enabled）。
     @Published internal(set) var teamEnabled = false
+    /// 远程 Goal/Todo 投影（build 135）：stats 基线 + SSE `session/projection` 整帧覆盖；切会话/resync 清空。
+    @Published internal(set) var goal: SessionGoal?
+    @Published internal(set) var todos: [SessionTodoItem] = []
+    /// 投影状态机（seq 单调/基线先后/动作令牌）；持久状态以它为准，再同步到上面的 @Published。
+    internal var goalProjection = AIHubGoalProjectionState()
     /// 远程 Agent 权限（`/permission` 命令桥接；异步加载不阻塞 isReady，仅真实数据非空才显示）。
     @Published internal(set) var remotePermissionValue: String = ""
     @Published internal(set) var remotePermissionOptions: [PermissionOption] = []

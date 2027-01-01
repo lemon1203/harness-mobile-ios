@@ -1,6 +1,6 @@
 # UI 统一审计 C：本机 / 远程能力与端点矩阵
 
-> 历史审计稿（build 107 基线）：行号/文件名可能已随后续拆分/删除漂移；当前事实以 `docs/ui-unification-audit.md` v1.13 与 `docs/source-map.md` 为准。
+> 历史审计稿（build 107 基线）：行号/文件名可能已随后续拆分/删除漂移；当前事实以 `docs/ui-unification-audit.md` v1.14 与 `docs/source-map.md` 为准。
 
 
 - 审计人：backend-ios-2（只读源码审计，未改任何 Swift / JS / 配置）

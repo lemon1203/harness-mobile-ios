@@ -17,6 +17,9 @@ private enum RemoteDirectoryRequest: Equatable {
 struct RemoteAddWorkspaceSheet: View {
     let profile: ConnectionProfile
     @ObservedObject var state: RemoteConnectionState
+    /// 下滑关闭判定旗标（HMRootSheetHost 引用盒持有）：置位后在途目录请求不再回写 @State，
+    /// 避免关闭动画期间整页重排；普通引用类型实时读取，不需要重新传值/重算宿主。默认 nil 行为不变。
+    var dismissal: HMRootSheetDismissFlag? = nil
 
     @Environment(\.dismiss) private var dismiss
 
@@ -40,6 +43,10 @@ struct RemoteAddWorkspaceSheet: View {
 
     @State private var rootsGeneration = 0
     @State private var listingGeneration = 0
+
+    private var isDismissingNow: Bool {
+        dismissal?.isDismissing == true
+    }
 
     var body: some View {
         NavigationStack {
@@ -672,6 +679,7 @@ struct RemoteAddWorkspaceSheet: View {
 
     @MainActor
     private func loadInitial() async {
+        guard !isDismissingNow else { return }
         rootsGeneration &+= 1
         let rootGen = rootsGeneration
         listingGeneration &+= 1
@@ -692,7 +700,8 @@ struct RemoteAddWorkspaceSheet: View {
         createError = nil
         do {
             let fetched = try await state.fetchDirectoryRoots(profile: profile)
-            guard rootGen == rootsGeneration, listGen == listingGeneration, !Task.isCancelled else { return }
+            guard rootGen == rootsGeneration, listGen == listingGeneration,
+                  !Task.isCancelled, !isDismissingNow else { return }
             roots = fetched
             rootsLoading = false
             if fetched.count == 1, let only = fetched.first {
@@ -701,7 +710,7 @@ struct RemoteAddWorkspaceSheet: View {
                 await openListing(.home)
             }
         } catch {
-            guard rootGen == rootsGeneration, !Task.isCancelled else { return }
+            guard rootGen == rootsGeneration, !Task.isCancelled, !isDismissingNow else { return }
             rootsLoading = false
             if error is CancellationError { return }
             rootsError = error.localizedDescription
@@ -710,6 +719,7 @@ struct RemoteAddWorkspaceSheet: View {
 
     @MainActor
     private func openListing(_ request: RemoteDirectoryRequest) async {
+        guard !isDismissingNow else { return }
         listingGeneration &+= 1
         let gen = listingGeneration
         let previousPath = listing?.path
@@ -722,7 +732,7 @@ struct RemoteAddWorkspaceSheet: View {
         listing = nil
         do {
             let result = try await state.fetchDirectoryListing(path: request.path, profile: profile)
-            guard gen == listingGeneration, !Task.isCancelled else { return }
+            guard gen == listingGeneration, !Task.isCancelled, !isDismissingNow else { return }
             loadingListing = false
             listing = result
             if result.path == previousPath,
@@ -732,7 +742,7 @@ struct RemoteAddWorkspaceSheet: View {
                 workspaceName = Self.folderName(from: result.path)
             }
         } catch {
-            guard gen == listingGeneration, !Task.isCancelled else { return }
+            guard gen == listingGeneration, !Task.isCancelled, !isDismissingNow else { return }
             loadingListing = false
             if error is CancellationError { return }
             listingError = error.localizedDescription
@@ -827,14 +837,15 @@ struct RemoteAddWorkspaceSheet: View {
         creatingFolder = true
         folderError = nil
         let gen = listingGeneration
-        defer { creatingFolder = false }
+        defer { if !isDismissingNow { creatingFolder = false } }
         do {
             _ = try await state.createRemoteDirectory(parentPath: parentPath, name: name, profile: profile)
+            guard !isDismissingNow else { return }
             HMHaptics.success()
             guard gen == listingGeneration, !Task.isCancelled else { return }
             await openListing(.path(parentPath))
         } catch {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, !isDismissingNow else { return }
             HMHaptics.error()
             let message = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
             folderError = message.isEmpty ? "新建文件夹失败。" : message
@@ -852,6 +863,7 @@ struct RemoteAddWorkspaceSheet: View {
         let title: String? = trimmed.isEmpty ? nil : trimmed
         Task { @MainActor in
             let created = await state.createWorkspace(path: path, title: title, profile: profile)
+            guard !isDismissingNow else { return }
             creatingWorkspace = false
             guard !Task.isCancelled else { return }
             if created != nil {

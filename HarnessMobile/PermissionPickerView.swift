@@ -86,6 +86,10 @@ struct PermissionPickerSheet: View {
     let selectedValue: String
     let footerNote: String
     let onChoose: (PermissionOption) -> Void
+    /// 远程权限读取在途（options 尚空）：空态显示进行态，不显示误导性死文本。
+    var isLoading: Bool = false
+    /// 远程权限读取失败/被门控跳过的真实原因：空态展示真实原因。
+    var loadErrorMessage: String? = nil
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     /// 已被判定关闭、关闭动画进行中：冻结内容高度 → detent 回写。
@@ -103,13 +107,7 @@ struct PermissionPickerSheet: View {
                 }
 
                 if options.isEmpty {
-                    Text("暂未获取到权限选项，请确认引擎已就绪后重试；当前不会修改任何权限设置。")
-                        .font(.callout)
-                        .foregroundStyle(HMColor.textSecondary)
-                        .frame(maxWidth: .infinity, minHeight: HMSheetMetrics.rowMinHeight, alignment: .leading)
-                        .padding(.horizontal, HMSheetMetrics.rowHorizontalPadding)
-                        .padding(.vertical, dynamicTypeSize.isAccessibilitySize ? 10 : 0)
-                        .background(HMSheetRowFill(), in: RoundedRectangle(cornerRadius: HMSheetMetrics.rowCornerRadius, style: .continuous))
+                    emptyStateRow
                 } else {
                     VStack(spacing: 8) {
                         ForEach(options) { option in
@@ -143,6 +141,36 @@ struct PermissionPickerSheet: View {
         .scrollContentBackground(.hidden)
         .presentationDetents([.height(contentHeight), .large])
         .presentationDragIndicator(.visible)
+    }
+
+    /// 空态（build 135）：远程加载中显示进行态；有真实失败/门控原因时显示原因；都没有时只给中性说明，
+    /// 不再显示「请确认引擎已就绪」这种对远程冷启动不成立、会误导的死文本。沿用既有行胶囊样式/槽位。
+    @ViewBuilder
+    private var emptyStateRow: some View {
+        let reason = (loadErrorMessage ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        Group {
+            if isLoading {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(HMColor.textSecondary)
+                    Text("正在读取远程权限…")
+                        .font(.callout)
+                        .foregroundStyle(HMColor.textSecondary)
+                }
+            } else {
+                Text(reason.isEmpty ? "暂未获取到权限选项，当前不会修改任何权限设置。" : "暂未获取到权限选项：\(reason)")
+                    .font(.callout)
+                    .foregroundStyle(HMColor.textSecondary)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: HMSheetMetrics.rowMinHeight, alignment: .leading)
+        .padding(.horizontal, HMSheetMetrics.rowHorizontalPadding)
+        .padding(.vertical, dynamicTypeSize.isAccessibilitySize ? 10 : 0)
+        .background(HMSheetRowFill(), in: RoundedRectangle(cornerRadius: HMSheetMetrics.rowCornerRadius, style: .continuous))
+        .accessibilityElement(children: .combine)
     }
 
     @ViewBuilder

@@ -7,6 +7,7 @@ expandDown / trimTail / trimHead / resetTail，以及 ChatView+HistoryJump.swift
 长会话轮次导航选第 1 轮，本机 hold 会把 0..<ids.count 全量铺开导致跳转失效。
 """
 from __future__ import annotations
+from pathlib import Path
 
 PART = 16
 MAX_ROWS = 48
@@ -215,141 +216,172 @@ def main() -> None:
     # ------------------------------------------------------------------
 
     class OlderLoadGate:
-        """镜像 ChatOlderLoadGate：near 只登记（false→true / true→false 都不武装）；
-        只有新一次手指拖动（begin_gesture / .interacting）才武装；仅 idle 视为停稳；
-        take_fire 消费一次武装。"""
+        """镜像 ChatOlderLoadGate（build 135）：near 只登记（false→true / true→false 都不武装）；
+        只有真实手指拖动（.interacting）武装、松手后的 .decelerating 保持武装；.idle / .animating 解除武装；
+        take_fire 只进入短冷却（不解除武装），冷却由视口定时器 note_cooldown_elapsed 解除 →
+        冷却结束仍 near && armed 可继续连续触发（不需要新手势、不要求 .idle）。"""
 
         def __init__(self) -> None:
             self.near = False
             self.armed = False
-            self.settled = True
+            self.cooling = False
 
         def reset(self) -> None:
             # 不清 near（与 Swift 版一致）：已挂载触发器在下一次几何变化前仍能读到 near。
             self.armed = False
-            self.settled = True
+            self.cooling = False
 
-        def begin_gesture(self) -> None:
-            self.armed = True
-            self.settled = False
-
-        def set_settled(self, idle: bool) -> None:
-            self.settled = idle
+        def note_phase(self, interacting: bool, decelerating: bool) -> None:
+            if interacting:
+                self.armed = True
+            elif not decelerating:
+                self.armed = False
 
         def set_near(self, value: bool) -> None:
             self.near = value
 
+        def note_cooldown_elapsed(self) -> None:
+            self.cooling = False
+
         def can_fire(self, jumping=False, loading=False, error=False) -> bool:
-            return (self.near and self.armed and self.settled
+            return (self.near and self.armed and not self.cooling
                     and not jumping and not loading and not error)
 
         def take_fire(self, jumping=False, loading=False, error=False) -> bool:
             if not self.can_fire(jumping, loading, error):
                 return False
-            self.armed = False
+            self.cooling = True
             return True
 
         def phase(self, name: str) -> None:
-            if name == "interacting":
-                self.begin_gesture()
-            else:
-                self.set_settled(name == "idle")
+            self.note_phase(name == "interacting", name == "decelerating")
 
-    # 11) 闸门状态机：挂载/首屏 near 天生 true 不自动加载；一手势最多一段；内容键变化不重置闸门。
+    # 11) 新闸门（build 135）：挂载/首屏 near 天生 true 不自动加载；near false→true 不武装；
+    #     只有真实拖动（.interacting）武装、松手后的 .decelerating 惯性保持；**不要求 .idle**：
+    #     一次 fire 只进入短冷却（视口 160ms 定时器解除），冷却结束仍 near && armed 就继续展开下一段；
+    #     停稳 .idle 解除武装 → 静置不再自动加载。
     g = OlderLoadGate()
     g.set_near(True)                       # 挂载：触发器就在 lead 屏内（短尾窗/focus 窗口）
-    assert g.settled is True
+    assert g.armed is False and g.cooling is False
     assert g.take_fire() is False, "near false→true 不得自动武装（挂载首帧不自动展开）"
     for _ in range(50):                    # 内容键变化（prepend 后 baseKey 变）只重启 task，不武装
         assert g.take_fire() is False
-    g.phase("interacting")                 # 用户手指开始拖动 → 武装
-    assert g.take_fire() is False, "拖动过程中（非 idle）不得触发"
-    g.phase("decelerating")
-    assert g.take_fire() is False, "惯性中（非 idle）不得触发"
-    g.phase("idle")
-    assert g.take_fire() is True, "一次手势停稳后应触发一段"
-    assert g.take_fire() is False, "触发后立即解除武装，不能 80/300ms 自动续载"
-    # prepend 完成：内容键（ids.first / firstDrawnID）变化，near 仍为 true、仍 idle
-    for _ in range(200):
-        assert g.take_fire() is False, "prepend 后即使触发器仍在 lead 屏内也不得自动连翻"
-    print("PASS older-load gate: one fire per gesture, content-key change never re-arms")
+    g.phase("interacting")                 # 真实手指拖动 → 武装
+    assert g.armed is True
+    assert g.take_fire() is True, "持续拖动中（不要求 idle）就应触发第一段"
+    assert g.cooling is True, "fire 后进入短冷却"
+    for _ in range(20):
+        assert g.take_fire() is False, "冷却未结束前不得同帧/过密连续触发"
+    g.note_cooldown_elapsed()              # 视口 160ms 定时器解除冷却
+    assert g.armed is True, "fire 不再解除武装：同一手势可继续"
+    for _ in range(5):
+        assert g.take_fire() is True, "冷却结束后仍 near && armed 继续展开下一段（无需新手势）"
+        assert g.take_fire() is False
+        g.note_cooldown_elapsed()
+    g.phase("decelerating")                # 松手后的惯性仍算用户滚动
+    assert g.armed is True
+    assert g.take_fire() is True
+    g.note_cooldown_elapsed()
+    g.phase("idle")                        # 停稳 → 解除武装
+    assert g.armed is False
+    for _ in range(50):
+        assert g.take_fire() is False, "停稳静置后不得继续自动加载"
+    g.phase("interacting")                 # 新一次真实拖动才恢复
+    assert g.take_fire() is True
+    print("PASS older-load gate: armed only from real drag; continuous fire per cooldown; idle stops")
 
-    # 12) 连续多次手势逐段加载，最终能到达最早（hasMore=false 才停）；期间 IS/loading/error 阻断。
-    # 每次「新拖动 → idle」最多加载一次，直到 remaining == 0；loading/error/jumping 只阻断不消费武装。
+    # 12) 一次持续拖动可连续展开多段（无需重新武装）；多次独立手势同样逐段加载直到 hasMore=false；
+    #     loading/error/jumping 只阻断、不进入冷却也不消费武装；reset 后须新的真实拖动。
     g = OlderLoadGate()
     g.set_near(True)
     g.phase("interacting")
-    assert g.take_fire(loading=True) is False and g.armed is True, "loading 阻断但不得消费武装"
-    assert g.take_fire(error=True) is False and g.armed is True, "error 阻断且不自动重试"
-    assert g.take_fire(jumping=True) is False and g.armed is True, "isJumping 阻断且不消费武装"
+    assert g.take_fire(loading=True) is False and g.armed is True and g.cooling is False, "loading 阻断且不进入冷却"
+    assert g.take_fire(error=True) is False and g.armed is True and g.cooling is False, "error 阻断且不进入冷却"
+    assert g.take_fire(jumping=True) is False and g.armed is True and g.cooling is False, "isJumping 阻断且不消费"
     g.reset()
     g.set_near(True)
     assert g.take_fire() is False, "reset 后须新拖动"
-    remaining = 5
+    g.phase("interacting")                 # 一次持续按住（真实拖动）——不松手、不等 idle
+    remaining = 7
+    fires = 0
+    for _ in range(200):                   # 一次持续按住：不松手、不等 idle，冷却循环连续 fire
+        if g.take_fire():
+            fires += 1
+            remaining -= 1
+            if remaining == 0:
+                break
+        g.note_cooldown_elapsed()          # 模拟 160ms 冷却定时器到点
+    assert remaining == 0 and fires == 7, f"一次持续拖动应连续展开 7 段，实际 {fires}"
+    g.note_cooldown_elapsed()
+    remaining = 4
     gestures = 0
-    while remaining > 0:
+    while remaining > 0:                   # 多次独立手势（松手停稳再拖）也逐段加载
         gestures += 1
         g.phase("interacting")
-        assert not g.can_fire()
-        g.phase("idle")
-        fired = 0
-        while g.take_fire():
-            fired += 1
-            remaining -= 1
-        assert fired == 1, f"一次手势只能加载一段/一页，实际 {fired}"
-        assert gestures < 20
-    assert gestures == 5 and remaining == 0
-    print("PASS older-load gate: repeated gestures load page by page until hasMore=false")
+        assert g.take_fire() is True
+        remaining -= 1
+        g.note_cooldown_elapsed()
+        g.phase("decelerating"); g.phase("idle")
+        assert g.armed is False and g.take_fire() is False, "停稳后不得自动继续"
+        assert gestures < 10
+    assert gestures == 4
+    print("PASS older-load gate: one sustained drag fires 7 segments; loading/error/jumping block without cooldown")
 
     # 13) near 只登记、不武装（P2-1）：触发器被顶出 lead 屏外再回来 / 卸载重挂（near false→true 抖动）
-    #     都不得在无新手势时自动加载；必须新一次手指拖动（.interacting）→ idle 才触发。
+    #     都不得在无新手势时自动加载；idle 解除武装后几何抖动不触发；.animating（程序化滚动）不触发并解除武装。
     g = OlderLoadGate()
     g.set_near(True)
-    g.phase("interacting"); g.phase("idle")
+    g.phase("interacting")
     assert g.take_fire() is True
-    # 用户继续上滑：触发器被顶出 lead 屏外（上一手势的 armed 已消费）；停稳时不在 near 区 → 不触发
-    g.phase("interacting")
-    g.set_near(False)
-    g.phase("decelerating"); g.phase("idle")
+    g.note_cooldown_elapsed()
+    g.set_near(False)                      # 用户继续上滑：触发器被顶出 near 区外
     assert g.take_fire() is False, "触发器在 near 区外不得触发"
-    # 再次靠近：新的一次拖动（.interacting 武装）→ idle 才触发
-    g.phase("interacting")
-    g.set_near(True)
     g.phase("decelerating")
-    assert g.take_fire() is False, "拖动过程中（非 idle）不得触发"
+    assert g.take_fire() is False, "near=false 时惯性中也不触发"
+    g.set_near(True)
+    assert g.take_fire() is True, "仍在惯性（armed 保留）中回到 near 区可继续触发"
+    g.note_cooldown_elapsed()
     g.phase("idle")
-    assert g.take_fire() is True, "新上滑手势停稳后才加载下一段"
-    assert g.armed is False
-    # near 只登记：触发器卸载/替换（start==0 ↔ start>0 互换）的 false→true 抖动不武装、不自动翻页
-    for _ in range(5):
+    for _ in range(10):                    # 触发器卸载/替换（start==0 ↔ start>0 互换）的 false→true 抖动
         g.set_near(False); g.set_near(True)
         assert g.take_fire() is False, "触发器替换/几何抖动不得在无新手势时自动触发下一页"
-    # 新手势在 near 区外（armed 被消费后）：离开 near 不重新武装，回到 near 仍须新拖动
-    g2 = OlderLoadGate()
-    g2.set_near(True)
-    g2.phase("interacting"); g2.phase("idle")
-    assert g2.take_fire() is True and g2.armed is False
-    g2.set_near(False)
-    assert g2.armed is False, "setNear(false) 不得自动武装"
-    g2.set_near(True)
-    assert g2.take_fire() is False
-    g2.phase("interacting"); g2.phase("idle")
-    assert g2.take_fire() is True
-    print("PASS older-load gate: near only records; no arming without a new drag")
+    g.phase("interacting")
+    assert g.take_fire() is True
+    g.note_cooldown_elapsed()
+    g.phase("decelerating")
+    g.phase("animating")                   # 程序化 scrollTo 动画：不触发、解除武装
+    assert g.armed is False and g.take_fire() is False
+    g.set_near(False); g.set_near(True)
+    assert g.take_fire() is False, "程序化滚动/锚定补偿不得自动加载"
+    g.phase("interacting")
+    assert g.take_fire() is True, "之后仍须新的真实拖动"
+    print("PASS older-load gate: near only records; no arming without a real drag; animating never fires")
 
-    # 14) 切会话 / 轮次跳转开始与结束 reset：不武装，必须等用户新的上滑手势。
+    # 14) 切会话 / 轮次跳转开始与结束 reset：解除武装并清冷却，必须等用户新的上滑拖动；
+    #     跳转期间（isJumping）不触发也不消费；远程自动续页共用同一闸门（持续拖动中可连续取页）。
     g = OlderLoadGate()
     g.set_near(True)
-    g.phase("interacting"); g.phase("idle")
+    g.phase("interacting")
+    assert g.take_fire() is True and g.cooling is True
     g.reset()
+    assert g.armed is False and g.cooling is False
     g.set_near(True)
     assert g.take_fire() is False, "reset 后 near=true 不得自动加载"
-    g.phase("interacting"); g.phase("idle")
-    assert g.take_fire() is True
-    # 远程 start==0 自动翻页共用同一闸门：翻页后 armed 已消费，不再自动翻第二页
+    g.phase("interacting")
+    assert g.take_fire(jumping=True) is False and g.armed is True and g.cooling is False, "跳转期间不触发也不消费"
+    g.phase("idle"); g.phase("interacting")
+    assert g.take_fire() is True, "跳转结束后新的真实拖动才触发"
+    g.note_cooldown_elapsed()
+    pages = 3                              # 远程自动续页：同一次持续拖动内冷却循环连续取页
+    while pages > 0:
+        if g.take_fire():
+            pages -= 1
+        g.note_cooldown_elapsed()
+    assert pages == 0
+    g.phase("idle")
     assert g.take_fire() is False
-    g.phase("interacting"); g.phase("idle")
-    assert g.take_fire() is True, "远程新页到顶后仍需一次新手势才自动翻下一页"
+    g.phase("interacting")
+    assert g.take_fire() is True, "远程新页到顶后（同一次拖动/惯性中）可继续自动翻下一页"
     print("PASS older-load gate: session/jump reset and shared remote auto-page gate")
 
     # 15) 锚点残差收敛（镜像 ChatTimelineViewport.convergeAnchor）：
@@ -635,6 +667,381 @@ def main() -> None:
     new_read = {"content": 3000.0, "offset": 1200.0, "inset": 320.0, "distance": 60.0}
     assert bottom_follow_action(old_read, new_read, at_bottom=False, follows_tail=True) is None
     print("PASS ChatBottomFollow branches: keyboard-hide viewport growth, drag-dismiss idle settle, tail shrink, clamp, grow, scroll-up")
+
+    # ------------------------------------------------------------------
+    # 以下为 build 135 新增：上滑历史加载无缝化（连续自动展开 + 自动续页 + 无阻断提示）
+    # ------------------------------------------------------------------
+
+    # 20) 一次持续上滑 = 连续多段展开（远程有界窗口；镜像 expandOlderWindow：expandUp + 隔帧 trimTail）：
+    #     armed 由真实拖动产生；冷却循环连续 fire；每段向上展开 16 行；裁尾后窗口恒 <= 48 行（瞬时最多 48+16）；
+    #     锚行（展开前窗口首行）屏幕位置不跳；到已加载头部（start==0）后触发器卸载、不再 fire。
+    ROW_H = 120.0
+    VIEW_H = 800.0
+    LEAD_SCREENS = 1.0
+    PAD = 5 * ROW_H          # 顶部 padding + 触发器到内容顶的常数近似（near 判定里的固定项）
+    COOLDOWN = 0.16          # 与 ChatTimelineViewport.olderCooldown 一致
+    REST = 0.04              # 触发器冷却后的短布局稳定拍
+    TRIM_DELAY = 0.06        # expandOlderWindow 的隔帧裁尾延迟
+
+    def run_remote_drag(total_rows=160, start_index=64, seconds=14.0, row_h=ROW_H,
+                        speed=1200.0, lead=LEAD_SCREENS, view=VIEW_H, pad=PAD, hold=False):
+        """模拟远程有界窗口里用户持续向上拖。返回 (fires, window, ids, session, offset, anchor_ok, max_rows)。"""
+        ids = [f"d-{i}" for i in range(total_rows)]
+        session = "remote"
+        w = Window()
+        w.focus(start_index, ids, session)          # 远端窗口 [start, start+16)，followsTail=False
+        offset = 0.0                                # 内容顶到视口的距离（用户停在触发器附近）
+        gate = OlderLoadGate()
+        gate.set_near(True)
+        gate.phase("interacting")                   # 按住持续上滑（真实拖动）
+        cooling_until = 0.0
+        trims = []
+        fires = 0
+        anchor_ok = True
+        max_rows_seen = 0
+        t = 0.0
+        dt = 1.0 / 60.0
+        while t < seconds:
+            if not hold and t < seconds - 0.5:
+                offset = max(0.0, offset - speed * dt)   # 手指向上拖（到顶回弹夹在 0）
+            for trim_t in list(trims):
+                if trim_t <= t:
+                    w.trim_tail(ids, session)
+                    trims.remove(trim_t)
+                    assert len(w.range(ids, session)) <= MAX_ROWS, "隔帧裁尾后窗口必须回到 <= 48 行"
+            max_rows_seen = max(max_rows_seen, len(w.range(ids, session)))
+            r = w.range(ids, session)
+            if r.start == 0:
+                # 已到已加载头部：远程由顶部自动续页触发器接手（本场景不模拟取页），展开触发器卸载 → 不再 fire
+                gate.set_near(False)
+                gate.phase("idle")
+                t += dt
+                continue
+            near = offset < lead * view + pad
+            gate.set_near(near)
+            if t >= cooling_until:
+                gate.note_cooldown_elapsed()
+            if gate.take_fire():
+                anchor = w.first
+                anchor_idx = ids.index(anchor)
+                before_screen = (anchor_idx - r.start) * row_h - offset
+                new_start = w.back(r.start)
+                assert new_start < r.start, "窗口未到头部却无法继续向上展开"
+                w.expand_up(new_start, ids, session)
+                offset += (r.start - new_start) * row_h       # anchoredAbove：内容高度 KVO 首遍补偿
+                trims.append(t + TRIM_DELAY)                  # expandOlderWindow：隔帧裁尾
+                after = w.range(ids, session)
+                after_screen = (ids.index(anchor) - after.start) * row_h - offset
+                anchor_ok = anchor_ok and abs(after_screen - before_screen) <= 0.001
+                fires += 1
+                cooling_until = t + COOLDOWN + REST
+            t += dt
+        for trim_t in list(trims):                 # 收尾：把剩余的隔帧裁尾跑完
+            w.trim_tail(ids, session)
+            trims.remove(trim_t)
+        return fires, w, ids, session, offset, anchor_ok, max_rows_seen
+
+    fires, w, ids, session, offset, anchor_ok, max_rows_seen = run_remote_drag()
+    assert fires == 4, f"64→48→32→16→0 应一次持续拖动连续 4 段，实际 {fires}"
+    assert w.range(ids, session) == range(0, MAX_ROWS), f"应展开到已加载头部并保持有界，实际 {w.range(ids, session)}"
+    assert anchor_ok, "每段展开的锚行屏幕位置必须保持不动（anchoredAbove 硬保）"
+    assert max_rows_seen <= MAX_ROWS + PART, f"瞬时窗口不应超过 {MAX_ROWS + PART} 行，实际 {max_rows_seen}"
+    assert w.follows_tail is False
+    assert w.first == ids[0]
+    print(f"PASS continuous drag expands {fires} segments in one gesture, bounded <= {MAX_ROWS} rows, anchor holds")
+
+    # 21) 远程自动续页 → 自动展开新页一段 → hasMore=false → 可展开到 ids[0]（第一条）：
+    #     镜像 ChatAutoOlderPageTrigger + beginRemoteOlderLoad(automatic:) + expandOlderWindow：
+    #     - 只在 start==0 && hasMore && !loading && 无错时自动取页（一次一页，在途去重）；
+    #     - 取页成功后自动展开新页紧邻锚行的 16 行（锚定 + 隔帧裁尾，窗口 <= 48 行）；
+    #     - 同一次持续拖动（armed 保持、冷却循环）继续展开已加载行 → 再到头部 → 再取页，直到 hasMore=false；
+    #     - 最终 window.first == ids[0]、窗口 start==0；之后不再取页。
+    def run_remote_auto_pages(total_server=180, page=50):
+        session = "remote-auto"
+        ids = [f"a-{i}" for i in range(total_server - page, total_server)]   # 初始 thin 首页：最后 50 行
+        has_more = True
+        w = Window()
+        w.hold(len(ids) - PART, ids, session)                               # 初始尾窗 16 行
+        gate = OlderLoadGate()
+        gate.set_near(True)
+        gate.phase("interacting")                                           # 用户持续上滑（真实拖动中）
+        fires = fetches = expands = 0
+        inflight = False
+        for _ in range(400):
+            r = w.range(ids, session)
+            start = r.start
+            gate.set_near(True)                                             # 用户持续上滑，触发器在 lead 屏内
+            if start > 0:
+                # 已加载的更早行：靠近顶部自动连续展开（ChatLoadOlderTrigger，无需新手势/不要求 idle）
+                if gate.take_fire():
+                    fires += 1
+                    anchor = w.first
+                    above = w.back(start)
+                    assert above < start
+                    w.expand_up(above, ids, session)
+                    w.trim_tail(ids, session)                               # 隔帧裁尾
+                    after = w.range(ids, session)
+                    assert len(after) <= MAX_ROWS, f"展开/裁尾后窗口超过 {MAX_ROWS} 行: {len(after)}"
+                    assert after.start <= ids.index(anchor) < after.stop, "锚行必须留在窗口内"
+                    expands += 1
+                    gate.note_cooldown_elapsed()
+                else:
+                    assert gate.cooling
+                    gate.note_cooldown_elapsed()
+            else:
+                # 窗口顶到已加载头部：自动续页（若还有更多、无在途、无错误）
+                if not has_more:
+                    break
+                if gate.take_fire():
+                    fires += 1
+                    assert not inflight, "在途去重：同一时刻只能有一页在途"
+                    inflight = True
+                    fetches += 1
+                    anchor = w.first
+                    older_count = min(page, total_server - len(ids))
+                    older = [f"a-{i}" for i in range(total_server - len(ids) - older_count,
+                                                     total_server - len(ids))]
+                    ids[:0] = older                                         # store 只 prepend 一页
+                    has_more = total_server - len(ids) > 0
+                    inflight = False
+                    # 成功后自动展开新页紧邻锚行的一段（beginRemoteOlderLoad → expandOlderWindow）
+                    anchor_idx = ids.index(anchor)
+                    assert anchor_idx > 0, "新页应在锚行之前"
+                    above = w.back(anchor_idx)
+                    w.expand_up(above, ids, session)
+                    w.trim_tail(ids, session)
+                    after = w.range(ids, session)
+                    assert len(after) <= MAX_ROWS, f"自动展开/裁尾后窗口超过 {MAX_ROWS} 行: {len(after)}"
+                    assert after.start <= ids.index(anchor) < after.stop, "锚行必须留在窗口内"
+                    expands += 1
+                    gate.note_cooldown_elapsed()
+                else:
+                    assert gate.cooling
+                    gate.note_cooldown_elapsed()
+        return ids, w, has_more, fires, fetches, expands
+
+    ids, w, has_more, fires, fetches, expands = run_remote_auto_pages()
+    assert fetches == 3, f"180 条 / 每页 50：初始 50 行后应自动续 3 页，实际 {fetches}"
+    assert has_more is False
+    r = w.range(ids, "remote-auto")
+    assert r.start == 0 and w.first == ids[0] == "a-0", f"应能展开到第一条 ids[0]，实际 {r} / {w.first}"
+    assert len(r) <= MAX_ROWS
+    assert fires == expands, "每次 fire 恰好一次 expandUp（取页成功后的自动展开也算一段）"
+    assert fetches == 3 and expands > fetches
+    # 在途去重 / 入口守卫（镜像 beginRemoteOlderLoad 的 guard）：在途、未到头部、hasMore=false 都不允许再取页
+    def can_begin_remote_older(loading_older, has_more_flag, at_head):
+        return has_more_flag and not loading_older and at_head
+    assert can_begin_remote_older(True, True, True) is False, "在途时不得再发起第二页"
+    assert can_begin_remote_older(False, True, False) is False, "窗口未到已加载头部不得翻页"
+    assert can_begin_remote_older(False, False, True) is False, "hasMore=false 不再翻页"
+    assert can_begin_remote_older(False, True, True) is True
+    print(f"PASS remote auto pages: {fetches} auto fetches + {expands} auto-expands -> hasMore=false, reaches ids[0]")
+
+    # 22) 静置不失控：手指按住不动（无位移）时每次展开都把顶部触发器推远，near 变 false 即停（有限续摊）；
+    #     松手停稳（idle）后 armed 清零，之后几何/内容变化让 near 重新为 true 也不自动加载。
+    f_long, w_long, ids_long, s_long, off_long, _, _ = run_remote_drag(
+        total_rows=160, start_index=60, seconds=3.0, row_h=120.0, hold=True)
+    assert f_long == 1, f"长行按住不动最多续摊 1 段（16×120pt 把触发器推出 1 屏 lead），实际 {f_long}"
+    assert off_long >= LEAD_SCREENS * VIEW_H + PAD, "展开后顶部触发器应远离 near 区"
+    f_short, w_short, ids_short, s_short, off_short, _, max_short = run_remote_drag(
+        total_rows=160, start_index=60, seconds=3.0, row_h=40.0, hold=True)
+    assert 1 <= f_short <= 4, f"短行按住不动只允许有限续摊（受 near/offset 约束），实际 {f_short}"
+    assert off_short >= LEAD_SCREENS * VIEW_H + PAD
+    assert len(w_short.range(ids_short, s_short)) <= MAX_ROWS
+    g = OlderLoadGate()
+    g.set_near(True)
+    g.phase("interacting"); g.phase("idle")
+    assert g.armed is False
+    g.set_near(False); g.set_near(True)    # 停稳后几何/内容变化让 near 重新 true
+    assert g.take_fire() is False, "idle 后 near 再 true 也不自动加载"
+    g.phase("interacting")
+    assert g.take_fire() is True, "只有新的真实拖动才恢复"
+    print(f"PASS static hold bounded (long rows {f_long} fire, short rows {f_short} fires); idle never auto-loads")
+
+    # 23) 本机自动连续（尾窗 hold 模型 + loadOlderPage）：一次持续拖动连续 hold 向上展开 16 行/段；
+    #     到已加载头部（start==0）且有 hasMore 时自动 loadOlderPage（prepend 一页），继续连续展开，
+    #     直到 hasMore=false 且 window.first == ids[0]（第一条）；期间不需要新手势/不要求 idle。
+    def run_local_auto(total_history=200, initial_loaded=130, page=40):
+        session = "local"
+        ids = [f"c-{i}" for i in range(total_history - initial_loaded, total_history)]   # 初始已加载：最后 130 行
+        has_more = True
+        w = Window()
+        w.hold(len(ids) - PART, ids, session)               # 初始尾窗 16 行（followsTail）
+        gate = OlderLoadGate()
+        gate.set_near(True)
+        gate.phase("interacting")                           # 用户一次持续上滑
+        fires = expands = pages = 0
+        for _ in range(400):
+            r = w.range(ids, session)
+            start = r.start
+            if start > 0:
+                if gate.take_fire():
+                    fires += 1
+                    above = w.back(start)
+                    assert above < start
+                    w.hold(above, ids, session)             # 本机尾窗：hold 向上展开 16 行（保持 followsTail）
+                    assert w.range(ids, session).start == above
+                    expands += 1
+                    gate.note_cooldown_elapsed()
+                else:
+                    assert gate.cooling
+                    gate.note_cooldown_elapsed()
+            else:
+                if not has_more:
+                    break
+                if gate.take_fire():
+                    fires += 1
+                    pages += 1
+                    older_count = min(page, total_history - len(ids))
+                    older = [f"c-{i}" for i in range(total_history - len(ids) - older_count,
+                                                     total_history - len(ids))]
+                    ids[:0] = older                         # loadOlderPage：store prepend 一页，窗口仍停在原行
+                    has_more = total_history - len(ids) > 0
+                    r2 = w.range(ids, session)
+                    assert r2.start > 0, "prepend 后原窗口首行下移 → start > 0，下一段由 loadOlderPart 展开"
+                    gate.note_cooldown_elapsed()
+                else:
+                    assert gate.cooling
+                    gate.note_cooldown_elapsed()
+        return ids, w, has_more, fires, pages, expands
+
+    ids, w, has_more, fires, pages, expands = run_local_auto()
+    assert pages == 2, f"初始 130 行 + 两页 70 行应到 200 行，实际 {pages}"
+    assert has_more is False
+    r = w.range(ids, "local")
+    assert r.start == 0 and w.first == ids[0] == "c-0", f"本机应能自动展开到第一条，实际 {r} / {w.first}"
+    assert w.follows_tail is True and r.stop == len(ids) == 200, "本机尾窗 hold 模型保持贴尾"
+    assert fires == pages + expands
+    print(f"PASS local auto chain: {pages} auto page fetches + {expands} auto-expands -> hasMore=false, reaches ids[0]")
+
+    # 24) 源码不变量（build 135）：阻断提示彻底移除 / 新闸门不要求 settled 或新手势 / armed 仅真实拖动产生 /
+    #     fire 只进冷却不解除武装 / 远程自动续页自动展开、手动入口保留 / 锚定与 trim 调用仍在 / reset 与 isJumping 保留。
+    root = Path(__file__).resolve().parents[2]
+    mobile = root / "HarnessMobile"
+    support_src = (mobile / "ChatTimelineSupport.swift").read_text(encoding="utf-8")
+    window_src = (mobile / "ChatTimelineWindow.swift").read_text(encoding="utf-8")
+    timeline_src = (mobile / "ChatView+Timeline.swift").read_text(encoding="utf-8")
+    events_src = (mobile / "ChatView+TimelineEvents.swift").read_text(encoding="utf-8")
+    jump_src = (mobile / "ChatView+HistoryJump.swift").read_text(encoding="utf-8")
+    bar_src = (mobile / "RemoteHistoryPagingViews.swift").read_text(encoding="utf-8")
+
+    # 1) 阻断式提示彻底移除（旧 hiddenHint / 「还有 N 条更早消息，继续上滑展开」）
+    assert "hiddenHint" not in support_src and "hiddenHint" not in timeline_src
+    assert "hiddenCount" not in support_src and "hiddenCount:" not in timeline_src
+    assert "还有 N 条" not in support_src and "继续上滑展开" not in support_src
+    assert "还有 N 条" not in bar_src and "继续上滑展开" not in bar_src
+    assert "还有 N 条" not in timeline_src
+
+    # 2) 新闸门：armed 只由真实拖动产生；fire 不解除武装、只进入冷却；不要求 settled
+    gate_start = window_src.index("internal struct ChatOlderLoadGate")
+    gate_end = window_src.index("/// 按 Fish Pocket")
+    gate_src = window_src[gate_start:gate_end]
+    assert "private(set) var armed = false" in gate_src
+    assert "private(set) var cooling = false" in gate_src
+    assert "settled" not in gate_src, "新闸门不再有 settled（不再要求 .idle）"
+    assert gate_src.count("armed = true") == 1, "armed 只能在 notePhase(interacting:) 一处置真"
+    assert "mutating func notePhase(interacting: Bool, decelerating: Bool)" in gate_src
+    assert "if interacting {" in gate_src and "} else if !decelerating {" in gate_src
+    near_body = gate_src[gate_src.index("mutating func setNear"):gate_src.index("func canFire")]
+    assert "armed" not in near_body, "setNear 只登记 near，不得武装"
+    can_fire_body = gate_src[gate_src.index("func canFire"):gate_src.index("mutating func takeFire")]
+    assert "near && armed && !cooling && !isJumping && !isLoading && !hasError" in can_fire_body
+    take_fire_body = gate_src[gate_src.index("mutating func takeFire"):]
+    assert "cooling = true" in take_fire_body and "armed =" not in take_fire_body, \
+        "takeFire 只进入冷却、不解除武装（连续触发靠冷却而非新手势）"
+    assert "armed = true" not in support_src and "armed = true" not in timeline_src, \
+        "触发器/时间线不得直接置 armed（只能由 scroll 相位驱动）"
+
+    # 3) 视口：相位（interacting/decelerating）驱动 + 160ms 短冷却定时器发布 olderGate 续上连续触发
+    assert "func noteScrollPhase(interacting: Bool, decelerating: Bool)" in window_src
+    assert "gate.notePhase(interacting: interacting, decelerating: decelerating)" in window_src
+    assert "private static let olderCooldown: Duration = .milliseconds(160)" in window_src
+    take_fire_vp = window_src[window_src.index("func takeOlderFire"):window_src.index("/// 短冷却结束：清 cooling")]
+    assert "gate.takeFire(isJumping: isJumping, isLoading: isLoading, hasError: hasError)" in take_fire_vp
+    assert "scheduleOlderCooldownEnd()" in take_fire_vp
+    assert "gate.noteCooldownElapsed()" in window_src
+    assert "if gate != self.olderGate { self.olderGate = gate }" in window_src
+    assert "olderCooldownTask?.cancel()" in window_src
+    assert "func resetOlderGate()" in window_src
+
+    # 4) 触发器：不要求 settled / 不要求新手势；near+armed+冷却+状态就绪即触发；冷却后短布局稳定拍
+    load_trigger = support_src[support_src.index("internal struct ChatLoadOlderTrigger"):
+                               support_src.index("internal struct ChatAutoOlderPageTrigger")]
+    auto_trigger = support_src[support_src.index("internal struct ChatAutoOlderPageTrigger"):
+                               support_src.index("internal struct ChatWindowMoreTrigger")]
+    for trigger_src, name in ((load_trigger, "ChatLoadOlderTrigger"), (auto_trigger, "ChatAutoOlderPageTrigger")):
+        key_block = trigger_src[trigger_src.index("private var fireKey"):trigger_src.index("var body")]
+        assert "gate.near, gate.armed, !gate.cooling" in key_block, f"{name} fireKey 需 near+armed+冷却门"
+        assert "settled" not in key_block, f"{name} 不再要求 settled / .idle"
+        assert "gate.near" in key_block and "!isJumping" in key_block
+        assert "Task.sleep(for: .milliseconds(40))" in trigger_src, f"{name} 冷却后短布局稳定拍"
+        assert "viewport.takeOlderFire(" in trigger_src
+        assert "Task { @MainActor in" in trigger_src, f"{name} 非结构化 Task 防取消"
+        assert "guard !fireKey.isEmpty else { return }" in trigger_src
+    assert "!gate.cooling" in auto_trigger and "!gate.cooling" in load_trigger
+
+    # 5) 远程自动续页：自动入口不清闸门；成功后自动展开 + 还原锚点；手动入口保留
+    assert "internal func beginRemoteOlderLoad(automatic: Bool = false)" in jump_src
+    begin_block = jump_src[jump_src.index("internal func beginRemoteOlderLoad"):
+                           jump_src.index("@MainActor\n    private func applyRemoteAnchorScroll")]
+    assert "if !automatic { timeline.resetOlderGate() }" in begin_block
+    assert "await store.loadOlderHistory()" in begin_block
+    assert "expandOlderWindow(to: ChatTimelineWindow.back(from: anchorIndex), in: freshIDs, anchorID: anchorID)" in begin_block
+    assert "timeline.restoreAnchor(id: anchorID, screenY: anchorY)" in begin_block
+    assert "timeline.compensateGrowthFrom(expectedHeight)" in begin_block
+    assert begin_block.index("expandOlderWindow(") < begin_block.index("timeline.restoreAnchor("), \
+        "取页成功后先自动展开、再收敛锚行残差"
+    assert begin_block.index("expandOlderWindow(") < begin_block.index("await Task.yield()"), \
+        "先展开（start>0 让自动续页触发器卸载）再让布局一拍，避免同页抢跑第二页"
+    assert jump_src.count("resetOlderGate()") == 3, "reset 只允许在手动翻页 + 跳转开始/结束"
+    assert "onTrigger: { beginRemoteOlderLoad() }" in jump_src, "下拉手动入口保留"
+    assert "load: { beginRemoteOlderLoad(automatic: true) }" in timeline_src
+    auto_idx = timeline_src.index("ChatAutoOlderPageTrigger(viewport: timeline,")
+    auto_guard = timeline_src[max(0, auto_idx - 700):auto_idx]
+    assert "store.hasMoreHistory" in auto_guard and "!store.isLoadingOlderHistory" in auto_guard
+    assert "(store.olderHistoryError?.isEmpty ?? true)" in auto_guard, "出错后不渲染自动续页触发器（不风暴）"
+    assert "onLoad: { beginRemoteOlderLoad() }" in timeline_src, "顶部小按钮手动入口保留"
+
+    # 6) 连续展开/裁剪/锚定调用仍在；窗口有界常量不变；相位传参
+    assert "static let part = 16" in window_src and "static let maxRows = 48" in window_src
+    assert "func expandUp(to index: Int, in ids: [String], session: String, force: Bool = false, anchorID: String? = nil)" in window_src
+    assert "anchoredAbove(anchorID: anchorID ?? window.first)" in window_src
+    assert "timeline.expandUp(to: index, in: ids, session: sessionKey, force: true, anchorID: anchorID)" in timeline_src
+    assert "timeline.trimTailIfNeeded(in: fresh.ids, session: sessionKey)" in timeline_src
+    assert "expandOlderWindow(to: above, in: ids, anchorID: anchorID)" in timeline_src
+    assert "let current = timeline.window.start(in: ids, session: sessionKey)" in timeline_src
+    assert "guard index < current else { return }" in timeline_src, "陈旧回调不得把窗口缩回去（只向上展开）"
+    assert "timeline.anchoredAbove(anchorID: anchorID ?? ids[start])" in timeline_src
+    assert "timeline.noteScrollPhase(interacting: newPhase == .interacting," in timeline_src
+    assert "decelerating: newPhase == .decelerating)" in timeline_src
+    assert "expandOlderWindow(to: ChatTimelineWindow.back(from: start), in: ids)" in timeline_src
+
+    # 7) 非手势不加载：切会话 / 跳转开始结束 reset；isJumping 短路
+    assert "timeline.resetOlderGate()" in events_src
+    assert jump_src.count("timeline.resetOlderGate()") == 3
+    assert "isJumping: isJumping" in load_trigger and "isJumping: isJumping" in auto_trigger
+
+    # 8) 轻量 spinner + 错误卡/重试保留 + 到最早很轻；不再有旧的整行加载文案
+    for src, name in ((support_src, "ChatTimelineSupport"), (bar_src, "RemoteHistoryPagingViews")):
+        assert 'Text("正在加载更早的消息…")' not in src, f"{name} 仍有整行加载文案"
+        assert "HMOlderLoadingRow()" in src
+    assert "internal struct HMOlderLoadingRow" in support_src
+    loading_row = support_src[support_src.index("internal struct HMOlderLoadingRow"):
+                              support_src.index("internal struct ChatLoadOlderTrigger")]
+    assert "ProgressView()" in loading_row and "minHeight: 36" in loading_row
+    assert "errorCard" in bar_src and "olderErrorCard" in support_src
+    assert "重试" in bar_src and "重试" in support_src
+    assert 'Text("已经到最早了")' in bar_src
+    assert "loadButton" in bar_src and "onLoad" in bar_src
+    assert "ChatRemotePullOlderModifier(enabled: canExplicitlyLoadOlder(in: snapshot.ids)," in jump_src
+
+    # 9) 行数上限（<=1200）
+    for src, name in ((support_src, "ChatTimelineSupport"), (window_src, "ChatTimelineWindow"),
+                      (timeline_src, "ChatView+Timeline"), (jump_src, "ChatView+HistoryJump"),
+                      (bar_src, "RemoteHistoryPagingViews")):
+        assert len(src.splitlines()) <= 1200, f"{name} 超过 1200 行: {len(src.splitlines())}"
+    assert "isJumping" in timeline_src and "isJumpScrolling" in timeline_src
+    print("PASS source invariants: continuous auto-expand + auto page + no blocking hint + anchor/trim kept")
 
     print("ALL TIMELINE WINDOW REPLAY CHECKS PASSED")
 

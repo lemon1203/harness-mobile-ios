@@ -1,6 +1,6 @@
 import SwiftUI
 
-// MARK: - 流式揭示（build 125：整条消息全局顺序揭示 + 稳态打字节奏 + build 127：已揭示前缀布局 + build 134：全程匀速 / 每帧 ≤1 字）
+// MARK: - 流式揭示（build 125：整条消息全局顺序揭示 + 稳态打字节奏 + build 127：已揭示前缀布局 + build 134：全程匀速 / 每帧 ≤1 字 + build 135：运行时档位速率）
 //
 // 布局机制（build 127）：只有已揭示前缀参与布局，未揭示文本不占位：
 // - 揭示单元每帧按 revealed 字符数取 `AttributedString` 前缀 `Text(attributed[..<prefixEnd])`，
@@ -11,11 +11,12 @@ import SwiftUI
 // - 只有「当前揭示单元」挂 30fps TimelineView 时钟，按字符前沿推进；块完成后父视图按边界重绘一次，
 //   上一块切回普通 Text（与最终高度一致），下一块从 0 开始逐字；旧块不再 snap 全文；
 // - 新到达的块（代码 / 表格 / 分隔线）在游标轮到时做一次性 opacity 淡入；
-// - 生成中：全程匀速 baseRate=18 字符/秒（30fps 下约 0.6 字/帧），不做 backlog/elapsed 追赶加速；
-//   硬约束单帧最多揭示 1 字（maxCharsPerFrame=1，carry 封顶 <1）：掉帧/低帧率时宁可慢也不跳；
-// - 生成结束：未打完的剩余字符（跨块全局总量）进入排水（drain）阶段，同样按 baseRate 匀速
+// - 生成中：全程匀速，速率为「打字机速度」档位（build 135：慢 12 / 标准 18 / 快 26 字符/秒，默认 18），
+//   不做 backlog/elapsed 追赶加速；硬约束单帧最多揭示 1 字（maxCharsPerFrame=1，carry 封顶 <1）：
+//   掉帧/低帧率时宁可慢也不跳；
+// - 生成结束：未打完的剩余字符（跨块全局总量）进入排水（drain）阶段，同样按当前档位速率匀速
 //   依次打完所有剩余块再切普通 Text（不再冲 60 字/秒）；
-// - reduceMotion / 离屏 / 消息替换 / 新消息到达 → 立即对齐全文并切普通 Text（不排水）；
+// - reduceMotion / 「直接显示」档 / 离屏 / 消息替换 / 新消息到达 → 立即对齐全文并切普通 Text（不排水、不挂时钟）；
 // - 历史消息不挂任何时钟、零额外开销。
 //
 // 注意：不改 `message.text` 真值、不改 SSE / 75ms 批窗、不做每帧 Markdown 重解析（解析仍只在
@@ -25,15 +26,17 @@ import SwiftUI
 
 /// 流式揭示前沿策略：`update` 在文本 / 状态变化时调用，`advance(now:)` 每帧调用并返回应显示字符数。
 ///
-/// 节奏参数（build 134：全程匀速）：
-/// - `baseRate` 18 字符/秒：流式与收尾排水统一的固定速度（30fps 下约 0.6 字/帧，均匀一字一字）；
+/// 节奏参数（build 134：全程匀速；build 135：速率随「打字机速度」档位运行时注入，默认仍 18）：
+/// - `baseRate` 18 字符/秒：标准档 / 默认速率（30fps 下约 0.6 字/帧，均匀一字一字）；
+///   实例 `rate` 默认 = `baseRate`，由 `setRate` 在档位变化时更新（慢 12 / 标准 18 / 快 26，均 ≤30）；
+///   `instant`（直接显示）不由本策略逐字：上层以 reduceMotion-effective 让队列 snap 立即对齐全文；
 ///   不做 backlog / elapsed 追赶加速（旧的 maxRate / maxLag 已删除，不再有「后段变快」）；
 /// - `maxCharsPerFrame` 1：硬约束单次 advance 最多揭示 1 个字符；`maxCarry` 0.999：单帧余量封顶 <1，
 ///   掉帧（dt 封顶 maxStep=0.1s）或低帧率时宁可慢（每帧 1 字）也不一次补吐多字；
-/// - 排水（drain）：生成结束后 `drainRate` 固定等于 baseRate（不再按 backlog 定速、不再冲 60 字/秒），
-///   把剩余字符匀速打完；
+/// - 排水（drain）：生成结束后 `drainRate` 固定等于当前 `rate`（不再按 backlog 定速、不再冲 60 字/秒），
+///   把剩余字符匀速打完；排水期间切档时 `drainRate` 同步到新档速率（仍全程匀速）；
 /// - 极端保护：积压 > `hardBacklogLimit`（20,000 字）或排水阶段等待 > `hardLag`（600s）才强制对齐；
-///   流式阶段不因等待时间硬截（长积压交给排水按 18cps 打，超过 hardLag 才由极端保护兜底对齐）。
+///   流式阶段不因等待时间硬截（长积压交给排水按当前档位速率打，超过 hardLag 才由极端保护兜底对齐）。
 ///
 /// 首帧：
 /// - 首次观察（messageID nil → id）且正在流式：build 128 起一律从 0 逐字（含大首包 / 中途进入正在流式的消息）；
@@ -47,9 +50,12 @@ struct HMStreamRevealPolicy {
         case draining
     }
 
-    /// 固定打字速度（字符/秒）：build 132 调慢 28→18；build 134 起流式与收尾排水全程统一用它
-    /// （30fps 下每帧约 0.6 字），不做 backlog / elapsed 追赶加速。
+    /// 标准 / 默认打字速度（字符/秒）：build 132 调慢 28→18；build 134 起流式与收尾排水全程统一用它
+    /// （30fps 下每帧约 0.6 字），不做 backlog / elapsed 追赶加速；build 135 起作为默认参数与标准档，
+    /// 运行时档位速率见实例 `rate`（慢 12 / 快 26 / 标准 18）。
     static let baseRate: Double = 18
+    /// 运行时速率上限（字符/秒）：30fps 下平均 ≤1 字/帧；超过即封顶（另有 maxCharsPerFrame=1 硬封顶）。
+    static let rateCeiling: Double = 30
     /// 单次 advance 最多揭示的字符数（build 134 硬约束：掉帧 / 低帧率也绝不单帧多字）。
     static let maxCharsPerFrame: Int = 1
     /// 单帧余量（carry）上限（build 134 硬约束：封顶 <1，避免后续帧一次性补吐 2 个）。
@@ -64,6 +70,9 @@ struct HMStreamRevealPolicy {
     /// 18cps 匀速收尾下长积压不再在 2 分钟处突然整块对齐；流式阶段不因等待时间硬截）。
     static let hardLag: Double = 600
 
+    /// 当前运行时速率（字符/秒）：build 135 起由「打字机速度」档位注入（默认 `baseRate` = 18 = 标准档，旧行为）。
+    /// 变化只影响后续帧的推进量与排水速率，不回退游标、不重置首帧基准。
+    private(set) var rate: Double
     private(set) var messageID: String?
     private(set) var received: Int = 0
     private(set) var revealed: Int = 0
@@ -71,7 +80,7 @@ struct HMStreamRevealPolicy {
     /// 当前 backlog 开始的时间（调用方时钟，秒）；0 表示无 backlog（build 134 起仅记录，不参与提速）。
     private(set) var backlogSince: TimeInterval = 0
     private(set) var lastTick: TimeInterval = 0
-    /// 排水阶段速率（build 134：固定等于 baseRate，不再按积压定速；保留属性供测试 / 诊断读取）。
+    /// 排水阶段速率（build 134：固定等于当前档位速率，不再按积压定速；保留属性供测试 / 诊断读取）。
     private(set) var drainRate: Double = 0
     /// 进入排水阶段的时刻（调用方时钟）；0 = 尚未开始。hardLag 在排水阶段从此刻起算，
     /// 而不是从最老未揭示字符的到达时间起算（长高速流下后者天然超 hardLag，会在排水首帧整块对齐）。
@@ -81,6 +90,24 @@ struct HMStreamRevealPolicy {
     var isActive: Bool { phase != .idle }
     var isDraining: Bool { phase == .draining }
     var hasBacklog: Bool { revealed < received }
+
+    init(rate: Double = HMStreamRevealPolicy.baseRate) {
+        self.rate = Self.normalizedRate(rate)
+    }
+
+    /// 速率合法化：非有限 / 非正数回退标准档；超过 `rateCeiling`（30）封顶。
+    static func normalizedRate(_ value: Double) -> Double {
+        guard value.isFinite, value > 0 else { return baseRate }
+        return min(value, rateCeiling)
+    }
+
+    /// 运行时切换档位速率（设置改变立即生效）：更新 `rate`；若正在排水，`drainRate` 同步到同一速率
+    /// （保持全程匀速）。已累积 carry 保留，不额外补吐、不回退游标、不改阶段 / 首帧基准。
+    mutating func setRate(_ newRate: Double) {
+        let normalized = Self.normalizedRate(newRate)
+        rate = normalized
+        if phase == .draining && drainRate > 0 { drainRate = normalized }
+    }
 
     /// 记录收到的字符数与运行状态；返回当前应显示的字符数。
     @discardableResult
@@ -145,7 +172,7 @@ struct HMStreamRevealPolicy {
         drainSince = 0
     }
 
-    /// 生成结束：还有未揭示字符 → 进入排水（按 baseRate 匀速打完）；
+    /// 生成结束：还有未揭示字符 → 进入排水（按当前档位速率匀速打完）；
     /// reduceMotion / 已对齐 / 消息替换 → 立即对齐并停表。
     @discardableResult
     mutating func finish(received newReceived: Int, messageID newMessageID: String, reduceMotion: Bool) -> Int {
@@ -176,8 +203,9 @@ struct HMStreamRevealPolicy {
         if phase != .draining {
             phase = .draining
             drainSince = 0
-            // build 134：全程匀速——排水速率固定等于 baseRate，不再按积压 / drainTarget 定速，也不冲 60。
-            drainRate = Self.baseRate
+            // build 134：全程匀速——不再按积压 / drainTarget 定速，也不冲 60；
+            // build 135：排水速率固定等于当前档位速率（默认 baseRate 18；慢 12 / 快 26）。
+            drainRate = rate
         }
         return revealed
     }
@@ -237,7 +265,7 @@ struct HMStreamRevealPolicy {
         // 极端保护：
         // - 积压超过 hardBacklogLimit（20,000 字）→ 任何阶段都强制对齐；
         // - hardLag（600s）只在排水阶段、从进入排水的时刻起算：屏幕内流式（streaming）不因等待时间硬截 ——
-        //   上游再快也只是保持 baseRate 匀速打字，剩余积压交给生成结束后的排水，不在等待期间整块跳出。
+        //   上游再快也只是保持当前档位速率匀速打字，剩余积压交给生成结束后的排水，不在等待期间整块跳出。
         if backlog > Self.hardBacklogLimit
             || (phase == .draining && drainSince > 0 && now - drainSince > Self.hardLag) {
             revealed = received
@@ -253,9 +281,10 @@ struct HMStreamRevealPolicy {
         // 其余帧按 min(gap, maxStep) 推进：低帧率（如 8.3fps，gap≈0.12s）也每帧推进且单帧步长封顶。
         let gap = now - previous
         let dt: Double = previous > 0 && gap > 0 ? (gap > Self.resumeGap ? 0 : min(gap, Self.maxStep)) : 0
-        // build 134：全程匀速——流式与排水都按 baseRate，不再有 backlog / elapsed 追赶加速。
-        let rate: Double = phase == .draining && drainRate > 0 ? drainRate : Self.baseRate
-        let amount = dt * rate + carry
+        // build 134：全程匀速——流式与排水同一速率，不再有 backlog / elapsed 追赶加速；
+        // build 135：流式用当前档位 `rate`，排水用进入排水时锁定的 `drainRate`（同为该档速率，切档时同步）。
+        let activeRate: Double = phase == .draining && drainRate > 0 ? drainRate : rate
+        let amount = dt * activeRate + carry
         // 硬约束：单次 advance 最多揭示 maxCharsPerFrame（1）个字符；carry 封顶 <1，避免后续帧一次性补吐多字。
         let whole = min(Self.maxCharsPerFrame, Int(amount))
         carry = min(amount - Double(whole), Self.maxCarry)
@@ -326,6 +355,13 @@ struct HMStreamRevealQueue {
     /// 仍有未揭示字符（流式 / 排水进行中）→ true；全部对齐 / 非流式 → false。
     var isRevealing: Bool { policy.revealed < totalChars }
     var isDraining: Bool { policy.isDraining }
+    /// 当前运行时速率（字符/秒）：默认 `HMStreamRevealPolicy.baseRate`（18 / 标准档）。
+    var rate: Double { policy.rate }
+
+    /// 运行时切换档位速率（不透传队列状态：只改策略速率；见 `HMStreamRevealPolicy.setRate`）。
+    mutating func setRate(_ newRate: Double) {
+        policy.setRate(newRate)
+    }
 
     /// 当前应逐字揭示的单元 id（第一个尚未完成的 revealable 单元）；全部完成时为 nil。
     var activeUnitID: String? {
@@ -401,10 +437,14 @@ struct HMStreamRevealQueue {
     /// - 消息身份变化 / 首次观察：交给 `policy.update`（首次流式一律从 0；替换 / 历史对齐全文）；
     /// - reduceMotion / 非尾条（新消息到达）：立即对齐全文；
     /// - 流式中：保留已揭示进度，只更新 received；
-    /// - 生成结束且此前仍在揭示：进入 / 继续排水（按全局积压定速）；
+    /// - 生成结束且此前仍在揭示：进入 / 继续排水（按当前档位速率匀速）；
     /// - 本来已对齐的非流式消息（历史文本原地更新）：直接对齐到新全文，不误触发动画。
+    /// - `rate`（build 135）：当前「打字机速度」档位速率（字符/秒），默认 `HMStreamRevealPolicy.baseRate`（18 = 标准档，
+    ///   旧调用 / 旧测试行为不变）；每次 sync 都写入策略（档位修改立即生效，不重置游标 / 首帧基准）。
     mutating func sync(units newUnits: [HMStreamRevealUnit], revealID newID: String,
-                       isStreaming: Bool, reduceMotion: Bool, isTail: Bool) {
+                       isStreaming: Bool, reduceMotion: Bool, isTail: Bool,
+                       rate: Double = HMStreamRevealPolicy.baseRate) {
+        policy.setRate(rate)
         let replaced = !hasSynced || newID != revealID
         let wasRevealing = policy.revealed < totalChars
         let wasStreaming = self.wasStreaming
@@ -494,6 +534,8 @@ final class HMStreamRevealBox {
     var revealed: Int { queue.revealed }
     /// 当前应逐字揭示的单元 id；全部完成为 nil。
     var activeUnitID: String? { queue.activeUnitID }
+    /// 当前运行时速率（字符/秒）：默认 18（标准档）；由 `sync(rate:)` 注入。
+    var rate: Double { queue.rate }
 
     func progress(of unitID: String) -> HMStreamRevealUnitProgress { queue.progress(of: unitID) }
 
@@ -503,11 +545,14 @@ final class HMStreamRevealBox {
     }
 
     /// 由 `HMMarkdownText` 在 body 求值时同步整个队列（幂等；不写 SwiftUI 状态）。
+    /// `rate`（build 135）：当前「打字机速度」档位速率；默认 `HMStreamRevealPolicy.baseRate`（18 = 标准档）。
+    /// 「直接显示」档不传 0：由上层把 `reduceMotion` 置 true（reduceMotion-effective）→ 队列直接 snap、不挂时钟。
     func sync(units: [HMStreamRevealUnit], revealID: String, isStreaming: Bool,
-              reduceMotion: Bool, isTail: Bool) {
+              reduceMotion: Bool, isTail: Bool,
+              rate: Double = HMStreamRevealPolicy.baseRate) {
         let wasRevealing = queue.isRevealing
         queue.sync(units: units, revealID: revealID, isStreaming: isStreaming,
-                   reduceMotion: reduceMotion, isTail: isTail)
+                   reduceMotion: reduceMotion, isTail: isTail, rate: rate)
         // body 级 snap 边沿（排水期间切 reduceMotion / 新消息到达 / 消息身份变化 / 重分类追平）：
         // 没有 isStreaming 变化也没有 revealTick，父视图据此补一次 settled 通知。
         if wasRevealing && !queue.isRevealing { settledEdge = true }
@@ -581,16 +626,19 @@ final class HMStreamRevealBox {
     // MARK: - 兼容单目标 API（既有纯逻辑测试 / 单目标调用）
 
     /// 流式推进单个目标。`proseKey` 变化（同一消息内新的揭示目标）→ 从 0 重新逐字。
-    func advance(proseKey: String, received: Int, messageID: String, now: TimeInterval, reduceMotion: Bool) -> Int {
+    /// `rate` 默认 `HMStreamRevealPolicy.baseRate`（18）；运行时档位速率在该参数传入。
+    func advance(proseKey: String, received: Int, messageID: String, now: TimeInterval, reduceMotion: Bool,
+                 rate: Double = HMStreamRevealPolicy.baseRate) -> Int {
         legacyPrepare(key: proseKey, received: received, messageID: messageID,
-                      isStreaming: true, reduceMotion: reduceMotion)
+                      isStreaming: true, reduceMotion: reduceMotion, rate: rate)
         return queue.advance(isStreaming: true, now: now)
     }
 
     /// 生成结束后的排水：按限速把剩余字符打完；revealed >= received（或 reduceMotion）时结束揭示。
-    func drain(proseKey: String, received: Int, messageID: String, now: TimeInterval, reduceMotion: Bool) -> Int {
+    func drain(proseKey: String, received: Int, messageID: String, now: TimeInterval, reduceMotion: Bool,
+               rate: Double = HMStreamRevealPolicy.baseRate) -> Int {
         legacyPrepare(key: proseKey, received: received, messageID: messageID,
-                      isStreaming: false, reduceMotion: reduceMotion)
+                      isStreaming: false, reduceMotion: reduceMotion, rate: rate)
         return queue.advance(isStreaming: false, now: now)
     }
 
@@ -603,13 +651,13 @@ final class HMStreamRevealBox {
     }
 
     private func legacyPrepare(key: String, received: Int, messageID: String,
-                               isStreaming: Bool, reduceMotion: Bool) {
+                               isStreaming: Bool, reduceMotion: Bool, rate: Double) {
         let unit = HMStreamRevealUnit(id: key, isRevealable: true, charCount: received)
         let keyChanged = legacyKey != nil && legacyKey != key
         let messageChanged = !queue.hasSynced || queue.revealID != messageID
         legacyKey = key
         queue.sync(units: [unit], revealID: messageID, isStreaming: isStreaming,
-                   reduceMotion: reduceMotion, isTail: true)
+                   reduceMotion: reduceMotion, isTail: true, rate: rate)
         if keyChanged && !messageChanged && !reduceMotion {
             queue.restart()
         }

@@ -251,6 +251,8 @@ extension ChatView {
         let danger = glyphValue == "danger-full-access" || glyphValue == "auto"
         return Button {
             HMHaptics.tap()
+            // 远程按需重试：打开面板时若 options 仍空，立即再尝试加载（门控/在途由回调侧记录与调度）。
+            onPermissionPanelOpened?()
             showPermissionPicker = true
         } label: {
             HStack(spacing: 4) {

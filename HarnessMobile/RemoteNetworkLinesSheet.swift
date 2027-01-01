@@ -3,7 +3,8 @@ import SwiftUI
 /// 同一台电脑的直连/自建中转/Cloudflare 候选线路测速与手动切换；仅 /health 匿名探测与本机地址切换。
 ///
 /// 语义约定：✓ 只表示「你的选择」（自动模式或手动固定线）；「使用中」徽标 + 左侧竖条
-/// 只表示「当前实际在走的线路」。去掉「关闭」钮，半屏/全屏 sheet 直接下滑关闭。
+/// 只表示「当前实际在走的线路」。点行/单选即选择（当前线路行点选=手动固定，离线不可点）。
+/// 去掉「关闭」钮，半屏/全屏 sheet 直接下滑关闭。
 struct RemoteNetworkLinesSheet: View {
     let profile: ConnectionProfile
     let registry: ConnectionRegistry
@@ -193,30 +194,13 @@ struct RemoteNetworkLinesSheet: View {
     }
 
     private var footerNotes: some View {
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 5) {
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(HMColor.accent)
-                    .accessibilityHidden(true)
-                Text("你的选择")
-                    .foregroundStyle(HMColor.textSecondary)
-                Text("·")
-                    .foregroundStyle(HMColor.textTertiary)
-                Text("「使用中」与左侧竖条为当前实际线路")
-                    .foregroundStyle(HMColor.textSecondary)
-            }
+        return Text("✓ 为所选线路；「使用中」为当前实际线路。")
             .font(.system(size: 14, weight: .regular))
-            .accessibilityElement(children: .combine)
-
-            Text("线路地址由电脑自动下发（含配对二维码与连接信息）；自动模式优先直连，直连不可达时经自建中转/Cloudflare 兜底，手动模式固定指定线路。不支持裸 TCP 或厂家云中转。")
-                .font(.system(size: 14, weight: .regular))
-                .foregroundStyle(HMColor.textSecondary)
-                .lineSpacing(3)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(.horizontal, 4)
-        .padding(.top, 2)
+            .foregroundStyle(HMColor.textSecondary)
+            .lineSpacing(2)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 4)
+            .padding(.top, 2)
     }
 
     private var autoRow: some View {
@@ -260,6 +244,7 @@ struct RemoteNetworkLinesSheet: View {
         .accessibilityLabel("自动，优先直连，直连不可达时经自建中转/Cloudflare 兜底")
         .accessibilityValue(selected ? "已选中，\(autoProbeText)" : autoProbeText)
         .accessibilityAddTraits(selected ? [.isSelected] : [])
+        .accessibilityHint(selected ? "当前为自动选路" : "轻点切换为自动选路")
     }
 
     private var autoProbeText: String {
@@ -272,22 +257,19 @@ struct RemoteNetworkLinesSheet: View {
         let isCurrent = line.urlString == currentURLString
         let isPinned = currentProfile.lineMode == .manual && isCurrent
         let probe = probes[line.id] ?? .idle
-        let canSelect = !isCurrent && probe.isReachable
+        let canChoose = isCurrent || probe.isReachable
         VStack(spacing: 0) {
-            if isCurrent {
-                lineRowContent(line, probe: probe, isPinned: isPinned, canSelect: canSelect)
-            } else {
-                Button {
-                    select(line, probe: probe)
-                } label: {
-                    lineRowContent(line, probe: probe, isPinned: isPinned, canSelect: canSelect)
-                }
-                .buttonStyle(.plain)
-                .disabled(!canSelect)
-                .accessibilityLabel("切换到 \(line.label) \(line.displayAddress)")
-                .accessibilityValue(probe.displayText)
-                .accessibilityHint(canSelect ? "切换后手动固定该线路" : Self.unavailableReason(probe))
+            Button {
+                choose(line, probe: probe)
+            } label: {
+                lineRowContent(line, probe: probe)
             }
+            .buttonStyle(.plain)
+            .disabled(!canChoose)
+            .opacity(canChoose ? 1 : 0.65)
+            .accessibilityLabel(lineAccessibilityLabel(line, probe: probe, isCurrent: isCurrent, isPinned: isPinned))
+            .accessibilityHint(lineAccessibilityHint(probe: probe, isCurrent: isCurrent, isPinned: isPinned))
+            .accessibilityAddTraits(isPinned ? [.isSelected] : [])
             if line.id != lines.last?.id {
                 HMDivider(leadingInset: 46)
             }
@@ -307,16 +289,19 @@ struct RemoteNetworkLinesSheet: View {
     @ViewBuilder
     private func lineRowContent(
         _ line: RemoteNetworkLine,
-        probe: RemoteLineProbeState,
-        isPinned: Bool,
-        canSelect: Bool
+        probe: RemoteLineProbeState
     ) -> some View {
         let isCurrent = line.urlString == currentURLString
+        let isPinned = currentProfile.lineMode == .manual && isCurrent
         HStack(alignment: .center, spacing: 10) {
             selectionGlyph(isSelected: isPinned)
-            lineTextColumn(line, probe: probe, isCurrent: isCurrent)
+            lineTextColumn(line, isCurrent: isCurrent)
             Spacer(minLength: 8)
-            lineTrailing(probe: probe, isCurrent: isCurrent, canSelect: canSelect)
+            Text(probe.displayText)
+                .font(.system(size: 14, weight: .medium).monospacedDigit())
+                .foregroundStyle(probeTint(probe))
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
@@ -325,7 +310,6 @@ struct RemoteNetworkLinesSheet: View {
 
     private func lineTextColumn(
         _ line: RemoteNetworkLine,
-        probe: RemoteLineProbeState,
         isCurrent: Bool
     ) -> some View {
         return VStack(alignment: .leading, spacing: 3) {
@@ -350,13 +334,6 @@ struct RemoteNetworkLinesSheet: View {
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if !isCurrent && !probe.isReachable {
-                Text(Self.unavailableReason(probe))
-                    .font(.system(size: 14, weight: .regular))
-                    .foregroundStyle(HMColor.textSecondary)
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
         }
     }
 
@@ -376,49 +353,23 @@ struct RemoteNetworkLinesSheet: View {
         .fixedSize()
     }
 
-    private func lineTrailing(
+    private func lineAccessibilityLabel(
+        _ line: RemoteNetworkLine,
         probe: RemoteLineProbeState,
         isCurrent: Bool,
-        canSelect: Bool
-    ) -> some View {
-        return VStack(alignment: .trailing, spacing: 6) {
-            Text(probe.displayText)
-                .font(.system(size: 14, weight: .medium).monospacedDigit())
-                .foregroundStyle(probeTint(probe))
-                .lineLimit(1)
-                .minimumScaleFactor(0.85)
-            if isCurrent {
-                if currentProfile.lineMode == .automatic {
-                    Button {
-                        lockCurrent()
-                    } label: {
-                        Text("手动固定")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(HMColor.textPrimary)
-                            .padding(.horizontal, 10)
-                            .frame(height: 28)
-                            .background(HMColor.control, in: Capsule())
-                            .frame(minWidth: 44, minHeight: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("手动固定当前线路")
-                }
-            } else {
-                switchCapsule(canSelect: canSelect)
-            }
-        }
-        .fixedSize(horizontal: true, vertical: false)
+        isPinned: Bool
+    ) -> String {
+        let usage = isCurrent ? "使用中" : "未在使用"
+        let selection = isPinned ? "已选择" : "未选择"
+        return "\(line.label)，\(probe.displayText)，\(usage)，\(selection)"
     }
 
-    private func switchCapsule(canSelect: Bool) -> some View {
-        return Text("切换")
-            .font(.system(size: 12, weight: .semibold))
-            .foregroundStyle(canSelect ? HMColor.onInk : HMColor.textTertiary)
-            .padding(.horizontal, 12)
-            .frame(height: 28)
-            .background(canSelect ? HMColor.ink : HMColor.control, in: Capsule())
-            .opacity(canSelect ? 1 : 0.72)
+    private func lineAccessibilityHint(probe: RemoteLineProbeState, isCurrent: Bool, isPinned: Bool) -> String {
+        if !isCurrent && !probe.isReachable { return Self.unavailableReason(probe) }
+        if isCurrent {
+            return isPinned ? "当前已固定此线路" : "轻点手动固定当前线路"
+        }
+        return "轻点切换并手动固定到此线路"
     }
 
     private func selectionGlyph(isSelected: Bool) -> some View {
@@ -487,6 +438,14 @@ struct RemoteNetworkLinesSheet: View {
         state.setCurrentLineProbe(probe)
         dismiss()
         Task { await state.load(profile: updated) }
+    }
+
+    private func choose(_ line: RemoteNetworkLine, probe: RemoteLineProbeState) {
+        if line.urlString == currentURLString {
+            lockCurrent()
+        } else {
+            select(line, probe: probe)
+        }
     }
 
     private func lockCurrent() {

@@ -308,6 +308,8 @@ final class AppSettings: ObservableObject {
     static let localCollapseTimingKey = "harness-mobile.settings.collapse-timing-local.v1"
     static let remoteCollapseTimingKey = "harness-mobile.settings.collapse-timing-remote.v1"
     static let linkOpenModeKey = "harness-mobile.settings.link-open-mode.v1"
+    /// 打字机速度（build 135）：全局（本机 / 远程共用）；key 字面量统一定义在 `TypewriterSpeed.defaultsKey`。
+    static let typewriterSpeedKey = TypewriterSpeed.defaultsKey
     static let sendingBehaviorScopeKey = "harness-mobile.settings.sending-behavior-scope.v1"
     static let remoteBusyEnterModeKey = "harness-mobile.settings.remote-busy-enter.v1"
     static let separateRemoteBusyEnterModeKey = "harness-mobile.settings.remote-busy-enter-separate.v1"
@@ -442,6 +444,12 @@ final class AppSettings: ObservableObject {
         didSet { defaults.set(linkOpenMode.rawValue, forKey: Self.linkOpenModeKey) }
     }
 
+    /// 打字机速度（build 135）：仅影响流式回复的逐字显示；全局设置（本机 / 远程共用，不涉及 DSH 设置）。
+    /// 默认标准 = build 134 旧 baseRate 18（行为不变）；直接显示档走 reduceMotion-effective → 立即对齐全文。
+    @Published var typewriterSpeed: TypewriterSpeed {
+        didSet { defaults.set(typewriterSpeed.rawValue, forKey: Self.typewriterSpeedKey) }
+    }
+
     /// 发送行为作用范围：默认统一；切换只写 scope key，不清除已保存的本机引擎设置或远程偏好。
     @Published var sendingBehaviorScope: SendingBehaviorScope {
         didSet { defaults.set(sendingBehaviorScope.rawValue, forKey: Self.sendingBehaviorScopeKey) }
@@ -548,6 +556,8 @@ final class AppSettings: ObservableObject {
             .flatMap { OfficialCollapseTiming(rawValue: $0) }
         self.linkOpenMode = defaults.string(forKey: Self.linkOpenModeKey)
             .flatMap { LinkOpenMode(rawValue: $0) } ?? .inAppSidebar
+        // 缺失 / 非法值一律回退标准档（保持 build 134 行为；不改写 UserDefaults）。
+        self.typewriterSpeed = TypewriterSpeed.resolved(rawValue: defaults.string(forKey: Self.typewriterSpeedKey))
         self.sendingBehaviorScope = SendingBehaviorScope(rawValue: defaults.string(forKey: Self.sendingBehaviorScopeKey) ?? "") ?? .unified
         let storedRemoteBusyRaw = defaults.string(forKey: Self.remoteBusyEnterModeKey)
         self.remoteBusyEnterMode = storedRemoteBusyRaw.flatMap { BusyEnterMode(rawValue: $0) } ?? .queue

@@ -65,6 +65,9 @@ struct ContentView: View {
     /// 远程会话首屏内容就绪信号（P0-A）：RemoteChatView 完成 load/refresh 后写入当前 sessionID，
     /// 抽屉关闭门控据此等待首帧内容，而非固定等待。
     @State private var remoteReadySessionID: String?
+    /// 根页静默刷新令牌（build 135）：抽屉每打开一次只排一次 `refreshListQuietly`，关闭/切源即作废，
+    /// 避免开合抖动或快速进入会话后回写列表；不参与拖动帧。
+    @State private var rootQuietRefreshToken = 0
     /// 根页运行期句柄（非观察引用盒）：自动选线按 profile 合并的 Task 表 + 周期 /health 探测 Task；
     /// 读写只改盒内属性，不触发 body 重算（切后台/切源/退出取消探测）。
     @State private var rootRuntime = RootRuntimeHandle()
@@ -378,6 +381,23 @@ struct ContentView: View {
         await loadAndProbe(profile: profile)
     }
 
+    /// 根页重新露出（抽屉打开，含会话页滑开根页）：等开合弹簧落定后做一次静默权威刷新——
+    /// 校准远程列表 `running`（由 `reconcileLiveRunningAfterAuthoritativeLoad` 一并清理已结束/归档会话的 live 覆盖），
+    /// 不切 `.connecting`、不覆盖现有错误提示，也不与在途 load/写后刷新并发（`refreshListQuietly` 自带门控 + 串行队列）。
+    /// 回前台时 `refreshSelectedRemoteAfterForeground()` 已走 `state.load` 权威刷新，这里不重复触发。
+    @MainActor
+    private func scheduleRootQuietRefresh() {
+        rootQuietRefreshToken &+= 1
+        let token = rootQuietRefreshToken
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(360))
+            guard !Task.isCancelled, token == rootQuietRefreshToken, drawerPresented,
+                  case .remote(let profileID) = selectedSource,
+                  let profile = registry.profiles.first(where: { $0.id == profileID }) else { return }
+            await registry.state(for: profileID).refreshListQuietly(profile: profile)
+        }
+    }
+
     private func handleSelectedSourceChange(_ source: HMRootSource) {
         remoteDraftRequest = nil
         HMRootSourcePersistence.save(source)
@@ -523,6 +543,14 @@ struct ContentView: View {
         .onChange(of: selectedSource) { _, source in
             handleSelectedSourceChange(source)
         }
+        .onChange(of: drawerPresented) { _, open in
+            if open {
+                scheduleRootQuietRefresh()
+            } else {
+                // 抽屉关闭（含选会话后自动收起）：作废尚未落定的静默刷新，不在会话页里回写列表。
+                rootQuietRefreshToken &+= 1
+            }
+        }
         .onChange(of: registry.profiles.map(\.id)) { oldIDs, ids in
             handleProfileIDsChange(oldIDs, ids)
         }
@@ -545,14 +573,14 @@ struct ContentView: View {
         }
     }
 
-    /// 根页 Sheet 开合：打开即停止可见通知抑制（Sheet 盖在会话之上）；
-    /// 关闭一开始（下滑已判定关闭）先停掉 2s /health 探测，避免关闭动画期间后台列表/状态重算抢主线程。
+    /// 根页 Sheet 开合：打开即停止可见通知抑制，并停掉 2s /health 探测——
+    /// Sheet 内容（新建工作区/网络线路）`@ObservedObject state`，探测样本若落在打开或下滑关闭的拖动帧，
+    /// 会触发 sheet 整页重算；关闭动画结束由 `handleRootSheetDismissed` 重启探测（线路页再补自动选线）。
     @MainActor
     private func handleRootSheetPresenceChange(presented: Bool) {
+        stopHealthProbe()
         if presented {
             taskNotifications.updateVisibleDestination(nil)
-        } else {
-            stopHealthProbe()
         }
     }
 
@@ -613,6 +641,10 @@ struct ContentView: View {
                                           readyProfileID == profileID, readySessionID == sessionID {
                                            remoteReadySessionID = sessionID
                                        }
+                                   },
+                                   onRunningChange: { running in
+                                       // build 135：聊天页真实生成态 → 根页行运行环 live 覆盖；离开会话时仍在跑则保留，由权威刷新清理。
+                                       registry.state(for: profile.id).setLiveRunning(running, sessionID: sessionID)
                                    })
                         .id("\(profile.id.uuidString)|\(sessionID)")
                 }

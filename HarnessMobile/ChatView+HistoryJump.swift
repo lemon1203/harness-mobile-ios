@@ -39,28 +39,44 @@ extension ChatView {
         }
     }
 
-    /// 远程显式翻页：一次一页。`loadOlderHistory()` 只把更早一页 prepend 进 store，当前窗口仍绘制
-    /// 原来的行（window.first 不变、window 不自动扩张），所以不对 contentSize 增长盲补——那会把同期的
-    /// 尾部流式增长误当成上方插入。这里以加载前的窗口首行为锚捕获屏幕坐标；加载完成、布局提交后
-    /// 由 `restoreAnchor` 收敛残差（典型只有 start==0 顶栏 → start>0 提示行的高度差），阅读位置保持不动。
+    /// 远程翻页：一次一页，成功后自动展开新页紧邻锚行的一段（build 135 无缝续页）。
+    /// `loadOlderHistory()` 只把更早一页 prepend 进 store，当前窗口仍绘制原来的行（window.first 不变）。
+    /// 这里以加载前的窗口首行（锚行）为锚捕获屏幕坐标；加载完成、布局提交后：
+    /// 1) 自动把窗口上沿展开 16 行到新页紧邻锚行的位置（`expandOlderWindow`：anchoredAbove 硬保 + 隔帧裁尾，
+    ///    窗口仍有界 48 行），继续上滑即可看到新页，不必再拉一次/点一次；
+    /// 2) 再 `restoreAnchor` 把锚行拉回加载前的屏幕坐标（补偿 start==0 顶部条 ↔ start>0 触发器的高度差与多 pass 残差）。
     /// 锚行几何尚未回报（`anchorY == nil`）时退回一次性 contentSize 增长补偿（`compensateGrowthFrom`）。
-    internal func beginRemoteOlderLoad() {
+    /// `automatic == true`（顶部触发器自动续页）**不清闸门**：一次持续上滑可连续取页/展开；手动入口
+    /// （下拉松手 / 顶部小按钮 / 错误重试）清闸门，避免同一次等待里紧接着再自动多翻一页。
+    internal func beginRemoteOlderLoad(automatic: Bool = false) {
         guard store.usesExplicitOlderHistoryLoading,
               store.isReady,
               store.hasMoreHistory,
               !store.isLoadingOlderHistory,
               // 只有窗口已顶到已加载头部才允许显式翻页；中途展开窗口时不能有第二页插队。
               timeline.window.isAtHead(in: store.messages.map(\.id.uuidString), session: sessionKey) else { return }
+        let session = sessionKey
         let anchorID = timeline.window.first
         let anchorY = anchorID.flatMap { timeline.anchorScreenY(ofRow: $0) }
         let expectedHeight = timeline.scrollView?.contentSize.height ?? 0
-        // 显式入口（下拉松手 / 顶部按钮）也清闸门：同一次手势/等待不会紧接着再自动多翻一页
-        // （自动翻页自身先经 gate.takeFire 消费，这里 reset 无副作用）。
-        timeline.resetOlderGate()
+        // 手动入口清闸门：同一次手势/等待不会紧接着再自动多翻一页。自动续页自身刚经 gate 消费（处于冷却），
+        // 这里不能 reset，否则会解除武装、把一次持续上滑截断成每页都要重新起手势。
+        if !automatic { timeline.resetOlderGate() }
         Task { @MainActor in
             let changed = await store.loadOlderHistory()
             guard !Task.isCancelled, changed else { return }
+            // 加载期间切了会话 / 窗口已换：不再对旧锚/新会话做任何展开或补偿。
+            guard timeline.window.session == session else { return }
+            // 新页已 prepend（store.messages 已含更早页）：立即自动展开紧邻锚行的 16 行
+            // （锚定硬保 + 隔帧裁尾，窗口仍有界）。不等额外一拍：窗口仍停在已加载头部时，
+            // 自动续页触发器可能被重启并在 40ms 后抢跑第二页；先展开让 start > 0、触发器卸载。
+            let freshIDs = store.messages.map(\.id.uuidString)
+            if let anchorID, timeline.window.first == anchorID,
+               let anchorIndex = freshIDs.firstIndex(of: anchorID), anchorIndex > 0 {
+                expandOlderWindow(to: ChatTimelineWindow.back(from: anchorIndex), in: freshIDs, anchorID: anchorID)
+            }
             await Task.yield()
+            guard timeline.window.session == session else { return }
             if let anchorID, let anchorY {
                 // 以加载前窗口首行为锚，按实际布局把它的屏幕坐标收敛回捕获值（用户接管滚动即停）。
                 timeline.restoreAnchor(id: anchorID, screenY: anchorY)

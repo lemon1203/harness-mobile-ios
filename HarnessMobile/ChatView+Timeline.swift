@@ -67,8 +67,10 @@ extension ChatView {
                 if isTimelineScrolling != scrolling {
                     isTimelineScrolling = scrolling
                 }
-                // 上行历史加载统一闸门：`.interacting` 武装（新一次手指拖动）；仅 `.idle` 视为停稳。
-                timeline.noteScrollPhase(idle: newPhase == .idle, interacting: newPhase == .interacting)
+                // 上行历史加载统一闸门（build 135 连续展开）：`.interacting` 武装、`.decelerating` 保持（真实用户滚动中
+                // 按约 160ms 短冷却连续展开）；`.idle` / `.animating` 解除武装（停稳静置不续载、程序化滚动不加载）。
+                timeline.noteScrollPhase(interacting: newPhase == .interacting,
+                                         decelerating: newPhase == .decelerating)
             },
             // 手指开始拖动（任何方向）即收起键盘：HMChatDragKeyboardDismissBridge 监听主 UIScrollView pan .began。
             proxy: proxy, snapshot: snapshot)
@@ -179,7 +181,9 @@ extension ChatView {
         }
     }
 
-    /// 前导块：空态 + 三种「加载更早」触发器（远程显式加载 / 窗口上方隐藏行 / 本机分页），条件与参数与原实现一致。
+    /// 前导块：空态 + 三种「加载更早」触发器（远程显式加载 / 窗口上方隐藏行 / 本机分页）。
+    /// build 135：靠近顶部自动连续展开已加载行（真实拖动 + 短冷却，不需要新手势/`.idle`）；远程到已加载头部后
+    /// 自动续页（`ChatAutoOlderPageTrigger` → `beginRemoteOlderLoad(automatic: true)`，成功后自动展开新页一段）。
     @ViewBuilder
     private func timelineLeadingContent(rows: [ChatMessage],
                                         start: Int,
@@ -202,7 +206,7 @@ extension ChatView {
                             ChatAutoOlderPageTrigger(viewport: timeline,
                                                      timelineTop: timelineTop,
                                                      taskKey: [sessionKey, firstDrawnID, ids.first],
-                                                     load: { beginRemoteOlderLoad() },
+                                                     load: { beginRemoteOlderLoad(automatic: true) },
                                                      isJumping: isJumpScrolling)
                         }
                     }
@@ -210,11 +214,9 @@ extension ChatView {
                 ChatLoadOlderTrigger(
                     viewport: timeline,
                     timelineTop: timelineTop,
-                    settled: true,
                     taskKey: [sessionKey, firstDrawnID, ids.first],
                     isLoading: false,
                     errorMessage: nil,
-                    hiddenCount: start,
                     load: { await loadOlderPart(start: start, ids: ids, anchorID: anchorID) },
                     lead: 1,
                     isJumping: isJumpScrolling
@@ -224,11 +226,9 @@ extension ChatView {
             ChatLoadOlderTrigger(
                 viewport: timeline,
                 timelineTop: timelineTop,
-                settled: timeline.settled,
                 taskKey: [sessionKey, firstDrawnID, ids.first],
                 isLoading: false,
                 errorMessage: nil,
-                hiddenCount: start,
                 load: { await loadOlderPart(start: start, ids: ids, anchorID: anchorID) },
                 isJumping: isJumpScrolling
             )
@@ -236,11 +236,9 @@ extension ChatView {
             ChatLoadOlderTrigger(
                 viewport: timeline,
                 timelineTop: timelineTop,
-                settled: timeline.settled,
                 taskKey: [sessionKey, ids.first, ids.first],
                 isLoading: store.isLoadingOlderHistory,
                 errorMessage: store.olderHistoryError,
-                hiddenCount: 0,
                 load: { await loadOlderPage() },
                 isJumping: isJumpScrolling
             )
@@ -409,11 +407,15 @@ extension ChatView {
     }
 
     /// 远程向上展开一段（只揭示已加载的更早消息）：`expandUp` 内部做锚定硬保（KVO 首遍 + 锚行残差收敛），
-    /// 隔帧再从下沿裁剪，避免同一次高度变化里混合两端；本机跳转后的有界窗口也复用这一路径。
+    /// 隔帧再从下沿裁剪，避免同一次高度变化里混合两端；本机跳转后的有界窗口、远程自动续页后的自动展开也复用。
+    /// `anchorID` 传当前渲染的可见首行（窗口首行可能是被折叠隐藏的助手行、无几何）；缺省回退 window.first。
     @MainActor
-    private func expandOlderWindow(to index: Int, in ids: [String]) {
+    internal func expandOlderWindow(to index: Int, in ids: [String], anchorID: String? = nil) {
         guard timeline.window.session == sessionKey else { return }
-        timeline.expandUp(to: index, in: ids, session: sessionKey, force: true)
+        // 只向上展开：陈旧回调（短内容补窗与触发器连续展开交错）不得把窗口缩回去。
+        let current = timeline.window.start(in: ids, session: sessionKey)
+        guard index < current else { return }
+        timeline.expandUp(to: index, in: ids, session: sessionKey, force: true, anchorID: anchorID)
         Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(60))
             guard !Task.isCancelled, timeline.window.session == sessionKey else { return }
@@ -447,9 +449,9 @@ extension ChatView {
         guard timeline.window.session == sessionKey,
               timeline.window.first == ids[start] else { return }
         if store.usesExplicitOlderHistoryLoading {
-            expandOlderWindow(to: above, in: ids)
+            expandOlderWindow(to: above, in: ids, anchorID: anchorID)
         } else if !timeline.window.followsTail {
-            expandOlderWindow(to: above, in: ids)
+            expandOlderWindow(to: above, in: ids, anchorID: anchorID)
         } else {
             // 本机尾窗：锚定硬保——变更前首条可见行（window.first 可能被折叠隐藏、无几何）屏幕位置不动。
             timeline.anchoredAbove(anchorID: anchorID ?? ids[start]) {

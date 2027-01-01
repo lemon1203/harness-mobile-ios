@@ -64,6 +64,8 @@ struct AgentCapabilities: Equatable {
         canStop: true,
         canRespondApproval: true,
         canRespondQuestion: true,
+        // 插件 `POST /api/mobile/v1/session/goal`（input 档）支持 pause/resume/edit/clear（无 complete）。
+        canEditGoal: true,
         supportsComposerAttachments: true,
         supportsFileAttachments: true,
         supportsBusySend: true,

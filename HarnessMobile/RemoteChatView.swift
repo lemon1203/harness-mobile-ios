@@ -18,6 +18,8 @@ struct RemoteChatView: View {
     var onOpenDrawer: (() -> Void)? = nil
     /// 首屏历史 load/refresh 返回并启动 SSE 之前回调一次（P0-A 内容就绪门控；默认 nil 兼容旧调用）。
     var onFirstContentReady: (() -> Void)? = nil
+    /// 本页真实生成态（store.isSending）上报给根页 live 运行覆盖；默认 nil 兼容旧调用（build 135）。
+    var onRunningChange: ((Bool) -> Void)? = nil
     @EnvironmentObject private var taskNotifications: TaskNotificationCoordinator
     @EnvironmentObject private var taskNotificationPreferences: TaskNotificationPreferences
     @EnvironmentObject private var settings: AppSettings
@@ -33,6 +35,16 @@ struct RemoteChatView: View {
     @StateObject private var notice = HMChatNoticeController()
     @State private var remoteStateRevision = ""
     @State private var didAttemptInitialPermissionLoad = false
+    /// 权限恢复（build 135）：gate 阻塞不再静默；退避重试 + 状态恢复/生成结束/打开面板触发，成功后停。
+    @State private var permissionLoadInFlight = false
+    @State private var permissionLoadAttempts = 0
+    @State private var permissionGateBlocked = false
+    @State private var permissionGateReason: String?
+    @State private var permissionRetryIndex = 0
+    @State private var permissionRetryPending = false
+    @State private var permissionRetryExhausted = false
+    @State private var permissionRetryTask: Task<Void, Never>?
+    @State private var permissionLoadTask: Task<Void, Never>?
     /// 顶部渐进模糊滚动揭示单源：同时传给 ChatView 内的滚动桥与顶部背板（只有背板订阅）。
     @State private var headerReveal = HMChatHeaderReveal()
 
@@ -61,7 +73,8 @@ struct RemoteChatView: View {
          workspaceLocationProvider: (() -> HMSessionInfoLocation?)? = nil,
          modelInputAllowedProvider: (() -> Bool)? = nil,
          onOpenRemoteSession: ((RemoteSessionRow) -> Void)? = nil,
-         onFirstContentReady: (() -> Void)? = nil) {
+         onFirstContentReady: (() -> Void)? = nil,
+         onRunningChange: ((Bool) -> Void)? = nil) {
         // @StateObject 惰性创建；与 store 共享 input/在线/归档门控，避免 setPermission 协议入口绕过 RemoteChatView 动作检查。
         _store = StateObject(wrappedValue: {
             let createdStore = RemoteConversationStore(profile: profile, session: session, drafts: drafts)
@@ -94,6 +107,7 @@ struct RemoteChatView: View {
         self.onOpenRemoteSession = onOpenRemoteSession
         self.onOpenDrawer = onOpenDrawer
         self.onFirstContentReady = onFirstContentReady
+        self.onRunningChange = onRunningChange
     }
 
     private var remoteStatePublisher: AnyPublisher<Void, Never> {
@@ -112,7 +126,8 @@ struct RemoteChatView: View {
                      topContentInset: 56,
                      jumpMessageID: $pendingJumpMessageID,
                      externalPanelPresented: showModelPanel,
-                     headerReveal: headerReveal)
+                     headerReveal: headerReveal,
+                     onPermissionPanelOpened: { self.handleRemotePermissionPanelOpened() })
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             HMChatHeaderBackdrop(reveal: headerReveal)
             remoteRootHeader
@@ -153,18 +168,29 @@ struct RemoteChatView: View {
                 onFirstContentReady?()
             }
             store.startStreaming()
-            // 仅首次会话 load 后自动尝试一次；失败后不随状态层变化重发，等用户打开信息卡再按需重试。
+            // 进入/加载完成即上报真实生成态（根页运行环 live 覆盖；离开时若仍在跑保留，由 state.load 权威校正）。
+            onRunningChange?(store.isSending)
+            // 首次会话 load 后自动尝试一次；之后由状态恢复/生成结束/打开面板/短退避重试接管（build 135）。
             if !didAttemptInitialPermissionLoad {
                 didAttemptInitialPermissionLoad = true
-                loadRemotePermissionIfNeeded()
+                requestRemotePermissionLoad(trigger: "initial")
             }
         }
         .onChange(of: store.isSending) { oldValue, newValue in
+            onRunningChange?(newValue)
             handleRemoteSendingChange(from: oldValue, to: newValue)
+            handleRemotePermissionSendingChange(from: oldValue, to: newValue)
+        }
+        .onChange(of: store.remotePermissionOptions.isEmpty) { _, isEmpty in
+            // 权限选项到达即停退避/清阻塞态；之后不再自动重发。
+            if !isEmpty { clearRemotePermissionRetryState() }
         }
         .onAppear {
             // 远程默认生成中发送方式跟随本机 App 偏好（统一作用域下由本机引擎值镜像而来；不改电脑端 DSH 设置）。
             store.setRemoteBusyEnterMode(settings.effectiveRemoteBusyEnterMode)
+            // 仅已就绪的 store 才上报：首次挂载时 isSending 尚未由 load 校准，若此刻上报 false 会误清
+            // 刚离开仍在跑的 live 覆盖（根页行环闪烁）；首次值由 .task 载入完成后上报。
+            if store.isReady { onRunningChange?(store.isSending) }
         }
         .onChange(of: settings.effectiveRemoteBusyEnterMode) { _, newValue in
             store.setRemoteBusyEnterMode(newValue)
@@ -188,6 +214,10 @@ struct RemoteChatView: View {
                 if self.remoteStateRevision != signature {
                     self.remoteStateRevision = signature
                 }
+                // 远程状态恢复（online/!isLoading/!needsRepair）时自动补试权限加载；gate 仍阻塞则记原因并退避。
+                self.handleRemotePermissionStateChange()
+                // 权威列表刷新可能校准 live 运行覆盖：本页仍在显示时以 store.isSending 再对齐（值未变不发布）。
+                self.onRunningChange?(self.store.isSending)
             }
         }
         .onDisappear {
@@ -202,6 +232,9 @@ struct RemoteChatView: View {
             pendingJumpMessageID = nil
             turnJumpError = nil
             turnLoader.cancel()
+            cancelRemotePermissionRecovery()
+            // 离开时以 store.isSending 最新值同步：仍在生成则保留 running（远程还在跑），已结束则清掉。
+            onRunningChange?(store.isSending)
             store.stopStreaming()
             store.cancel()
         }
@@ -246,16 +279,34 @@ struct RemoteChatView: View {
     }
 
     /// 权限 chip / 选择 sheet 的真实数据：未加载时 value 为空串、loaded=false，不让「只读」回退伪装成已加载档位。
+    /// build 135：另带读取进行态与真实失败/门控原因，面板空态据此显示加载态/真实原因（不再误导死文本）。
     private var remotePermissionPanelInfo: HMPermissionPanelInfo {
         let value = store.remotePermissionValue
         let name = store.remotePermissionName
+        var rawLoadError = store.remotePermissionLoadErrorText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        rawLoadError = remotePermissionReadLoadErrorReason(rawLoadError)
         return HMPermissionPanelInfo(
             value: value,
             name: name.isEmpty ? store.currentPermissionDisplayName : name,
             options: store.remotePermissionOptions,
             loaded: !value.isEmpty,
-            errorMessage: store.remotePermissionErrorText
+            errorMessage: store.remotePermissionErrorText,
+            isLoading: permissionLoadInFlight,
+            loadErrorMessage: rawLoadError.isEmpty ? nil : rawLoadError
         )
+    }
+
+    /// 权限读取空态原因与「切换权限」门控文案区分：仅把门控跳过原因换成面向读取的真实状态说明，
+    /// 真实 RPC 失败原因原样保留；切换动作的 `remotePermissionGate` 限制本身保持不变。
+    private func remotePermissionReadLoadErrorReason(_ raw: String) -> String {
+        guard !raw.isEmpty, raw.contains("切换权限") || raw == permissionGateReason else { return raw }
+        guard let state = remoteStateProvider?() else {
+            return raw.contains("远程连接状态不可用") ? "远程连接状态暂不可用，稍后自动重试。" : raw
+        }
+        if state.needsRepair { return "当前授权需重新配对。" }
+        if state.isLoading || state.status == .connecting { return "正在连接/读取权限，稍后自动重试。" }
+        if state.status != .online { return "远程电脑离线，连上后自动重试。" }
+        return raw
     }
 
     /// 空闲副行：只显示 provider 返回的真实已登记远程工作区名；无归属时用「当前会话」，不用 cwd 目录名。
@@ -296,8 +347,8 @@ struct RemoteChatView: View {
         pendingInfoFollowUp = nil
         infoSheetFocus = focus
         activeSheet = sheet
-        // 用户打开会话信息卡时按需重试一次（options 已加载则不再发命令）。
-        if case .sessionInfo = sheet { loadRemotePermissionIfNeeded() }
+        // 用户打开会话信息卡时按需重试一次（options 已加载则不再发命令）；门控/在途同样记录原因。
+        if case .sessionInfo = sheet { requestRemotePermissionLoad(trigger: "info-sheet", force: true) }
     }
 
     private func handleRemoteSheetDismiss() {
@@ -391,15 +442,129 @@ struct RemoteChatView: View {
         return nil
     }
 
-    /// 仅 options 为空且门控满足时异步发一次 `/permission`；已加载后不重复发命令，
-    /// 后续由 SSE `permission/preset` 更新当前值；失败后只在用户打开信息卡时显式重试。
-    private func loadRemotePermissionIfNeeded() {
-        guard store.remotePermissionOptions.isEmpty else { return }
-        guard store.remotePermissionGate?() == nil else { return }
-        guard !store.remotePermissionBusy else { return }
-        Task { @MainActor in
-            await store.loadRemotePermission()
+    // MARK: - 远程权限加载恢复（build 135：不再在 gate 处静默；自动重试成功后停）
+
+    /// 权限加载唯一入口：options 已加载则不再发命令；门控阻塞时记录真实原因并按退避重试；
+    /// 门控满足才真正发 `/permission`（诊断 start/loaded/failed/empty 由 store 扩展写入）。
+    /// 触发点：首次进入、远程状态恢复、生成结束、打开权限面板/信息卡、gate blocked 短退避。
+    private func requestRemotePermissionLoad(trigger: String, force: Bool = false) {
+        guard store.remotePermissionOptions.isEmpty else {
+            clearRemotePermissionRetryState()
+            return
         }
+        guard !permissionLoadInFlight, !store.remotePermissionBusy else { return }
+        if let blocked = store.remotePermissionGate?() {
+            handleRemotePermissionGateBlocked(reason: blocked, trigger: trigger, force: force)
+            return
+        }
+        permissionGateBlocked = false
+        permissionGateReason = nil
+        cancelRemotePermissionRetryTask()
+        permissionLoadAttempts += 1
+        let attempt = permissionLoadAttempts
+        permissionLoadInFlight = true
+        permissionLoadTask = Task { @MainActor in
+            await store.loadRemotePermissionWithDiagnostics(trigger: trigger, attempt: attempt)
+            guard !Task.isCancelled else { return }
+            permissionLoadInFlight = false
+            if !store.remotePermissionOptions.isEmpty {
+                clearRemotePermissionRetryState()
+            } else if let blocked = store.remotePermissionGate?() {
+                // 发起后门控被短暂挡住（如 autoSelect 的 load 置 isLoading）：记原因并按 gate blocked 退避。
+                handleRemotePermissionGateBlocked(reason: blocked, trigger: trigger, force: true)
+            }
+        }
+    }
+
+    /// gate 阻塞：首次/原因变化/强制触发时写诊断与真实错误；同一原因的状态抖动不刷屏；安排短退避。
+    private func handleRemotePermissionGateBlocked(reason: String, trigger: String, force: Bool) {
+        let reasonChanged = permissionGateReason != reason
+        if force || reasonChanged || !permissionGateBlocked {
+            store.recordRemotePermissionLoadSkipped(reason: reason, trigger: trigger)
+        }
+        permissionGateBlocked = true
+        permissionGateReason = reason
+        scheduleRemotePermissionRetryIfNeeded()
+    }
+
+    /// 仅在 gate blocked 时按 0.5s/1.5s/3s 退避重试；退避用尽后记录一次诊断，等显式触发点。
+    private func scheduleRemotePermissionRetryIfNeeded() {
+        let optionsEmpty = store.remotePermissionOptions.isEmpty
+        guard RemotePermissionRecoveryPolicy.shouldScheduleGateRetry(optionsEmpty: optionsEmpty,
+                                                                      loadInFlight: permissionLoadInFlight,
+                                                                      busy: store.remotePermissionBusy,
+                                                                      alreadyPending: permissionRetryPending,
+                                                                      retriesUsed: permissionRetryIndex) else {
+            if optionsEmpty, !permissionLoadInFlight, !store.remotePermissionBusy, !permissionRetryPending,
+               RemotePermissionRecoveryPolicy.nextGateRetryDelayMilliseconds(retriesUsed: permissionRetryIndex) == nil,
+               !permissionRetryExhausted {
+                permissionRetryExhausted = true
+                store.recordRemotePermissionRetryExhausted(retries: permissionRetryIndex)
+            }
+            return
+        }
+        guard let delay = RemotePermissionRecoveryPolicy.nextGateRetryDelayMilliseconds(retriesUsed: permissionRetryIndex) else { return }
+        permissionRetryIndex += 1
+        let retryNumber = permissionRetryIndex
+        permissionRetryPending = true
+        permissionRetryTask?.cancel()
+        store.recordRemotePermissionRetryScheduled(delayMilliseconds: delay, retryNumber: retryNumber)
+        permissionRetryTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(delay))
+            guard !Task.isCancelled else { return }
+            permissionRetryPending = false
+            requestRemotePermissionLoad(trigger: "retry-\(retryNumber)", force: true)
+        }
+    }
+
+    /// 远程状态变化（online/!isLoading/!needsRepair）：gate 仍阻塞则记录原因（同一原因只记一次）并退避；
+    /// 从阻塞转为放行才立即加载，/health 探测等无关变化不重复触发已失败的加载。
+    private func handleRemotePermissionStateChange() {
+        guard store.remotePermissionOptions.isEmpty else { return }
+        guard !permissionLoadInFlight, !store.remotePermissionBusy else { return }
+        if let blocked = store.remotePermissionGate?() {
+            handleRemotePermissionGateBlocked(reason: blocked, trigger: "state", force: false)
+            return
+        }
+        guard RemotePermissionRecoveryPolicy.shouldLoadAfterStateChange(optionsEmpty: true,
+                                                                          loadInFlight: permissionLoadInFlight,
+                                                                          busy: store.remotePermissionBusy,
+                                                                          gateBlockedNow: false,
+                                                                          previouslyGateBlocked: permissionGateBlocked) else { return }
+        requestRemotePermissionLoad(trigger: "state-online")
+    }
+
+    /// 生成结束（isSending true→false）且 options 仍空时再试一次（冷启动期间可能在生成中，gate 被状态挡住）。
+    private func handleRemotePermissionSendingChange(from oldValue: Bool, to newValue: Bool) {
+        guard oldValue, !newValue else { return }
+        requestRemotePermissionLoad(trigger: "sending-ended", force: true)
+    }
+
+    /// 打开权限面板（composer chip）时按需重试；加载态/真实原因由面板展示。
+    private func handleRemotePermissionPanelOpened() {
+        requestRemotePermissionLoad(trigger: "panel-opened", force: true)
+    }
+
+    /// 成功后停：清退避计数/阻塞态并取消待触发重试。
+    private func clearRemotePermissionRetryState() {
+        cancelRemotePermissionRetryTask()
+        permissionRetryIndex = 0
+        permissionRetryExhausted = false
+        permissionGateBlocked = false
+        permissionGateReason = nil
+    }
+
+    private func cancelRemotePermissionRetryTask() {
+        permissionRetryTask?.cancel()
+        permissionRetryTask = nil
+        permissionRetryPending = false
+    }
+
+    private func cancelRemotePermissionRecovery() {
+        cancelRemotePermissionRetryTask()
+        permissionLoadTask?.cancel()
+        permissionLoadTask = nil
+        permissionLoadInFlight = false
     }
 
     /// 远程工作区 title/path 优先；没有真实工作区归属时回退会话真实 cwd + 末级目录名，不猜。

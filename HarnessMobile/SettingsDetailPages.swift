@@ -153,6 +153,7 @@ struct SettingsConversationDisplayPage: View {
                 }
                 usageGroups
                 linkGroup
+                typewriterGroup
             }
         }
     }
@@ -349,6 +350,23 @@ struct SettingsConversationDisplayPage: View {
                 HMSegmentedPicker(
                     options: LinkOpenMode.allCases,
                     selection: $settings.linkOpenMode,
+                    title: { $0.title }
+                )
+            }
+        }
+    }
+
+    /// 打字机速度（build 135，位于「网页链接」分组之后）：仅影响流式回复的逐字显示；全局设置（本机 / 远程共用）。
+    private var typewriterGroup: some View {
+        HMSettingsGroup(
+            header: "回复显示",
+            footer: "仅影响流式回复的逐字显示；开启“减弱动态效果”时始终直接显示；修改立即生效。本机与远程共用，不修改电脑端 DSH 设置。"
+        ) {
+            HMSettingControlBlock(title: "打字机速度",
+                                  subtitle: "对话流式回复的逐字显示速度") {
+                HMSegmentedPicker(
+                    options: TypewriterSpeed.allCases,
+                    selection: $settings.typewriterSpeed,
                     title: { $0.title }
                 )
             }

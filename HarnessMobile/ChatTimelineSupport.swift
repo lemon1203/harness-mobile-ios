@@ -346,43 +346,55 @@ internal struct HMChatDragKeyboardDismissBridge: UIViewRepresentable {
     }
 }
 
-/// 距顶部约 `lead` 屏时，等布局稳定再确认 near，然后按段或按页补更早历史。
-/// **统一手势/停稳闸门（所有上行加载，本机/远程、普通/跳转后一致）**：闸门状态放在
-/// `ChatTimelineViewport.olderGate`（不在这里的 @State，prepend 后内容键变化不会冲掉它）：
-/// - 挂载 / 首屏 / 跳转聚焦时 `near` 可能天生为 true：near 由 false→true **不武装**，只登记，不自动展开；
-/// - 只有新的手指拖动（scrollPhase 进入 `.interacting`）才武装；`near` 只登记（触发器装卸/替换、
-///   被顶出 `lead` 屏外再回来都不会在无手势时自动触发）；
-/// - `settled` 仅在滚动相位回到 `.idle` 时为真；`takeOlderFire` 要求
-///   near && armed && settled && !isJumping && !isLoading && 无错误，成功后立刻解除武装；
-/// - `baseKey`（会话 / 窗口首行 / 已加载首条）只参与 fireKey 内容，**不在内容键变化时重置闸门**，
-///   因此一次上滑/惯性最多加载一段/一页；加载后即使触发器仍在 `lead` 屏内也不会自动连翻，
-///   必须等用户再次上滑（新的 `.interacting` → `.idle`）才加载下一段，可持续多次手势到达最早消息。
-/// 加载本身放到非结构化 `Task { @MainActor }`：闸门消费（armed=false）导致 fireKey 变空、
-/// 视图 task 取消时，不会把正在 await 的分页请求一并取消。
-/// `isJumping`（轮次跳转期间）一律不加载。
+/// 更早历史加载中的统一轻量指示（build 135）：仅 36pt 高的小 spinner。
+/// 不再显示整行加载文案，更不再显示任何阻断式上滑提示（build 135 移除）。
+internal struct HMOlderLoadingRow: View {
+    var body: some View {
+        ProgressView()
+            .controlSize(.small)
+            .tint(HMColor.textSecondary)
+            .frame(maxWidth: .infinity, minHeight: 36)
+            .accessibilityLabel("正在加载更早的消息")
+    }
+}
+
+/// 顶部「更早历史」触发器（本机/远程已加载行展开、本机尾窗分页共用）。
+/// **连续上滑闸门（build 135）**：闸门状态放在 `ChatTimelineViewport.olderGate`（prepend 后内容键变化不会冲掉它）：
+/// - 挂载 / 首屏 / 跳转聚焦时 `near` 可能天生为 true：near 由 false→true **不武装**，只登记、不自动展开；
+/// - `armed` 只由真实手指拖动（`scrollPhase == .interacting`）武装，松手后的 `.decelerating` 惯性保持有效；
+///   滚动停稳（`.idle`）或程序化滚动（`.animating`）立即解除——停稳静置不会自己把历史铺完；
+/// - 触发条件 = 本触发器几何 near && gate.near && gate.armed && !gate.cooling && !isJumping && !isLoading && 无错误；
+///   **不要求 `.idle`**：持续按住上滑时，冷却（约 160ms）结束后仍 near && armed 就继续展开下一段，无需新手势；
+/// - `fireKey` 在冷却期间为空、冷却结束由视口发布 olderGate 后恢复 → `.task(id:)` 重启 → 连续多段展开；
+///   `baseKey`（会话 / 窗口首行 / 已加载首条）只参与 fireKey 内容，**不在内容键变化时重置闸门**；
+/// - `near` 用本触发器自己的几何（@State）与 gate.near 双重确认：上一个触发器卸载时的陈旧 near 不会触发多余一段。
+/// 加载本身放到非结构化 `Task { @MainActor }`：闸门冷却 / 视图 task 重启都不会把正在 await 的展开取消。
+/// `isJumping`（轮次跳转期间）一律不加载。UI：加载中仅轻量 spinner；错误卡 + 重试保留；静置无阻断提示。
 internal struct ChatLoadOlderTrigger: View {
     @ObservedObject var viewport: ChatTimelineViewport
     let timelineTop: CGFloat
-    let settled: Bool
     let taskKey: [String?]?
     let isLoading: Bool
     let errorMessage: String?
-    let hiddenCount: Int
     let load: () async -> Void
     /// 触发距离（屏数）：本机默认两屏；远程窗口只按一段（16 行）展开，收得更紧，避免展开时下沿还在视口里。
     var lead: CGFloat = 2
     /// 轮次跳转进行中：不做任何自动加载（含已排队任务）。
     var isJumping: Bool = false
 
+    /// 本触发器自身几何的 near；挂载初值 false，避免上一触发器卸载时的陈旧 near 触发多余一段。
+    @State private var near = false
+
     private var baseKey: String {
         taskKey?.map { $0 ?? "" }.joined(separator: "|") ?? ""
     }
 
-    /// 可触发的 fireKey：闸门（near/armed/settled）+ 本地状态都就绪时才非空；
+    /// 可触发的 fireKey：闸门（near/armed/冷却）+ 本地状态都就绪时才非空；
     /// 空串表示未就绪（task 只跑一次空 guard，不加载）。
     private var fireKey: String {
         let gate = viewport.olderGate
-        guard gate.near, gate.armed, gate.settled, !isJumping, !isLoading, errorMessage == nil else { return "" }
+        guard near, gate.near, gate.armed, !gate.cooling,
+              !isJumping, !isLoading, errorMessage == nil else { return "" }
         return baseKey
     }
 
@@ -391,56 +403,36 @@ internal struct ChatLoadOlderTrigger: View {
             if let errorMessage, !isLoading {
                 olderErrorCard(errorMessage)
             } else if isLoading {
-                loadingRow
-            } else if hiddenCount > 0 {
-                hiddenHint
+                HMOlderLoadingRow()
             } else {
-                loadingRow
+                // 已加载的更早行靠近顶部会自动连续展开；静置不显示任何阻断提示。
+                // 占位高度与顶部状态行（bar 的 32pt 小按钮/到最早行、36pt spinner）基本一致，
+                // 这样自动续页前后 start==0（bar）↔ start>0（本触发器）切换时锚行不会被顶跳。
+                Color.clear
+                    .frame(maxWidth: .infinity, minHeight: 32)
+                    .accessibilityHidden(true)
             }
         }
         .onGeometryChange(for: Bool.self) { proxy in
             proxy.frame(in: .global).maxY > timelineTop - lead * (proxy.bounds(of: .scrollView)?.height ?? 0)
-        } action: { near in
-            viewport.noteOlderTriggerNear(near)
+        } action: { isNear in
+            if near != isNear { near = isNear }
+            viewport.noteOlderTriggerNear(isNear)
         }
         .task(id: fireKey) {
             guard !fireKey.isEmpty else { return }
-            // 停稳后（gate.settled 已要求 phase == .idle）再等一拍布局，再次向闸门领取这一次触发资格。
-            try? await Task.sleep(for: .milliseconds(settled ? 80 : 300))
+            // 冷却结束后再等一拍布局稳定（短 yield），然后向闸门领取这一次触发资格。
+            try? await Task.sleep(for: .milliseconds(40))
             guard !Task.isCancelled,
                   viewport.takeOlderFire(isJumping: isJumping,
                                          isLoading: isLoading,
                                          hasError: errorMessage != nil) else { return }
-            // 非结构化 Task：闸门消费后 fireKey 变空 / 视图 task 重启都不会取消在途分页。
+            // 非结构化 Task：闸门冷却 / fireKey 变空 / 视图 task 重启都不会取消在途分页或展开。
             Task { @MainActor in
                 await load()
             }
         }
         .accessibilityLabel("正在加载更早的消息")
-    }
-
-    private var loadingRow: some View {
-        return HStack(spacing: 6) {
-            ProgressView()
-                .controlSize(.small)
-                .tint(HMColor.textSecondary)
-            Text("正在加载更早的消息…")
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(HMColor.textSecondary)
-        }
-        .frame(maxWidth: .infinity, minHeight: 36)
-    }
-
-    private var hiddenHint: some View {
-        return HStack(spacing: 6) {
-            Image(systemName: "chevron.up")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(HMColor.textTertiary)
-            Text("还有 \(hiddenCount) 条更早消息，继续上滑展开")
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(HMColor.textTertiary)
-        }
-        .frame(maxWidth: .infinity, minHeight: 36)
     }
 
     private func olderErrorCard(_ message: String) -> some View {
@@ -481,14 +473,16 @@ internal struct ChatLoadOlderTrigger: View {
     }
 }
 
-/// 远程显式翻页模式：窗口已顶到已加载头部（start == 0）且仍有更早历史时，
-/// 顶部进入离视口 `lead` 屏内、且用户完成一次新上滑并停稳后翻一页（复用顶部 bar 的
-/// loading/错误/按钮 UI 与 `beginRemoteOlderLoad`，由 store 的在途翻页守卫去重；出错不自动重试）。
-/// 与 `ChatLoadOlderTrigger` 共用 `ChatTimelineViewport.olderGate`（near false→true 不武装，
-/// 仅新 `.interacting` 手势武装，`.idle` 停稳后 `takeFire` 消费一次）。
-/// 只由调用方在 `start == 0 && hasMore && !loading && error == nil` 时渲染：
-/// 翻页后窗口仍停在新页下方（start = pageSize），本视图消失；新页要等用户继续上滑展开
-/// 到新页头部（再次 start == 0）并完成新的上滑手势才会翻下一页，不会一次把全部历史拉完。
+/// 远程自动续页触发器（build 135）：窗口已顶到已加载头部（start == 0）且仍有更早历史时，
+/// 用户真实拖动靠近顶部（near）→ 自动 `loadOlderHistory()` 取下一页；成功后由
+/// `beginRemoteOlderLoad(automatic: true)` 自动展开新页紧邻锚行的 16 行（锚定、窗口仍有界），
+/// 继续滑到新页头部再取下一页，直到 `hasMore == false`，最终可展开到 `ids[0]`（第一条）。
+/// 与 `ChatLoadOlderTrigger` 共用 `ChatTimelineViewport.olderGate`：
+/// - near 只登记、不武装；armed 仅真实拖动（含松手后的 `.decelerating` 惯性）有效；`.idle`/`.animating` 不触发；
+/// - 触发后进入约 160ms 短冷却；冷却期间 `fireKey` 为空、结束由视口发布 olderGate 后恢复，
+///   新页到达（ids.first / firstDrawnID 变化）也会让 `.task(id:)` 重启 → 无需新手势、无需 `.idle` 继续取页；
+/// - 只由调用方在 `start == 0 && hasMore && !loading && error == nil` 时渲染；在途由 store 守卫去重；
+/// - 出错停下显示错误卡 + 重试（手动入口），不自动重试、不风暴。
 internal struct ChatAutoOlderPageTrigger: View {
     @ObservedObject var viewport: ChatTimelineViewport
     let timelineTop: CGFloat
@@ -498,13 +492,16 @@ internal struct ChatAutoOlderPageTrigger: View {
     /// 轮次跳转进行中：不自动翻页。
     var isJumping: Bool = false
 
+    /// 本触发器自身几何的 near；挂载初值 false，避免上一触发器卸载时的陈旧 near 触发多余一页。
+    @State private var near = false
+
     private var baseKey: String {
         taskKey?.map { $0 ?? "" }.joined(separator: "|") ?? ""
     }
 
     private var fireKey: String {
         let gate = viewport.olderGate
-        guard gate.near, gate.armed, gate.settled, !isJumping else { return "" }
+        guard near, gate.near, gate.armed, !gate.cooling, !isJumping else { return "" }
         return baseKey
     }
 
@@ -513,12 +510,14 @@ internal struct ChatAutoOlderPageTrigger: View {
             .frame(height: 1)
             .onGeometryChange(for: Bool.self) { proxy in
                 proxy.frame(in: .global).maxY > timelineTop - lead * (proxy.bounds(of: .scrollView)?.height ?? 0)
-            } action: { near in
-                viewport.noteOlderTriggerNear(near)
+            } action: { isNear in
+                if near != isNear { near = isNear }
+                viewport.noteOlderTriggerNear(isNear)
             }
             .task(id: fireKey) {
                 guard !fireKey.isEmpty else { return }
-                try? await Task.sleep(for: .milliseconds(300))
+                // 冷却结束后再等一拍布局稳定，再领取触发资格（自动续页主路径，不需要新手势 / 不要求 .idle）。
+                try? await Task.sleep(for: .milliseconds(40))
                 guard !Task.isCancelled,
                       viewport.takeOlderFire(isJumping: isJumping, isLoading: false, hasError: false) else { return }
                 Task { @MainActor in
@@ -534,8 +533,9 @@ internal struct ChatAutoOlderPageTrigger: View {
 /// `trimHeadIfNeeded` 裁掉头部 16 行并做负向 offset 补偿，尾触发器的全局位置不变（contentY−offset
 /// 抵消）→ near 恒 true → 去闸门会在短行窗口（48 行总高 < 2×视口）里每 ~120ms 自走 16 行直到会话尾，
 /// 并把跳转聚焦的目标行裁掉。`isJumping`（轮次跳转期间）完全不触发；挂载后首次求值只登记当前
-/// 手势序号、不因已有手势/无手势自动展开。上行 `ChatLoadOlderTrigger` 无闸门（expandUp 把顶部触发器
-/// 上推 16 行 → near 必变 false，循环有界），只下行需要这道闸门。
+/// 手势序号、不因已有手势/无手势自动展开。上行 `ChatLoadOlderTrigger` 是另一套规则（真实拖动 + 160ms 短冷却
+/// 连续展开；expandUp 把顶部触发器上推 16 行、offset-from-top 变大 → near 自然变 false，停稳即停），
+/// 下行没有锚定上移、触发器可能恒 near，所以仍只保留「一次拖动停稳后展开一段」这道闸门。
 internal struct ChatWindowMoreTrigger: View {
     let timelineTop: CGFloat
     let taskKey: [String?]?

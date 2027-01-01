@@ -1,10 +1,11 @@
 import Foundation
 import SwiftUI
 
-/// 远程聊天页顶部「更早历史」状态行（统一 ChatView 内、时间线最上方）：
-/// - 加载中 / 失败重试 / 可点击“加载更早的消息” / 下拉越阈值时“松开加载更早的消息”；
-/// - 只有服务端明确 `hasMore == false` 才显示“已到最早记录”；
-/// - 一次手势/一次点击只加载一页；iOS 17 无 scroll phase API 时仍可点击按钮。
+/// 远程聊天页顶部「更早历史」状态行（统一 ChatView 内、时间线最上方）。build 135 精简：
+/// - 主路径是上滑靠近顶部时自动续页（`ChatAutoOlderPageTrigger` → `beginRemoteOlderLoad(automatic: true)`），
+///   本行只留轻量状态：加载中 = 36pt 小 spinner；失败 = 错误卡 + 重试；到最早 = 很轻的一行字；
+/// - 保留一个小号「加载更早的消息」文字按钮与下拉松手触发作为辅助入口（不抢主路径、不做阻断提示）；
+/// - 只有服务端明确 `hasMore == false` 才显示“已经到最早了”；不再有任何阻断式上滑提示。
 struct ChatRemoteOlderHistoryBar<Store: ConversationStoreProtocol>: View {
     @ObservedObject var store: Store
     let pullArmed: Bool
@@ -19,7 +20,7 @@ struct ChatRemoteOlderHistoryBar<Store: ConversationStoreProtocol>: View {
     var body: some View {
         Group {
             if store.isLoadingOlderHistory {
-                loadingRow
+                HMOlderLoadingRow()
             } else if let error = store.olderHistoryError, !error.isEmpty {
                 errorCard(error)
             } else if !store.isReady || store.messages.isEmpty {
@@ -36,31 +37,18 @@ struct ChatRemoteOlderHistoryBar<Store: ConversationStoreProtocol>: View {
         }
     }
 
-    private var loadingRow: some View {
-        HStack(spacing: 6) {
-            ProgressView()
-                .controlSize(.small)
-                .tint(HMColor.textSecondary)
-            Text("正在加载更早的消息…")
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(HMColor.textSecondary)
-        }
-        .frame(maxWidth: .infinity, minHeight: 36)
-        .accessibilityLabel("正在加载更早的消息")
-    }
-
     private var armedRow: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 5) {
             Image(systemName: "arrow.up")
-                .font(.system(size: 10.5, weight: .semibold))
+                .font(.system(size: 10, weight: .semibold))
             Text("松开加载更早的消息")
-                .font(.system(size: 12.5, weight: .semibold))
+                .font(.system(size: 11.5, weight: .semibold))
         }
         .foregroundStyle(HMColor.accent)
-        .padding(.horizontal, 12)
-        .frame(minHeight: 32)
+        .padding(.horizontal, 11)
+        .frame(minHeight: 28)
         .background(HMColor.accentSoft, in: Capsule())
-        .frame(maxWidth: .infinity, minHeight: 36)
+        .frame(maxWidth: .infinity, minHeight: 32)
         .accessibilityLabel("松开加载更早的消息")
     }
 
@@ -69,35 +57,29 @@ struct ChatRemoteOlderHistoryBar<Store: ConversationStoreProtocol>: View {
             HMHaptics.tap()
             onLoad()
         } label: {
-            HStack(spacing: 5) {
+            HStack(spacing: 4) {
                 Image(systemName: "chevron.up")
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(.system(size: 9.5, weight: .semibold))
                 Text("加载更早的消息")
-                    .font(.system(size: 12, weight: .medium))
+                    .font(.system(size: 11.5, weight: .medium))
             }
-            .foregroundStyle(HMColor.textSecondary)
-            .padding(.horizontal, 12)
-            .frame(minHeight: 32)
-            .background(HMColor.surface, in: Capsule())
-            .overlay(Capsule().strokeBorder(HMColor.hairline, lineWidth: 0.8))
-            .contentShape(Capsule())
+            .foregroundStyle(HMColor.textTertiary)
+            .padding(.horizontal, 10)
+            .frame(minHeight: 28)
+            .contentShape(Rectangle())
         }
         .buttonStyle(HMScaleButtonStyle())
         .disabled(store.isLoadingOlderHistory)
-        .frame(maxWidth: .infinity, minHeight: 36)
+        .frame(maxWidth: .infinity, minHeight: 32)
         .accessibilityLabel("加载更早的消息，每次一页")
     }
 
     private var endRow: some View {
-        HStack(spacing: 5) {
-            Image(systemName: "checkmark.circle")
-                .font(.system(size: 10.5, weight: .semibold))
-            Text("已到最早记录")
-                .font(.system(size: 11.5, weight: .medium))
-        }
-        .foregroundStyle(HMColor.textTertiary)
-        .frame(maxWidth: .infinity, minHeight: 32)
-        .accessibilityLabel("已到最早记录")
+        Text("已经到最早了")
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(HMColor.textTertiary)
+            .frame(maxWidth: .infinity, minHeight: 32)
+            .accessibilityLabel("已经到最早了")
     }
 
     private func errorCard(_ message: String) -> some View {

@@ -1,4 +1,4 @@
-// HMStreamRevealPolicyTests：流式揭示前沿策略（build 134 全程匀速 / 每帧 ≤1 字 / 首帧 / 排水 / snap / 极端保护）。
+// HMStreamRevealPolicyTests：流式揭示前沿策略（build 134 全程匀速 / 每帧 ≤1 字 / 首帧 / 排水 / snap / 极端保护；build 135 运行时档位速率）。
 import Foundation
 // check.py 的 import 扫描不识别属性前缀（白名单不含 XCTest，见 docs/xctest-plan.md）。
 @preconcurrency import XCTest
@@ -32,6 +32,10 @@ final class HMStreamRevealPolicyTests: XCTestCase {
     // MARK: - 常量设计区间（build 134：全程匀速 + 每帧 ≤1 字）
     func testConstantsStayInDesignRange() {
         XCTAssertTrue((16.0...20.0).contains(HMStreamRevealPolicy.baseRate))
+        XCTAssertEqual(HMStreamRevealPolicy.baseRate, 18, accuracy: 0.0001, "标准/默认速率保持 18")
+        XCTAssertEqual(HMStreamRevealPolicy().rate, HMStreamRevealPolicy.baseRate, accuracy: 0.0001,
+                       "build 135：默认运行时速率 = 标准档 18（旧调用 / 旧测试行为不变）")
+        XCTAssertEqual(HMStreamRevealPolicy.rateCeiling, 30, accuracy: 0.0001, "速率上限 30（30fps 单帧 ≤1 字）")
         XCTAssertEqual(HMStreamRevealPolicy.maxCharsPerFrame, 1, "硬约束每帧最多揭示 1 字")
         XCTAssertLessThan(HMStreamRevealPolicy.maxCarry, 1, "carry 必须封顶 <1，避免后续帧一次性补吐多字")
         XCTAssertGreaterThan(HMStreamRevealPolicy.maxCarry, 0)
@@ -504,5 +508,158 @@ final class HMStreamRevealPolicyTests: XCTestCase {
         XCTAssertGreaterThan(third, 40)
         XCTAssertLessThanOrEqual(third - 40, 1, "30fps 每帧最多 1 字")
         XCTAssertLessThan(third, 2000)
+    }
+
+    // MARK: - build 135：运行时档位速率（慢 12 / 标准 18 / 快 26；默认 18 与旧行为一致）
+
+    func testTypewriterRateTiersPaceStreamingAndCapOneCharPerFrame() {
+        func reveal(rate: Double, frames: Int) -> (value: Int, deltas: [Int]) {
+            var policy = HMStreamRevealPolicy(rate: rate)
+            policy.update(received: 200, messageID: "m1", isStreaming: true, reduceMotion: false)
+            var now = 100.0
+            XCTAssertEqual(policy.advance(now: now), 0, "首帧只建基准，不吐字")
+            var deltas: [Int] = []
+            var last = 0
+            for _ in 0..<frames {
+                now += step
+                let value = policy.advance(now: now)
+                deltas.append(value - last)
+                last = value
+            }
+            return (last, deltas)
+        }
+        let slow = reveal(rate: TypewriterSpeed.slow.revealRate, frames: 60)       // 2s × 12cps ≈ 24
+        let standard = reveal(rate: TypewriterSpeed.standard.revealRate, frames: 60) // 2s × 18cps ≈ 36
+        let fast = reveal(rate: TypewriterSpeed.fast.revealRate, frames: 60)       // 2s × 26cps ≈ 52
+        XCTAssertTrue((22...26).contains(slow.value), "慢档 2s ≈ 24 字，实际 \(slow.value)")
+        XCTAssertTrue((34...38).contains(standard.value), "标准档 2s ≈ 36 字，实际 \(standard.value)")
+        XCTAssertTrue((50...54).contains(fast.value), "快档 2s ≈ 52 字，实际 \(fast.value)")
+        XCTAssertLessThan(slow.value, standard.value)
+        XCTAssertLessThan(standard.value, fast.value)
+        for (name, deltas) in [("慢", slow.deltas), ("标准", standard.deltas), ("快", fast.deltas)] {
+            XCTAssertTrue(deltas.allSatisfy { $0 == 0 || $0 == 1 }, "\(name)档 30fps 每帧 delta 必须 ∈ {0,1}")
+        }
+    }
+
+    func testStandardRuntimeRateMatchesLegacyDefaultBehavior() {
+        var legacy = HMStreamRevealPolicy()
+        var explicit = HMStreamRevealPolicy(rate: TypewriterSpeed.standard.revealRate)
+        XCTAssertEqual(explicit.rate, 18, accuracy: 0.0001)
+        var now = 100.0
+        legacy.update(received: 60, messageID: "m1", isStreaming: true, reduceMotion: false)
+        explicit.update(received: 60, messageID: "m1", isStreaming: true, reduceMotion: false)
+        XCTAssertEqual(legacy.advance(now: now), explicit.advance(now: now))
+        for _ in 0..<40 {
+            now += step
+            XCTAssertEqual(legacy.advance(now: now), explicit.advance(now: now), "标准档 18 与旧默认逐帧完全一致")
+        }
+        legacy.finish(received: 60, messageID: "m1", reduceMotion: false)
+        explicit.finish(received: 60, messageID: "m1", reduceMotion: false)
+        XCTAssertEqual(legacy.drainRate, 18, accuracy: 0.0001)
+        XCTAssertEqual(explicit.drainRate, legacy.drainRate, accuracy: 0.0001)
+        for _ in 0..<20 {
+            now += step
+            XCTAssertEqual(legacy.advance(now: now), explicit.advance(now: now))
+        }
+    }
+
+    func testFastRateStillCapsOneCharPerFrameAtLowFrameRate() {
+        var fast = HMStreamRevealPolicy(rate: TypewriterSpeed.fast.revealRate)
+        fast.update(received: 10, messageID: "m1", isStreaming: true, reduceMotion: false)
+        var now = 100.0
+        XCTAssertEqual(fast.advance(now: now), 0)
+        var values: [Int] = []
+        for _ in 0..<6 {
+            now += 0.12 // dt 封顶 maxStep=0.1s → 26×0.1=2.6 字，maxCharsPerFrame=1 仍封顶每帧 1 字
+            values.append(fast.advance(now: now))
+        }
+        XCTAssertEqual(values, [1, 2, 3, 4, 5, 6], "快档低帧率下仍每帧恰好 1 字，不补吐多字")
+        XCTAssertEqual(fast.revealed, 6)
+        XCTAssertEqual(fast.phase, .streaming)
+    }
+
+    func testDrainUsesSelectedRuntimeRate() {
+        func drainRun(rate: Double) -> (frames: Int, deltas: [Int], drainRate: Double) {
+            var policy = HMStreamRevealPolicy(rate: rate)
+            policy.update(received: 40, messageID: "m1", isStreaming: true, reduceMotion: false)
+            var now = 100.0
+            _ = policy.advance(now: now)
+            for _ in 0..<3 {
+                now += step
+                _ = policy.advance(now: now)
+            }
+            let before = policy.revealed
+            XCTAssertGreaterThan(before, 0)
+            policy.finish(received: 40, messageID: "m1", reduceMotion: false)
+            let drainRate = policy.drainRate
+            var frames = 0
+            var last = before
+            var deltas: [Int] = []
+            while policy.revealed < 40, frames < 400 {
+                now += step
+                let value = policy.advance(now: now)
+                deltas.append(value - last)
+                last = value
+                frames += 1
+            }
+            XCTAssertEqual(policy.revealed, 40)
+            return (frames, deltas, drainRate)
+        }
+        let slow = drainRun(rate: TypewriterSpeed.slow.revealRate)
+        let standard = drainRun(rate: TypewriterSpeed.standard.revealRate)
+        let fast = drainRun(rate: TypewriterSpeed.fast.revealRate)
+        XCTAssertEqual(slow.drainRate, 12, accuracy: 0.0001, "慢档排水速率 = 12")
+        XCTAssertEqual(standard.drainRate, 18, accuracy: 0.0001, "标准档排水速率 = 18")
+        XCTAssertEqual(fast.drainRate, 26, accuracy: 0.0001, "快档排水速率 = 26")
+        XCTAssertGreaterThan(slow.frames, standard.frames)
+        XCTAssertGreaterThan(standard.frames, fast.frames)
+        for (name, deltas) in [("慢", slow.deltas), ("标准", standard.deltas), ("快", fast.deltas)] {
+            XCTAssertTrue(deltas.allSatisfy { $0 == 0 || $0 == 1 }, "\(name)档排水每帧 delta ∈ {0,1}")
+        }
+    }
+
+    func testRuntimeRateChangeTakesEffectWithoutJump() {
+        var policy = HMStreamRevealPolicy()
+        policy.update(received: 160, messageID: "m1", isStreaming: true, reduceMotion: false)
+        var now = 100.0
+        XCTAssertEqual(policy.advance(now: now), 0)
+        var last = 0
+        var deltas: [Int] = []
+        for _ in 0..<30 { // 1s × 18cps ≈ 18
+            now += step
+            let value = policy.advance(now: now)
+            deltas.append(value - last)
+            last = value
+        }
+        XCTAssertTrue((16...20).contains(last), "标准档 1s ≈ 18，实际 \(last)")
+        policy.setRate(TypewriterSpeed.fast.revealRate)
+        XCTAssertEqual(policy.rate, 26, accuracy: 0.0001)
+        for _ in 0..<30 { // 切快档后 1s × 26cps ≈ 26
+            now += step
+            let value = policy.advance(now: now)
+            deltas.append(value - last)
+            last = value
+        }
+        XCTAssertTrue((42...46).contains(last), "切换快档后累计 ≈ 44，实际 \(last)")
+        XCTAssertTrue(deltas.allSatisfy { $0 == 0 || $0 == 1 }, "运行时切档不得一帧补吐多字")
+        XCTAssertEqual(policy.phase, .streaming)
+        // 排水阶段切档：drainRate 同步到新档速率，仍全程匀速、无跳变。
+        policy.finish(received: 160, messageID: "m1", reduceMotion: false)
+        XCTAssertEqual(policy.drainRate, 26, accuracy: 0.0001)
+        policy.setRate(TypewriterSpeed.slow.revealRate)
+        XCTAssertEqual(policy.rate, 12, accuracy: 0.0001)
+        XCTAssertEqual(policy.drainRate, 12, accuracy: 0.0001, "排水阶段切档：drainRate 同步到同档速率")
+        let before = policy.revealed
+        var lastDrain = before
+        var drainDeltas: [Int] = []
+        for _ in 0..<30 { // 切慢档后 1s × 12cps ≈ 12
+            now += step
+            let value = policy.advance(now: now)
+            drainDeltas.append(value - lastDrain)
+            lastDrain = value
+        }
+        XCTAssertTrue((11...13).contains(lastDrain - before), "排水切慢档后 1s ≈ 12，实际 \(lastDrain - before)")
+        XCTAssertTrue(drainDeltas.allSatisfy { $0 == 0 || $0 == 1 }, "排水切档不得一帧补吐多字")
+        XCTAssertEqual(policy.phase, .draining)
     }
 }

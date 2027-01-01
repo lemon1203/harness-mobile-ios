@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""跨块全局揭示队列回放（build 125，无 Xcode 环境验证「整条流式消息顺序揭示」模型；build 134 起全程匀速）。
+"""跨块全局揭示队列回放（build 125，无 Xcode 环境验证「整条流式消息顺序揭示」模型；build 134 起全程匀速；build 135 运行时档位速率）。
 
 镜像 HarnessMobile/HMStreamReveal.swift 的 HMStreamRevealQueue + HMStreamRevealPolicy：
 - 所有可揭示单元（prose / 列表每行 / 引用）共享一条全局字符流；原子单元（代码 / 表格 / 分隔线）
   在游标轮到（revealed >= startOffset）时整块出现；
 - 流式中新块到达只增长 received，已揭示进度保留（旧块不再 snap）；
-- build 134：流式与收尾排水全程固定 baseRate=18 字符/秒（不做 backlog/elapsed 追赶加速、排水不冲 60）；
+- build 134：流式与收尾排水全程匀速（不做 backlog/elapsed 追赶加速、排水不冲 60）；
   硬约束单次 advance 最多揭示 1 个字符（maxCharsPerFrame=1、carry 封顶 <1），掉帧/低帧率宁可慢也不跳；
+- build 135：速率随「打字机速度」档位运行时注入——慢 12 / 标准 18（默认 = 旧 baseRate，行为不变）/ 快 26 字符/秒，
+  均 ≤30（30fps 单帧平均 ≤1 字）；流式与排水同步用当前档位速率；`instant`（直接显示）不走逐字，
+  上层以 reduceMotion-effective 让队列 snap 立即对齐全文（不挂时钟）；
 - reduceMotion / 非尾条 / 历史 / 消息身份变化 / 极端积压 → 全文立即对齐。
 
 build 130 起另核对 P0-C：首帧解析时机（缓存 / 增量 / 短文本同步，冷长文本占位 + 后台解析）
@@ -16,6 +19,7 @@ build 130 起另核对 P0-C：首帧解析时机（缓存 / 增量 / 短文本�
 """
 from __future__ import annotations
 
+import math
 import os
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -30,6 +34,7 @@ MAX_FILE_LINES = 1200
 
 class Policy:
     base_rate = 18.0
+    rate_ceiling = 30.0
     max_chars_per_frame = 1
     max_carry = 0.999
     max_step = 0.1
@@ -37,7 +42,7 @@ class Policy:
     hard_backlog_limit = 20000
     hard_lag = 600.0
 
-    def __init__(self) -> None:
+    def __init__(self, rate: float = 18.0) -> None:
         self.message_id: str | None = None
         self.received = 0
         self.revealed = 0
@@ -47,6 +52,21 @@ class Policy:
         self.drain_rate = 0.0
         self.drain_since = 0.0
         self.carry = 0.0
+        self.rate = self.normalize_rate(rate)
+
+    @staticmethod
+    def normalize_rate(value: float) -> float:
+        """速率合法化：非有限 / 非正数回退标准档；超过 rate_ceiling（30）封顶。"""
+        if not math.isfinite(value) or value <= 0:
+            return Policy.base_rate
+        return min(value, Policy.rate_ceiling)
+
+    def set_rate(self, rate: float) -> None:
+        """运行时切换档位速率：更新 rate；排水阶段同步 drain_rate（仍全程匀速），不动游标 / 阶段。"""
+        normalized = self.normalize_rate(rate)
+        self.rate = normalized
+        if self.phase == "draining" and self.drain_rate > 0:
+            self.drain_rate = normalized
 
     def update(self, received: int, message_id: str, is_streaming: bool, reduce_motion: bool) -> int:
         clamped = max(0, received)
@@ -127,8 +147,8 @@ class Policy:
         if self.phase != "draining":
             self.phase = "draining"
             self.drain_since = 0.0
-            # build 134：全程匀速——排水速率固定等于 base_rate，不按积压定速、不冲 60。
-            self.drain_rate = self.base_rate
+            # build 134：全程匀速——不按积压定速、不冲 60；build 135：排水速率 = 当前档位速率。
+            self.drain_rate = self.rate
         return self.revealed
 
     def snap(self, received: int, message_id: str) -> None:
@@ -186,9 +206,10 @@ class Policy:
             return self.revealed
         gap = now - previous
         dt = 0.0 if previous <= 0 or gap <= 0 else (0.0 if gap > self.resume_gap else min(gap, self.max_step))
-        # build 134：全程匀速——流式与排水都按 base_rate，不再有 backlog / elapsed 追赶加速。
-        rate = self.drain_rate if (self.phase == "draining" and self.drain_rate > 0) else self.base_rate
-        amount = dt * rate + self.carry
+        # build 134：全程匀速——不再有 backlog / elapsed 追赶加速；
+        # build 135：流式用当前档位 rate，排水用锁定 drain_rate（同档速率，切档时同步）。
+        active_rate = self.drain_rate if (self.phase == "draining" and self.drain_rate > 0) else self.rate
+        amount = dt * active_rate + self.carry
         # 硬约束：单次 advance 最多揭示 max_chars_per_frame（1）个字符；carry 封顶 <1。
         whole = min(self.max_chars_per_frame, int(amount))
         self.carry = min(amount - whole, self.max_carry)
@@ -215,12 +236,12 @@ def atom(uid: str) -> tuple[str, bool, int]:
 
 
 class Queue:
-    def __init__(self) -> None:
+    def __init__(self, rate: float = Policy.base_rate) -> None:
         self.units: list[tuple[str, bool, int]] = []
         self.start_offsets: list[int] = []
         self.index: dict[str, int] = {}
         self.total = 0
-        self.policy = Policy()
+        self.policy = Policy(rate)
         self.reveal_id = ""
         self.has_synced = False
         self.was_streaming = False
@@ -247,6 +268,14 @@ class Queue:
     @property
     def is_draining(self) -> bool:
         return self.policy.phase == "draining"
+
+    @property
+    def rate(self) -> float:
+        """当前运行时速率（字符/秒）；默认 18（标准档）。"""
+        return self.policy.rate
+
+    def set_rate(self, rate: float) -> None:
+        self.policy.set_rate(rate)
 
     def active_unit_id(self) -> str | None:
         cursor = self.policy.revealed
@@ -305,7 +334,8 @@ class Queue:
         return min(start, self.total)
 
     def sync(self, units: list[tuple[str, bool, int]], reveal_id: str, is_streaming: bool,
-             reduce_motion: bool, is_tail: bool) -> None:
+             reduce_motion: bool, is_tail: bool, rate: float = Policy.base_rate) -> None:
+        self.policy.set_rate(rate)
         replaced = (not self.has_synced) or reveal_id != self.reveal_id
         was_revealing = self.policy.revealed < self.total
         was_streaming = self.was_streaming
@@ -351,8 +381,8 @@ class Queue:
         self.policy.restart(self.total, self.reveal_id)
 
 
-def stream_sync(q: Queue, units, reveal_id="m1") -> None:
-    q.sync(units, reveal_id, True, False, True)
+def stream_sync(q: Queue, units, reveal_id="m1", rate: float = Policy.base_rate) -> None:
+    q.sync(units, reveal_id, True, False, True, rate)
 
 
 def run_until(q: Queue, now: list[float], cond, is_streaming=True, max_frames=4000) -> int:
@@ -767,6 +797,146 @@ def main() -> None:
     print(f"PASS build 134 constant speed: stream deltas in {{0,1}}, drainRate=baseRate=18, "
           f"fast drain {drain_frames}f, low-fps {low_values}, long drain {frames}f (< hardLag 600s, no snap)")
 
+    # 8e) build 135：打字机速度档位运行时速率——慢 12 / 标准 18（默认，行为不变）/ 快 26；均 ≤30（30fps 单帧 ≤1 字）；
+    #     instant（直接显示）不走逐字 → 上层 reduceMotion-effective → snap 立即全文（不排水、不挂时钟）。
+    SPEEDS = [("slow", 12.0), ("standard", 18.0), ("fast", 26.0)]
+    assert [Policy().rate, Policy(12.0).rate, Policy(26.0).rate] == [18.0, 12.0, 26.0]
+    assert Policy(0).rate == Policy.base_rate and Policy(float("nan")).rate == Policy.base_rate
+    assert Policy(-12).rate == Policy.base_rate and Policy(99).rate == Policy.rate_ceiling == 30.0
+    assert Policy(12.0).rate == 12.0 and Policy(26.0).rate == 26.0
+    for name, rate in SPEEDS:
+        assert rate / 30.0 <= 1.0, f"{name} 档 30fps 单帧平均必须 ≤1 字"
+        assert rate <= Policy.rate_ceiling
+
+    # 三档 30fps 逐帧：每帧 delta ∈ {0,1}；2s 推进 ≈ 2×rate；慢 < 标准 < 快。
+    tier_values = {}
+    for name, rate in SPEEDS:
+        q = Queue(rate)
+        stream_sync(q, [unit("prose-0", 120)], rate=rate)
+        assert q.rate == rate, (name, q.rate)
+        now = [100.0]
+        assert q.advance(True, now[0]) == 0
+        last, deltas, frames = 0, [], 0
+        while frames < 60:
+            now[0] += STEP
+            value = q.advance(True, now[0])
+            deltas.append(value - last)
+            last = value
+            frames += 1
+        assert all(d in (0, 1) for d in deltas), f"{name} 档 30fps 每帧 delta ∈ {{0,1}}：{deltas}"
+        assert abs(last - rate * 2.0) <= 2, f"{name} 档 2s 应 ≈ {rate * 2} 字，实际 {last}"
+        tier_values[name] = last
+    assert tier_values["slow"] < tier_values["standard"] < tier_values["fast"], tier_values
+    # 默认参数 = 18：不传 rate 的 Queue 与显式 18 逐帧一致（旧调用行为不变）。
+    q_default, q_std = Queue(), Queue(18.0)
+    stream_sync(q_default, [unit("prose-0", 60)])
+    stream_sync(q_std, [unit("prose-0", 60)], rate=18.0)
+    now = [100.0]
+    seq_default = [q_default.advance(True, now[0])]
+    seq_std = [q_std.advance(True, now[0])]
+    for _ in range(30):
+        now[0] += STEP
+        seq_default.append(q_default.advance(True, now[0]))
+        seq_std.append(q_std.advance(True, now[0]))
+    assert seq_default == seq_std, "默认速率与显式标准档 18 逐帧一致（1s 推进 ≈ 17–18 字，逐帧 delta ∈ {0,1}）"
+    assert 16 <= seq_default[-1] <= 18, f"标准档 1s 应 ≈ 18 字，实际 {seq_default[-1]}"
+    assert all(b - a in (0, 1) for a, b in zip(seq_default, seq_default[1:])), "默认速率每帧 delta ∈ {0,1}"
+
+    # 快档低帧率（dt 封顶 maxStep=0.1s）：26×0.1=2.6 字 → maxCharsPerFrame=1 仍每帧恰好 1 字，不补吐多字。
+    p = Policy(26.0)
+    p.update(10, "m1", True, False)
+    now = 100.0
+    assert p.advance(now) == 0
+    low_fast = []
+    for _ in range(6):
+        now += 0.12
+        low_fast.append(p.advance(now))
+    assert low_fast == [1, 2, 3, 4, 5, 6], f"快档低帧率每帧恰好 1 字：{low_fast}"
+
+    # 排水同一档位速率匀速：drain_rate == rate；每帧 delta ∈ {0,1}；帧数随 rate 增大而减少。
+    drain_frames = {}
+    for name, rate in SPEEDS:
+        q = Queue(rate)
+        stream_sync(q, [unit("prose-0", 40)], rate=rate)
+        now = [100.0]
+        q.advance(True, now[0])
+        for _ in range(3):
+            now[0] += STEP
+            q.advance(True, now[0])
+        before = q.revealed
+        assert 0 < before < 40, (name, before)
+        deltas = []
+        q.sync([unit("prose-0", 40)], "m1", False, False, True, rate)
+        assert q.is_draining and abs(q.policy.drain_rate - rate) < 1e-9, (name, q.policy.drain_rate)
+        last, frames = before, 0
+        while q.revealed < 40 and frames < 400:
+            now[0] += STEP
+            value = q.advance(False, now[0])
+            deltas.append(value - last)
+            last = value
+            frames += 1
+        assert q.revealed == 40 and q.policy.phase == "idle" and not q.is_revealing, (name, q.revealed)
+        assert all(d in (0, 1) for d in deltas), f"{name} 档排水每帧 delta ∈ {{0,1}}：{deltas}"
+        expected = (40 - before) / rate * 30.0
+        assert abs(frames - expected) <= 4, f"{name} 档排水应约 {expected:.1f} 帧，实际 {frames}"
+        drain_frames[name] = frames
+    assert drain_frames["slow"] > drain_frames["standard"] > drain_frames["fast"], drain_frames
+
+    # 运行时切档（流式 + 排水）：立即生效、不补吐多字、不回退；排水阶段切档 drainRate 同步。
+    q = Queue()
+    stream_sync(q, [unit("prose-0", 160)])
+    now = [100.0]
+    assert q.advance(True, now[0]) == 0
+    last, deltas = 0, []
+    for _ in range(30):
+        now[0] += STEP
+        value = q.advance(True, now[0])
+        deltas.append(value - last)
+        last = value
+    assert 16 <= last <= 20, last  # 1s × 18cps
+    q.sync([unit("prose-0", 160)], "m1", True, False, True, 26.0)
+    assert q.rate == 26.0
+    for _ in range(30):
+        now[0] += STEP
+        value = q.advance(True, now[0])
+        deltas.append(value - last)
+        last = value
+    assert 42 <= last <= 46, last  # 切快档后 1s × 26cps
+    assert all(d in (0, 1) for d in deltas), "切档不得一帧补吐多字"
+    q.sync([unit("prose-0", 160)], "m1", False, False, True, 26.0)
+    assert q.is_draining and abs(q.policy.drain_rate - 26.0) < 1e-9
+    q.sync([unit("prose-0", 160)], "m1", False, False, True, 12.0)
+    assert q.rate == 12.0 and abs(q.policy.drain_rate - 12.0) < 1e-9, (q.rate, q.policy.drain_rate)
+    before = q.revealed
+    last, deltas = before, []
+    for _ in range(30):
+        now[0] += STEP
+        value = q.advance(False, now[0])
+        deltas.append(value - last)
+        last = value
+    assert 11 <= last - before <= 13, (before, last)
+    assert all(d in (0, 1) for d in deltas), "排水切档不得一帧补吐多字"
+
+    # instant（直接显示）：不走逐字 —— 上层把 reduceMotion-effective 传给 sync → 立即全文、无帧推进、无时钟。
+    def effective_reduce_motion(system_reduce_motion: bool, speed: str) -> bool:
+        return system_reduce_motion or speed == "instant"
+
+    def reveal_rate(speed: str) -> float:
+        return {"slow": 12.0, "standard": 18.0, "fast": 26.0}.get(speed, Policy.base_rate)
+
+    assert effective_reduce_motion(False, "instant") and not effective_reduce_motion(False, "fast")
+    assert effective_reduce_motion(True, "fast"), "系统减弱动态效果时任何档位都立即显示"
+    assert reveal_rate("instant") == Policy.base_rate, "instant 回退标准速率仅作参数占位（不参与逐字）"
+    q = Queue(reveal_rate("instant"))
+    q.sync([unit("prose-0", 80)], "m1", True, effective_reduce_motion(False, "instant"), True, reveal_rate("instant"))
+    assert q.revealed == 80 and not q.is_revealing and not q.is_draining
+    assert q.active_unit_id() is None and q.progress("prose-0") == "complete"
+    assert q.advance(True, 100.0) == 80, "instant 已全文对齐，advance 不推进 / 不回退"
+    q.sync([unit("prose-0", 120)], "m1", False, effective_reduce_motion(False, "instant"), True, reveal_rate("instant"))
+    assert q.revealed == 120 and q.policy.phase == "idle" and not q.is_revealing, "instant 收口也直接对齐，不排水"
+    print(f"PASS build 135 typewriter speed tiers: slow/standard/fast = {tier_values}, drain frames {drain_frames}, "
+          f"runtime switch 18→26→12 no jump, instant snap, default rate 18 unchanged")
+
     # 9) 源码不变量：三处接入 + 行数上限
     reveal_src = open(os.path.join(HM, "HMStreamReveal.swift"), encoding="utf-8").read()
     view_src = open(os.path.join(HM, "MarkdownView.swift"), encoding="utf-8").read()
@@ -876,14 +1046,39 @@ def main() -> None:
         "不得再有 backlog / elapsed 追赶公式"
     assert "rate = min(Self.maxRate, max(Self.baseRate, Double(backlog) / remaining))" not in reveal_src, \
         "不得再有流式追赶加速"
-    assert "drainRate = Self.baseRate" in reveal_src, "排水速率固定 baseRate（不再冲 60）"
-    assert "let rate: Double = phase == .draining && drainRate > 0 ? drainRate : Self.baseRate" in reveal_src, \
-        "流式与排水统一按 baseRate"
+    assert "drainRate = Self.baseRate" not in reveal_src, "build 135：排水不再写死 baseRate（随当前档位速率）"
+    assert "drainRate = rate" in reveal_src, "build 135：排水速率 = 当前档位速率（默认 18，仍匀速不冲 60）"
+    assert "let activeRate: Double = phase == .draining && drainRate > 0 ? drainRate : rate" in reveal_src, \
+        "流式按当前档位 rate、排水按锁定 drainRate（同档速率）"
+    assert "let amount = dt * activeRate + carry" in reveal_src, "推进量 = dt × 当前档位速率 + carry"
     assert "let whole = min(Self.maxCharsPerFrame, Int(amount))" in reveal_src, \
         "硬约束每帧最多揭示 1 个字符"
     assert "carry = min(amount - Double(whole), Self.maxCarry)" in reveal_src, \
         "carry 封顶 <1，避免后续帧一次性补吐多字"
-    # 9e) build 134：HMStreamRevealTests 按职责拆成 3 个测试文件，50 个用例总数不变。
+    # 9f) build 135：运行时档位速率（默认 18 / 慢 12 / 快 26 / 上限 30 / instant 上层 snap）。
+    for token in ("private(set) var rate: Double",
+                  "init(rate: Double = HMStreamRevealPolicy.baseRate)",
+                  "static let rateCeiling: Double = 30",
+                  "static func normalizedRate(_ value: Double) -> Double",
+                  "guard value.isFinite, value > 0 else { return baseRate }",
+                  "return min(value, rateCeiling)",
+                  "mutating func setRate(_ newRate: Double)",
+                  "if phase == .draining && drainRate > 0 { drainRate = normalized }",
+                  "var rate: Double { policy.rate }",
+                  "var rate: Double { queue.rate }",
+                  "mutating func setRate(_ newRate: Double) {\n        policy.setRate(newRate)",
+                  "mutating func sync(units newUnits: [HMStreamRevealUnit], revealID newID: String,",
+                  "rate: Double = HMStreamRevealPolicy.baseRate) {",
+                  "policy.setRate(rate)",
+                  "func sync(units: [HMStreamRevealUnit], revealID: String, isStreaming: Bool,",
+                  "rate: Double = HMStreamRevealPolicy.baseRate) -> Int {",
+                  "reduceMotion: reduceMotion, isTail: true, rate: rate)",
+                  "reduceMotion: reduceMotion, isTail: isTail, rate: rate)"):
+        assert token in reveal_src, f"HMStreamReveal.swift 缺少 build 135 运行时速率接入 {token}"
+    assert reveal_src.count("rate: Double = HMStreamRevealPolicy.baseRate") >= 5, \
+        "策略 / 队列 / 状态盒 / 单目标 API 的 rate 参数默认值必须全部 = 18（旧调用不变）"
+    assert "static let baseRate: Double = 18" in reveal_src
+    # 9e) build 134：HMStreamRevealTests 按职责拆成 3 个测试文件；build 135 增补档位速率用例。
     tests_dir = os.path.join(ROOT, "HarnessMobileTests")
     split_files = ["HMStreamRevealPolicyTests.swift", "HMStreamRevealQueueTests.swift",
                    "HMStreamRevealBoxTests.swift"]
@@ -893,14 +1088,36 @@ def main() -> None:
         tsrc = open(os.path.join(tests_dir, name), encoding="utf-8").read()
         split_src[name] = tsrc
         counts.append(tsrc.count("\n    func test"))
-    assert counts == [23, 20, 7], f"测试拆分用例分布应为 [23, 20, 7]，实际 {counts}"
-    assert sum(counts) == 50, f"50 个用例总数不变，实际 {sum(counts)}"
+    assert counts == [28, 20, 10], f"build 135 用例分布应为 [28, 20, 10]，实际 {counts}"
+    assert sum(counts) == 58, f"三个 HMStreamReveal 测试文件共 58 例（原 50 + 档位 8），实际 {sum(counts)}"
     assert not os.path.exists(os.path.join(tests_dir, "HMStreamRevealTests.swift")), \
         "旧 HMStreamRevealTests.swift 应已拆分删除"
     for token in ("HMStreamRevealPolicyTests", "HMStreamRevealQueueTests",
                   "HMStreamRevealBoxTests", "HMStreamRevealPrefixTests"):
         assert any(token in tsrc for tsrc in split_src.values()), f"拆分后缺少测试类 {token}"
-    print(f"PASS test split: HMStreamRevealTests -> 3 files, 50 cases {counts} (Policy/Queue/Box+Prefix)")
+    for token in ("testTypewriterRateTiersPaceStreamingAndCapOneCharPerFrame",
+                  "testStandardRuntimeRateMatchesLegacyDefaultBehavior",
+                  "testFastRateStillCapsOneCharPerFrameAtLowFrameRate",
+                  "testDrainUsesSelectedRuntimeRate",
+                  "testRuntimeRateChangeTakesEffectWithoutJump",
+                  "XCTAssertEqual(HMStreamRevealPolicy().rate, HMStreamRevealPolicy.baseRate"):
+        assert token in split_src["HMStreamRevealPolicyTests.swift"], f"PolicyTests 缺少档位用例 {token}"
+    for token in ("testBoxSyncAppliesRuntimeRateAndDefaultsToStandard",
+                  "testBoxLegacySingleTargetAPIUsesRuntimeAndDefaultRate",
+                  "testBoxDirectDisplayUsesReduceMotionSnapWithoutTyping",
+                  "rate: TypewriterSpeed.slow.revealRate", "rate: TypewriterSpeed.fast.revealRate"):
+        assert token in split_src["HMStreamRevealBoxTests.swift"], f"BoxTests 缺少档位用例 {token}"
+    typewriter_test_src = open(os.path.join(tests_dir, "TypewriterSpeedTests.swift"), encoding="utf-8").read()
+    assert "final class TypewriterSpeedTests" in typewriter_test_src
+    assert typewriter_test_src.count("\n    func test") == 5, "TypewriterSpeedTests 应有 5 个用例"
+    for token in ("testDefaultsToStandardAndExposesPickerOrder",
+                  "testRateMappingMatchesBuild135Tiers",
+                  "testRatesAreMonotonicAndSatisfy30fpsOneCharPerFrame",
+                  "testPersistsAndRestoresEveryCaseThroughDefaultsKey",
+                  "testMissingOrUnknownStoredValueFallsBackToStandard"):
+        assert token in typewriter_test_src, f"TypewriterSpeedTests 缺少 {token}"
+    print(f"PASS test split: HMStreamRevealTests -> 3 files, 58 cases {counts} (Policy/Queue/Box+Prefix) "
+          f"+ TypewriterSpeedTests 5 = 63")
     print(f"PASS source invariants: queue + cursor wiring + settled footer gate; "
           f"MarkdownView={len(view_src.splitlines())}/1200 HMStreamReveal={len(reveal_src.splitlines())}/1200")
     print("PASS prefix layout invariants: reveal branch slices revealed prefix Text; "
@@ -1039,6 +1256,90 @@ def main() -> None:
     assert view_src.count("HMStreamRevealText(attributed:") == 3
     print("PASS build 130 P0-C wiring: cached/incremental/short cold parse synchronous; long cold text shows "
           "skeleton + .task(id: text) background parse; reveal plan stays tied to the current blocks")
+
+    # 11) build 135：打字机速度设置（TypewriterSpeed + AppSettings + 设置页 + HMMarkdownText 注入 + 测试闭包）
+    ts_src = open(os.path.join(HM, "TypewriterSpeed.swift"), encoding="utf-8").read()
+    settings_src = open(os.path.join(HM, "AppSettings.swift"), encoding="utf-8").read()
+    detail_src = open(os.path.join(HM, "SettingsDetailPages.swift"), encoding="utf-8").read()
+    project_src = open(os.path.join(ROOT, "project.yml"), encoding="utf-8").read()
+    for path, src in (("TypewriterSpeed.swift", ts_src), ("AppSettings.swift", settings_src),
+                      ("SettingsDetailPages.swift", detail_src)):
+        assert len(src.splitlines()) <= MAX_FILE_LINES, f"{path} {len(src.splitlines())} 行超过 {MAX_FILE_LINES} 上限"
+    for token in ("enum TypewriterSpeed: String, CaseIterable, Identifiable, Hashable",
+                  "case slow", "case standard", "case fast", "case instant",
+                  "static let slowRate: Double = 12", "static let standardRate: Double = 18",
+                  "static let fastRate: Double = 26", "static let defaultSpeed: TypewriterSpeed = .standard",
+                  "static let defaultsKey = \"harness-mobile.settings.typewriter-speed.v1\"",
+                  "var rate: Double? {", "var isInstant: Bool { self == .instant }",
+                  "var revealRate: Double { rate ?? Self.standardRate }",
+                  "static func resolved(rawValue: String?) -> TypewriterSpeed",
+                  "guard let rawValue, let speed = TypewriterSpeed(rawValue: rawValue) else { return defaultSpeed }",
+                  "case .slow: return \"慢\"", "case .standard: return \"标准\"",
+                  "case .fast: return \"快\"", "case .instant: return \"直接显示\""):
+        assert token in ts_src, f"TypewriterSpeed.swift 缺少 {token}"
+    assert ts_src.startswith("import Foundation\n") and ts_src.count("import ") == 1, \
+        "TypewriterSpeed.swift 必须保持 Foundation-only（仅 import Foundation，可编入 unhosted 测试闭包）"
+    assert "import SwiftUI" not in ts_src and "import UIKit" not in ts_src
+    assert "enum TypewriterSpeed" in ts_src and "struct " not in ts_src and "class " not in ts_src, \
+        "TypewriterSpeed.swift 只放纯逻辑档位枚举（视图 / 存储胶水在 AppSettings / SettingsDetailPages）"
+    assert "TypewriterSpeed" not in reveal_src, \
+        "揭示策略不依赖设置枚举：默认 18 由 baseRate 提供，档位速率运行时注入"
+    # AppSettings：持久化枚举 + 默认恢复 + didSet 写盘（key 与 TypewriterSpeed.defaultsKey 单一来源）
+    for token in ("static let typewriterSpeedKey = TypewriterSpeed.defaultsKey",
+                  "@Published var typewriterSpeed: TypewriterSpeed {",
+                  "didSet { defaults.set(typewriterSpeed.rawValue, forKey: Self.typewriterSpeedKey) }",
+                  "self.typewriterSpeed = TypewriterSpeed.resolved(rawValue: defaults.string(forKey: Self.typewriterSpeedKey))"):
+        assert token in settings_src, f"AppSettings.swift 缺少打字机速度持久化 {token}"
+    assert "harness-mobile.settings.typewriter-speed.v1" in ts_src
+    assert settings_src.splitlines().count("        didSet { defaults.set(typewriterSpeed.rawValue, forKey: Self.typewriterSpeedKey) }") == 1
+    # 设置页：会话显示页 linkGroup 之后 typewriterGroup；分段选四档；副文 / footer 文案要求。
+    page_src = detail_src[detail_src.index("struct SettingsConversationDisplayPage"):
+                          detail_src.index("// MARK: - 发送行为")]
+    assert page_src.index("linkGroup") < page_src.index("typewriterGroup"), \
+        "打字机速度设置行必须位于网页链接分组之后"
+    assert page_src.count("typewriterGroup") == 2, "typewriterGroup 只在会话显示页 body 引用一次 + 定义一次"
+    for token in ("private var typewriterGroup: some View {",
+                  "HMSettingControlBlock(title: \"打字机速度\",",
+                  "subtitle: \"对话流式回复的逐字显示速度\"",
+                  "options: TypewriterSpeed.allCases,",
+                  "selection: $settings.typewriterSpeed,",
+                  "仅影响流式回复的逐字显示；开启“减弱动态效果”时始终直接显示；修改立即生效"):
+        assert token in page_src, f"SettingsDetailPages.swift 缺少打字机速度设置行 {token}"
+    assert page_src.count("HMSegmentedPicker(") >= 1
+    # 首页摘要 / 其它设置不变（本席位不碰）。
+    assert "typewriter" not in detail_src[:detail_src.index("struct SettingsConversationDisplayPage")], \
+        "打字机速度只出现在会话显示页（不改设置首页摘要）"
+    # HMMarkdownText 注入：rate 运行时传 revealBox.sync；直接显示档 = reduceMotion-effective（snap、不逐字 / 不挂时钟）。
+    for token in ("private var effectiveReduceMotion: Bool {",
+                  "reduceMotion || settings.typewriterSpeed.isInstant",
+                  "private var typewriterRate: Double {",
+                  "settings.typewriterSpeed.revealRate",
+                  "reduceMotion: effectiveReduceMotion,",
+                  "rate: typewriterRate)",
+                  "reduceMotion: effectiveReduceMotion)"):
+        assert token in view_src, f"MarkdownView.swift 缺少 build 135 档位注入 {token}"
+    assert "settings.typewriterSpeed" in view_src
+    assert view_src.count("revealBox.sync(") == 1, "rate 只在 revealSnapshot 的 revealBox.sync 注入一次"
+    assert view_src.count("rate: typewriterRate)") == 1
+    assert "guard progress[unitID] == .revealing, let resolved = plan.unit(unitID) else { return nil }" in view_src, \
+        "直接显示档 sync 后 progress 为空 → revealParams 返回 nil → 不挂 HMStreamRevealProse / TimelineView（无时钟空转）"
+    assert "guard revealBox.isRevealing else { return RevealSnapshot(revealing: false, progress: [:]) }" in view_src
+    # 其它流式入口都经 HMMarkdownText（读同一 EnvironmentObject settings），无需改调用点 / 不各自造策略。
+    for name in ("MessageBubble.swift", "OfficialProcessViews.swift", "ConversationRows.swift"):
+        src = open(os.path.join(HM, name), encoding="utf-8").read()
+        assert "HMMarkdownText(" in src, f"{name} 的流式正文应经 HMMarkdownText（自动继承 settings 档位）"
+        assert "HMStreamRevealPolicy" not in src and "HMStreamRevealQueue" not in src and "HMStreamRevealBox" not in src, \
+            f"{name} 不应直接构造揭示策略 / 状态盒（速率统一由 HMMarkdownText 注入）"
+    # 测试闭包：TypewriterSpeed.swift 必须加入 HarnessMobileTests 的显式 sources（app 源目录自动包含）。
+    tests_block = project_src[project_src.index("HarnessMobileTests:"):]
+    assert "- path: HarnessMobile/TypewriterSpeed.swift" in tests_block, \
+        "project.yml 测试 sources 需加 TypewriterSpeed.swift"
+    assert project_src.splitlines().count("      - path: HarnessMobile/TypewriterSpeed.swift") == 1, \
+        "project.yml 仅测试闭包显式列出 TypewriterSpeed.swift 一次"
+    assert "HarnessMobile/AppSettings.swift" not in tests_block, \
+        "AppSettings（@MainActor / SwiftUI）不得编入 unhosted 测试闭包；持久化逻辑由 TypewriterSpeed 纯逻辑 + 源码不变量覆盖"
+    print("PASS build 135 typewriter speed settings: 4 tiers (12/18/26/instant) -> AppSettings persist -> "
+          "HMMarkdownText rate/reduceMotion-effective injection -> settings row after 网页链接")
 
     print("ALL STREAM REVEAL REPLAY CHECKS PASSED")
 

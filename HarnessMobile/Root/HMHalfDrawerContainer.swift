@@ -146,6 +146,50 @@ private enum HMDrawerKeyboard {
     }
 }
 
+/// 拖动期间暂时停用宿主内 UIScrollView 的滚动：抽屉 DragGesture 与底层列表/时间线的 pan 不再同时识别，
+/// 避免双份滚动、误触发「拖动收键盘」与滚动相位/几何回调；松手/取消/复位立即恢复原状。
+/// 只切 `isScrollEnabled`（不替换手势识别器），并记录原状态只恢复自己关掉的那些。
+@MainActor
+final class HMDrawerScrollGate {
+    private weak var root: UIView?
+    private var locked = false
+    private struct WeakScroll { weak var scroll: UIScrollView? }
+    private var disabled: [WeakScroll] = []
+
+    func setLocked(_ locked: Bool) {
+        guard self.locked != locked else { return }
+        self.locked = locked
+        if locked { disableAll() } else { restoreAll() }
+    }
+
+    /// 宿主 view 加载完成后挂根；若控制器创建时拖动已在进行（旗标已锁），立即补锁。
+    func attach(root: UIView) {
+        self.root = root
+        if locked { disableAll() }
+    }
+
+    private func disableAll() {
+        guard let root else { return }
+        disabled.removeAll { $0.scroll == nil }
+        var found: [UIScrollView] = []
+        Self.collect(root, into: &found)
+        for scroll in found where scroll.isScrollEnabled {
+            disabled.append(WeakScroll(scroll: scroll))
+            scroll.isScrollEnabled = false
+        }
+    }
+
+    private func restoreAll() {
+        for item in disabled { item.scroll?.isScrollEnabled = true }
+        disabled.removeAll()
+    }
+
+    private static func collect(_ view: UIView, into out: inout [UIScrollView]) {
+        if let scroll = view as? UIScrollView { out.append(scroll) }
+        for sub in view.subviews { collect(sub, into: &out) }
+    }
+}
+
 /// 抽屉进度单源：拖动帧只发布 progress/activeDrag，只有两个轻量变换层订阅，根视图/抽屉列表/聊天页不参与每帧重算。
 @MainActor
 final class HMDrawerMotionModel: ObservableObject {
@@ -158,8 +202,30 @@ final class HMDrawerMotionModel: ObservableObject {
     private var lastTranslation: CGFloat = 0
     private var lastPredicted: CGFloat = 0
     private var skipPresentationSync = false
+    /// 拖动期滚动闸门：宿主控制器创建时注册（弱引用），拖动开始/结束统一开关。
+    private struct WeakScrollGate { weak var gate: HMDrawerScrollGate? }
+    private var scrollGates: [WeakScrollGate] = []
+    private var scrollsLocked = false
+
+    func registerScrollGate(_ gate: HMDrawerScrollGate) {
+        scrollGates.removeAll { $0.gate == nil || $0.gate === gate }
+        scrollGates.append(WeakScrollGate(gate: gate))
+        if scrollsLocked { gate.setLocked(true) }
+    }
+
+    func unregisterScrollGate(_ gate: HMDrawerScrollGate) {
+        scrollGates.removeAll { $0.gate == nil || $0.gate === gate }
+    }
+
+    private func setScrollsLocked(_ locked: Bool) {
+        guard scrollsLocked != locked else { return }
+        scrollsLocked = locked
+        scrollGates.removeAll { $0.gate == nil }
+        for item in scrollGates { item.gate?.setLocked(locked) }
+    }
 
     func prepareInitial(isPresented: Bool) {
+        setScrollsLocked(false)
         activeDrag = false
         skipPresentationSync = false
         progress = isPresented ? 1 : 0
@@ -169,6 +235,8 @@ final class HMDrawerMotionModel: ObservableObject {
         if !activeDrag {
             activeDrag = true
             dragStartProgress = progress
+            // 在底层 ScrollView 的 pan 达到识别阈值前先停用滚动：横向抽屉拖动不再触发聊天「拖动收键盘」/列表滚动相位。
+            setScrollsLocked(true)
         }
         lastTranslation = translation
         lastPredicted = predicted
@@ -182,6 +250,7 @@ final class HMDrawerMotionModel: ObservableObject {
                     setPresented: @escaping (Bool) -> Void) {
         guard activeDrag else { return }
         activeDrag = false
+        setScrollsLocked(false)
         let w = max(width, 1)
         let current = min(1, max(0, dragStartProgress + lastTranslation / w))
         let shouldOpen = Self.shouldCommitOpen(currentProgress: current, predicted: lastPredicted, width: w)
@@ -194,6 +263,7 @@ final class HMDrawerMotionModel: ObservableObject {
     func cancelDrag(isPresented: Bool, animation: Animation?) {
         guard activeDrag else { return }
         activeDrag = false
+        setScrollsLocked(false)
         withAnimation(animation) { progress = isPresented ? 1 : 0 }
     }
 
@@ -212,6 +282,7 @@ final class HMDrawerMotionModel: ObservableObject {
     }
 
     func reset() {
+        setScrollsLocked(false)
         activeDrag = false
         skipPresentationSync = false
         progress = 0
@@ -250,6 +321,8 @@ final class HMDrawerMotionModel: ObservableObject {
 ///   键盘弹出/关闭不改变根原点与尺寸，搜索栏/标题/列表/底部胶囊不被顶起或遮挡；
 /// - 卡片层关闭时只监听键盘 frame 施加一层手动 keyboardOverlap（抽屉存在/拖动时不施加），输入栏贴键盘上沿留 6pt；
 /// - 拖动帧只由 `HMDrawerMotionModel` 驱动两个轻量图层观察者，不重算根 body / 抽屉与聊天页。
+/// - 宿主子树用 `HMDrawerHosted` Equatable 盒屏蔽逐帧重算（不逐帧重设 rootView）；手势与 `@GestureState` 在
+///   `HMDrawerSurface` 子视图内（拖动起止不重算根 body）；拖动期间由 `HMDrawerScrollGate` 暂停底层 UIScrollView 滚动。
 struct HMHalfDrawerContainer<Content: View, Drawer: View>: View {
     @Binding var isPresented: Bool
     let reducedMotion: Bool
@@ -265,7 +338,6 @@ struct HMHalfDrawerContainer<Content: View, Drawer: View>: View {
     /// 用 @State 持有引用（而不是 @StateObject）：根视图不订阅 motion，拖动帧不会让根 body 重算。
     /// 只有两个图层观察者通过 @ObservedObject 响应 progress/activeDrag。
     @State private var motion = HMDrawerMotionModel()
-    @GestureState private var dragActive = false
     @StateObject private var safeArea = HMDrawerSafeAreaProvider()
 
     private var releaseAnimation: Animation? {
@@ -284,11 +356,12 @@ struct HMHalfDrawerContainer<Content: View, Drawer: View>: View {
 
     var body: some View {
         let width = drawerWidth
-        // 宿主视图在根节点构造并作为 AnyView 传入轻量变换层：拖动帧只改 transform/opacity，
-        // 不重建 drawer/content，也不在逐帧 body 中重设 UIHostingController.rootView。
+        // 宿主视图在根 body 构造一次并封进引用盒：拖动帧只由 HMDrawerSurface 里的两个轻量图层改
+        // transform/opacity；图层 body 重算时 HMDrawerHosted 的 `==` 命中同一盒子而跳过子树求值，
+        // 不再逐帧触发 updateUIViewController → UIHostingController.rootView 重设（整棵抽屉列表/聊天页重排）。
         // 宿主 safeAreaRegions = .container：只排除 keyboard，容器安全区由 UIKit 原生提供；
         // 不再手动 padding(insets)，避免与 ChatView 的 .ignoresSafeArea(.container, .bottom) 双算抬高统计条。
-        let drawerHosted = AnyView(
+        let drawerHosted = HMDrawerHosted(HMDrawerHostedBox(AnyView(
             HMDrawerHostingView(
                 root: drawer
                     .environmentObject(settings)
@@ -296,10 +369,11 @@ struct HMHalfDrawerContainer<Content: View, Drawer: View>: View {
                     .environmentObject(taskNotifications)
                     .environment(\.scenePhase, scenePhase)
                     .ignoresSafeArea(.keyboard),
-                backgroundColor: .clear
+                backgroundColor: .clear,
+                motion: motion
             )
-        )
-        let contentHosted = AnyView(
+        )))
+        let contentHosted = HMDrawerHosted(HMDrawerHostedBox(AnyView(
             HMDrawerHostingView(
                 root: content
                     .environmentObject(settings)
@@ -311,10 +385,80 @@ struct HMHalfDrawerContainer<Content: View, Drawer: View>: View {
                  backgroundColor: HMDrawerColor.uiCanvas,
                  tracksContentKeyboard: true,
                  drawerOwnsKeyboard: { isPresented || motion.activeDrag || motion.progress > 0.001 },
-                 reducedMotion: reducedMotion
+                 reducedMotion: reducedMotion,
+                 motion: motion
              )
-         )
-        return ZStack(alignment: .topLeading) {
+         )))
+        // 手势与 @GestureState 收进 HMDrawerSurface：dragActive 翻转只重算该子视图，不重算根 body、
+        // 不重建上面两个宿主盒（拖动起止不再各重设一次两个 UIHostingController.rootView）。
+        return HMDrawerSurface(isPresented: $isPresented,
+                               reducedMotion: reducedMotion,
+                               releaseAnimation: releaseAnimation,
+                               width: width,
+                               corner: screenCorner,
+                               motion: motion,
+                               safeArea: safeArea,
+                               drawerHosted: drawerHosted,
+                               contentHosted: contentHosted,
+                               onScrimTap: { closeFromScrim() })
+            // 容器 + 键盘安全区一次性忽略（SafeAreaRegions.all 含 container 与 keyboard）。
+            // 聊天卡片的键盘避让由卡片层自己监听键盘 frame 计算并只施加给卡片内容。
+            .ignoresSafeArea(.all, edges: .all)
+            .onAppear {
+                safeArea.refresh()
+                motion.prepareInitial(isPresented: isPresented)
+            }
+            .task { @MainActor in
+                safeArea.refresh()
+                // 冷启动预热触感：错过首帧/Node 启动竞争，不放在首滑临界路径里。
+                try? await Task.sleep(for: .milliseconds(450))
+                guard !Task.isCancelled else { return }
+                HMHaptics.prepare()
+            }
+            .onChange(of: isPresented) { _, open in
+                motion.handlePresentationChange(open: open, animation: releaseAnimation)
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active { safeArea.refresh() }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+                safeArea.refresh()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
+                safeArea.refresh()
+            }
+            .onDisappear {
+                motion.reset()
+                isPresented = false
+            }
+    }
+
+    private func closeFromScrim() {
+        let binding = $isPresented
+        motion.closeFromScrim(isPresented: isPresented,
+                              animation: releaseAnimation) { open in
+            binding.wrappedValue = open
+        }
+    }
+}
+
+/// 根壳交互层：只在这里持有 `@GestureState dragActive` 并挂抽屉手势。
+/// 拖动起止只重算本视图；宿主盒子引用不变 → 两个 UIHostingController 不被更新、不重设 rootView。
+private struct HMDrawerSurface: View {
+    @Binding var isPresented: Bool
+    let reducedMotion: Bool
+    let releaseAnimation: Animation?
+    let width: CGFloat
+    let corner: CGFloat
+    let motion: HMDrawerMotionModel
+    let safeArea: HMDrawerSafeAreaProvider
+    let drawerHosted: HMDrawerHosted
+    let contentHosted: HMDrawerHosted
+    let onScrimTap: () -> Void
+    @GestureState private var dragActive = false
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
             // 柔性撑满：Color.clear 让根 ZStack 高度随容器伸缩，单个 ignoresSafeArea(.all) 才会把根固定在物理窗口；
             // 根固定后两个固定尺寸图层（抽屉/卡片）原点恒为窗口左上角，键盘只盖住抽屉列表。
             Color.clear
@@ -327,46 +471,16 @@ struct HMHalfDrawerContainer<Content: View, Drawer: View>: View {
             HMDrawerCardLayer(motion: motion,
                               safeArea: safeArea,
                               width: width,
-                              corner: screenCorner,
+                              corner: corner,
                               isPresented: isPresented,
-                              onScrimTap: closeFromScrim,
+                              onScrimTap: onScrimTap,
                               hosted: contentHosted)
         }
-        // 容器 + 键盘安全区一次性忽略（SafeAreaRegions.all 含 container 与 keyboard）。
-        // 聊天卡片的键盘避让由卡片层自己监听键盘 frame 计算并只施加给卡片内容。
-        .ignoresSafeArea(.all, edges: .all)
         .simultaneousGesture(rootDrag(width: width))
-        .onAppear {
-            safeArea.refresh()
-            motion.prepareInitial(isPresented: isPresented)
-        }
-        .task { @MainActor in
-            safeArea.refresh()
-            // 冷启动预热触感：错过首帧/Node 启动竞争，不放在首滑临界路径里。
-            try? await Task.sleep(for: .milliseconds(450))
-            guard !Task.isCancelled else { return }
-            HMHaptics.prepare()
-        }
-        .onChange(of: isPresented) { _, open in
-            motion.handlePresentationChange(open: open, animation: releaseAnimation)
-        }
         .onChange(of: dragActive) { _, active in
             if !active && motion.activeDrag {
                 motion.cancelDrag(isPresented: isPresented, animation: releaseAnimation)
             }
-        }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .active { safeArea.refresh() }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
-            safeArea.refresh()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
-            safeArea.refresh()
-        }
-        .onDisappear {
-            motion.reset()
-            isPresented = false
         }
     }
 
@@ -393,14 +507,6 @@ struct HMHalfDrawerContainer<Content: View, Drawer: View>: View {
                     binding.wrappedValue = open
                 }
             }
-    }
-
-    private func closeFromScrim() {
-        let binding = $isPresented
-        motion.closeFromScrim(isPresented: isPresented,
-                              animation: releaseAnimation) { open in
-            binding.wrappedValue = open
-        }
     }
 }
 
@@ -479,9 +585,10 @@ private final class HMDrawerKeyboardContainer: UIView {
         hosting.frame = CGRect(x: 0, y: 0, width: bounds.width, height: max(0, baseHeight - overlap))
     }
 
-    /// 抽屉接管/同步时无条件落位到 full（无动画、不受 guard 限制）。
+    /// 抽屉接管/同步时落位到 full（无动画、不受动画 guard 限制）；没有重叠/跟踪时不重复落位与布局。
     func syncDrawerState() {
-        guard drawerOwnsKeyboard() else { return }
+        // 已经无重叠且不在跟踪时无需再落位/触发布局：避免每次宿主 update 都做一次 layoutIfNeeded。
+        guard drawerOwnsKeyboard(), isTracking || overlap > 0.5 else { return }
         resetOverlap()
     }
 
@@ -504,7 +611,13 @@ private final class HMDrawerKeyboardContainer: UIView {
 
     private func handleKeyboardFrame(_ next: CGFloat, note: Notification) {
         if drawerOwnsKeyboard() {
-            if isTracking || overlap > 0.5 { resetOverlap() }
+            if next <= 0.5 || isTracking {
+                // 抽屉接管期间不新建键盘避让；若聊天键盘正在收起（拖动中误触发收键盘），让它平滑收完，
+                // 不要瞬间跳回全高（同步 update 路径仍由 syncDrawerState 落位）。
+                handleKeyboardHide(note: note)
+            } else if overlap > 0.5 {
+                resetOverlap()
+            }
             return
         }
         if next <= 0.5 {
@@ -592,13 +705,15 @@ private final class HMDrawerKeyboardContainer: UIView {
 private final class HMDrawerHostController<Root: View>: UIViewController {
     let host: UIHostingController<Root>
     private(set) var keyboardContainer: HMDrawerKeyboardContainer?
+    private(set) var scrollGate: HMDrawerScrollGate?
     private var backgroundColor: UIColor
 
     init(root: Root,
          backgroundColor: UIColor,
          tracksContentKeyboard: Bool,
          drawerOwnsKeyboard: @escaping () -> Bool,
-         reducedMotion: Bool) {
+         reducedMotion: Bool,
+         motion: HMDrawerMotionModel?) {
         self.backgroundColor = backgroundColor
         let host = UIHostingController(rootView: root)
         host.safeAreaRegions = .container
@@ -613,6 +728,11 @@ private final class HMDrawerHostController<Root: View>: UIViewController {
                 reducedMotion: reducedMotion)
         }
         super.init(nibName: nil, bundle: nil)
+        if let motion {
+            let gate = HMDrawerScrollGate()
+            scrollGate = gate
+            motion.registerScrollGate(gate)
+        }
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -631,6 +751,7 @@ private final class HMDrawerHostController<Root: View>: UIViewController {
         host.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         container.addSubview(host.view)
         host.didMove(toParent: self)
+        scrollGate?.attach(root: container)
     }
 
     func update(root: Root,
@@ -657,11 +778,14 @@ private struct HMDrawerHostingView<Root: View>: UIViewControllerRepresentable {
     var tracksContentKeyboard: Bool = false
     var drawerOwnsKeyboard: (() -> Bool)? = nil
     var reducedMotion: Bool = false
+    var motion: HMDrawerMotionModel? = nil
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     final class Coordinator {
         var keyboardContainer: HMDrawerKeyboardContainer?
+        var scrollGate: HMDrawerScrollGate?
+        weak var motion: HMDrawerMotionModel?
     }
 
     func makeUIViewController(context: Context) -> HMDrawerHostController<Root> {
@@ -669,8 +793,11 @@ private struct HMDrawerHostingView<Root: View>: UIViewControllerRepresentable {
                                                 backgroundColor: backgroundColor,
                                                 tracksContentKeyboard: tracksContentKeyboard,
                                                 drawerOwnsKeyboard: drawerOwnsKeyboard ?? { false },
-                                                reducedMotion: reducedMotion)
+                                                reducedMotion: reducedMotion,
+                                                motion: motion)
         context.coordinator.keyboardContainer = controller.keyboardContainer
+        context.coordinator.scrollGate = controller.scrollGate
+        context.coordinator.motion = motion
         return controller
     }
 
@@ -680,12 +807,40 @@ private struct HMDrawerHostingView<Root: View>: UIViewControllerRepresentable {
                           drawerOwnsKeyboard: drawerOwnsKeyboard,
                           reducedMotion: reducedMotion)
         context.coordinator.keyboardContainer = controller.keyboardContainer
+        context.coordinator.scrollGate = controller.scrollGate
+        context.coordinator.motion = motion
     }
 
     static func dismantleUIViewController(_ controller: HMDrawerHostController<Root>, coordinator: Coordinator) {
         // 正常移除 child controller；这里只注销键盘观察者并清空 coordinator 引用。
         coordinator.keyboardContainer?.invalidate()
         coordinator.keyboardContainer = nil
+        if let gate = coordinator.scrollGate {
+            coordinator.motion?.unregisterScrollGate(gate)
+        }
+        coordinator.scrollGate = nil
+        coordinator.motion = nil
+    }
+}
+
+/// 宿主子树的稳定包装：只有盒子换了（根 body 真正重建）才重算 body/更新 representable；
+/// 图层观察 progress 逐帧重算时 `==` 命中同一盒子，SwiftUI 跳过其子树，不再每帧重设 UIHostingController.rootView。
+private struct HMDrawerHosted: View, Equatable {
+    let box: HMDrawerHostedBox
+
+    static func == (lhs: HMDrawerHosted, rhs: HMDrawerHosted) -> Bool {
+        lhs.box === rhs.box
+    }
+
+    var body: some View { box.view }
+}
+
+/// 引用盒：根 body 每次重建时新建（触发一次宿主更新），图层重算复用同一盒（跳过）。
+private final class HMDrawerHostedBox {
+    let view: AnyView
+
+    init(_ view: AnyView) {
+        self.view = view
     }
 }
 
@@ -696,13 +851,13 @@ private struct HMDrawerLayer: View {
     let width: CGFloat
     let isPresented: Bool
     let reducedMotion: Bool
-    let hosted: AnyView
+    let hosted: HMDrawerHosted
 
     var body: some View {
         let p = motion.progress
         return ZStack(alignment: .topLeading) {
             HMDrawerColor.canvas
-            hosted
+            hosted.equatable()
                 .frame(width: width, height: safeArea.screenSize.height, alignment: .topLeading)
         }
         .frame(width: safeArea.screenSize.width, height: safeArea.screenSize.height, alignment: .topLeading)
@@ -724,13 +879,13 @@ private struct HMDrawerCardLayer: View {
     let corner: CGFloat
     let isPresented: Bool
     let onScrimTap: () -> Void
-    let hosted: AnyView
+    let hosted: HMDrawerHosted
 
     var body: some View {
         let p = motion.progress
         return ZStack(alignment: .topLeading) {
             HMDrawerColor.canvas
-            hosted
+            hosted.equatable()
                 .allowsHitTesting(!isPresented && !motion.activeDrag)
                 .accessibilityHidden(isPresented)
             // 遮罩常驻渲染、仅 opacity 随 progress 连续变化：不按开合/拖动插入移除，消除灰闪。

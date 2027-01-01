@@ -447,11 +447,17 @@ internal struct HMRootRemoteWorkspaceList: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 20)
         } else if archivedFilter == .onlyArchived {
-            Text(normalizedQuery.isEmpty ? "暂无已归档会话" : "没有匹配的已归档会话")
-                .font(.system(size: 13))
-                .foregroundStyle(HMColor.textTertiary)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 20)
+            if let notice = state.archivedGroupingNotice {
+                // build 135：归档列表确实无可用数据（瞬时失败且无上次成功数据 / 权限不足）才在此给出原因 + 重试；
+                // 有旧数据时保留展示不提示，瞬时失败不弹主列表上方全宽警告。
+                archivedUnavailableState(notice)
+            } else {
+                Text(normalizedQuery.isEmpty ? "暂无已归档会话" : "没有匹配的已归档会话")
+                    .font(.system(size: 13))
+                    .foregroundStyle(HMColor.textTertiary)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 20)
+            }
         } else {
             Text(normalizedQuery.isEmpty ? "还没有可显示的会话" : "没有匹配的会话")
                 .font(.system(size: 13))
@@ -459,6 +465,43 @@ internal struct HMRootRemoteWorkspaceList: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 20)
         }
+    }
+
+    /// 「已归档」筛选且确实无可用归档数据：在归档区域给出真实原因 + 重试（只重取归档，不切 connecting、不动主列表）。
+    private func archivedUnavailableState(_ notice: String) -> some View {
+        return VStack(alignment: .leading, spacing: 8) {
+            Text(notice)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(HMColor.warning)
+                .fixedSize(horizontal: false, vertical: true)
+            if state.isRetryingArchived {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("正在重试…")
+                        .font(.system(size: 13))
+                        .foregroundStyle(HMColor.textSecondary)
+                }
+                .frame(height: 44)
+                .accessibilityElement(children: .combine)
+            } else {
+                Button {
+                    HMHaptics.tap()
+                    Task { await state.retryArchivedList() }
+                } label: {
+                    Text("重试")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(HMColor.textPrimary)
+                        .padding(.horizontal, 12)
+                        .frame(height: 44)
+                        .contentShape(Capsule())
+                }
+                .modifier(HMGlassCapsuleModifier())
+                .buttonStyle(.plain)
+                .accessibilityHint("重新读取已归档会话列表")
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 16)
     }
 
     /// 「已置顶」不是文件夹：无折叠箭头，15 medium 组头样式与本机 pinnedSection 一致。
@@ -603,9 +646,10 @@ internal struct HMRootRemoteWorkspaceList: View {
 
     @ViewBuilder
     private func remoteRow(_ row: RemoteSessionRow, archived: Bool, access: RemoteRowAccess) -> some View {
+        let running = remoteIsRunning(row)
         let status: HMDrawerStatus = archived ? .none : HMDrawerStatus.resolved(
             row.pendingInteraction == nil ? .none : .attention,
-            row.running ? .running : .none
+            running ? .running : .none
         )
         let pending = access.isWritePending(sessionID: row.id)
         let writeDisabled = access.writeBlocked || pending
@@ -649,6 +693,12 @@ internal struct HMRootRemoteWorkspaceList: View {
         return state.permissionGranted(permission) != false
     }
 
+    /// 行运行态（build 135）：列表快照 `row.running`（`state.load`/静默刷新权威）或聊天页实时上报的 live 覆盖。
+    /// 生成中不必等根页刷新即可显示运行环；离开后仍在跑的 live 覆盖由权威刷新 reconcile 清理 stale。
+    private func remoteIsRunning(_ row: RemoteSessionRow) -> Bool {
+        row.running || state.isLiveRunning(row.id)
+    }
+
     private func handleRemoteAction(_ action: HMDrawerAction, row: RemoteSessionRow) {
         switch action {
         case .tags:
@@ -679,7 +729,7 @@ internal struct HMRootRemoteWorkspaceList: View {
             onRefresh()
         case .archive:
             guard remoteSessionWriteAllowed(permission: "files.write", sessionID: row.id) else { return }
-            if row.running {
+            if remoteIsRunning(row) {
                 queueRemotePrompt(.archiveRunningSession(sessionID: row.id, title: row.title))
             } else {
                 HMHaptics.tap()
@@ -987,9 +1037,8 @@ internal struct HMRootRemoteWorkspaceList: View {
 @MainActor
 @ViewBuilder
 private func remoteArchivedNotices(_ state: RemoteConnectionState) -> some View {
-    if let notice = state.archivedGroupingNotice {
-        HMNotice(text: notice, tone: .warning, icon: "exclamationmark.triangle.fill")
-    }
+    // build 135：归档读取失败原因不再作为主列表上方全宽警告；
+    // 仅在「已归档」筛选且确实无可用归档数据时由 `remoteEmptyState` 在归档区域展示原因 + 重试。
     if let error = state.archivedActionError {
         HMNotice(text: error, tone: .error, icon: "exclamationmark.triangle.fill")
     }

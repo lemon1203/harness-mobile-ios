@@ -372,8 +372,14 @@ def match_live_entry(live, history, used_think):
                     return index
         return None
     if kind == "reasoning":
+        live_running = _norm_state(live.get("state")) == "running"
         for index, entry in enumerate(history):
             if entry.get("kind") == "reasoning" and entry.get("id") == live.get("id"):
+                # build 135：live running 只认同为 running/live 的历史思考；历史 think 缺 seq 时 id 命名空间
+                # think:<turn>:<index> 会与 live 流式 think 撞，不能把当前流式思考吞并进已完成的旧思考。
+                if live_running and not (entry.get("live")
+                                         or _norm_state(entry.get("state")) == "running"):
+                    continue
                 return index
         if live.get("seq") is not None and live.get("index") is not None:
             for index, entry in enumerate(history):
@@ -384,7 +390,7 @@ def match_live_entry(live, history, used_think):
                     return index
         summary = (live.get("summary") or "").strip()
         # running 的 live 思考是当前流式块：历史同摘要思考都已落定，不能把当前块吞并进旧思考。
-        if summary and _norm_state(live.get("state")) != "running":
+        if summary and not live_running:
             for index, entry in enumerate(history):
                 if index in used_think:
                     continue
@@ -446,14 +452,23 @@ def merge_live_history_entries(history, live):
             used_think.add(history_index)
         merged[history_index] = merge_matched_entry(merged[history_index], live_entry)
     insertions = {}
+    previous_anchor = None
     for live_index, live_entry in enumerate(live):
         if live_index in matches:
+            previous_anchor = matches[live_index]
             continue
         slot = len(history)
+        inverted = False
         for nxt in range(live_index + 1, len(live)):
             if nxt in matches:
+                # build 135：锚点历史下标须单调递增；下一锚点早于上一锚点（历史/live 顺序不一致）时
+                # 保守追加末尾，不把新条目插到前一个锚点之前。
+                if previous_anchor is not None and matches[nxt] < previous_anchor:
+                    inverted = True
                 slot = matches[nxt]
                 break
+        if inverted:
+            slot = len(history)
         insertions.setdefault(slot, []).append(dict(live_entry))
     result = []
     for index in range(len(history)):
@@ -461,6 +476,82 @@ def merge_live_history_entries(history, live):
         result.append(merged[index])
     result.extend(insertions.get(len(history), []))
     return result
+
+
+def _tool_phase(raw):
+    """镜像 OfficialToolPresentation.phase（工具步骤阶段归一）。"""
+    value = "" if raw is None else str(raw).strip().lower()
+    if value in ("preparing", "pending", "queued"):
+        return "preparing"
+    if value in ("running", "started", "in_progress", "inprogress", "live"):
+        return "running"
+    if value in ("ok", "done", "success", "completed", "succeeded"):
+        return "ok"
+    if value in ("error", "failed", "failure"):
+        return "error"
+    if value in ("stopped", "aborted", "interrupted", "cancelled", "canceled", "max-tokens"):
+        return "stopped"
+    return "unknown"
+
+
+def close_merged_terminal_entries(entries):
+    """镜像 officialCloseMergedTerminalEntries（build 135）：合并 flow 已闭合时收口残留 running/未知步骤。
+
+    对齐 officialLiveClose / 历史收口口径：工具 running/preparing/未知 → stopped；思考 running/未知 → ok；
+    retry scheduled → cancelled 且清 inFlight；live 旗标一律清掉（重复执行幂等）。
+    """
+    out = []
+    for entry in entries:
+        updated = dict(entry)
+        kind = entry.get("kind")
+        if kind == "tool":
+            if _tool_phase(entry.get("state")) in ("running", "preparing", "unknown"):
+                updated["state"] = "stopped"
+            updated["live"] = False
+        elif kind == "reasoning":
+            state = _norm_state(entry.get("state"))
+            if state is None or state == "running":
+                updated["state"] = "ok"
+            updated["live"] = False
+        elif kind == "retry":
+            updated["inFlight"] = False
+            if entry.get("phase") == "scheduled":
+                updated["phase"] = "cancelled"
+        out.append(updated)
+    return out
+
+
+def normalize_merged_final_replies(entries, history_entries):
+    """镜像 officialNormalizeMergedFinalReplies（build 135）：合并结果 isFinal 归一到最后一条 reply。
+
+    历史 flow 只给「最后一条无 tool-call 回复」标 isFinal（同 messageID 多块全标），live reply 恒 false。
+    最后一条 reply 来自历史（messageID 在历史 reply 里）时保留历史口径（带 tool-call 的中间回复不强行提升）；
+    只来自 live 时把该 messageID 的全部 reply 块标 final、其余清掉。
+    """
+    history_reply_ids = {entry.get("messageID") for entry in history_entries
+                         if entry.get("kind") == "reply"}
+    last_reply_id = None
+    for entry in reversed(entries):
+        if entry.get("kind") == "reply":
+            last_reply_id = entry.get("messageID")
+            break
+    if last_reply_id is None or last_reply_id in history_reply_ids:
+        return [dict(entry) for entry in entries]
+    out = []
+    for entry in entries:
+        updated = dict(entry)
+        if entry.get("kind") == "reply":
+            updated["isFinal"] = entry.get("messageID") == last_reply_id
+        out.append(updated)
+    return out
+
+
+def merge_live_history_flow(history, live, closed):
+    """镜像 officialMergedLiveHistoryFlow 的条目管线（build 135）：合并 → 闭合收口 → isFinal 归一。"""
+    entries = merge_live_history_entries(history, live)
+    if closed:
+        entries = close_merged_terminal_entries(entries)
+    return normalize_merged_final_replies(entries, history)
 
 
 # ---- build 127：官方 presentation-policy / step-process / ReasoningRow 纯逻辑镜像 ----
@@ -1141,16 +1232,210 @@ def main():
           and merge_live_history_entries([], live) == live
           and merge_live_history_entries(hist, []) == hist)
 
+    # ---- build 135：冷启动合并边界 P2（think 同 id 守卫 / isFinal 归一 / 终态收口 / 锚点异序） ----
+    # H) 历史 think 缺 seq 时 id 命名空间 `think:<turn>:<index>` 与 live 流式 think 撞：live running 不得被已完成历史思考吞并。
+    hist = [h_think("think:7:0", "已完成分析", state="ok", seq=None, index=0)]
+    live = [{"kind": "reasoning", "id": "think:7:0", "seq": None, "index": 0,
+             "summary": "已完成分析", "state": "running", "live": True}]
+    merged = merge_live_history_entries(hist, live)
+    check("build 135 think guard: running live think with colliding seqless id is appended, not swallowed by completed history think",
+          len(merged) == 2 and [e["id"] for e in merged] == ["think:7:0", "think:7:0"]
+          and merged[0]["state"] == "ok" and merged[0].get("live") is not True
+          and merged[1]["state"] == "running" and merged[1].get("live") is True)
+    # 反例：旧实现 id 命中即合并（无 running 守卫）→ 合并结果只有 1 条已完成历史思考，live 流式思考被吞。
+    def legacy_match_by_id(live_entry, history_entries):
+        for index, entry in enumerate(history_entries):
+            if (entry.get("kind") == live_entry.get("kind")
+                    and entry.get("id") == live_entry.get("id")):
+                return index
+        return None
+
+    legacy_index = legacy_match_by_id(live[0], hist)
+    legacy_merged = [merge_activity_step(hist[index], live[0]) if index == legacy_index else hist[index]
+                     for index in range(len(hist))]
+    check("build 135 think guard: old id-first match (no running guard) would swallow live running think into completed history",
+          legacy_index == 0 and len(legacy_merged) == 1
+          and legacy_merged[0]["state"] == "ok" and legacy_merged[0]["live"] is False)
+    # 正常匹配不受影响：同一思考旧帧（历史带 seq、live running）仍按 seq+index 合并，不重复追加、不降级。
+    hist = [h_think("think:7:41:0", "分析三", state="ok", seq=41, index=0)]
+    live = [{"kind": "reasoning", "id": "think:7:41:0", "seq": 41, "index": 0,
+             "summary": "分析三", "state": "running"}]
+    merged = merge_live_history_entries(hist, live)
+    check("build 135 think guard: same id+seq live running still merges via seq+index (no duplicate, no downgrade)",
+          len(merged) == 1 and merged[0]["id"] == "think:7:41:0"
+          and merged[0]["state"] == "ok" and merged[0]["live"] is False)
+    # 历史 running 同 id 思考仍采纳 live running（同一块）；非 running live 同 id 仍按 id 合并。
+    hist = [h_think("think:7:0", "分析中", state="running", seq=None, index=0, reasoningText="分析")]
+    live = [{"kind": "reasoning", "id": "think:7:0", "seq": None, "index": 0,
+             "summary": "分析中", "state": "running", "live": True}]
+    merged = merge_live_history_entries(hist, live)
+    check("build 135 think guard: running history think with same id still adopts live running",
+          len(merged) == 1 and merged[0]["state"] == "running")
+    hist = [h_think("think:7:0", "已完成分析", state="ok", seq=None, index=0)]
+    live = [{"kind": "reasoning", "id": "think:7:0", "seq": None, "index": 0,
+             "summary": "已完成分析", "state": "ok"}]
+    merged = merge_live_history_entries(hist, live)
+    check("build 135 think guard: settled live think with same id still matches history by id",
+          len(merged) == 1 and merged[0]["state"] == "ok")
+
+    # I) 合并后 isFinal 归一：live 已终态、历史未刷新窗口里历史旗标可能停在旧回复上。
+    hist = [
+        {"kind": "reply", "id": "m1-0", "messageID": "m1", "text": "旧回复", "isFinal": True},
+        {"kind": "tool", "id": "tool:t1", "callId": "t1", "state": "ok", "summary": "已读取文件",
+         "seq": 12, "index": 0},
+    ]
+    live = [
+        {"kind": "reply", "id": "m1", "messageID": "m1", "text": "旧回复", "isFinal": False},
+        {"kind": "tool", "id": "tool:t1", "callId": "t1", "state": "ok", "summary": "已读取文件",
+         "seq": 12, "index": 0},
+        {"kind": "reply", "id": "m2", "messageID": "m2", "text": "最终回复", "isFinal": False},
+    ]
+    merged = merge_live_history_flow(hist, live, closed=True)
+    check("build 135 isFinal: merged last live reply becomes the only final; stale history final cleared",
+          [(e["messageID"], e["isFinal"]) for e in merged if e["kind"] == "reply"]
+          == [("m1", False), ("m2", True)])
+    # 多块：最终 messageID 的全部 reply 块一起标 final（与历史构建口径一致）。
+    hist = [{"kind": "reply", "id": "m1-0", "messageID": "m1", "text": "甲", "isFinal": True}]
+    live = [
+        {"kind": "reply", "id": "m1", "messageID": "m1", "text": "甲", "isFinal": False},
+        {"kind": "reply", "id": "m2-a", "messageID": "m2", "text": "乙", "isFinal": False},
+        {"kind": "reply", "id": "m2-b", "messageID": "m2", "text": "丙", "isFinal": False},
+    ]
+    merged = merge_live_history_flow(hist, live, closed=True)
+    check("build 135 isFinal: every reply block of the final message is flagged, others cleared",
+          [(e["id"], e["isFinal"]) for e in merged if e["kind"] == "reply"]
+          == [("m1-0", False), ("m2-a", True), ("m2-b", True)])
+    # 历史口径保留：最后一条 reply 来自历史且是带 tool-call 的中间回复（历史未标 final）时不强行提升。
+    hist = [
+        {"kind": "reply", "id": "m1-0", "messageID": "m1", "text": "最终回答", "isFinal": True},
+        {"kind": "tool", "id": "tool:t2", "callId": "t2", "state": "ok", "summary": "已读取文件",
+         "seq": 22, "index": 0},
+        {"kind": "reply", "id": "m2-0", "messageID": "m2", "text": "中间回复", "isFinal": False},
+    ]
+    live = [
+        {"kind": "reply", "id": "m1", "messageID": "m1", "text": "最终回答", "isFinal": False},
+        {"kind": "tool", "id": "tool:t2", "callId": "t2", "state": "ok", "summary": "已读取文件",
+         "seq": 22, "index": 0},
+        {"kind": "reply", "id": "m2", "messageID": "m2", "text": "中间回复", "isFinal": False},
+    ]
+    merged = merge_live_history_flow(hist, live, closed=True)
+    check("build 135 isFinal: last reply from history keeps history policy (tool-call intermediate not promoted)",
+          [(e["messageID"], e["isFinal"]) for e in merged if e["kind"] == "reply"]
+          == [("m1", True), ("m2", False)])
+    # 历史多块 final 在最后 reply 来自历史时保持全部 final。
+    hist = [
+        {"kind": "reply", "id": "m1-0", "messageID": "m1", "text": "甲", "isFinal": True},
+        {"kind": "reply", "id": "m1-1", "messageID": "m1", "text": "乙", "isFinal": True},
+    ]
+    live = [{"kind": "reply", "id": "m1", "messageID": "m1", "text": "甲乙", "isFinal": False}]
+    merged = merge_live_history_flow(hist, live, closed=True)
+    check("build 135 isFinal: multi-block history final stays all-final when last reply is history",
+          [(e["id"], e["isFinal"]) for e in merged] == [("m1-0", True), ("m1-1", True)])
+    # 冷启动历史只有步骤没有回复：live 的最后一条回复被标 final，早先 live 回复不标。
+    hist = [{"kind": "tool", "id": "tool:t1", "callId": "t1", "state": "ok", "summary": "已读取文件",
+             "seq": 11, "index": 0}]
+    live = [
+        {"kind": "tool", "id": "tool:t1", "callId": "t1", "state": "ok", "summary": "已读取文件",
+         "seq": 11, "index": 0},
+        {"kind": "reply", "id": "m1", "messageID": "m1", "text": "前半", "isFinal": False},
+        {"kind": "reply", "id": "m2", "messageID": "m2", "text": "最终", "isFinal": False},
+    ]
+    merged = merge_live_history_flow(hist, live, closed=True)
+    check("build 135 isFinal: history without replies -> only the last live reply is final",
+          [(e["messageID"], e["isFinal"]) for e in merged if e["kind"] == "reply"]
+          == [("m1", False), ("m2", True)])
+
+    # J) 合并终态收口：live 已终态、历史仍 open 时历史 running 且 live 未匹配的步骤不得残留 running。
+    hist = [
+        h_tool("old-read", state="running", summary="正在读取文件", seq=11, index=0),
+        h_think("think:7:12:0", "分析中", state="running", seq=12, index=0),
+        {"kind": "retry", "retryId": "r1", "phase": "scheduled", "inFlight": True},
+        h_tool("done", state="ok", summary="已写入文件", seq=13, index=0),
+    ]
+    live = [
+        {"kind": "tool", "id": "tool:done", "callId": "done", "state": "ok", "summary": "已写入文件",
+         "seq": 13, "index": 0},
+        {"kind": "reply", "id": "m1", "messageID": "m1", "text": "最终", "isFinal": False},
+    ]
+    merged = merge_live_history_flow(hist, live, closed=True)
+    check("build 135 closeout: closed merged flow closes history running tool/think/retry that live never matched",
+          [e["state"] for e in merged if e["kind"] in ("tool", "reasoning")] == ["stopped", "ok", "ok"]
+          and [e["live"] for e in merged if e["kind"] in ("tool", "reasoning")] == [False, False, False]
+          and [e["phase"] for e in merged if e["kind"] == "retry"] == ["cancelled"]
+          and [e["inFlight"] for e in merged if e["kind"] == "retry"] == [False])
+    merged_open = merge_live_history_flow(hist, live, closed=False)
+    check("build 135 closeout: open merged flow leaves history running steps untouched",
+          merged_open[0]["state"] == "running" and merged_open[1]["state"] == "running"
+          and merged_open[2]["phase"] == "scheduled" and merged_open[2]["inFlight"] is True)
+    # live 终态（error）覆盖已匹配的历史 running 步骤：不被收口改成 stopped。
+    hist = [h_tool("b", state="running", summary="正在读取文件", seq=21, index=0)]
+    live = [{"kind": "tool", "id": "tool:b", "callId": "b", "state": "error", "summary": "读取失败",
+             "seq": 21, "index": 0}]
+    merged = merge_live_history_flow(hist, live, closed=True)
+    check("build 135 closeout: live terminal state (error) wins for matched history running step",
+          len(merged) == 1 and merged[0]["state"] == "error" and merged[0]["live"] is False)
+    # 已匹配但合并闭合时仍 running 的步骤同样收口为 stopped。
+    hist = [h_tool("x", state="running", summary="正在运行命令", seq=31, index=0)]
+    live = [{"kind": "tool", "id": "tool:x", "callId": "x", "state": "running", "summary": "正在运行命令",
+             "seq": 31, "index": 0}]
+    merged = merge_live_history_flow(hist, live, closed=True)
+    check("build 135 closeout: matched step still running at merged close is closed to stopped",
+          len(merged) == 1 and merged[0]["state"] == "stopped" and merged[0]["live"] is False)
+    # 未知状态（nil）也收口：工具 → stopped，思考 → ok。
+    hist = [
+        {"kind": "tool", "id": "tool:u", "callId": "u", "state": None, "summary": "工具",
+         "seq": 41, "index": 0},
+        {"kind": "reasoning", "id": "think:7:42:0", "summary": "分析", "state": None,
+         "seq": 42, "index": 0},
+    ]
+    merged = merge_live_history_flow(hist, [], closed=True)
+    check("build 135 closeout: unknown-state steps also close (tool -> stopped, think -> ok)",
+          [e["state"] for e in merged] == ["stopped", "ok"]
+          and all(e["live"] is False for e in merged))
+
+    # K) 锚点历史下标非单调（历史/live 顺序不一致）：live-only 条目保守追加末尾，不插到前一个锚点之前。
+    hist = [h_tool("b", state="ok", summary="已读取文件", seq=11, index=0),
+            h_tool("a", state="ok", summary="已写入文件", seq=12, index=0)]
+    live = [
+        {"kind": "tool", "id": "tool:a", "callId": "a", "state": "ok", "summary": "已写入文件",
+         "seq": 12, "index": 0},
+        {"kind": "tool", "id": "tool:x", "callId": "x", "state": "running", "summary": "正在运行命令",
+         "seq": 13, "index": 0},
+        {"kind": "tool", "id": "tool:b", "callId": "b", "state": "ok", "summary": "已读取文件",
+         "seq": 11, "index": 0},
+    ]
+    merged = merge_live_history_entries(hist, live)
+    check("build 135 anchor order: live-only X appended at tail when next anchor precedes previous anchor",
+          [e["callId"] for e in merged] == ["b", "a", "x"])
+    # 反例：旧「后一个锚点之前」插入会得到 [x, b, a]（X 错跑到 B 之前、早于 A）。
+    legacy_anchor_order = ["x", "b", "a"]
+    check("build 135 anchor order: old next-anchor insertion result [x, b, a] is the wrong-order counterexample",
+          legacy_anchor_order[0] == "x" and [e["callId"] for e in merged] != legacy_anchor_order
+          and merged.index(next(e for e in merged if e["callId"] == "x"))
+          > merged.index(next(e for e in merged if e["callId"] == "a")))
+    # 头部 live-only（无前一个锚点）仍插到其下一个锚点之前；同序正常场景保持原样（见 C）。
+    live = [
+        {"kind": "tool", "id": "tool:x0", "callId": "x0", "state": "running", "summary": "正在运行命令",
+         "seq": 10, "index": 0},
+        {"kind": "tool", "id": "tool:a", "callId": "a", "state": "ok", "summary": "已写入文件",
+         "seq": 12, "index": 0},
+        {"kind": "tool", "id": "tool:b", "callId": "b", "state": "ok", "summary": "已读取文件",
+         "seq": 11, "index": 0},
+    ]
+    merged = merge_live_history_entries(hist, live)
+    check("build 135 anchor order: live-only head entry with no previous anchor still inserts before its next anchor",
+          [e["callId"] for e in merged] == ["b", "x0", "a"])
+
     live_src = LIVE_HISTORY_FLOW.read_text(encoding="utf-8")
     check("source: officialTurnFlow uses history+live merge while sending and for stale-history terminal",
           "if let historyFlow = buildOfficialRemoteHistoryFlow(turn: turn) {" in process_src
           and process_src.count("return officialMergedLiveHistoryFlow(history: historyFlow, live: live)") >= 2)
     check("source: merged flow = history base + live overlay with anchor insertion",
           "func officialMergedLiveHistoryFlow(history: OfficialTurnFlow, live: OfficialTurnFlow) -> OfficialTurnFlow" in live_src
-          and "timeline.entries = officialMergeLiveHistoryEntries(history: history.timeline.entries," in live_src
+          and "var entries = officialMergeLiveHistoryEntries(history: history.timeline.entries," in live_src
           and "var slot = history.count" in live_src
           and "for next in (liveIndex + 1)..<live.count {" in live_src
-          and "timeline.entries = officialMergeLiveHistoryEntries(history: history.timeline.entries," in live_src)
+          and live_src.count("officialMergeLiveHistoryEntries(history: history.timeline.entries,") == 1)
     check("source: merge dedupe keys messageID/callID/think seq+index/summary; no completed->running downgrade",
           "reply.messageID == liveReply.messageID" in live_src
           and "record.step.callID == callID" in live_src
@@ -1183,6 +1468,60 @@ def main():
           and 'guard case .reasoning(var step) = entries[index], streamingIDs.contains(step.id)' in asm_body
           and 'entries.append(contentsOf: preservedTailReasoning)' in asm_body
           and 'step.live = false' in asm_body)
+
+    # ---- build 135：合并边界 P2 的源码不变量（think running 守卫 / 终态收口 / isFinal 归一 / 锚点单调 / SSE steer 收敛） ----
+    check("source build 135: think id match requires running/live history when live is running (seq matching untouched)",
+          'let liveRunning = ConversationActivitySupport.normalizedState(liveStep.state) == "running"' in live_src
+          and "guard case .reasoning(let step) = entry, step.id == liveStep.id else { return false }" in live_src
+          and "if liveRunning {" in live_src
+          and 'return step.live || ConversationActivitySupport.normalizedState(step.state) == "running"' in live_src
+          and live_src.count("let liveRunning") == 1
+          and "if let seq = liveStep.seq, let stepIndex = liveStep.index {" in live_src
+          and "if case .reasoning(let step) = entry, step.seq == seq, step.index == stepIndex { return index }" in live_src)
+    check("source build 135: merged flow closes terminal entries then normalizes isFinal (ordered pipeline)",
+          "if !timeline.isOpen { entries = officialCloseMergedTerminalEntries(entries) }" in live_src
+          and "entries = officialNormalizeMergedFinalReplies(entries, historyEntries: history.timeline.entries)" in live_src
+          and "private func officialCloseMergedTerminalEntries(_ entries: [OfficialTurnEntry]) -> [OfficialTurnEntry] {" in live_src
+          and "private func officialNormalizeMergedFinalReplies(_ entries: [OfficialTurnEntry]," in live_src
+          and live_src.index("var entries = officialMergeLiveHistoryEntries(history: history.timeline.entries,")
+          < live_src.index("if !timeline.isOpen { entries = officialCloseMergedTerminalEntries(entries) }")
+          < live_src.index("entries = officialNormalizeMergedFinalReplies(entries, historyEntries: history.timeline.entries)")
+          < live_src.index("timeline.entries = entries"))
+    check("source build 135: merged closeout mirrors officialLiveClose/history policy (tool->stopped, think->ok, retry->cancelled)",
+          'if phase == .running || phase == .preparing || phase == .unknown { record.step.state = "stopped" }' in live_src
+          and 'if state == nil || state == "running" { step.state = "ok" }' in live_src
+          and "chain.inFlight = false" in live_src
+          and "if chain.phase == .scheduled { chain.phase = .cancelled }" in live_src
+          and "record.step.live = false" in live_src
+          and "step.live = false" in live_src)
+    check("source build 135: isFinal normalization promotes only a live-only last reply; history policy kept otherwise",
+          "let historyReplyIDs = Set(historyEntries.compactMap { entry -> String? in" in live_src
+          and "if case .reply(let reply) = entry { lastReplyID = reply.messageID; break }" in live_src
+          and "guard let lastReplyID, !historyReplyIDs.contains(lastReplyID) else { return entries }" in live_src
+          and "let isFinal = reply.messageID == lastReplyID" in live_src
+          and "OfficialReplyRecord(id: reply.id, messageID: reply.messageID," in live_src)
+    check("source build 135: anchor insertion guards non-monotonic history indices by appending to tail",
+          "var previousAnchor: Int?" in live_src
+          and "if let matched = matches[liveIndex] {" in live_src
+          and "if let previousAnchor, matched < previousAnchor { inverted = true }" in live_src
+          and "if inverted { slot = history.count }" in live_src
+          and "previousAnchor = matched" in live_src)
+    sse_src = (ROOT / "HarnessMobile" / "RemoteConversationStore+SSE.swift").read_text(encoding="utf-8")
+    accept_idx = sse_src.find("private func applyAcceptedBusyQueueAction")
+    accept_body = sse_src[accept_idx:sse_src.find("private func handleBusyQueueActionFailure", accept_idx)] \
+        if accept_idx >= 0 else ""
+    senddraft_src = (ROOT / "HarnessMobile" / "RemoteConversationStore+SendDraft.swift").read_text(encoding="utf-8")
+    check("source build 135: SSE steer receipt calls recordSteerInterruptBaseline helper (inline duplicate removed)",
+          "recordSteerInterruptBaseline()" in accept_body
+          and "steerInterruptBaselineTurn = max(" not in accept_body
+          and "let currentTurn = [rawLiveActivityGroup?.turn, streamingDraftTurn]" not in accept_body
+          and "case .steer:" in accept_body
+          and "queuedBusyItems.removeAll { $0.id == itemID }" in accept_body)
+    check("source build 135: recordSteerInterruptBaseline helper keeps same semantics (no turn -> no baseline; max)",
+          "internal func recordSteerInterruptBaseline() {" in senddraft_src
+          and "let currentTurn = [rawLiveActivityGroup?.turn, streamingDraftTurn].compactMap { $0 }.max()" in senddraft_src
+          and "guard let currentTurn else { return }" in senddraft_src
+          and "steerInterruptBaselineTurn = max(steerInterruptBaselineTurn ?? 0, currentTurn)" in senddraft_src)
     print("ALL OFFICIAL PROCESS REPLAY CHECKS PASSED")
 
 

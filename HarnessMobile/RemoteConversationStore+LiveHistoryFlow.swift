@@ -7,6 +7,9 @@ import Foundation
 /// - 历史已有且已完成的步骤不因 live 摘要的 running 被降回 running（live 仅在历史 running/未知时推进状态，
 ///   或给出非 running 的最新终态）；live 的详情/正文/参数取更新的更长值；
 /// - 仅 live 才有的条目：若其后有匹配到的 live 锚点，插到该历史锚点之前；否则追加在历史末尾（保持 live 顺序）；
+///   build 135：锚点历史下标非单调（历史/live 顺序不一致）时保守追加末尾，不把新条目插到前一个锚点之前；
+/// - build 135：合并结果已闭合（live 已终态、历史仍 open）时收口历史里残留的 running/未知步骤，
+///   并按合并后最后一条 reply 归一 isFinal（历史旗标可能还停在 attach 前的旧回复上）；
 /// - 历史 reply 的块序与多块 reply 保留；被 live 匹配到的重复 reply/tool/think 不再追加。
 @MainActor
 extension RemoteConversationStore {
@@ -14,8 +17,6 @@ extension RemoteConversationStore {
     /// 历史作底 + live 叠加（调用方仅在 live 属于目标轮/当前轮时调用；`live` 的 isOpen/terminal 为当前权威）。
     func officialMergedLiveHistoryFlow(history: OfficialTurnFlow, live: OfficialTurnFlow) -> OfficialTurnFlow {
         var timeline = history.timeline
-        timeline.entries = officialMergeLiveHistoryEntries(history: history.timeline.entries,
-                                                            live: live.timeline.entries)
         timeline.isOpen = live.timeline.isOpen
         timeline.terminalKind = live.timeline.terminalKind ?? (live.timeline.isOpen ? nil : history.timeline.terminalKind)
         timeline.endedAt = live.timeline.endedAt ?? history.timeline.endedAt
@@ -24,6 +25,13 @@ extension RemoteConversationStore {
         var notes = history.timeline.degradationNotes
         for note in live.timeline.degradationNotes where !notes.contains(note) { notes.append(note) }
         timeline.degradationNotes = notes
+        var entries = officialMergeLiveHistoryEntries(history: history.timeline.entries,
+                                                      live: live.timeline.entries)
+        // build 135：合并结果已闭合（live 已终态、历史仍 open 的窗口）时，把历史里未被 live 覆盖的
+        // running/未知步骤收口为终态；再按合并后的最后一条 reply 归一 isFinal（历史旗标可能停在旧回复）。
+        if !timeline.isOpen { entries = officialCloseMergedTerminalEntries(entries) }
+        entries = officialNormalizeMergedFinalReplies(entries, historyEntries: history.timeline.entries)
+        timeline.entries = entries
         var flow = OfficialTurnFlow(timeline: timeline)
         flow.olderStepsHasMore = history.olderStepsHasMore
         flow.olderStepsLoading = history.olderStepsLoading
@@ -46,14 +54,27 @@ extension RemoteConversationStore {
             merged[historyIndex] = officialMergeMatchedEntry(history: merged[historyIndex], live: liveEntry)
         }
         var insertions: [Int: [OfficialTurnEntry]] = [:]
-        for (liveIndex, liveEntry) in live.enumerated() where matches[liveIndex] == nil {
+        var previousAnchor: Int?
+        for (liveIndex, liveEntry) in live.enumerated() {
+            if let matched = matches[liveIndex] {
+                previousAnchor = matched
+                continue
+            }
             // 只 live 才有的条目：插到其后第一个 live 锚点的历史位置之前；无后续锚点则追加在历史末尾。
+            // build 135：锚点历史下标须单调递增；下一锚点早于上一锚点（历史/live 顺序不一致）时保守追加末尾，
+            // 否则会把新条目插到前一个锚点之前（例如 live [A(hist2), X, B(hist1)] 的 X 错跑到 B 前）。
             var slot = history.count
+            var inverted = false
             if liveIndex + 1 < live.count {
                 for next in (liveIndex + 1)..<live.count {
-                    if let matched = matches[next] { slot = matched; break }
+                    if let matched = matches[next] {
+                        if let previousAnchor, matched < previousAnchor { inverted = true }
+                        slot = matched
+                        break
+                    }
                 }
             }
+            if inverted { slot = history.count }
             insertions[slot, default: []].append(liveEntry)
         }
         guard !insertions.isEmpty else { return merged }
@@ -97,9 +118,15 @@ extension RemoteConversationStore {
             }
             return nil
         case .reasoning(let liveStep):
+            let liveRunning = ConversationActivitySupport.normalizedState(liveStep.state) == "running"
             if let index = history.firstIndex(where: { entry in
-                if case .reasoning(let step) = entry { return step.id == liveStep.id }
-                return false
+                guard case .reasoning(let step) = entry, step.id == liveStep.id else { return false }
+                // build 135：live running 只认同为 running/live 的历史思考。历史 think 缺 seq 时 id 命名空间
+                // `think:<turn>:<index>` 会与 live 流式 think 撞，不能把当前流式思考吞并进已完成的旧思考。
+                if liveRunning {
+                    return step.live || ConversationActivitySupport.normalizedState(step.state) == "running"
+                }
+                return true
             }) { return index }
             if let seq = liveStep.seq, let stepIndex = liveStep.index {
                 for (index, entry) in history.enumerated() where !usedThinkHistory.contains(index) {
@@ -108,7 +135,6 @@ extension RemoteConversationStore {
             }
             let summary = liveStep.summary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             // running 的 live 思考是当前流式块：历史里的同摘要思考都来自已落定消息，不能把当前块吞并进旧思考。
-            let liveRunning = ConversationActivitySupport.normalizedState(liveStep.state) == "running"
             if !summary.isEmpty, !liveRunning {
                 for (index, entry) in history.enumerated() where !usedThinkHistory.contains(index) {
                     if case .reasoning(let step) = entry,
@@ -166,6 +192,57 @@ extension RemoteConversationStore {
             return .retry(merged)
         default:
             return history
+        }
+    }
+
+    /// build 135：合并终态收口。live 已终态、历史仍 open 时，历史里 running 且未被 live 匹配覆盖的步骤不能残留
+    /// running：对齐 officialLiveClose / 历史收口口径 —— 工具 running/preparing（含未知）→ stopped，
+    /// 思考 running（含未知）→ ok，retry scheduled → cancelled 并清 inFlight；live 旗标一律清掉
+    /// （live 自身条目已由 officialLiveClose 收口，重复执行幂等）。
+    private func officialCloseMergedTerminalEntries(_ entries: [OfficialTurnEntry]) -> [OfficialTurnEntry] {
+        entries.map { entry -> OfficialTurnEntry in
+            switch entry {
+            case .tool(var record):
+                let phase = OfficialToolPresentation.phase(record.step.state)
+                if phase == .running || phase == .preparing || phase == .unknown { record.step.state = "stopped" }
+                record.step.live = false
+                return .tool(record)
+            case .reasoning(var step):
+                let state = ConversationActivitySupport.normalizedState(step.state)
+                if state == nil || state == "running" { step.state = "ok" }
+                step.live = false
+                return .reasoning(step)
+            case .retry(var chain):
+                chain.inFlight = false
+                if chain.phase == .scheduled { chain.phase = .cancelled }
+                return .retry(chain)
+            default:
+                return entry
+            }
+        }
+    }
+
+    /// build 135：合并结果 isFinal 归一化。历史 flow 只给「最后一条无 tool-call 回复」标 isFinal（同 messageID 多块全标），
+    /// live reply 恒 false；合并窗口里历史旗标可能还停在 attach 前的旧回复上（footer 优先规则之外 finalReplyMessageID 会指错）。
+    /// 与历史构建口径一致：最后一条 reply 来自历史（messageID 在历史 reply 里）时保留历史旗标（带 tool-call 的中间回复
+    /// 不强行提升）；只来自 live 时把该 messageID 的全部 reply 块标 final、其余清掉。
+    private func officialNormalizeMergedFinalReplies(_ entries: [OfficialTurnEntry],
+                                                     historyEntries: [OfficialTurnEntry]) -> [OfficialTurnEntry] {
+        let historyReplyIDs = Set(historyEntries.compactMap { entry -> String? in
+            if case .reply(let reply) = entry { return reply.messageID }
+            return nil
+        })
+        var lastReplyID: String?
+        for entry in entries.reversed() {
+            if case .reply(let reply) = entry { lastReplyID = reply.messageID; break }
+        }
+        guard let lastReplyID, !historyReplyIDs.contains(lastReplyID) else { return entries }
+        return entries.map { entry -> OfficialTurnEntry in
+            guard case .reply(let reply) = entry else { return entry }
+            let isFinal = reply.messageID == lastReplyID
+            guard reply.isFinal != isFinal else { return entry }
+            return .reply(OfficialReplyRecord(id: reply.id, messageID: reply.messageID,
+                                              text: reply.text, isFinal: isFinal))
         }
     }
 

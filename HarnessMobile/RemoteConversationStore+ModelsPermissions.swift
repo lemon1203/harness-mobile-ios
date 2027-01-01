@@ -202,6 +202,8 @@ extension RemoteConversationStore {
                   self.statsGeneration == generation else { return }
             do {
                 let client = try self.makeClient()
+                // 基线请求开始时记录投影 seq：期间若 SSE 已推进 `session/projection`，迟到基线不得覆盖新值（防来回闪）。
+                let projectionSeqAtStart = self.goalProjection.lastSeq
                 let projections = try await client.sessionStats(sessionId: sid)
                 guard !Task.isCancelled,
                       self.sessionID == sid,
@@ -209,6 +211,7 @@ extension RemoteConversationStore {
                       self.statsSessionID == nil || self.statsSessionID == sid else { return }
                 self.sessionStats = ConversationStore.parseSessionStats(projections)
                 self.applyTeamProjection(projections)
+                self.applyGoalStatsBaseline(projections, sessionID: sid, seqAtRequestStart: projectionSeqAtStart)
                 self.statsSessionID = sid
                 self.reconcileRuntimeStateWithAuthoritativeHistory("stats")
             } catch is CancellationError {
@@ -245,8 +248,6 @@ extension RemoteConversationStore {
     var sessions: [SessionRow] { [] }
     var workspaces: [WorkspaceRow] { [] }
     var workspaceForNewSession: String? { nil }
-    var goal: SessionGoal? { nil }
-    var todos: [SessionTodoItem] { [] }
 
     func setPermission(_ value: String) async {
         await setRemotePermission(value)
@@ -406,19 +407,5 @@ extension RemoteConversationStore {
         throw AIHubDirectError.invalidRequest("远程会话暂不支持新建工作区。")
     }
 
-    func pauseGoal() async throws {
-        throw AIHubDirectError.invalidRequest("远程会话暂不支持暂停目标。")
-    }
-
-    func resumeGoal() async throws {
-        throw AIHubDirectError.invalidRequest("远程会话暂不支持恢复目标。")
-    }
-
-    func editGoal(objective: String) async throws {
-        throw AIHubDirectError.invalidRequest("远程会话暂不支持编辑目标。")
-    }
-
-    func clearGoal() async throws {
-        throw AIHubDirectError.invalidRequest("远程会话暂不支持清除目标。")
-    }
+    // 目标动作（pauseGoal/resumeGoal/editGoal/clearGoal）见 `RemoteConversationStore+Goal.swift`（build 135）。
 }

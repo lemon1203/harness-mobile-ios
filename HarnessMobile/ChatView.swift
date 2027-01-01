@@ -17,6 +17,10 @@ struct HMPermissionPanelInfo {
     let options: [PermissionOption]
     let loaded: Bool
     let errorMessage: String?
+    /// 远程权限正在读取（冷启动 gate 放行后的 /permission 加载在途）：空态显示进行态而非死文本。
+    var isLoading: Bool = false
+    /// 远程权限读取失败/被门控跳过的真实原因（不是切换失败错误）：空态展示真实原因。
+    var loadErrorMessage: String? = nil
 }
 
 struct ChatView<Store: ConversationStoreProtocol>: View {
@@ -38,6 +42,8 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
     var externalPanelPresented: Bool = false
     /// 顶部渐进模糊的滚动揭示单源（宿主创建并同时传给顶部背板）；nil 时不驱动揭示（独立使用 ChatView 的回退）。
     var headerReveal: HMChatHeaderReveal? = nil
+    /// 打开权限选择面板前回调（远程注入按需重试加载；默认 nil 兼容本机/草稿调用）。
+    var onPermissionPanelOpened: (() -> Void)? = nil
     @EnvironmentObject internal var settings: AppSettings
     @Environment(\.accessibilityReduceMotion) internal var reduceMotion
     @Environment(\.horizontalSizeClass) internal var horizontalSizeClass
@@ -386,20 +392,31 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
         let effectiveSelected = providerLoaded ? (info?.value ?? "") : store.currentPermission
         let options = info?.options ?? store.permissionOptions
         let displayName = info?.name ?? store.currentPermissionDisplayName
+        // 远程 provider 未加载到真实档位时不拿「可输入/只读」回退名冒充当前权限；加载在途明示读取中。
+        let subtitle: String
+        if info == nil || providerLoaded {
+            subtitle = "当前会话的权限，切换后立即生效（当前：\(displayName)）"
+        } else if info?.isLoading == true {
+            subtitle = "当前会话的权限，切换后立即生效（当前：读取中…）"
+        } else {
+            subtitle = "当前会话的权限，切换后立即生效"
+        }
         return PermissionPickerSheet(
-            subtitle: "当前会话的权限，切换后立即生效（当前：\(displayName)）",
+            subtitle: subtitle,
             options: options,
             selectedValue: effectiveSelected,
             footerNote: "权限只影响当前会话；新会话默认权限在「设置 → 默认权限」中配置。选择完全访问或自动前会再次确认。",
             onChoose: { option in
                 // 远程 provider 存在但档位未加载时不允许误切；已加载则按真实档位比较与切换。
                 if info != nil && !providerLoaded {
-                    onShowNotice?("远程权限档位尚未加载，请稍后再试；当前：\(displayName)", .warning)
+                    onShowNotice?("远程权限档位尚未加载，请稍后再试", .warning)
                     return
                 }
                 guard option.value != effectiveSelected else { return }
                 pendingPermissionChoice = option
-            }
+            },
+            isLoading: info?.isLoading ?? false,
+            loadErrorMessage: info?.loadErrorMessage
         )
     }
 

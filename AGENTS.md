@@ -26,12 +26,12 @@ Push-Location nodejs-project; & $node tests/container-path-repair.test.mjs; Pop-
 - 新增/改名/拆分/删除文件时，同一批同步 `docs/source-map.md` 与 `README.md` 目录段。
 
 ## UI 冻结规范
-- 冻结规范：`docs/ui-unification-audit.md` **v1.3**。聊天页/根页/设置页结构、控件位置顺序、文案模板、样式以规范为准。
+- 冻结规范：`docs/ui-unification-audit.md` **v1.14**。聊天页/根页/设置页结构、控件位置顺序、文案模板、样式以规范为准。
 - 本机/远程差异只能由 `AgentCapabilities` / 权限位 / 连接态门控；禁止按 `isRemote` 随手分叉，禁止假按钮/假数据；新功能走规范槽位 + 能力位并同步升规范版本（v1.x）。
 
 ## 测试目标
 - `HarnessMobileTests` 为 **unhosted** `bundle.unit-test`：被测纯逻辑 Swift 直接编入测试 bundle，不依赖 app target、不链 NodeMobile、不启动 app/NodeHost，**不打包进 app**。
-- 计划、用例与「14 个被测源文件闭包」清单见 `docs/xctest-plan.md`；新增被测文件须同步 `project.yml` 的 `HarnessMobileTests.sources` 与该文档。CI 独立 `test` job 跑 `xcodebuild test -scheme HarnessMobileTests`。
+- 计划、用例与「21 个被测源文件闭包（16 个测试文件 / 280 用例）」清单见 `docs/xctest-plan.md`；新增被测文件须同步 `project.yml` 的 `HarnessMobileTests.sources` 与该文档。CI 独立 `test` job 跑 `xcodebuild test -scheme HarnessMobileTests`。
 
 ## WIP 永不提交清单（4 项）
 1. `nodejs-project/patches/plugins/ios-runtime/node-cli.mjs` — **已跟踪文件的本地修改**

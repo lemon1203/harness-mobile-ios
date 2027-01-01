@@ -142,6 +142,138 @@ final class HMStreamRevealBoxTests: XCTestCase {
         box.snapAll()
         XCTAssertFalse(box.consumeSettledEdge())
     }
+
+    // MARK: - build 135：Box 运行时档位速率（默认 18 / 慢 12 / 快 26）
+
+    func testBoxSyncAppliesRuntimeRateAndDefaultsToStandard() {
+        let units = boxUnits(60)
+        let slow = HMStreamRevealBox()
+        let standard = HMStreamRevealBox()
+        let explicitStandard = HMStreamRevealBox()
+        let fast = HMStreamRevealBox()
+        slow.sync(units: units, revealID: "m1", isStreaming: true, reduceMotion: false, isTail: true,
+                  rate: TypewriterSpeed.slow.revealRate)
+        standard.sync(units: units, revealID: "m1", isStreaming: true, reduceMotion: false, isTail: true)
+        explicitStandard.sync(units: units, revealID: "m1", isStreaming: true, reduceMotion: false, isTail: true,
+                              rate: TypewriterSpeed.standard.revealRate)
+        fast.sync(units: units, revealID: "m1", isStreaming: true, reduceMotion: false, isTail: true,
+                  rate: TypewriterSpeed.fast.revealRate)
+        XCTAssertEqual(slow.rate, 12, accuracy: 0.0001)
+        XCTAssertEqual(standard.rate, HMStreamRevealPolicy.baseRate, accuracy: 0.0001, "默认参数 = 18（旧调用不变）")
+        XCTAssertEqual(fast.rate, 26, accuracy: 0.0001)
+        func run(_ box: HMStreamRevealBox) -> [Int] {
+            var now = 100.0
+            _ = box.frame(unitID: "prose-0", now: now, isStreaming: true, isTail: true,
+                          onBoundary: {}, onFinished: {})
+            var values: [Int] = []
+            for _ in 0..<30 {
+                now += step
+                values.append(box.frame(unitID: "prose-0", now: now, isStreaming: true, isTail: true,
+                                        onBoundary: {}, onFinished: {}))
+            }
+            return values
+        }
+        let slowValues = run(slow)
+        let standardValues = run(standard)
+        let explicitValues = run(explicitStandard)
+        let fastValues = run(fast)
+        XCTAssertEqual(standardValues, explicitValues, "默认速率与显式标准档 18 逐帧一致")
+        for values in [slowValues, standardValues, fastValues] {
+            var previous = 0
+            for value in values {
+                let delta = value - previous
+                XCTAssertTrue(delta == 0 || delta == 1, "每帧 delta ∈ {0,1}（30fps 单帧 ≤1 字）")
+                previous = value
+            }
+        }
+        XCTAssertLessThan(slowValues.last ?? 0, standardValues.last ?? 0)
+        XCTAssertLessThan(standardValues.last ?? 0, fastValues.last ?? 0)
+        XCTAssertTrue((10...14).contains(slowValues.last ?? -1), "慢档 1s ≈ 12 字，实际 \(slowValues.last ?? -1)")
+        XCTAssertTrue((16...20).contains(standardValues.last ?? -1), "标准档 1s ≈ 18 字")
+        XCTAssertTrue((24...28).contains(fastValues.last ?? -1), "快档 1s ≈ 26 字")
+    }
+
+    func testBoxLegacySingleTargetAPIUsesRuntimeAndDefaultRate() {
+        let slow = HMStreamRevealBox()
+        let standard = HMStreamRevealBox()
+        let fast = HMStreamRevealBox()
+        XCTAssertEqual(slow.advance(proseKey: "p-0", received: 60, messageID: "m1", now: 100,
+                                    reduceMotion: false, rate: TypewriterSpeed.slow.revealRate), 0)
+        XCTAssertEqual(standard.advance(proseKey: "p-0", received: 60, messageID: "m1", now: 100,
+                                        reduceMotion: false), 0)
+        XCTAssertEqual(fast.advance(proseKey: "p-0", received: 60, messageID: "m1", now: 100,
+                                    reduceMotion: false, rate: TypewriterSpeed.fast.revealRate), 0)
+        var now = 100.0
+        for _ in 0..<30 {
+            now += step
+            _ = slow.advance(proseKey: "p-0", received: 60, messageID: "m1", now: now,
+                             reduceMotion: false, rate: TypewriterSpeed.slow.revealRate)
+            _ = standard.advance(proseKey: "p-0", received: 60, messageID: "m1", now: now,
+                                 reduceMotion: false)
+            _ = fast.advance(proseKey: "p-0", received: 60, messageID: "m1", now: now,
+                             reduceMotion: false, rate: TypewriterSpeed.fast.revealRate)
+        }
+        XCTAssertEqual(standard.rate, HMStreamRevealPolicy.baseRate, accuracy: 0.0001, "默认参数 = 18")
+        XCTAssertTrue((10...14).contains(slow.revealed), "慢档 1s ≈ 12 字，实际 \(slow.revealed)")
+        XCTAssertTrue((16...20).contains(standard.revealed), "默认 18：1s ≈ 18 字，实际 \(standard.revealed)")
+        XCTAssertTrue((24...28).contains(fast.revealed), "快档 1s ≈ 26 字，实际 \(fast.revealed)")
+        // 排水也走传入档位速率：快档转慢档后匀速收尾（每帧 ≤1 字）。
+        let beforeDrain = fast.revealed
+        var last = beforeDrain
+        var deltas: [Int] = []
+        for _ in 0..<20 {
+            now += step
+            let value = fast.drain(proseKey: "p-0", received: 60, messageID: "m1", now: now,
+                                   reduceMotion: false, rate: TypewriterSpeed.slow.revealRate)
+            deltas.append(value - last)
+            last = value
+        }
+        XCTAssertTrue(deltas.allSatisfy { $0 == 0 || $0 == 1 }, "单目标排水每帧 delta ∈ {0,1}")
+        XCTAssertTrue((6...10).contains(last - beforeDrain), "慢档排水 20 帧 ≈ 8 字，实际 \(last - beforeDrain)")
+    }
+
+    func testBoxDirectDisplayUsesReduceMotionSnapWithoutTyping() {
+        let units = boxUnits(80)
+        // HMMarkdownText 在「直接显示」档把 effectiveReduceMotion = true 传给 sync（rate 回退 18 仅占位）：
+        // 等价 reduceMotion → 立即全文对齐，不逐字、不排水、不需要任何 frame / 时钟推进。
+        let box = HMStreamRevealBox()
+        box.sync(units: units, revealID: "m1", isStreaming: true, reduceMotion: true, isTail: true,
+                 rate: TypewriterSpeed.instant.revealRate)
+        XCTAssertEqual(box.revealed, 80, "直接显示：sync 当拍即全文（不等逐字）")
+        XCTAssertFalse(box.isRevealing)
+        XCTAssertNil(box.activeUnitID)
+        XCTAssertEqual(box.progress(of: "prose-0"), .complete)
+        XCTAssertFalse(box.consumeSettledEdge(), "本来就是落定态：无 settled 边沿")
+        // 后续帧调用（若旧揭示视图尚未卸载）不退回逐字、不减少已揭示字符。
+        let value = box.frame(unitID: "prose-0", now: 100, isStreaming: true, isTail: true,
+                              onBoundary: {}, onFinished: {})
+        XCTAssertEqual(value, 80)
+        XCTAssertEqual(box.revealed, 80)
+
+        // 流式逐字中途切到「直接显示」：立即对齐全文，并留下一次 settled 边沿
+        // （body 级 snap 没有 isStreaming 变化 / revealTick，父视图据此补 onRevealSettled）。
+        let typing = HMStreamRevealBox()
+        typing.sync(units: units, revealID: "m2", isStreaming: true, reduceMotion: false, isTail: true,
+                    rate: TypewriterSpeed.slow.revealRate)
+        _ = typing.frame(unitID: "prose-0", now: 100, isStreaming: true, isTail: true,
+                         onBoundary: {}, onFinished: {})
+        var now = 100.0
+        for _ in 0..<4 {
+            now += step
+            _ = typing.frame(unitID: "prose-0", now: now, isStreaming: true, isTail: true,
+                             onBoundary: {}, onFinished: {})
+        }
+        XCTAssertTrue(typing.isRevealing)
+        XCTAssertGreaterThan(typing.revealed, 0)
+        XCTAssertLessThan(typing.revealed, 80)
+        XCTAssertFalse(typing.consumeSettledEdge())
+        typing.sync(units: units, revealID: "m2", isStreaming: true, reduceMotion: true, isTail: true,
+                    rate: TypewriterSpeed.instant.revealRate)
+        XCTAssertEqual(typing.revealed, 80)
+        XCTAssertFalse(typing.isRevealing)
+        XCTAssertTrue(typing.consumeSettledEdge(), "逐字 → 直接显示：body 级 snap 留下 settled 边沿")
+        XCTAssertFalse(typing.consumeSettledEdge(), "边沿只消费一次")
+    }
 }
 
 /// HMStreamRevealPrefix（build 127）：揭示分支按 revealed 取 AttributedString 前缀。

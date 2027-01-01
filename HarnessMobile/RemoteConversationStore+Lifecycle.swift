@@ -307,6 +307,8 @@ extension RemoteConversationStore {
         busyQueueActionItemID = nil
         queuedBusyItems = []
         clearBusyQueueActionError()
+        // build 135：停流即未连接，清空 Goal/Todo 实时投影并作废在途目标动作令牌（重连由 stats 基线/新帧重建）。
+        resetGoalProjection(reason: "stopStreaming")
     }
 
     func cancel() {
@@ -354,6 +356,7 @@ extension RemoteConversationStore {
         statsSessionID = nil
         sessionStats = SessionStatsSummary()
         teamEnabled = false
+        resetGoalProjection(reason: "cancel")
         var resetCaps = capabilities
         resetCaps.canManageTeam = false
         capabilities = resetCaps
