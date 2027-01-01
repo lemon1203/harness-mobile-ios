@@ -632,6 +632,16 @@ internal final class ChatTimelineRenderSnapshot<Store: ConversationStoreProtocol
     let assistantIDsByTurn: [Int: [String]]
     let lastUserIDByTurn: [Int: UUID]
     let untypedLastUserID: UUID?
+    /// build 136 O(1) 行定位索引（init 一次 O(n) 预计算，供行 context 取代 `snapshot.ids.firstIndex(of:)` /
+    /// `snapshot.messages.lastIndex(where:)` 线性扫描；不改任何既有字段语义）：
+    /// - `lastUserMessageIndex` / `lastAssistantMessageIndex`：最后一条 user / assistant 行下标（无则 nil）；
+    /// - `assistantMessageIndexByTurn`：按 turn 的助手行 UUID → messages / ids 下标（含空正文的纯过程助手行）；
+    /// - `lastAssistantReplyIndexByTurn`：按 turn「有正文的助手行」（与 `assistantIDsByTurn` 同口径）最后一行的下标，
+    ///   与 `assistantIDsByTurn[turn]?.last.flatMap { ids.firstIndex(of:) }` 等值。
+    let lastUserMessageIndex: Int?
+    let lastAssistantMessageIndex: Int?
+    let assistantMessageIndexByTurn: [Int: [UUID: Int]]
+    let lastAssistantReplyIndexByTurn: [Int: Int]
     /// 与 `messages`/`ids` 同序的 turn 归属与 user 标记：渲染范围按 turn 收尾（含 interleaved user）
     /// 时 O(1) 读取，不再每次视图求值重新 map 全量消息。
     let turns: [Int?]
@@ -670,10 +680,28 @@ internal final class ChatTimelineRenderSnapshot<Store: ConversationStoreProtocol
         messages = all
         ids = all.map(\.id.uuidString)
         var idIndex: [UUID: Int] = [:]
+        var assistantIndexByTurn: [Int: [UUID: Int]] = [:]
+        var lastReplyIndexByTurn: [Int: Int] = [:]
+        var lastUserIndex: Int?
+        var lastAssistantIndex: Int?
         for (index, message) in all.enumerated() {
             idIndex[message.id] = index
+            if message.role == .user {
+                lastUserIndex = index
+            } else if message.role == .assistant {
+                lastAssistantIndex = index
+                if let turn = message.turn {
+                    assistantIndexByTurn[turn, default: [:]][message.id] = index
+                    // 与 assistantIDsByTurn 同口径：只统计有正文的助手行（最后一条即该轮最后回复行）。
+                    if !message.text.isEmpty { lastReplyIndexByTurn[turn] = index }
+                }
+            }
         }
         indexByID = idIndex
+        lastUserMessageIndex = lastUserIndex
+        lastAssistantMessageIndex = lastAssistantIndex
+        assistantMessageIndexByTurn = assistantIndexByTurn
+        lastAssistantReplyIndexByTurn = lastReplyIndexByTurn
 
         var assistants: [Int: [String]] = [:]
         for message in all where message.role == .assistant && !message.text.isEmpty {
@@ -719,6 +747,20 @@ internal final class ChatTimelineRenderSnapshot<Store: ConversationStoreProtocol
     }
 
     func index(of id: UUID) -> Int? { indexByID[id] }
+
+    /// build 136：行 context 的 O(1) 定位。
+    /// 该 turn 某条助手行（任意正文，含纯过程空 shell）在 messages / ids 中的下标。
+    func assistantMessageIndex(for id: UUID, turn: Int) -> Int? { assistantMessageIndexByTurn[turn]?[id] }
+
+    /// 同 `assistantMessageIndex(for:turn:)`，入参为 `ids` 里的 uuidString（`assistantIDsByTurn` 的字符串形态）。
+    func assistantMessageIndex(forIDString id: String, turn: Int) -> Int? {
+        guard let uuid = UUID(uuidString: id) else { return nil }
+        return assistantMessageIndexByTurn[turn]?[uuid]
+    }
+
+    /// 该 turn 最后一条有正文助手行的下标（O(1)）：等价于
+    /// `assistantIDsByTurn[turn]?.last.flatMap { ids.firstIndex(of: $0) }`，替代线性 `firstIndex(of:)`。
+    func lastAssistantReplyIndex(forTurn turn: Int) -> Int? { lastAssistantReplyIndexByTurn[turn] }
 
     func lastUserID(forTurn turn: Int) -> UUID? { lastUserIDByTurn[turn] ?? untypedLastUserID }
 

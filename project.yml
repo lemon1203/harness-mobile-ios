@@ -9,7 +9,7 @@ options:
 settings:
   base:
     MARKETING_VERSION: "1.0.0"
-    CURRENT_PROJECT_VERSION: "135"
+    CURRENT_PROJECT_VERSION: "136"
     SWIFT_VERSION: "5.0"
 
 targets:
@@ -82,6 +82,7 @@ targets:
     sources:
       - path: HarnessMobileTests
       - path: HarnessMobile/ChatTimelineWindow.swift
+      - path: HarnessMobile/HMChatTimelinePolicy.swift
       - path: HarnessMobile/ChatMetrics.swift
       - path: HarnessMobile/Theme.swift
       - path: HarnessMobile/SessionSearchRules.swift

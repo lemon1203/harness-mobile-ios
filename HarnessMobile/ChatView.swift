@@ -51,6 +51,12 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
     @StateObject internal var imagePreview = ChatImagePreviewCoordinator()
     @StateObject internal var screenshotCoordinator = RecentScreenshotCoordinator()
     @StateObject internal var timeline = ChatTimelineViewport()
+    /// build 136 Wave2：UIKit 时间线专属状态（legacy 分支不读取，开关回退互不影响）。
+    @State internal var uikitTimelineDisclosure = HMChatRowDisclosureStore()
+    @State internal var uikitPlanCache = HMChatTimelinePlanCache<Store>()
+    @State internal var uikitCommandRequest: HMChatListCommandRequest?
+    @State internal var uikitCommandSerial = 0
+    @State internal var uikitPullArmed = false
     /// 时间线快照引用缓存（P0-B）：无 @Published，不触发视图失效；仅按消息版本复用 O(n) 索引。
     @StateObject internal var snapshotCache = ChatTimelineSnapshotCache()
     /// 共享「日切令牌」时钟：整个聊天页唯一（单 Timer 排到下一个本地午夜），经 Environment 下发给
@@ -207,7 +213,13 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
 
             // 消息区占满整个聊天页高度并延伸到 composer 之下；底部列经 safeAreaInset 浮在滚动内容上，
             // 滚动底部 inset 随底部列高度自适应（提示条/多行输入/键盘），末条消息仍能完整滚到 composer 上方。
-            messagesArea
+            Group {
+                if HMChatTimelineFeature.useUIKitList {
+                    uikitMessagesArea
+                } else {
+                    legacyMessagesArea
+                }
+            }
                 .safeAreaInset(edge: .bottom, spacing: 0) {
                     bottomColumn
                 }

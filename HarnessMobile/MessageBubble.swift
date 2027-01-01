@@ -15,6 +15,12 @@ struct MessageBubble: View {
     var activityBackend: ActivityDisplayBackend = .local
     var onLoadOlderSteps: (() async -> Void)? = nil
     var onLoadStepDetail: ((ConversationActivityStep) -> Void)? = nil
+    /// build 136：行内活动组展开选择外置（nil = 内部 `@State`，旧调用不变）。
+    private let externalActivityChoice: Binding<Bool?>?
+    /// build 136：用户多图网格展开外置（透传 `ConversationRowView`；nil = 旧行为）。
+    private let externalImagesExpanded: Binding<Bool>?
+    /// build 136：外部注入的揭示状态盒引用（nil = `HMMarkdownText` 内部创建，旧调用不变）；气泡层只透传不构造。
+    private let externalRevealBox: HMRevealBox?
     /// 助手回复是否已揭示落定（流式 / 排水完成并切回普通 Text）：尾部 / 复制按钮据此延迟出现。
     @State private var revealSettled: Bool
     @State private var activityChoice: Bool? = nil
@@ -29,7 +35,10 @@ struct MessageBubble: View {
          activityGroup: ConversationActivityGroup? = nil,
          activityBackend: ActivityDisplayBackend = .local,
          onLoadOlderSteps: (() async -> Void)? = nil,
-         onLoadStepDetail: ((ConversationActivityStep) -> Void)? = nil) {
+         onLoadStepDetail: ((ConversationActivityStep) -> Void)? = nil,
+         externalActivityChoice: Binding<Bool?>? = nil,
+         externalImagesExpanded: Binding<Bool>? = nil,
+         externalRevealBox: HMRevealBox? = nil) {
         self.message = message
         self.isStreaming = isStreaming
         self.showsCopyAction = showsCopyAction
@@ -40,7 +49,15 @@ struct MessageBubble: View {
         self.activityBackend = activityBackend
         self.onLoadOlderSteps = onLoadOlderSteps
         self.onLoadStepDetail = onLoadStepDetail
+        self.externalActivityChoice = externalActivityChoice
+        self.externalImagesExpanded = externalImagesExpanded
+        self.externalRevealBox = externalRevealBox
         _revealSettled = State(initialValue: !isStreaming)
+    }
+
+    /// 行内活动组展开选择：外部绑定优先，否则内部 `@State`（旧路径）。
+    private var resolvedActivityChoice: Binding<Bool?> {
+        externalActivityChoice ?? $activityChoice
     }
 
     private var effectiveUsageDetail: UsageDetail {
@@ -56,10 +73,12 @@ struct MessageBubble: View {
                                                    onCopy: nil,
                                                    onOpenImage: onOpenImage)
             VStack(alignment: .leading, spacing: HMChatMetrics.clustered) {
-                ConversationRowView(row: .message(row), activityChoice: $activityChoice)
+                ConversationRowView(row: .message(row),
+                                    activityChoice: resolvedActivityChoice,
+                                    externalImagesExpanded: externalImagesExpanded)
                 if let activityGroup, !activityGroup.isEmpty {
                     ConversationActivityGroupView(activity: activityGroup,
-                                                  choice: $activityChoice,
+                                                  choice: resolvedActivityChoice,
                                                   backend: activityBackend,
                                                   timingText: nil,
                                                   onLoadOlderSteps: onLoadOlderSteps,
@@ -77,7 +96,7 @@ struct MessageBubble: View {
         VStack(alignment: .leading, spacing: HMChatMetrics.clustered) {
             if let activityGroup, !activityGroup.isEmpty {
                 ConversationActivityGroupView(activity: activityGroup,
-                                              choice: $activityChoice,
+                                              choice: resolvedActivityChoice,
                                               backend: activityBackend,
                                               timingText: nil,
                                               onLoadOlderSteps: onLoadOlderSteps,
@@ -88,7 +107,8 @@ struct MessageBubble: View {
                                isStreaming: isStreaming,
                                revealID: message.id.uuidString,
                                trackedTailID: message.id,
-                               onRevealSettled: { revealSettled = true })
+                               onRevealSettled: { revealSettled = true },
+                               externalRevealBox: externalRevealBox)
             }
             // 尾部（复制 / 用量 / 时间）从完成帧起就保留真实行高：运行状态占位释放时不再二次位移
             //（completionAddsTrailingReplacement 的假设与事实一致）；揭示 / 排水未落定前只隐藏、

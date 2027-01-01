@@ -224,6 +224,10 @@ struct OfficialFlowItemsView: View {
     let backend: ActivityDisplayBackend
     /// 官方 deferCollapse 的逐轮结果（bottom 且 next-input 且无待回声输入时 true）：最新完成轮保持平铺。
     var stepDeferCollapse: Bool = false
+    /// build 136：行内展开状态外置（nil = 旧路径，各过程行继续用内部 `@State`，行为不变）。
+    var disclosure: HMChatRowDisclosureStore? = nil
+    /// 外置状态 key 的会话作用域（与行视图 `sessionKey` 一致，避免跨会话同 id 串状态）。
+    var disclosureScope: String = ""
     var olderControl: OfficialOlderStepsControl? = nil
     var onLoadOlder: (() -> Void)? = nil
     let onLoadDetail: (ConversationActivityStep, Int?) -> Void
@@ -269,9 +273,13 @@ struct OfficialFlowItemsView: View {
             case .group(let group):
                 OfficialProcessGroupView(group: group, timeline: timeline,
                                          backend: backend, stepDeferCollapse: stepDeferCollapse,
-                                         onLoadDetail: onLoadDetail)
+                                         onLoadDetail: onLoadDetail,
+                                         disclosure: disclosure, disclosureScope: disclosureScope)
             case .retry(let chain):
-                OfficialRetryRowView(chain: chain, turnOpen: timeline.isOpen)
+                OfficialRetryRowView(chain: chain, turnOpen: timeline.isOpen,
+                                     externalExpanded: disclosure?.flagBinding(
+                                        for: HMChatRowDisclosureKey.retryExpanded(scope: disclosureScope,
+                                                                                  retryID: chain.retryId)))
             case .notice(let notice):
                 OfficialTurnNoticeRow(notice: notice)
             case .reply:
@@ -287,9 +295,28 @@ struct OfficialProcessGroupView: View {
     let backend: ActivityDisplayBackend
     var stepDeferCollapse: Bool = false
     let onLoadDetail: (ConversationActivityStep, Int?) -> Void
+    /// build 136：外部展开绑定（行内状态外置；nil 时用 `disclosure` 或内部 `@State`，旧调用不变）。
+    var externalOpen: Binding<Bool>? = nil
+    /// build 136：行内状态 store（透传给组内思考/工具行；nil = 旧路径）。
+    var disclosure: HMChatRowDisclosureStore? = nil
+    /// 外置状态 key 的会话作用域。
+    var disclosureScope: String = ""
     @EnvironmentObject private var settings: AppSettings
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var open = false
+    @State private var internalOpen = false
+
+    /// 展开状态：显式外部绑定 → 外置 store → 内部 `@State`（旧路径）。
+    /// 外部写入不经过 `@State`；观察 store 的行视图会重算并重新求值本视图 body。
+    private var open: Bool {
+        get { openBinding?.wrappedValue ?? internalOpen }
+        nonmutating set {
+            if let openBinding { openBinding.wrappedValue = newValue } else { internalOpen = newValue }
+        }
+    }
+    private var openBinding: Binding<Bool>? {
+        externalOpen ?? disclosure?.flagBinding(
+            for: HMChatRowDisclosureKey.processGroupOpen(scope: disclosureScope, groupID: group.id))
+    }
 
     private var policy: OfficialPresentationPolicy { settings.presentationPolicy(for: backend) }
     private var running: Bool { !group.closed }
@@ -351,7 +378,8 @@ struct OfficialProcessGroupView: View {
             if bodyIsFlat || (showsHeader && open) {
                 OfficialGroupBody(members: group.members, timeline: timeline,
                                   backend: backend, onLoadDetail: onLoadDetail,
-                                  limitedHeight: showsHeader && !bodyIsFlat)
+                                  limitedHeight: showsHeader && !bodyIsFlat,
+                                  disclosure: disclosure, disclosureScope: disclosureScope)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 8)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -373,6 +401,8 @@ private struct OfficialGroupBody: View {
     let backend: ActivityDisplayBackend
     let onLoadDetail: (ConversationActivityStep, Int?) -> Void
     let limitedHeight: Bool
+    var disclosure: HMChatRowDisclosureStore? = nil
+    var disclosureScope: String = ""
 
     var body: some View {
         let content = VStack(alignment: .leading, spacing: 2) {
@@ -382,10 +412,16 @@ private struct OfficialGroupBody: View {
                     OfficialReasoningRowView(step: step,
                                              turnOpen: timeline.isOpen,
                                              backend: backend,
-                                             onLoadDetail: onLoadDetail)
+                                             onLoadDetail: onLoadDetail,
+                                             externalExpanded: disclosure?.flagBinding(
+                                                for: HMChatRowDisclosureKey.reasoningExpanded(scope: disclosureScope,
+                                                                                              stepID: step.id)))
                 case .tool(let record):
                     OfficialToolRowView(record: record, backend: backend,
-                                        onLoadDetail: onLoadDetail)
+                                        onLoadDetail: onLoadDetail,
+                                        externalExpanded: disclosure?.flagBinding(
+                                            for: HMChatRowDisclosureKey.toolExpanded(scope: disclosureScope,
+                                                                                     stepID: record.step.id)))
                 case .context(let context):
                     HStack(spacing: 8) {
                         OfficialIcon(asset: "OfficialIcon-context-injection-outline", size: 16)
@@ -416,10 +452,19 @@ struct OfficialReasoningRowView: View {
     let turnOpen: Bool
     let backend: ActivityDisplayBackend
     let onLoadDetail: (ConversationActivityStep, Int?) -> Void
+    /// build 136：外部展开绑定（行内状态外置；nil 时用内部 `@State`，旧调用不变）。
+    var externalExpanded: Binding<Bool>? = nil
     @EnvironmentObject private var settings: AppSettings
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var expanded = false
+    @State private var internalExpanded = false
     @State private var requestedDetail = false
+
+    private var expanded: Bool {
+        get { externalExpanded?.wrappedValue ?? internalExpanded }
+        nonmutating set {
+            if let externalExpanded { externalExpanded.wrappedValue = newValue } else { internalExpanded = newValue }
+        }
+    }
 
     private var running: Bool {
         step.live || OfficialToolPresentation.phase(step.state) == .running
@@ -532,11 +577,20 @@ struct OfficialToolRowView: View {
     let record: OfficialToolRecord
     let backend: ActivityDisplayBackend
     let onLoadDetail: (ConversationActivityStep, Int?) -> Void
+    /// build 136：外部展开绑定（行内状态外置；nil 时用内部 `@State`，旧调用不变）。
+    var externalExpanded: Binding<Bool>? = nil
     @EnvironmentObject private var settings: AppSettings
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var expanded = false
+    @State private var internalExpanded = false
     @State private var requestedDetail = false
     @State private var fullScreen: OfficialLongTextTarget?
+
+    private var expanded: Bool {
+        get { externalExpanded?.wrappedValue ?? internalExpanded }
+        nonmutating set {
+            if let externalExpanded { externalExpanded.wrappedValue = newValue } else { internalExpanded = newValue }
+        }
+    }
 
     private var step: ConversationActivityStep { record.step }
     private var phase: OfficialToolPresentation.Phase {
@@ -770,9 +824,18 @@ private struct OfficialInlineDiffView: View {
 struct OfficialRetryRowView: View {
     let chain: OfficialRetryChain
     let turnOpen: Bool
+    /// build 136：外部展开绑定（行内状态外置；nil 时用内部 `@State`，旧调用不变）。
+    var externalExpanded: Binding<Bool>? = nil
     @EnvironmentObject private var settings: AppSettings
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var expanded = false
+    @State private var internalExpanded = false
+
+    private var expanded: Bool {
+        get { externalExpanded?.wrappedValue ?? internalExpanded }
+        nonmutating set {
+            if let externalExpanded { externalExpanded.wrappedValue = newValue } else { internalExpanded = newValue }
+        }
+    }
 
     /// `viewState` 只在 `.scheduled`（等待倒计时）或 `.started && inFlight`（进行中）时依赖当前时间；
     /// 已取消 / 已开始且不再 in-flight 时整行静止，不再挂 4Hz 时间线（文案与视觉不变）。

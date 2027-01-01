@@ -59,10 +59,12 @@ final class HMMarkdownBlockCache: @unchecked Sendable {
     }
 
     /// 冷文本整段同步解析（调用方已确认缓存未命中、无可续前驱）：整段 parse + 写入缓存/增量环。
+    /// `storeInFullCache`（build 136）：流式中间版本传 false → 只写增量环、不写全文缓存
+    /// （见 `incrementalBlocks` 注释）；收口 / 非流式文本按默认 true 写全文缓存。
     @discardableResult
-    func fullBlocks(for text: String) -> [HMMarkdownBlock] {
+    func fullBlocks(for text: String, storeInFullCache: Bool = true) -> [HMMarkdownBlock] {
         let result = HMMarkdownParser.parseResult(text)
-        store(result, for: text)
+        store(result, for: text, normalized: HMMarkdownParser.normalize(text), storeInFullCache: storeInFullCache)
         return result.blocks
     }
 
@@ -85,11 +87,15 @@ final class HMMarkdownBlockCache: @unchecked Sendable {
     /// - `.resumable`：只重解析尾段；
     /// - `.initial`：检查点 lineIndex == 0，等价于整段 parse（无收益；调用方通常改走 fullBlocks/后台）；
     /// - 不可续（被替换 / 缩短 / 字节前缀不匹配 / 无记录）→ nil。
-    func incrementalBlocks(for text: String) -> [HMMarkdownBlock]? {
+    /// - `storeInFullCache`（build 136）：流式中间版本传 false → 只写增量环（下一拍追加仍可续解析），
+    ///   不写全文缓存：长回复每个 75ms flush 的中间文本（数 KB～数十 KB × 数十拍）累计远超
+    ///   2MB 全文缓存上限，会把已落定历史消息挤出缓存（回看重新解析 / 掉占位）；
+    ///   收口（isStreaming == false）/ 非流式文本仍按默认 true 写全文缓存。
+    func incrementalBlocks(for text: String, storeInFullCache: Bool = true) -> [HMMarkdownBlock]? {
         let normalized = HMMarkdownParser.normalize(text)
         guard let record = recentRecord(for: normalized) else { return nil }
         let result = HMMarkdownParser.parseResult(normalized: normalized, resuming: record.checkpoint)
-        store(result, for: text, normalized: normalized)
+        store(result, for: text, normalized: normalized, storeInFullCache: storeInFullCache)
         return result.blocks
     }
 
@@ -121,13 +127,26 @@ final class HMMarkdownBlockCache: @unchecked Sendable {
         return result
     }
 
-    /// 写入解析结果：全文缓存（按文本字节计成本）+ 增量环（保留最近若干条文本/检查点）。
-    func store(_ result: HMMarkdownParseResult, for text: String) {
-        store(result, for: text, normalized: HMMarkdownParser.normalize(text))
+    /// build 136：把已在视图内解析好的 blocks 补写进全文缓存（流式中间版本不写全文缓存，该行落定后补一次，
+    /// 使回看 / 重建行直接命中，不退回冷解析占位）。**只写 NSCache 盒子，不动增量环**（环里已有权威检查点记录）；
+    /// 盒子里的 checkpoint 仅为占位——全文缓存命中路径只读 `result.blocks`。
+    func promoteBlocksToFullCache(_ blocks: [HMMarkdownBlock], for text: String) {
+        cache.setObject(HMMarkdownBlockCacheBox(result: HMMarkdownParseResult(blocks: blocks, checkpoint: .initial)),
+                        forKey: text as NSString, cost: text.utf8.count + 64)
     }
 
-    private func store(_ result: HMMarkdownParseResult, for text: String, normalized: String) {
-        cache.setObject(HMMarkdownBlockCacheBox(result: result), forKey: text as NSString, cost: text.utf8.count + 64)
+    /// 写入解析结果：增量环（保留最近若干条文本/检查点）+（默认）全文缓存（按文本字节计成本）。
+    /// `storeInFullCache == false`（build 136 流式中间版本）只写增量环、不写全文缓存；环照旧轮转，
+    /// 下一拍追加仍能从检查点续解析。收口 / 非流式文本按默认 true 写全文缓存。
+    func store(_ result: HMMarkdownParseResult, for text: String, storeInFullCache: Bool = true) {
+        store(result, for: text, normalized: HMMarkdownParser.normalize(text), storeInFullCache: storeInFullCache)
+    }
+
+    private func store(_ result: HMMarkdownParseResult, for text: String, normalized: String,
+                       storeInFullCache: Bool = true) {
+        if storeInFullCache {
+            cache.setObject(HMMarkdownBlockCacheBox(result: result), forKey: text as NSString, cost: text.utf8.count + 64)
+        }
         lock.lock()
         // 同源去重也按字节：String == 是规范等价比较，NFC / NFD 会被当成同一条（字节不同应各留一条）。
         records.removeAll { $0.source.utf8.elementsEqual(normalized.utf8) }

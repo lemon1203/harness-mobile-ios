@@ -7,7 +7,7 @@ extension ChatView {
 
     // MARK: - 消息区域
 
-    internal var messagesArea: some View {
+    internal var legacyMessagesArea: some View {
         GeometryReader { viewport in
             let snapshot = snapshotCache.snapshot(store: store, sessionKey: sessionKey)
             ScrollViewReader { proxy in
@@ -651,7 +651,7 @@ extension ChatView {
     }
 
     /// B1.3：运行状态「有 → 无」时保留同高占位（有替代行不留；无替代行约 0.18s 后释放）。
-    private func syncRunningStatusHold(active: Bool,
+    func syncRunningStatusHold(active: Bool,
                                        startedAt: Date?,
                                        snapshot: ChatTimelineRenderSnapshot<Store>) {
         runningStatusHoldToken &+= 1

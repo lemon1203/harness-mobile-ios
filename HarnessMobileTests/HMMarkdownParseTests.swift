@@ -291,7 +291,8 @@ final class HMMarkdownParseTests: XCTestCase {
     }
 }
 
-/// HMMarkdownBlockCache（build 130）：全文命中 / 增量续解析 / 替换回退 / 后台冷解析落缓存。
+/// HMMarkdownBlockCache（build 130）：全文命中 / 增量续解析 / 替换回退 / 后台冷解析落缓存；
+/// build 136：流式中间版本（storeInFullCache: false）不写全文缓存（防挤兑历史缓存）+ 落定补写。
 final class HMMarkdownBlockCacheTests: XCTestCase {
     func testCachedBlocksHitAfterFullParse() {
         let cache = HMMarkdownBlockCache()
@@ -441,5 +442,78 @@ final class HMMarkdownBlockCacheTests: XCTestCase {
         // 流式模式下同一输入 → 同步整段（保证当期进入揭示计划）。
         XCTAssertEqual(HMMarkdownTextPolicy.parseMode(isCached: false, incrementalMatch: .initial,
                                                       utf8Count: longText.utf8.count, isStreaming: true), .synchronousFull)
+    }
+
+    // MARK: - build 136：流式中间版本不污染全文缓存（防挤兑历史缓存）
+
+    /// build 136：流式中间版本（storeInFullCache: false）只进增量环、不写全文缓存 →
+    /// 连续 100 个递增长文本不会把已落定的历史长文本挤出 2MB 全文缓存；环照旧可续解析，收口版本仍写全文缓存。
+    func testStreamingIntermediateVersionsDoNotEvictHistoricalFullCache() {
+        let cache = HMMarkdownBlockCache()
+        // 已落定的历史长回复（40 段，约 5KB）：先写入全文缓存。
+        let history = (0..<40).map {
+            "历史段落#\($0)：这是一段已经落定的历史回复正文，用于验证全文缓存不会被流式中间版本挤兑掉。\n"
+        }.joined(separator: "\n")
+        XCTAssertGreaterThan(history.utf8.count, 4_000)
+        let historyBlocks = cache.blocks(for: history)
+        XCTAssertEqual(historyBlocks, HMMarkdownParser.parse(history))
+        XCTAssertEqual(cache.cachedBlocks(for: history), historyBlocks)
+
+        // 模拟流式追加：100 个递增版本，每段约 0.9KB → 中间版本总字节约 4.6MB（远超 2MB 全文缓存上限）；
+        // 与 HMMarkdownText.resolveBlocks 的流式分支一致：可续前驱走增量、初始检查点 / 冷文本走整段，
+        // 两条路径都传 storeInFullCache: false（只写增量环）。
+        let filler = String(repeating: "增量流式正文", count: 50)
+        var streamed = ""
+        for index in 0..<100 {
+            streamed += "流式段落#\(index)：" + filler + "\n\n"
+            let match = cache.incrementalMatch(for: streamed)
+            let blocks: [HMMarkdownBlock]
+            if match == .resumable {
+                let incremental = cache.incrementalBlocks(for: streamed, storeInFullCache: false)
+                XCTAssertNotNil(incremental, "流式中间版本 #\(index) 应从检查点续解析")
+                blocks = incremental ?? []
+            } else {
+                blocks = cache.fullBlocks(for: streamed, storeInFullCache: false)
+            }
+            // 每段一个段落：增量结果必须保留全部前缀块；每 10 个版本再与整段 parse 全量对拍（控制用例耗时）。
+            XCTAssertEqual(blocks.count, index + 1, "流式中间版本 #\(index) 应保留全部前缀块")
+            if index % 10 == 9 || index == 0 {
+                XCTAssertEqual(blocks, HMMarkdownParser.parse(streamed),
+                               "流式中间版本 #\(index) 解析结果应与整段一致")
+            }
+            XCTAssertNil(cache.cachedBlocks(for: streamed),
+                         "流式中间版本 #\(index) 不得写入全文缓存")
+        }
+        // 历史长文本仍在全文缓存（没有被 100 个中间版本挤掉）。
+        XCTAssertEqual(cache.cachedBlocks(for: history), historyBlocks,
+                       "连续 100 个流式中间版本不得挤掉已落定的历史全文缓存")
+        // 增量环照旧：最后一个版本仍可续解析，结果与整段一致。
+        let grown = streamed + "收口尾段。\n"
+        XCTAssertEqual(cache.incrementalMatch(for: grown), .resumable)
+        XCTAssertEqual(cache.incrementalBlocks(for: grown), HMMarkdownParser.parse(grown))
+        // 收口版本（默认 storeInFullCache = true）写入全文缓存。
+        XCTAssertEqual(cache.cachedBlocks(for: grown), HMMarkdownParser.parse(grown))
+    }
+
+    /// build 136：流式整段解析（storeInFullCache: false）同样不写全文缓存；落定后 promote 补写全文缓存、
+    /// 不动增量环（权威检查点记录保持）；默认参数保持旧语义（写全文缓存）。
+    func testStreamingFullBlocksStoreFlagAndPromote() {
+        let cache = HMMarkdownBlockCache()
+        let text = "第一段。\n\n第二段 **粗体**。\n\n第三段。"
+        let blocks = cache.fullBlocks(for: text, storeInFullCache: false)
+        XCTAssertEqual(blocks, HMMarkdownParser.parse(text))
+        XCTAssertNil(cache.cachedBlocks(for: text), "流式整段解析（storeInFullCache: false）不得写全文缓存")
+        // 环照旧：追加文本可续解析。
+        let grown = text + "\n\n第四段。\n"
+        XCTAssertEqual(cache.incrementalMatch(for: grown), .resumable)
+        XCTAssertEqual(cache.incrementalBlocks(for: grown), HMMarkdownParser.parse(grown))
+        // 落定后补写全文缓存：命中；环记录不被覆盖（grown 仍可续解析）。
+        cache.promoteBlocksToFullCache(blocks, for: text)
+        XCTAssertEqual(cache.cachedBlocks(for: text), blocks)
+        XCTAssertEqual(cache.incrementalMatch(for: grown), .resumable)
+        // 默认参数保持旧语义：写入全文缓存。
+        let other = "默认写入。\n\n第二段。\n"
+        XCTAssertEqual(cache.fullBlocks(for: other), HMMarkdownParser.parse(other))
+        XCTAssertEqual(cache.cachedBlocks(for: other), HMMarkdownParser.parse(other))
     }
 }

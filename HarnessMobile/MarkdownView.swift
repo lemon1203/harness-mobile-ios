@@ -282,6 +282,10 @@ final class HMMarkdownSettleGate {
     }
 }
 
+/// 外部注入的揭示状态盒引用（build 136）：行视图按消息 id 缓存后传入 `MessageBubble` → `HMMarkdownText`，
+/// 同一消息跨 UIKit cell 复用保持同一实例（逐字进度不重置、不重播）。只透传引用，状态盒仍由 HMMarkdownText 创建。
+typealias HMRevealBox = HMStreamRevealBox
+
 struct HMMarkdownText: View {
     @EnvironmentObject private var settings: AppSettings
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -298,11 +302,18 @@ struct HMMarkdownText: View {
     var trackedTailID: UUID? = nil
     /// 揭示全部落定（切回普通 Text）时异步回调：MessageBubble 据此再显示尾部 / 复制按钮。
     var onRevealSettled: (() -> Void)? = nil
+    /// 外部注入的揭示状态盒（build 136；nil = 内部创建，旧路径行为完全不变）：UIKit cell 复用/重排时由行视图
+    /// 按消息 id 传入同一实例，逐字进度保留、滚出屏幕再回来不重播。
+    let externalRevealBox: HMRevealBox?
     /// 流式块级到达记录（引用语义）：只在揭示期间记录首次出现的原子块（code/table/rule）；
     /// 逐字揭示类块（prose/list/quote）不登记（不套 arrival 淡入，避免刚露出 1–2 字时先淡入再落位跳动）。
     @State private var arrivals = HMStreamArrivalTracker()
     /// 揭示状态盒（引用语义）：跨「流式 → 排水 → 普通 Text」存活；队列 / 游标在盒内，跨块不重建。
-    @State private var revealBox = HMStreamRevealBox()
+    /// 初值取注入的外部盒（同一消息跨 cell 同一实例），未注入时内部新建（旧路径不变）。
+    @State private var revealBox: HMStreamRevealBox
+    /// 已落定快速路径的按文本缓存（build 136，引用语义）：blocks / 渲染项 / prose 组合文本；
+    /// text（或字号）变化自动重建，历史已落定行在 75ms flush 触发的全页重算中直接命中。
+    @State private var renderCache = RenderCache()
     /// 揭示回调（块边界 / 排水完成）由揭示视图异步递增，触发 body 重算 → 切下一块或切回普通 Text。
     @State private var revealTick = 0
     /// 后台冷解析结果（P0-C）：只在 text 完全一致时使用（文本已替换则弃用，绝不显示旧文本的块）。
@@ -313,12 +324,14 @@ struct HMMarkdownText: View {
     @State private var browserLink: HMLinkBrowserItem?
 
     init(text: String, isStreaming: Bool = false, revealID: String = "", trackedTailID: UUID? = nil,
-         onRevealSettled: (() -> Void)? = nil) {
+         onRevealSettled: (() -> Void)? = nil, externalRevealBox: HMRevealBox? = nil) {
         self.text = text
         self.isStreaming = isStreaming
         self.revealID = revealID
         self.trackedTailID = trackedTailID
         self.onRevealSettled = onRevealSettled
+        self.externalRevealBox = externalRevealBox
+        _revealBox = State(initialValue: externalRevealBox ?? HMStreamRevealBox())
     }
 
     private var bodySize: CGFloat { HMChatMetrics.scaled(HMChatMetrics.bodySize, by: settings.chatFontScale) }
@@ -396,6 +409,27 @@ struct HMMarkdownText: View {
             guard let index = indexByID[id] else { return nil }
             return (units[index], startOffsets[index])
         }
+    }
+
+    /// 已落定快速路径的按文本缓存（build 136；引用语义，body 求值期只改引用内部，不写 SwiftUI 状态）：
+    /// - `blocks*`：同一 text 上一拍解析出的 blocks（跳过重复 NSCache 全文键哈希 / 增量前缀匹配）；
+    /// - `items*`：块 → 渲染项（非揭示行只需要它，不构造揭示单元 / 不算 charCount / 不拼行内 key）；
+    /// - `combined*`：prose 组合 AttributedString，key = text + chatFontScale（标题字号随档位）；
+    /// - `blocksStreamedOnly` / `promotedKey`：流式中间版本（只进增量环）落定后补写一次全文缓存。
+    /// text 变化（流式追加 / 文本被替换）→ key 不匹配自动重建；历史已落定行在 75ms flush 触发的
+    /// 全页重算中直接命中，不再每次重建。
+    private final class RenderCache {
+        var blocksKey: String?
+        var blocks: [HMMarkdownBlock]?
+        var blocksStreamedOnly = false
+        var promotedKey: String?
+        var itemsKey: String?
+        var items: [RenderEntry] = []
+        var combinedKey: String?
+        var combinedScaleBits: UInt64 = 0
+        var combinedByID: [String: AttributedString] = [:]
+        /// 揭示队列最近一次 sync 时的 text（nil = 从未 sync，纯历史行）。
+        var revealSyncedKey: String?
     }
 
     private static func makeRenderItems(from blocks: [HMMarkdownBlock]) -> [RenderEntry] {
@@ -565,11 +599,16 @@ struct HMMarkdownText: View {
         }
     }
 
-    /// 当期内容：blocks 已确定 → 原渲染路径（同步，流式与缓存命中零变化）；未确定 → 轻量占位。
+    /// 当期内容：blocks 已确定 → 非揭示 / 已落定行走快速路径（build 136：不构造揭示单元、不 makePlan），
+    /// 流式尾行 / 排水中的行仍走原渲染路径（同步，语义零变化）；未确定 → 轻量占位。
     @ViewBuilder
     private var content: some View {
         if let blocks = resolveBlocks() {
-            renderedBlocks(blocks)
+            if usesSettledFastPath {
+                settledRenderedBlocks(blocks)
+            } else {
+                renderedBlocks(blocks)
+            }
         } else {
             skeletonPlaceholder
         }
@@ -626,8 +665,14 @@ struct HMMarkdownText: View {
     /// 4) 其余同步整段：短文本（≤ 上限），或流式 + 仅有初始检查点前缀记录（无收益，续解析 == 整段）；
     /// 5) 冷长文本（含仅初始检查点前缀记录的非流式长文本）→ nil（占位 + `.task(id: text)` 后台解析）。
     private func resolveBlocks() -> [HMMarkdownBlock]? {
+        // build 136：同一 text 上一拍已解析出的 blocks 直接复用（跳过重复 NSCache 全文键哈希 / 增量前缀匹配）。
+        if renderCache.blocksKey == text, let cached = renderCache.blocks {
+            settleGate.noteBlocksReady()
+            return cached
+        }
         if let ready = asyncBlocks, ready.text == text {
             settleGate.noteBlocksReady()
+            rememberBlocks(ready.blocks, for: text, streamedOnly: false)
             return ready.blocks
         }
         let cache = HMMarkdownBlockCache.shared
@@ -639,23 +684,37 @@ struct HMMarkdownText: View {
             utf8Count: text.utf8.count,
             isStreaming: isStreaming)
         let blocks: [HMMarkdownBlock]?
+        // build 136：流式中间版本只写增量环、不写全文缓存（否则长回复每个 flush 的中间文本会把历史消息挤出
+        // 2MB 全文缓存）；收口（isStreaming == false）/ 非流式文本仍按原语义写全文缓存。
+        var streamedOnly = false
         switch mode {
         case .cached:
             blocks = cached
         case .incremental:
-            blocks = cache.incrementalBlocks(for: text) ?? cache.fullBlocks(for: text)
+            if isStreaming {
+                blocks = cache.incrementalBlocks(for: text, storeInFullCache: false) ?? cache.fullBlocks(for: text)
+                streamedOnly = true
+            } else {
+                blocks = cache.incrementalBlocks(for: text) ?? cache.fullBlocks(for: text)
+            }
         case .synchronousFull:
-            blocks = cache.fullBlocks(for: text)
+            if isStreaming {
+                blocks = cache.fullBlocks(for: text, storeInFullCache: false)
+                streamedOnly = true
+            } else {
+                blocks = cache.fullBlocks(for: text)
+            }
         case .background:
             blocks = nil
         }
         // 占位期（blocks == nil）由门控挡住落定通知；blocks 就绪后才允许 onRevealSettled。
         if blocks == nil { settleGate.notePlaceholder() } else { settleGate.noteBlocksReady() }
+        if let resolved = blocks { rememberBlocks(resolved, for: text, streamedOnly: streamedOnly) }
         return blocks
     }
 
-    /// 原渲染路径（blocks 已确定）：渲染项 + 揭示计划 + 当期 reveal 快照。在 body 内同步求值
-    /// （计划与揭示单元的字符口径同源；流式新文本当期进入揭示队列，不等后台解析）。
+    /// 原渲染路径（blocks 已确定，流式尾行 / 排水中的行）：渲染项 + 揭示计划 + 当期 reveal 快照。
+    /// 在 body 内同步求值（计划与揭示单元的字符口径同源；流式新文本当期进入揭示队列，不等后台解析）。
     @ViewBuilder
     private func renderedBlocks(_ blocks: [HMMarkdownBlock]) -> some View {
         let plan = Self.makePlan(from: blocks)
@@ -699,6 +758,9 @@ struct HMMarkdownText: View {
     /// reduceMotion（含「直接显示」档）/ 非尾条（新消息到达）/ 历史 / 消息身份变化 → 立即对齐全文。
     /// 每次 body 同步都传入当前档位速率（build 135：设置修改立即生效，不重置游标 / 首帧基准）。
     private func revealSnapshot(_ plan: RenderPlan) -> RevealSnapshot {
+        // build 136：记录揭示队列已对齐到的文本（`usesSettledFastPath` 用：曾流式行必须等队列对齐到当期
+        // 文本且无未揭示字符才走快速路径；收口同批新增文本 / 原地追加仍走原路径 finish 排水）。
+        renderCache.revealSyncedKey = text
         revealBox.sync(units: plan.units,
                        revealID: revealID,
                        isStreaming: isStreaming,
@@ -777,7 +839,7 @@ struct HMMarkdownText: View {
     /// 已完成或未轮到（后者不会渲染）走普通 Text 路径。
     private func proseView(_ textBlocks: [HMMarkdownBlock], unitID: String, plan: RenderPlan,
                            progress: [String: HMStreamRevealUnitProgress]) -> some View {
-        return HMStreamRevealText(attributed: combinedAttributed(textBlocks),
+        return HMStreamRevealText(attributed: cachedCombined(textBlocks, id: unitID),
                                   lineSpacing: HMChatMetrics.bodyLineSpacing(scale: settings.chatFontScale),
                                   reveal: revealParams(for: unitID, plan: plan, progress: progress))
     }
@@ -840,6 +902,92 @@ struct HMMarkdownText: View {
             }
         }
         return result
+    }
+
+    // MARK: - 已落定 / 非揭示快速路径（build 136）
+
+    /// 已落定快速路径条件：
+    /// - 非流式且揭示状态盒当前没有未揭示字符（历史行 / 排水已结束的曾流式行）；
+    /// - 从未 sync 过揭示队列的纯历史行（revealSyncedKey == nil）→ 直接快速路径；
+    /// - 曾 sync 过的行：只有揭示队列对齐的正是当期 text（revealSyncedKey == text）才走快速路径——
+    ///   收口同批新增文本 / 非流式原地追加（text 变新）仍走 renderedBlocks 原路径，由队列按原来
+    ///   `wasStreaming` 粘性 / finish / 排水语义处理（build 128「收口同批新增不 snap」不变）。
+    /// 流式尾行（isStreaming == true）与仍在逐字排水（revealBox.isRevealing == true）一律走原路径。
+    private var usesSettledFastPath: Bool {
+        guard !isStreaming, !revealBox.isRevealing else { return false }
+        guard let synced = renderCache.revealSyncedKey else { return true }
+        return synced == text
+    }
+
+    /// 非揭示 / 已落定快速路径：不构造揭示单元、不调用 makePlan（不算 charCount / 不查行内字符缓存）、
+    /// 不同步 revealBox；只用按 text 缓存的渲染项渲染（prose 组合文本也走缓存）。
+    /// 分支结构与 renderedBlocks 落定态一致（可揭示块直出 itemView；原子块仍包 HMBlockArrivalFade(arriving: false)），
+    /// 视图身份 / 层级与落定后的原路径相同；落定通知照旧由 notifySettledIfNeeded 门控派发一次。
+    @ViewBuilder
+    private func settledRenderedBlocks(_ blocks: [HMMarkdownBlock]) -> some View {
+        let items = settledRenderItems(blocks)
+        let plan = settledPlan(items)
+        let _ = promoteSettledBlocksIfNeeded(blocks)
+        let _ = notifySettledIfNeeded()
+        VStack(alignment: .leading, spacing: HMChatMetrics.paragraphGap) {
+            ForEach(items) { entry in
+                if entry.item.isRevealable {
+                    itemView(entry, plan: plan, progress: [:])
+                } else {
+                    HMBlockArrivalFade(arriving: false, reduceMotion: effectiveReduceMotion) {
+                        itemView(entry, plan: plan, progress: [:])
+                    }
+                }
+            }
+        }
+    }
+
+    /// 已落定渲染项（按 text 缓存）：只做 `makeRenderItems`（块 → 渲染项），不构造揭示单元、不算字符数。
+    private func settledRenderItems(_ blocks: [HMMarkdownBlock]) -> [RenderEntry] {
+        if renderCache.itemsKey == text { return renderCache.items }
+        let items = Self.makeRenderItems(from: blocks)
+        renderCache.itemsKey = text
+        renderCache.items = items
+        return items
+    }
+
+    /// 已落定快速路径的占位计划：只带渲染项（供 itemView 复用），**不携带任何揭示单元**；
+    /// progress 为空 → revealParams 恒 nil → prose / list / quote 全部走普通 Text（与落定态原路径逐项一致）。
+    private func settledPlan(_ items: [RenderEntry]) -> RenderPlan {
+        RenderPlan(items: items, units: [], startOffsets: [], indexByID: [:])
+    }
+
+    /// 记住当期 blocks（按 text 失效）：快速路径与下一次同文本 body 求值直接复用。
+    /// `streamedOnly`：本次 blocks 是流式中间版本（只进了增量环、没写全文缓存）→ 落定后补写一次全文缓存。
+    private func rememberBlocks(_ blocks: [HMMarkdownBlock], for source: String, streamedOnly: Bool) {
+        renderCache.blocksKey = source
+        renderCache.blocks = blocks
+        renderCache.blocksStreamedOnly = streamedOnly
+        renderCache.promotedKey = nil
+    }
+
+    /// 流式中间版本（未写全文缓存）的行落定后补写一次全文缓存：之后回看 / 重建该行直接命中，
+    /// 不退回冷解析占位（长单段回复检查点仍为初始态时尤其重要）。只写全文缓存，不动增量环。
+    private func promoteSettledBlocksIfNeeded(_ blocks: [HMMarkdownBlock]) {
+        guard renderCache.blocksStreamedOnly, renderCache.promotedKey != text else { return }
+        renderCache.promotedKey = text
+        HMMarkdownBlockCache.shared.promoteBlocksToFullCache(blocks, for: text)
+    }
+
+    /// prose 组合 AttributedString 缓存：key = text + chatFontScale（标题字号随档位）。
+    /// 历史已落定行不再重复 append / 拷贝整段 AttributedString；文本或字号变化才重建。
+    private func cachedCombined(_ textBlocks: [HMMarkdownBlock], id: String) -> AttributedString {
+        let cache = renderCache
+        let scaleBits = Double(settings.chatFontScale).bitPattern
+        if cache.combinedKey != text || cache.combinedScaleBits != scaleBits {
+            cache.combinedKey = text
+            cache.combinedScaleBits = scaleBits
+            cache.combinedByID.removeAll(keepingCapacity: true)
+        }
+        if let hit = cache.combinedByID[id] { return hit }
+        let built = combinedAttributed(textBlocks)
+        cache.combinedByID[id] = built
+        return built
     }
 
     private func headingStyle(_ level: Int) -> HMMarkdownInlineStyle {

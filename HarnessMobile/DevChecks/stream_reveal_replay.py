@@ -1341,6 +1341,126 @@ def main() -> None:
     print("PASS build 135 typewriter speed settings: 4 tiers (12/18/26/instant) -> AppSettings persist -> "
           "HMMarkdownText rate/reduceMotion-effective injection -> settings row after 网页链接")
 
+    # 12) build 136：非揭示 / 已落定行快速路径（不 makePlan / 不构造揭示单元 / 不 sync revealBox；缓存渲染项与
+    #     prose 组合文本）+ 流式中间版本不写全文缓存（防挤兑 2MB 历史缓存；增量环照旧）+ 落定补写 +
+    #     ChatTimelineRenderSnapshot O(1) 索引。既有 build 127/128/130/133/135 断言全部保留在上方。
+    assert "func incrementalBlocks(for text: String, storeInFullCache: Bool = true) -> [HMMarkdownBlock]?" in cache_src
+    assert "func fullBlocks(for text: String, storeInFullCache: Bool = true) -> [HMMarkdownBlock]" in cache_src
+    assert "func promoteBlocksToFullCache(_ blocks: [HMMarkdownBlock], for text: String)" in cache_src
+    assert ("if storeInFullCache {\n"
+            "            cache.setObject(HMMarkdownBlockCacheBox(result: result), forKey: text as NSString, "
+            "cost: text.utf8.count + 64)\n"
+            "        }") in cache_src, "全文缓存写入必须受 storeInFullCache 门控（流式中间版本不写全文缓存）"
+    assert "store(result, for: text, normalized: normalized, storeInFullCache: storeInFullCache)" in cache_src
+    # 快速路径切片：只渲染已缓存的渲染项（空 progress → reveal == nil 普通 Text），不做揭示计划 / 队列同步。
+    fast_block = view_src[view_src.index("private func settledRenderedBlocks"):
+                         view_src.index("private func settledRenderItems")]
+    for forbidden in ("Self.makePlan(", "makePlan(from:", "revealBox.sync(", "revealSnapshot(",
+                      "HMStreamRevealText(", "revealParams(", "HMStreamRevealProse"):
+        assert forbidden not in fast_block, f"已落定快速路径不得执行 {forbidden}"
+    for token in ("if entry.item.isRevealable {",
+                  "itemView(entry, plan: plan, progress: [:])",
+                  "HMBlockArrivalFade(arriving: false, reduceMotion: effectiveReduceMotion)",
+                  "let _ = notifySettledIfNeeded()",
+                  "promoteSettledBlocksIfNeeded(blocks)"):
+        assert token in fast_block, f"已落定快速路径缺少 {token}"
+    for token in ("private var usesSettledFastPath: Bool",
+                  "guard !isStreaming, !revealBox.isRevealing else { return false }",
+                  "guard let synced = renderCache.revealSyncedKey else { return true }",
+                  "return synced == text",
+                  "if usesSettledFastPath {",
+                  "settledRenderedBlocks(blocks)",
+                  "renderCache.revealSyncedKey = text",
+                  "blocks = cache.incrementalBlocks(for: text, storeInFullCache: false) ?? cache.fullBlocks(for: text)",
+                  "blocks = cache.fullBlocks(for: text, storeInFullCache: false)",
+                  "if renderCache.blocksKey == text, let cached = renderCache.blocks {",
+                  "private func cachedCombined(_ textBlocks: [HMMarkdownBlock], id: String) -> AttributedString",
+                  "if cache.combinedKey != text || cache.combinedScaleBits != scaleBits {",
+                  "HMMarkdownBlockCache.shared.promoteBlocksToFullCache(blocks, for: text)",
+                  "return HMStreamRevealText(attributed: cachedCombined(textBlocks, id: unitID),"):
+        assert token in view_src, f"MarkdownView.swift 缺少 build 136 快速路径 / 缓存接线 {token}"
+    assert "HMStreamRevealText(attributed: combinedAttributed(" not in view_src, \
+        "prose 组合文本必须经 cachedCombined 缓存（不直接重建）"
+    # 非揭示快速路径不占据原路径 token：makePlan / revealSnapshot 仍在 renderedBlocks（流式尾行 / 排水用）。
+    assert "let plan = Self.makePlan(from: blocks)" in render_block
+    assert "let snapshot = revealSnapshot(plan)" in render_block
+    # 快照 O(1) 索引（init 一次预计算；既有线性 API / 字段全部保留，后续 UIKit 席位再替换调用点）。
+    support_src = open(os.path.join(HM, "ChatTimelineSupport.swift"), encoding="utf-8").read()
+    for token in ("let lastUserMessageIndex: Int?",
+                  "let lastAssistantMessageIndex: Int?",
+                  "let assistantMessageIndexByTurn: [Int: [UUID: Int]]",
+                  "let lastAssistantReplyIndexByTurn: [Int: Int]",
+                  "lastUserMessageIndex = lastUserIndex",
+                  "lastAssistantMessageIndex = lastAssistantIndex",
+                  "assistantMessageIndexByTurn = assistantIndexByTurn",
+                  "lastAssistantReplyIndexByTurn = lastReplyIndexByTurn",
+                  "assistantIndexByTurn[turn, default: [:]][message.id] = index",
+                  "if !message.text.isEmpty { lastReplyIndexByTurn[turn] = index }",
+                  "func assistantMessageIndex(for id: UUID, turn: Int) -> Int?",
+                  "func assistantMessageIndex(forIDString id: String, turn: Int) -> Int?",
+                  "func lastAssistantReplyIndex(forTurn turn: Int) -> Int?"):
+        assert token in support_src, f"ChatTimelineSupport.swift 缺少 build 136 快照 O(1) 索引 {token}"
+    assert len(support_src.splitlines()) <= MAX_FILE_LINES, \
+        f"ChatTimelineSupport.swift {len(support_src.splitlines())} 行超过 {MAX_FILE_LINES} 上限"
+    assert len(view_src.splitlines()) <= MAX_FILE_LINES
+    assert len(cache_src.splitlines()) <= MAX_FILE_LINES
+    # 缓存防挤兑用例：100 个递增长流式中间版本（storeInFullCache: false）不挤掉历史全文缓存。
+    md_test_src = open(os.path.join(ROOT, "HarnessMobileTests", "HMMarkdownParseTests.swift"),
+                       encoding="utf-8").read()
+    assert md_test_src.count("\n    func test") == 21, \
+        "HMMarkdownParseTests.swift 应为 10 + HMMarkdownBlockCacheTests 11 = 21 例"
+    for token in ("testStreamingIntermediateVersionsDoNotEvictHistoricalFullCache",
+                  "testStreamingFullBlocksStoreFlagAndPromote",
+                  "for index in 0..<100 {",
+                  "cache.incrementalBlocks(for: streamed, storeInFullCache: false)",
+                  "cache.fullBlocks(for: streamed, storeInFullCache: false)",
+                  "XCTAssertNil(cache.cachedBlocks(for: streamed)",
+                  "XCTAssertEqual(cache.cachedBlocks(for: history), historyBlocks"):
+        assert token in md_test_src, f"HMMarkdownParseTests.swift 缺少 build 136 缓存防挤兑用例 {token}"
+    print("PASS build 136 fast path: settled rows skip makePlan / reveal units / revealBox.sync and reuse cached "
+          "items + combined text; streaming intermediates stay out of full cache (ring kept) and are promoted on "
+          "settle; snapshot O(1) indexes; HMMarkdownParseTests 21 cases")
+
+    # 13) build 136 Wave2：revealBox 外部注入（UIKit cell 回收/复用后同一消息复用同一状态盒，流式揭示不重播）。
+    row_view_src = open(os.path.join(HM, "ChatTimelineRowView.swift"), encoding="utf-8").read()
+    disclosure_src = open(os.path.join(HM, "HMChatRowDisclosureStore.swift"), encoding="utf-8").read()
+    for token in ("typealias HMRevealBox = HMStreamRevealBox",
+                  "let externalRevealBox: HMRevealBox?",
+                  "onRevealSettled: (() -> Void)? = nil, externalRevealBox: HMRevealBox? = nil",
+                  "self.externalRevealBox = externalRevealBox",
+                  "_revealBox = State(initialValue: externalRevealBox ?? HMStreamRevealBox())",
+                  "@State private var revealBox: HMStreamRevealBox"):
+        assert token in view_src, f"MarkdownView.swift 缺少 build 136 revealBox 外部注入 {token}"
+    # 外部注入优先：@State 初值取注入盒；仅未注入时内部创建一次（旧路径行为不变）；revealBox 属性名与 .sync 调用字面保留。
+    assert view_src.count("HMStreamRevealBox()") == 1, \
+        "揭示状态盒只应在 HMMarkdownText.init 的 nil 回退分支创建一次（外部注入不新建）"
+    assert view_src.count("revealBox.sync(") == 1 and "revealBox.sync(units: plan.units" in view_src
+    # MessageBubble 只透传注入引用（build 135 断言 HMStreamRevealBox not in MessageBubble.swift 仍成立：经 HMRevealBox 别名），
+    # 自身绝不构造状态盒 / 策略 / 队列。
+    for token in ("private let externalRevealBox: HMRevealBox?",
+                  "externalRevealBox: HMRevealBox? = nil",
+                  "self.externalRevealBox = externalRevealBox",
+                  "onRevealSettled: { revealSettled = true },\n                               externalRevealBox: externalRevealBox)"):
+        assert token in bubble_src, f"MessageBubble.swift 缺少 build 136 revealBox 透传 {token}"
+    assert "HMStreamRevealBox" not in bubble_src and "HMStreamRevealBox(" not in bubble_src, \
+        "MessageBubble 只透传注入引用，不得命名 / 构造揭示状态盒"
+    # 行视图：助手正文按消息 id 从 disclosure 取缓存盒 → MessageBubble（同一消息跨 cell 同一实例）。
+    for token in ("let externalRevealBox: HMStreamRevealBox? = message.role == .assistant && !message.text.isEmpty",
+                  "? disclosure.revealBox(for: message.id.uuidString)",
+                  "externalActivityChoice: disclosure.choiceBinding(for: activityChoiceKey),\n"
+                  "                externalImagesExpanded: disclosure.flagBinding(for: imagesExpandedKey),\n"
+                  "                externalRevealBox: externalRevealBox"):
+        assert token in row_view_src, f"ChatTimelineRowView.swift 缺少 build 136 revealBox 注入 {token}"
+    # 缓存盒引用语义（按消息 id 复用 / 可清理 / reset 清空）；不驱动视图失效（非 @Published）。
+    for token in ("func revealBox(for messageID: String) -> HMStreamRevealBox",
+                  "if let existing = revealBoxes[messageID] { return existing }",
+                  "revealBoxes[messageID] = box",
+                  "func pruneRevealBoxes(keeping messageIDs: Set<String>)",
+                  "revealBoxes.removeAll()"):
+        assert token in disclosure_src, f"HMChatRowDisclosureStore.swift 缺少 revealBox 缓存接口 {token}"
+    print("PASS build 136 revealBox injection: HMMarkdownText @State init from external box (nil -> internal), "
+          "MessageBubble pass-through only, row view caches per message id in HMChatRowDisclosureStore")
+
     print("ALL STREAM REVEAL REPLAY CHECKS PASSED")
 
 

@@ -1,6 +1,6 @@
 # XCTest 基建与第一批纯逻辑单测（task-51）
 
-状态：已落地 `HarnessMobileTests` unhosted 测试 target + **16 个测试文件（280 个用例）**（build 135 口径）+
+状态：已落地 `HarnessMobileTests` unhosted 测试 target + **17 个测试文件（329 个用例）**（build 136 口径）+
 CI 独立 `test` job。本机（Windows）无 swiftc/Xcode，未实际编译；首次编译验证在 CI。
 
 ## 1. 架构决策：unhosted 逻辑测试 target（不依赖 app target）
@@ -31,11 +31,12 @@ arm64/x86_64 runner 均可（测试代码本身不含 NodeMobile 引用）。
 必须重复该核对。参考工程 `_ref/opencode-mobile/ios` 用的是 hosted +
 `@testable import OpenCode`（TCA、无 Node 框架），与本项目约束不同，未照搬。
 
-## 2. 编入测试 target 的 app 源文件闭包（21 个，只读不改）
+## 2. 编入测试 target 的 app 源文件闭包（22 个，只读不改）
 
 | 文件 | 引入原因 / 依赖 |
 | --- | --- |
-| `ChatTimelineWindow.swift` | 被测：窗口状态机。依赖 `HMChatMetrics` |
+| `ChatTimelineWindow.swift` | 被测：窗口状态机（**legacy**：build 136 起默认路径改用 UIKit 列表，该文件仅 `-legacyTimeline` 回退；测试暂留，下一批随 legacy 清理重写/移除）。依赖 `HMChatMetrics` |
+| `HMChatTimelinePolicy.swift` | 被测（build 136 新增）：`HMChatScrollPolicy` 纯状态机与纯几何——`Mode`（following/browsing）、常量 `bottomThreshold=25`/`prefetchLookaheadScreens=2.2`/`prefetchMinInterval=0.35`/`prefetchEmptyBackoff=1.2`/`manualPullThreshold=56`、`Metrics`/`Command`/`ItemRole`/`GapItem`、`handleDragBegan`/`handleScrolled`/`handleSettled`/`handleInsetChanged`/`handleContentApplied`/`resumeFollowFromButton`/`resetForSessionChange`/`notePrefetchStarted`/`notePrefetchCompleted`/`noteUserScrolledUp`/`noteJumpStarted`/`noteJumpEnded`/`noteManualPrefetchRetry`/`noteHistoryReloaded`、静态 `distanceFromBottom`/`bottomOffsetY`/`shortContentTopInset`/`jumpOffsetY`/`topGapForItem`（16/20/24）。仅 `import Foundation`（CGFloat/TimeInterval），不 import SwiftUI/UIKit、不依赖 `ChatMessage`/`ChatMetrics`，自洽 |
 | `ChatMetrics.swift` | `HMChatMetrics.flowGap` 等。依赖 `HMMetrics` |
 | `Theme.swift` | `HMMetrics`/`HMColor`（自洽，SwiftUI+UIKit） |
 | `SessionSearchRules.swift` | 被测：标签/搜索规则（仅 Foundation） |
@@ -59,14 +60,19 @@ arm64/x86_64 runner 均可（测试代码本身不含 NodeMobile 引用）。
 
 注意：`ChatTimelineViewport`/`ChatScrollViewFinder`（UIKit）随
 `ChatTimelineWindow.swift` 一起编译但**不被测试执行**；测试只触碰纯 struct
-`ChatTimelineWindow`（非 `@MainActor`）。全部测试方法均非隔离上下文，无需
-`@MainActor`；未使用 `@testable import`（同 module 直接编译，internal 可见）。
+`ChatTimelineWindow`（非 `@MainActor`）。`ChatTimelineWindow.swift` 与
+`ChatTimelineWindowTests.swift` 自 build 136 起为 legacy 暂留（新默认路径是 UIKit
+`HMChatListViewController` + `HMChatScrollPolicy`；`HMChatTimelinePolicy.swift` 为
+新路径纯逻辑，入闭包；legacy 代码/旧测试下一批清理，期间两份并存）。全部测试方法
+均非隔离上下文，无需 `@MainActor`；未使用 `@testable import`（同 module 直接编译，
+internal 可见）。
 
-## 3. 测试清单（16 文件 / 280 用例）
+## 3. 测试清单（17 文件 / 329 用例）
 
 | 文件 | 用例数 | 覆盖点 |
 | --- | --- | --- |
-| `ChatTimelineWindowTests.swift` | 22 | `back` 默认/加权边界；`range` 空/新窗尾窗回退/会话不匹配/首 ID 消失回退；`hold` 非法下标/空表幂等；`isAtHead`；`focus` 中段有界窗/贴尾/非法；`expandUp` 只向上/守卫；`expandDown` 分段到尾后停止；`trimTail`/`trimHead` 48 行上限与幂等；裁剪后再展开回尾 |
+| `ChatTimelineWindowTests.swift` | 22 | **legacy 暂留（build 136）**：`back` 默认/加权边界；`range` 空/新窗尾窗回退/会话不匹配/首 ID 消失回退；`hold` 非法下标/空表幂等；`isAtHead`；`focus` 中段有界窗/贴尾/非法；`expandUp` 只向上/守卫；`expandDown` 分段到尾后停止；`trimTail`/`trimHead` 48 行上限与幂等；裁剪后再展开回尾 |
+| `HMChatTimelinePolicyTests.swift` | 47 | **build 136 新增**：默认值/阈值；`handleDragBegan` 立即 browsing 并清错误暂停/空页连击；真实上滑出 25pt 才离开跟随并武装、阈值内/程序化滚动不离开；browsing 向下滚到底或停稳在底恢复 following 与 pin、高于阈值保持 browsing；`isJumping` 不翻转；inset 变化/`handleContentApplied`（following→pin、browsing 交容器 `anchorDelta`）；停稳在顶无手势可预取；跟随/未武装/预取开关/边界（含 insetTop）/0.35s 节流/空页 1.2s 退避/连续 2 空页暂停/新拖动清暂停/成功页复位/错误停自动/`hasMore=false` 停；56pt 下拉武装/不回跟随/松手复位/合成回调保持/成功保留到松手；回底按钮恢复；`resetForSessionChange` 清全部（含 reachedOldest）；手动重试/历史刷新清理；跳转 helper 与 `distanceFromBottom`/`bottomOffsetY`/`shortContentTopInset`/`jumpOffsetY`/`topGapForItem`（16/20/24、首末/越界/空/nil） |
 | `SessionSearchRulesTests.swift` | 16 | 作用域命名/可置顶判定；标签中英文逗号/空白/`#` 前缀/大小写去重保序；搜索 `#tag` AND + 自由词 AND、大小写不敏感、标题/预览/工作区/标签四字段 |
 | `AIHubCryptoTests.swift` | 19 | hex/base64/base64url 严格编解码（字母表混用/padding/余 1/空串）；HKDF 确定性与 salt 敏感；AES-GCM roundtrip/错 AAD/篡改/长度校验；规范串固定向量；HMAC 签名验证与拒绝；upBody 精确字节；AAD 串 |
 | `AIHubPairingInviteTests.swift` | 17 | 基址规范化（trim/尾斜杠/部署前缀/scheme 小写/拒绝 user/query/fragment/非 http）；hostPort 展示含 IPv6；配对解析候选优先级 lan→direct→ipv6→relay→cloudflare、去重、标签；dshpair://v1 与原始 JSON 等价；默认名；relayUrl 单数优先；description 不泄露票据；8 类错误精确分类 |
@@ -77,13 +83,13 @@ arm64/x86_64 runner 均可（测试代码本身不含 NodeMobile 引用）。
 | `HMStreamRevealPolicyTests.swift` | 28 | **build 134 由 HMStreamRevealTests 拆出；build 135 扩展**：常量（`baseRate=18` 匀速、`rateCeiling=30`、`maxCharsPerFrame=1`、`maxCarry=0.999`、`maxStep=0.1`、`resumeGap=0.5`、`hardBacklogLimit=20_000`、`hardLag=600`；删 maxRate/maxLag/drainTarget/drainMaxRate/attach*）；首帧基准/首次观察从 0/restart/历史·reduceMotion·换消息 snap；快流（100cps×5s 与 ×130s）每帧 delta∈{0,1}；排水 `drainRate==baseRate` 每帧 ≤1；零积压 idle；低帧率 8.3fps 每帧 1 字；长流 revealed=2339 后排水 17767 帧（≈592s<600s）不提前 snap；`hardLag` 600 仅排水起算；25k 极端 snap；snap 不重播；resume 首帧基准；**build 135 新增 5 例**：慢/标准/快档运行时速率节奏与每帧 ≤1、标准档等同旧默认、快档低帧率仍 ≤1、排水使用所选档位速率、运行中改档不跳变 |
 | `HMStreamRevealQueueTests.swift` | 20 | **build 134 由 HMStreamRevealTests 拆出**：多 prose/列表逐行/引用顺序揭示、原子块轮到才出、新块到达保留进度、跨块排水每帧 ≤1、全局 backlog、0 字单元、重分类锚定（保留/回落/中段/缩短）、snap 各态、短单段回归、两拍 sync 粘性 `wasStreaming` 仍排水不 snap、box settledEdge、noteDisappear 仅当前单元 |
 | `HMStreamRevealBoxTests.swift` | 10 | **build 134 由 HMStreamRevealTests 拆出；build 135 扩展**：`HMStreamRevealBox` 生命周期/首帧/新目标 restart/排水完成 isRevealing=false/`snapAll` settledEdge/body snap（reduceMotion/非尾条）settledEdge/`noteDisappear` 仅 snap 当前单元；**build 135 新增**：box sync 运行时 rate 默认 standard、旧单目标 API 默认 rate、直接显示档走 reduceMotion snap 不逐字；`HMStreamRevealPrefix.length` clamp 与 `HMStreamRevealPrefixCache` grapheme 切片/文本变化重建/空文本 |
-| `HMMarkdownParseTests.swift` | 19 | **build 130 新增**（HMStreamRevealTests 50 例语义/数量不变）：`HMMarkdownParseTests` 10 例 —— 归一化（CRLF/CR → LF，与 LF 文本解析一致）；块解析回归（标题/引用/围栏 swift+js/未闭合围栏/分隔线/嵌套列表层级/有序 `1)`/任务三项/列表续行/段落合并/标题需空白与 7 个 `#`/表格与 `\|`/偶数反斜杠列分隔/缺列补空）；检查点边界（末行可变不记录：`p1\n\np2`=0、`p1\n\np2\n`=line2/off4/[p1]、`第一段。…` off14、`## Hi\n`=0、`## Hi\n\n`=1、引用末行=0；列表空行保留 listIndents=[0]/level0 且续解析 2 级缩进正确；未闭合围栏回退 line2/off4、未闭合表格回退 line2/off7 且补行后成表、已闭合围栏后空行 line5/off17；EOF 截断引用 `> 引用一\n` 检查点 0 且续上后合并为一个引用块）；语料 33 条 × 每个前缀切分续解析 == 整段 parse（并再续仍等价）；逐字符流式追加链 == 整段（两条长流式样本）；`parseMode` 策略（cached / resumable 增量不看大小 / initial 仅流式同步整段 / 冷文本 ≤3000 同步 / >3000 后台）与上限区间；复核 P2 新增 2 例（属 HMMarkdownBlockCacheTests，该类共 9 例）：`testCanonicalEquivalentPrefixIsNotATextBytePrefix`（NFC/NFD 规范等价但 UTF-8 字节前缀不成立 → 不命中、不续解析、整段 parse 正确；反向同理）、`testEmptyRecordIgnoredAndInitialCheckpointDoesNotBypassBackground`（空记录不命中；「好的」是长回复字节前缀但检查点为初始态 → 非流式 parseMode == .background、流式 .synchronousFull）。`HMMarkdownBlockCacheTests` 9 例 —— 全文命中；增量需前缀前驱（`incrementalBlocks` nil / `canResumeIncrementally` false）；追加增量 == 整段 parse（中文多段）；替换文本回退整段；逐字符走 cache 追加链 == 整段；增量环淘汰（8 条只留最近 6 条：#0/#1 不可续、#7 可续）；后台冷解析（async）落缓存并喂增量链 |
+| `HMMarkdownParseTests.swift` | 21 | **build 130 新增 19 例；build 136 +2（缓存防挤兑）**：`HMMarkdownParseTests` 10 例 —— 归一化（CRLF/CR → LF，与 LF 文本解析一致）；块解析回归（标题/引用/围栏 swift+js/未闭合围栏/分隔线/嵌套列表层级/有序 `1)`/任务三项/列表续行/段落合并/标题需空白与 7 个 `#`/表格与 `\|`/偶数反斜杠列分隔/缺列补空）；检查点边界（末行可变不记录：`p1\n\np2`=0、`p1\n\np2\n`=line2/off4/[p1]、`第一段。…` off14、`## Hi\n`=0、`## Hi\n\n`=1、引用末行=0；列表空行保留 listIndents=[0]/level0 且续解析 2 级缩进正确；未闭合围栏回退 line2/off4、未闭合表格回退 line2/off7 且补行后成表、已闭合围栏后空行 line5/off17；EOF 截断引用 `> 引用一\n` 检查点 0 且续上后合并为一个引用块）；语料 33 条 × 每个前缀切分续解析 == 整段 parse（并再续仍等价）；逐字符流式追加链 == 整段（两条长流式样本）；`parseMode` 策略（cached / resumable 增量不看大小 / initial 仅流式同步整段 / 冷文本 ≤3000 同步 / >3000 后台）与上限区间；复核 P2 新增 2 例（属 HMMarkdownBlockCacheTests，build 130 时该类共 9 例；build 136 后 11 例）：`testCanonicalEquivalentPrefixIsNotATextBytePrefix`（NFC/NFD 规范等价但 UTF-8 字节前缀不成立 → 不命中、不续解析、整段 parse 正确；反向同理）、`testEmptyRecordIgnoredAndInitialCheckpointDoesNotBypassBackground`（空记录不命中；「好的」是长回复字节前缀但检查点为初始态 → 非流式 parseMode == .background、流式 .synchronousFull）。`HMMarkdownBlockCacheTests` **11** 例（build 130 9 例 + build 136 2 例）—— 全文命中；增量需前缀前驱（`incrementalBlocks` nil / `canResumeIncrementally` false）；追加增量 == 整段 parse（中文多段）；替换文本回退整段；逐字符走 cache 追加链 == 整段；增量环淘汰（8 条只留最近 6 条：#0/#1 不可续、#7 可续）；后台冷解析（async）落缓存并喂增量链；**build 136**：`testStreamingIntermediateVersionsDoNotEvictHistoricalFullCache`（100 个递增流式中间版本 `storeInFullCache: false` 只写增量环、不写全文缓存 → 不挤掉已落定历史长文本；收口版本仍写全文缓存）、`testStreamingFullBlocksStoreFlagAndPromote`（`fullBlocks`/`incrementalBlocks` 的 `storeInFullCache` flag 语义 + `promoteBlocksToFullCache` 落定补写） |
 | `AIHubQueueRulesTests.swift` | 14 | **build 133 新增**：`parseItems` 兼容插件 `queueItems` 形状（queued/steering、source.rpcId 的 `mobile:` 前缀、显式 clientMessageId、message.clientMessageId）；多 text 块换行拼接、字符串 content、图片/其他块（不可编辑、`图片 ×n`/`附件消息` 预览）、照片说明哨兵行剥离；坏行/未知 placement/空 id 跳过且不编造、非对象块按 Swift JSONObject cast 语义跳过（与 replay 镜像一致）；`normalizedClientMessageID` trim/前缀/空；`reconcile`：仅 queued 进排队条且仅 queued 消费本地乐观项（steering 不消费）、宿主顺序保序 + 重复 item id 去重、空帧清队列不消费、端到端解析+对账；`queue/update` body：edit `{kind, content:[{type:text,text}]}`、remove/steer `{kind}`、`isAllowed` 矩阵（含图/steering 不可 edit 或 steer）、displayName；`AIHubQueuedMessage` 相等性/Identifiable |
 | `HMSessionDeepLinkTests.swift` | 23 | **build 134 新增**：合法（普通/UUID/percent-encoded/UTF-8/空白 trim）；非法/缺失（空 id、缺 id、无 `=`、其它 scheme/host、空 authority、子路径、query 名大小写敏感、额外 query/fragment、first-wins、`+` 字面量）；`makeURL` 规范/编码/roundtrip/trim+blank 拒绝/常量契约 |
 | `AIHubGoalRulesTests.swift` | 26 | **build 135 新增**：parseGoal 嵌套/扁平/complete/缺字段；parseTodos 过滤非法项与 null；parseActionGoalResponse 归一 GoalView/clear/complete；parseProjectionFrame 保留 seq+whole values、拒绝畸形/负 seq；状态机：SSE 整帧覆盖+null 覆盖、旧 seq 丢弃/等 seq 幂等、它会话/畸形忽略、切会话清旧投影并报告清除、stats 基线仅在无更新帧时应用（请求期间 SSE 推进则丢弃、seq 未变后应用）、动作响应仅无新帧时生效（期间投影帧则忽略）、clear 置 nil 与在途令牌守卫；actionBody pause/resume/clear 与 edit trim、非法输入拒绝；失败分类按 error.code/状态兜底/Error 值；错误文案与刷新策略；cursorAdvancingSeq 排除 session/projection |
 | `TypewriterSpeedTests.swift` | 5 | **build 135 新增**：默认 standard 与四档 picker 顺序；档位速率映射（12/18/26/instant nil）；速率单调且满足 30fps 每帧 ≤1 字；每档经 defaultsKey 持久化/恢复；缺失或非法存储值回退 standard |
 
-> 合计（build 135）：**16 文件 / 280 用例** = HMStreamReveal 三文件 58（Policy 28 + Queue 20 + Box 10）+ TypewriterSpeed 5 + AIHubGoalRules 26 + 其余 12 文件 191。
+> 合计（build 136）：**17 文件 / 329 用例** = HMChatTimelinePolicyTests 47（新）+ HMStreamReveal 三文件 58（Policy 28 + Queue 20 + Box 10）+ TypewriterSpeed 5 + AIHubGoalRules 26 + HMMarkdownParseTests 21（+2）+ ChatTimelineWindowTests 22（legacy 暂留）+ 其余 10 文件 150。
 
 断言口径：边界值、空输入、非法输入、幂等/等价、精确错误枚举；固定密码学向量
 （SHA256("x)、base64url(0xAB×32)）已用本地 Python hashlib/base64 复核。
@@ -113,7 +119,7 @@ xcodebuild test \
 ## 5. XcodeGen 配置要点（project.yml）
 
 - `targets.HarnessMobileTests`：`type: bundle.unit-test`、`platform: iOS`；
-  `sources` = `HarnessMobileTests/` + §2 的 21 个 app 文件（单文件 path，默认
+  `sources` = `HarnessMobileTests/` + §2 的 22 个 app 文件（单文件 path，默认
   sources build phase）。无 `dependencies` → XcodeGen 不设置 `TEST_HOST`/
   `BUNDLE_LOADER`，即 unhosted。`GENERATE_INFOPLIST_FILE: YES`（无需手写 plist）。
 - 顶层 `schemes.HarnessMobileTests`：`build.targets: {HarnessMobileTests: all}`，
@@ -186,6 +192,8 @@ xcodebuild test \
 
 10. **build 135（Goal/Todo 投影 + 权限/归档/运行环 + 滚动无缝 + 性能 + 打字机设置）**：`AIHubGoalRules.swift`（Goal/Todo 投影 + `/session/goal` 动作纯逻辑，26 用例）与 `TypewriterSpeed.swift`（四档 12/18/26/instant，5 用例）入闭包（21 个 App 源、16 测试文件、280 用例）；SSE `session/projection` 接入、`cursorAdvancingSeq` 游标排除、`RemoteConversationStore+Goal`/`+PermissionRecovery`、`RemoteChatView` 权限恢复状态机、`RemoteConnectionState` live 运行覆盖/归档韧性、`HMHalfDrawerContainer` 性能、`ComposerAttachmentSheet`/`RemoteNetworkLinesSheet` UI 均依赖 store/SSE/SwiftUI，未编入 unhosted target，由 replay 源码不变量 + CI/真机覆盖；5 个新 replay（3 套权限/归档/运行环 + 2 套 Goal/性能：`goal_projection_replay.py` 136 checks / `permission_recovery_replay.py` 91 / `session_running_sync_replay.py` 67 / `archived_list_resilience_replay.py` 75 / `perf_drawer_sheet_replay.py` 130 assertions）为本地/门禁手跑，不在 unhosted target 也不在 CI；官方插件契约（`session/projection`、`/session/goal` 的 action/ref/error.code、无 complete）按只读校验纳入 replay，不改插件。
 
+11. **build 136（UIKit 时间线 + 行状态外置 + Markdown 快路径/缓存防挤兑）**：`HMChatTimelinePolicy.swift`（`HMChatScrollPolicy` 纯状态机 + 纯几何，47 用例）入闭包（**22 个 App 源、17 测试文件、329 用例**）；`ChatTimelineWindow.swift` 与 `ChatTimelineWindowTests.swift`（22 例）为 legacy 暂留（新默认路径不再使用该窗口，仅 `-legacyTimeline` 回退；下一批清理时移除/改写）；`ChatTimelineRowView`/`ChatView+UIKitTimeline`/`HMChatHostingCell`/`HMChatListViewController`(+Anchoring/+ScrollEngine)/`HMChatRowDisclosureStore`/`HMChatTimelineListBridge` 依赖 SwiftUI/UIKit 视图与 store/SSE，不属纯逻辑闭包、未入 unhosted target，由 `check.py` + replay 源码不变量（`stream_reveal_replay` build 136 两组：快速路径/revealBox 注入）+ CI/真机覆盖；`MarkdownView` 已落定快速路径 / `RenderCache` / `HMMarkdownBlockCache` 的 `storeInFullCache`/`promoteBlocksToFullCache` 新增 `HMMarkdownParseTests` 2 例（缓存防挤兑）后 21 例；`ChatTimelineRenderSnapshot` O(1) 索引与 `processActivityRevision` 由 `stream_reveal_replay.py` 源码不变量断言（`ChatTimelineSupport` 随 legacy 测试闭包编译）。rich row `ConversationRowHost` 流式 revealBox 未注入、idle repaint 仅跳过 presenting sheet 为已知遗留。
+
 ## 9. 首次 CI 失败可能点与排查
 
 | 风险 | 现象 | 排查 |
@@ -196,7 +204,8 @@ xcodebuild test \
 | XcodeGen 版本差异 | generate 报 unknown key/scheme 缺失 | 看 xcodegen --version；对照 ProjectSpec.md |
 | 断言失败 | Failing tests 列表 | 断言含精确期望值；窗口逻辑可对照 timeline_window_replay.py |
 
-另注：本地 `check.py --root .` 当前基线为 PASS（build 135 工作树 **198** 个 Swift 文件 =
-**182** App + **16** Test，即 198 = 182 + 16；JS/JSON/YAML 全部通过，0 FAIL）；测试目标闭包源 **21** 个 App 文件（原 19 +
-`AIHubGoalRules.swift`、`TypewriterSpeed.swift`）；16 文件 **280** 用例；新增 `AIHubGoalRules.swift`、`AIHubGoalRulesTests.swift`、
-`TypewriterSpeed.swift`、`TypewriterSpeedTests.swift` 后仍为 PASS。CI 仍只跑 `check.py` + `xcodebuild test`；12 套 Python replay 为本地/门禁手跑。
+另注：本地 `check.py --root .` 当前基线为 PASS（build 136 工作树 **208** 个 Swift 文件 =
+**191** App + **17** Test，即 208 = 191 + 17；JS/JSON/YAML 全部通过，0 FAIL）；测试目标闭包源 **22** 个 App 文件（原 21 +
+`HMChatTimelinePolicy.swift`）；17 文件 **329** 用例（+`HMChatTimelinePolicyTests.swift` 47 + `HMMarkdownParseTests` 21）；
+新增 `HMChatTimelinePolicy.swift`、`HMChatTimelinePolicyTests.swift` 后仍为 PASS。CI 仍只跑 `check.py` + `xcodebuild test`；
+12 套 Python replay 为本地/门禁手跑（build 136 工作树：11 套通过，`queue_actions_replay.py` 仅 build 号/文档口径断言待 lead 同步为 136）。

@@ -17,6 +17,8 @@ struct ConversationRowView: View {
     var artifactInfoLoader: ArtifactRemoteInfoLoader? = nil
     var artifactDownloader: ArtifactRemoteDownloader? = nil
     var assistantFooter: HMAssistantTurnFooterConfig? = nil
+    /// build 136：用户多图网格展开外置（nil = 内部 `@State`，旧调用不变）。
+    var externalImagesExpanded: Binding<Bool>? = nil
     @EnvironmentObject private var settings: AppSettings
 
     var body: some View {
@@ -31,7 +33,8 @@ struct ConversationRowView: View {
                                        onLoadStepDetail: onLoadStepDetail,
                                        artifactInfoLoader: artifactInfoLoader,
                                        artifactDownloader: artifactDownloader,
-                                       assistantFooter: assistantFooter)
+                                       assistantFooter: assistantFooter,
+                                       externalImagesExpanded: externalImagesExpanded)
                 .environmentObject(settings)
         case .system(let system):
             ConversationSystemRowView(row: system)
@@ -51,6 +54,9 @@ struct ConversationRowHost: View {
     let artifactInfoLoader: ArtifactRemoteInfoLoader?
     let artifactDownloader: ArtifactRemoteDownloader?
     let assistantFooter: HMAssistantTurnFooterConfig?
+    /// build 136：行内展开状态外置（nil = 旧行为，用内部 `@State`）。
+    private let externalActivityChoice: Binding<Bool?>?
+    private let externalImagesExpanded: Binding<Bool>?
     @State private var activityChoice: Bool? = nil
 
     init(row: ConversationRow,
@@ -61,7 +67,9 @@ struct ConversationRowHost: View {
          onLoadStepDetail: ((ConversationActivityStep) -> Void)? = nil,
          artifactInfoLoader: ArtifactRemoteInfoLoader? = nil,
          artifactDownloader: ArtifactRemoteDownloader? = nil,
-         assistantFooter: HMAssistantTurnFooterConfig? = nil) {
+         assistantFooter: HMAssistantTurnFooterConfig? = nil,
+         externalActivityChoice: Binding<Bool?>? = nil,
+         externalImagesExpanded: Binding<Bool>? = nil) {
         self.row = row
         self.activityBackend = activityBackend
         self.activityTimingText = activityTimingText
@@ -71,11 +79,13 @@ struct ConversationRowHost: View {
         self.artifactInfoLoader = artifactInfoLoader
         self.artifactDownloader = artifactDownloader
         self.assistantFooter = assistantFooter
+        self.externalActivityChoice = externalActivityChoice
+        self.externalImagesExpanded = externalImagesExpanded
     }
 
     var body: some View {
         ConversationRowView(row: row,
-                            activityChoice: $activityChoice,
+                            activityChoice: externalActivityChoice ?? $activityChoice,
                             activityBackend: activityBackend,
                             activityTimingText: activityTimingText,
                             waitingApproval: waitingApproval,
@@ -83,7 +93,8 @@ struct ConversationRowHost: View {
                             onLoadStepDetail: onLoadStepDetail,
                             artifactInfoLoader: artifactInfoLoader,
                             artifactDownloader: artifactDownloader,
-                            assistantFooter: assistantFooter)
+                            assistantFooter: assistantFooter,
+                            externalImagesExpanded: externalImagesExpanded)
     }
 }
 
@@ -133,9 +144,20 @@ private struct ConversationMessageRowView: View {
     var artifactInfoLoader: ArtifactRemoteInfoLoader? = nil
     var artifactDownloader: ArtifactRemoteDownloader? = nil
     var assistantFooter: HMAssistantTurnFooterConfig? = nil
+    /// build 136：用户多图网格展开外置（nil = 内部 `@State`，旧调用不变）。
+    var externalImagesExpanded: Binding<Bool>? = nil
     @EnvironmentObject private var settings: AppSettings
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var imagesExpanded = false
+    @State private var internalImagesExpanded = false
+
+    /// 图片网格展开：外部绑定优先，否则内部 `@State`（旧路径）。
+    private var imagesExpanded: Bool {
+        get { externalImagesExpanded?.wrappedValue ?? internalImagesExpanded }
+        nonmutating set {
+            if let externalImagesExpanded { externalImagesExpanded.wrappedValue = newValue }
+            else { internalImagesExpanded = newValue }
+        }
+    }
 
     private let gridThumbSize: CGFloat = 80
     private let gridSpacing: CGFloat = 6

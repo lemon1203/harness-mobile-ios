@@ -9,11 +9,14 @@ import SwiftUI
 struct ChatRemoteOlderHistoryBar<Store: ConversationStoreProtocol>: View {
     @ObservedObject var store: Store
     let pullArmed: Bool
+    /// 显式翻页 store（远程）显示小号手动按钮；本机自动预取沿用旧的透明占位（保持既有视觉）。
+    let showsManualLoad: Bool
     let onLoad: () -> Void
 
-    init(store: Store, pullArmed: Bool, onLoad: @escaping () -> Void) {
+    init(store: Store, pullArmed: Bool, showsManualLoad: Bool = true, onLoad: @escaping () -> Void) {
         _store = ObservedObject(wrappedValue: store)
         self.pullArmed = pullArmed
+        self.showsManualLoad = showsManualLoad
         self.onLoad = onLoad
     }
 
@@ -26,7 +29,11 @@ struct ChatRemoteOlderHistoryBar<Store: ConversationStoreProtocol>: View {
             } else if !store.isReady || store.messages.isEmpty {
                 EmptyView()
             } else if store.hasMoreHistory {
-                if pullArmed {
+                if !showsManualLoad {
+                    Color.clear
+                        .frame(maxWidth: .infinity, minHeight: 32)
+                        .accessibilityHidden(true)
+                } else if pullArmed {
                     armedRow
                 } else {
                     loadButton
