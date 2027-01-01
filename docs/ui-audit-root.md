@@ -1,5 +1,8 @@
 # UI 统一审计 B：根页 / 抽屉 / 会话列表本机 vs 远程差异清单与布局建议
 
+> 历史审计稿（build 107 基线）：行号/文件名可能已随后续拆分/删除漂移；当前事实以 `docs/ui-unification-audit.md` v1.13 与 `docs/source-map.md` 为准。
+
+
 - 审计人：`frontend-ios-2`（只读代码审计，未改任何业务代码）
 - 日期：2026-12-30
 - 基线：build 107（`62c65bb`；`README.md:9,11,150`；含「根页运行中会话转圈从行尾移到标题前 14pt 槽」修复，见 `HMDrawerRowView.swift:23-49,93-99,117-132` 与 `README.md:11` ⑦）

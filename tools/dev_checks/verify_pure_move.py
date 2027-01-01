@@ -188,6 +188,12 @@ def main() -> int:
         m = _TOP_TYPE.match(line)
         if m:
             expected_owners.add(m.group(1))
+    # 纯 extension 文件（如 ChatView+Composer.swift）的拆分：结果文件仍扩展基线里已有的同类型。
+    # 把基线中的 extension 头所有者一并视为合法 owner；多重集/顺序/import 校验不变。
+    for line in base_lines:
+        hm = _EXT_HEADER.match(line.strip())
+        if hm:
+            expected_owners.add(hm.group("owner"))
 
     errors: list[str] = []
     base_seq, base_modules = analyze(original, base_text, expected_owners, errors)

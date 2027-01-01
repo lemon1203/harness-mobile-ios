@@ -55,6 +55,9 @@ struct ContentView: View {
     @State private var remoteRestoreInFlight = false
     /// 通知点击直达会话（冷启动/前台）的在途导航：恢复完成前同样不先画欢迎草稿页。
     @State private var destinationRestoreInFlight = false
+    /// 深链（Bark 通知点击 harnessmobile://session?id=…）解析出的待跳转会话：冷启动 URL 可能先于
+    /// 引擎/档案就绪到达，先挂起，待 engineReady 后消费（与 pendingNotificationTap 同拍）。
+    @State private var pendingDeepLinkSessionID: String?
     @State private var localNavigationInFlight = false
     @State private var localNavigationToken = 0
     @State private var localDraftInFlight = false
@@ -206,7 +209,8 @@ struct ContentView: View {
         selectedSource = .remote(profileID: profileID)
         let state = registry.state(for: profileID)
         Task { @MainActor in
-            defer { destinationRestoreInFlight = false }
+            // 只有最新导航能清在途标记：被更新导航（深链/另一次点击）取代的旧任务不得提前放开启动门控。
+            defer { if navToken == localNavigationToken { destinationRestoreInFlight = false } }
             await ensureLoaded(profile: profile)
             await autoSelectHandled(profileID: profile.id)
             guard !Task.isCancelled else { endLocalNavigation(navToken); return }
@@ -216,9 +220,98 @@ struct ContentView: View {
                 showLocalDraft(navigationToken: navToken)
                 return
             }
+            guard navToken == localNavigationToken else { return }
             endLocalNavigation(navToken)
             selectRemoteSession(profile: profile, row: row)
         }
+    }
+
+    // MARK: - 会话深链（Bark 通知点击 harnessmobile://session?id=…）
+
+    /// 收到外部 URL（`.onOpenURL`）：仅认 `harnessmobile://session?id=<sessionID>`，其余 URL 直接忽略（App 照常打开）。
+    /// 引擎/档案未就绪时先挂起 sessionID，待 `engineReady` 后消费；已就绪则立即定位并跳转。
+    @MainActor
+    private func handleIncomingDeepLink(_ url: URL) {
+        guard let sessionID = HMSessionDeepLink.sessionID(from: url) else { return }
+        // 深链是此刻最新的显式导航意图：清掉可能挂起的通知点击，避免稍后反向覆盖（engineReady 后以深链为准）。
+        if taskNotifications.hasPendingTapRequest { _ = taskNotifications.consumePendingTapRequest() }
+        didAttemptRestore = true
+        destinationRestoreInFlight = true
+        guard engineReady else {
+            pendingDeepLinkSessionID = sessionID
+            return
+        }
+        pendingDeepLinkSessionID = nil
+        openSessionDeepLinkDestination(sessionID: sessionID)
+    }
+
+    /// 消费挂起的深链（与 pendingNotificationTap 同拍：onAppear / engineReady / chat.isReady 都会尝试）。
+    @discardableResult
+    @MainActor
+    private func handlePendingDeepLinkIfNeeded() -> Bool {
+        guard engineReady, let sessionID = pendingDeepLinkSessionID else { return false }
+        pendingDeepLinkSessionID = nil
+        // 与深链同时挂起的通知点击不再重复导航：本次以深链为准，避免两个导航任务互相覆盖。
+        if taskNotifications.hasPendingTapRequest { _ = taskNotifications.consumePendingTapRequest() }
+        openSessionDeepLinkDestination(sessionID: sessionID)
+        return true
+    }
+
+    /// 深链导航：先按 sessionID 在远程档案中定位归属，再复用通知点击的直达路由（openRemoteNotificationDestination）。
+    /// 找不到匹配档案/会话时安全降级：冷启动落本地草稿页退出启动态；前台已有会话/草稿则保持原页面，不弹错误。
+    @MainActor
+    private func openSessionDeepLinkDestination(sessionID: String) {
+        didAttemptRestore = true
+        destinationRestoreInFlight = true
+        let navToken = beginLocalNavigation()
+        cancelScheduledDrawerClose()
+        Task { @MainActor in
+            defer { if navToken == localNavigationToken { destinationRestoreInFlight = false } }
+            let profileID = await resolveDeepLinkProfileID(sessionID: sessionID)
+            guard !Task.isCancelled, navToken == localNavigationToken else { return }
+            guard let profileID else {
+                if activeChat == nil, remoteDraftRequest == nil {
+                    showLocalDraft(navigationToken: navToken)
+                } else {
+                    endLocalNavigation(navToken)
+                }
+                return
+            }
+            openRemoteNotificationDestination(profileID: profileID, sessionID: sessionID)
+        }
+    }
+
+    /// 深链定位顺序：当前选中的远程电脑优先（用户最可能在那台电脑上），其余按档案顺序。
+    private func orderedDeepLinkProfiles() -> [ConnectionProfile] {
+        let profiles = registry.profiles
+        guard case .remote(let selectedID) = selectedSource,
+              let selected = profiles.first(where: { $0.id == selectedID }) else { return profiles }
+        return [selected] + profiles.filter { $0.id != selectedID }
+    }
+
+    /// 深链只带 sessionID（不带 profileID）：在已配对远程电脑中定位会话归属。
+    /// 先查已加载列表（零网络）；未命中再逐台 `ensureLoaded`（跳过未配对/需修复，命中即停，避免无谓加载）。
+    /// 找不到返回 nil，由调用方降级；多台电脑同 id 时取优先级最高者。
+    /// 本批 Bark 桥只推远程会话（sessionID 属于远程电脑 DSH），本机会话不走深链，未匹配按降级处理。
+    @MainActor
+    private func resolveDeepLinkProfileID(sessionID: String) async -> UUID? {
+        let profiles = orderedDeepLinkProfiles()
+        for profile in profiles {
+            let state = registry.state(for: profile.id)
+            guard state.status == .online, !state.needsRepair,
+                  state.sessions.contains(where: { $0.id == sessionID }) else { continue }
+            return profile.id
+        }
+        for profile in profiles {
+            let state = registry.state(for: profile.id)
+            guard !state.needsRepair, state.status != .unpaired else { continue }
+            await ensureLoaded(profile: profile)
+            guard !Task.isCancelled else { return nil }
+            guard state.status == .online, !state.needsRepair,
+                  state.sessions.contains(where: { $0.id == sessionID }) else { continue }
+            return profile.id
+        }
+        return nil
     }
 
     private func handleLocalSendingChange(from oldValue: Bool, to newValue: Bool) {
@@ -362,14 +455,17 @@ struct ContentView: View {
             selectedSource = HMRootSourcePersistence.load(validProfileIDs: Set(registry.profiles.map(\.id)))
             Task { @MainActor in await taskNotifications.refreshPermission() }
             syncVisibleNotificationDestination()
-            if taskNotifications.hasPendingTapRequest {
-                didAttemptRestore = true
-                // 与恢复门控同拍：引擎未就绪时 handlePending... 会直接返回，先置在途标记，
-                // 避免 engineReady 变 true 前的那一帧被判定为「无恢复」而先挂容器/草稿页。
-                destinationRestoreInFlight = true
-                _ = handlePendingNotificationTapIfNeeded()
-            } else {
-                prepareRestoreIfNeeded()
+            // 深链（onOpenURL 早于 onAppear 到达）优先：engineReady 未就绪时保留 pending，不先恢复上次会话。
+            if !handlePendingDeepLinkIfNeeded() {
+                if taskNotifications.hasPendingTapRequest {
+                    didAttemptRestore = true
+                    // 与恢复门控同拍：引擎未就绪时 handlePending... 会直接返回，先置在途标记，
+                    // 避免 engineReady 变 true 前的那一帧被判定为「无恢复」而先挂容器/草稿页。
+                    destinationRestoreInFlight = true
+                    _ = handlePendingNotificationTapIfNeeded()
+                } else {
+                    prepareRestoreIfNeeded()
+                }
             }
         }
         .onChange(of: node.launchURL) { value in
@@ -377,20 +473,19 @@ struct ContentView: View {
         }
         .onChange(of: chat.isReady) { _, ready in
             if ready {
-                if !handlePendingNotificationTapIfNeeded() {
+                if !handlePendingDeepLinkIfNeeded(), !handlePendingNotificationTapIfNeeded() {
                     prepareRestoreIfNeeded()
                     ensureLocalDraftSession()
                 }
             }
         }
         .onChange(of: engineReady) { _, ready in
-            if ready {
-                if taskNotifications.hasPendingTapRequest {
-                    didAttemptRestore = true
-                    _ = handlePendingNotificationTapIfNeeded()
-                } else if !didAttemptRestore {
-                    prepareRestoreIfNeeded()
-                }
+            guard ready, !handlePendingDeepLinkIfNeeded() else { return }
+            if taskNotifications.hasPendingTapRequest {
+                didAttemptRestore = true
+                _ = handlePendingNotificationTapIfNeeded()
+            } else if !didAttemptRestore {
+                prepareRestoreIfNeeded()
             }
         }
         .onChange(of: chat.sessions) { _, _ in
@@ -421,6 +516,9 @@ struct ContentView: View {
             // 同上：先置在途标记再交给 handlePendingNotificationTapIfNeeded（engineReady 未就绪时保留到就绪后消费）。
             destinationRestoreInFlight = true
             _ = handlePendingNotificationTapIfNeeded()
+        }
+        .onOpenURL { url in
+            handleIncomingDeepLink(url)
         }
         .onChange(of: selectedSource) { _, source in
             handleSelectedSourceChange(source)
@@ -593,7 +691,7 @@ struct ContentView: View {
     private func ensureLocalDraftSession(forceFresh: Bool = false, persistDraft: Bool = true) {
         guard didAttemptRestore, activeChat == nil, chat.isReady,
               !localDraftInFlight, !localRestoreInFlight, !remoteRestoreInFlight,
-              !localNavigationInFlight else { return }
+              !localNavigationInFlight, !destinationRestoreInFlight, pendingDeepLinkSessionID == nil else { return }
         if !forceFresh, chat.sessionId != nil { return }
         let previousSessionID = chat.currentSessionID
         let previousWasBlank = chat.messages.isEmpty

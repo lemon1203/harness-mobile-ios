@@ -1,6 +1,6 @@
 import SwiftUI
 
-// MARK: - 流式揭示（build 125：整条消息全局顺序揭示 + 稳态打字节奏 + build 127：已揭示前缀布局）
+// MARK: - 流式揭示（build 125：整条消息全局顺序揭示 + 稳态打字节奏 + build 127：已揭示前缀布局 + build 134：全程匀速 / 每帧 ≤1 字）
 //
 // 布局机制（build 127）：只有已揭示前缀参与布局，未揭示文本不占位：
 // - 揭示单元每帧按 revealed 字符数取 `AttributedString` 前缀 `Text(attributed[..<prefixEnd])`，
@@ -11,9 +11,10 @@ import SwiftUI
 // - 只有「当前揭示单元」挂 30fps TimelineView 时钟，按字符前沿推进；块完成后父视图按边界重绘一次，
 //   上一块切回普通 Text（与最终高度一致），下一块从 0 开始逐字；旧块不再 snap 全文；
 // - 新到达的块（代码 / 表格 / 分隔线）在游标轮到时做一次性 opacity 淡入；
-// - 生成中：稳态 baseRate=28 字符/秒，追赶封顶 maxRate=60 字符/秒（30fps 下每帧 ≤2 字；掉帧时 dt 封顶 0.1s，单帧最多 6 字），
-//   不再按 backlog/0.28s 无限提速，也不再到点硬截；
-// - 生成结束：未打完的剩余字符（跨块全局总量）进入排水（drain）阶段，按 ≤drainMaxRate 依次打完所有剩余块再切普通 Text；
+// - 生成中：全程匀速 baseRate=18 字符/秒（30fps 下约 0.6 字/帧），不做 backlog/elapsed 追赶加速；
+//   硬约束单帧最多揭示 1 字（maxCharsPerFrame=1，carry 封顶 <1）：掉帧/低帧率时宁可慢也不跳；
+// - 生成结束：未打完的剩余字符（跨块全局总量）进入排水（drain）阶段，同样按 baseRate 匀速
+//   依次打完所有剩余块再切普通 Text（不再冲 60 字/秒）；
 // - reduceMotion / 离屏 / 消息替换 / 新消息到达 → 立即对齐全文并切普通 Text（不排水）；
 // - 历史消息不挂任何时钟、零额外开销。
 //
@@ -24,17 +25,19 @@ import SwiftUI
 
 /// 流式揭示前沿策略：`update` 在文本 / 状态变化时调用，`advance(now:)` 每帧调用并返回应显示字符数。
 ///
-/// 节奏参数：
-/// - `baseRate` 18 字符/秒：稳态打字速度（30fps 下每帧约 0.6 字，均匀一字一字）；
-/// - `maxRate` 30 字符/秒：流式追赶上限（30fps 下每帧 ≤1 字；掉帧时 dt 封顶 0.1s，单帧最多 3 字），不按 backlog 无限提速；
-/// - `maxLag` 1.5s：追赶窗口（软目标），到点不再硬截，只保持 maxRate 继续打；
-/// - 排水（drain）：生成结束后按 `drainRate`（finish 时按 backlog / drainTarget 定速，封顶 drainMaxRate）
-///   把剩余字符稳定打完；
-/// - 极端保护：积压 > `hardBacklogLimit`（20,000 字）或最老未揭示字符等待 > `hardLag`（120s）才强制对齐。
+/// 节奏参数（build 134：全程匀速）：
+/// - `baseRate` 18 字符/秒：流式与收尾排水统一的固定速度（30fps 下约 0.6 字/帧，均匀一字一字）；
+///   不做 backlog / elapsed 追赶加速（旧的 maxRate / maxLag 已删除，不再有「后段变快」）；
+/// - `maxCharsPerFrame` 1：硬约束单次 advance 最多揭示 1 个字符；`maxCarry` 0.999：单帧余量封顶 <1，
+///   掉帧（dt 封顶 maxStep=0.1s）或低帧率时宁可慢（每帧 1 字）也不一次补吐多字；
+/// - 排水（drain）：生成结束后 `drainRate` 固定等于 baseRate（不再按 backlog 定速、不再冲 60 字/秒），
+///   把剩余字符匀速打完；
+/// - 极端保护：积压 > `hardBacklogLimit`（20,000 字）或排水阶段等待 > `hardLag`（600s）才强制对齐；
+///   流式阶段不因等待时间硬截（长积压交给排水按 18cps 打，超过 hardLag 才由极端保护兜底对齐）。
 ///
 /// 首帧：
-/// - 首次观察（messageID nil → id）且正在流式：build 128 一律从 0 逐字（含大首包 / 中途进入正在流式的消息）；旧的
-///   「received > attachThreshold 只留尾部 attachTail 字」会把大块正文瞬间露完，不再使用；
+/// - 首次观察（messageID nil → id）且正在流式：build 128 起一律从 0 逐字（含大首包 / 中途进入正在流式的消息）；
+///   旧的「received > 120 只留尾部 2 字」attach 启发式已移除（相关死常量一并删除）；
 /// - 消息替换（非首次的 messageID 变化）、历史（isStreaming == false）、reduceMotion → 立即对齐全文；
 /// - 同一消息内换新的揭示目标（新 prose 段 / 新列表行）→ `restart` 从 0 开始。
 struct HMStreamRevealPolicy {
@@ -44,40 +47,34 @@ struct HMStreamRevealPolicy {
         case draining
     }
 
-    /// 稳态打字速度（字符/秒）：build 132 调慢 28→18（30fps 下每帧约 0.6 字）。
+    /// 固定打字速度（字符/秒）：build 132 调慢 28→18；build 134 起流式与收尾排水全程统一用它
+    /// （30fps 下每帧约 0.6 字），不做 backlog / elapsed 追赶加速。
     static let baseRate: Double = 18
-    /// 流式追赶上限（字符/秒）：30fps 下每帧 ≤1 字；掉帧时单帧步长封顶 maxStep=0.1s（单帧最多 3 字）。
-    static let maxRate: Double = 30
-    /// 追赶窗口（秒，软目标）：超过后保持 maxRate，不硬截。
-    static let maxLag: Double = 1.5
+    /// 单次 advance 最多揭示的字符数（build 134 硬约束：掉帧 / 低帧率也绝不单帧多字）。
+    static let maxCharsPerFrame: Int = 1
+    /// 单帧余量（carry）上限（build 134 硬约束：封顶 <1，避免后续帧一次性补吐 2 个）。
+    static let maxCarry: Double = 0.999
     /// 单帧最大时间步长（秒）。
     static let maxStep: Double = 0.1
     /// 距上一帧超过该间隔（秒）视为离屏 / 暂停回来：首帧只建时间基准（dt = 0）。
     static let resumeGap: Double = 0.5
-    /// 首次观察时 received 超过该值视为「中途 attach」，不从头重播。
-    static let attachThreshold: Int = 120
-    /// 中途 attach 时只留尾部这几个字从当前位置打完。
-    static let attachTail: Int = 2
-    /// 生成结束后排水剩余字符的目标时长（秒）：build 132 2.0→3.0。
-    static let drainTarget: Double = 3.0
-    /// 排水速率上限（字符/秒）：30fps 下每帧 ≤2 字；掉帧时单帧步长封顶 maxStep=0.1s（单帧最多 6 字）。
-    static let drainMaxRate: Double = 60
     /// 极端积压保护：积压超过该字符数才强制对齐（远大于正常回复）。
     static let hardBacklogLimit: Int = 20_000
-    /// 极端积压保护：最老未揭示字符等待超过该秒数才强制对齐。
-    static let hardLag: Double = 120
+    /// 极端积压保护：排水阶段自进入排水起等待超过该秒数才强制对齐（build 134 120→600：
+    /// 18cps 匀速收尾下长积压不再在 2 分钟处突然整块对齐；流式阶段不因等待时间硬截）。
+    static let hardLag: Double = 600
 
     private(set) var messageID: String?
     private(set) var received: Int = 0
     private(set) var revealed: Int = 0
     private(set) var phase: Phase = .idle
-    /// 当前 backlog 开始的时间（调用方时钟，秒）；0 表示无 backlog。
+    /// 当前 backlog 开始的时间（调用方时钟，秒）；0 表示无 backlog（build 134 起仅记录，不参与提速）。
     private(set) var backlogSince: TimeInterval = 0
     private(set) var lastTick: TimeInterval = 0
-    /// 排水阶段的固定速率（进入排水时按 backlog / drainTarget 定速）。
+    /// 排水阶段速率（build 134：固定等于 baseRate，不再按积压定速；保留属性供测试 / 诊断读取）。
     private(set) var drainRate: Double = 0
     /// 进入排水阶段的时刻（调用方时钟）；0 = 尚未开始。hardLag 在排水阶段从此刻起算，
-    /// 而不是从最老未揭示字符的到达时间起算（长高速流下后者天然 >120s，会在排水首帧整块对齐）。
+    /// 而不是从最老未揭示字符的到达时间起算（长高速流下后者天然超 hardLag，会在排水首帧整块对齐）。
     private(set) var drainSince: TimeInterval = 0
     private var carry: Double = 0
 
@@ -148,7 +145,7 @@ struct HMStreamRevealPolicy {
         drainSince = 0
     }
 
-    /// 生成结束：还有未揭示字符 → 进入排水（限速打完，约 drainTarget 秒）；
+    /// 生成结束：还有未揭示字符 → 进入排水（按 baseRate 匀速打完）；
     /// reduceMotion / 已对齐 / 消息替换 → 立即对齐并停表。
     @discardableResult
     mutating func finish(received newReceived: Int, messageID newMessageID: String, reduceMotion: Bool) -> Int {
@@ -179,10 +176,8 @@ struct HMStreamRevealPolicy {
         if phase != .draining {
             phase = .draining
             drainSince = 0
-            // 进入排水时定速：剩余积压 / drainTarget，下限 baseRate、上限 drainMaxRate。
-            // 之后不再按积压重算（线性打完，不会因分母变小而指数拖尾）。
-            drainRate = min(Self.drainMaxRate,
-                            max(Self.baseRate, Double(clamped - revealed) / Self.drainTarget))
+            // build 134：全程匀速——排水速率固定等于 baseRate，不再按积压 / drainTarget 定速，也不冲 60。
+            drainRate = Self.baseRate
         }
         return revealed
     }
@@ -238,12 +233,11 @@ struct HMStreamRevealPolicy {
         lastTick = now
         if backlogSince == 0 || now < backlogSince { backlogSince = now }
         if phase == .draining && drainSince == 0 { drainSince = now }
-        let elapsed = now - backlogSince
         let backlog = received - revealed
         // 极端保护：
         // - 积压超过 hardBacklogLimit（20,000 字）→ 任何阶段都强制对齐；
-        // - hardLag（120s）只在排水阶段、从进入排水的时刻起算：屏幕内流式（streaming）不因等待时间硬截 ——
-        //   上游再快也只是保持 maxRate 限速打字，剩余积压交给生成结束后的排水，不在第 120 秒整块跳出。
+        // - hardLag（600s）只在排水阶段、从进入排水的时刻起算：屏幕内流式（streaming）不因等待时间硬截 ——
+        //   上游再快也只是保持 baseRate 匀速打字，剩余积压交给生成结束后的排水，不在等待期间整块跳出。
         if backlog > Self.hardBacklogLimit
             || (phase == .draining && drainSince > 0 && now - drainSince > Self.hardLag) {
             revealed = received
@@ -259,21 +253,12 @@ struct HMStreamRevealPolicy {
         // 其余帧按 min(gap, maxStep) 推进：低帧率（如 8.3fps，gap≈0.12s）也每帧推进且单帧步长封顶。
         let gap = now - previous
         let dt: Double = previous > 0 && gap > 0 ? (gap > Self.resumeGap ? 0 : min(gap, Self.maxStep)) : 0
-        let rate: Double
-        switch phase {
-        case .streaming:
-            // 追赶窗口内按积压平滑提速到上限；超过窗口后保持 maxRate（不硬截、不再提速）。
-            let remaining = max(Self.maxLag - elapsed, 0.25)
-            rate = min(Self.maxRate, max(Self.baseRate, Double(backlog) / remaining))
-        case .draining:
-            // 排水：进入排水时已定速（见 finish），仍限速，不一帧倒完整段。
-            rate = drainRate > 0 ? drainRate : Self.baseRate
-        case .idle:
-            rate = Self.baseRate
-        }
+        // build 134：全程匀速——流式与排水都按 baseRate，不再有 backlog / elapsed 追赶加速。
+        let rate: Double = phase == .draining && drainRate > 0 ? drainRate : Self.baseRate
         let amount = dt * rate + carry
-        let whole = Int(amount)
-        carry = amount - Double(whole)
+        // 硬约束：单次 advance 最多揭示 maxCharsPerFrame（1）个字符；carry 封顶 <1，避免后续帧一次性补吐多字。
+        let whole = min(Self.maxCharsPerFrame, Int(amount))
+        carry = min(amount - Double(whole), Self.maxCarry)
         if whole > 0 {
             revealed = min(received, revealed + whole)
         }

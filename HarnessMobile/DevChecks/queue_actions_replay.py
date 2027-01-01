@@ -464,22 +464,22 @@ def run_source_invariants():
         check(f"line limit <=1200: {name} ({lines})", lines <= 1200)
 
     # project / docs
-    check("project.yml build 133 + AIHubQueueRules in test sources",
-          'CURRENT_PROJECT_VERSION: "133"' in project
+    check("project.yml current build 134 + AIHubQueueRules in test sources",
+          'CURRENT_PROJECT_VERSION: "134"' in project
           and '- path: HarnessMobile/AIHubQueueRules.swift' in project)
-    check("UI spec v1.12 header + queue action slot + capability table",
-          '# UI 统一总审计与冻结规范 v1.12' in audit
+    check("UI spec v1.13 header + build 133 queue action slot + capability table",
+          '# UI 统一总审计与冻结规范 v1.13' in audit
           and 'v1.12 修订（2027-01-01，build 133）' in audit
           and 'build 133 已接 `session/queue/update kind=remove`' in audit
           and '| `supportsBusyQueueCancel` / `supportsBusyQueueEdit` | false（已定义，本机不显示） | ✅（build 133） | false |' in audit)
-    check("docs: xctest-plan 11 files/218 cases + AIHubQueueRules closure",
-          '11 个测试文件（218 个用例）' in xctest
+    check("docs: xctest-plan current 14 files/241 cases + AIHubQueueRules closure",
+          '14 个测试文件（241 个用例）' in xctest
           and 'AIHubQueueRulesTests.swift` | 14' in xctest
           and 'AIHubQueueRules.swift` | 被测（build 133）' in xctest)
-    check("docs: README build 133 queue section + 173/11 counts",
+    check("docs: README build 133 queue section + current 177/14 counts",
           'build 133（远程排队条动作' in readme
-          and '11 文件 / 218 用例' in readme
-          and '173 个 Swift 文件' in readme)
+          and '14 文件 / 241 用例' in readme
+          and '177 个 Swift 文件' in readme)
     check("docs: source-map lists new files",
           '`HMBusyQueueStrip.swift` | 278' in sourcemap
           and '`AIHubQueueRules.swift` | 216' in sourcemap

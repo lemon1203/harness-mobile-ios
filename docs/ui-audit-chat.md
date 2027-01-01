@@ -1,5 +1,8 @@
 # UI 统一审计 A：聊天/会话页本机 vs 远程差异清单与布局建议
 
+> 历史审计稿（build 107 基线）：行号/文件名可能已随后续拆分/删除漂移；当前事实以 `docs/ui-unification-audit.md` v1.13 与 `docs/source-map.md` 为准。
+
+
 - 审计人：frontend-ios
 - 日期：2026-12-30
 - 基线：build 107，commit `62c65bb318a1f62a67b7a719a5725f8d21946d8a`；工作树含后续未提交文档/无代码改动，以下以**现行代码**为准。

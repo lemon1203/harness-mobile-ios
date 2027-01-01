@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""跨块全局揭示队列回放（build 125，无 Xcode 环境验证「整条流式消息顺序揭示」模型）。
+"""跨块全局揭示队列回放（build 125，无 Xcode 环境验证「整条流式消息顺序揭示」模型；build 134 起全程匀速）。
 
 镜像 HarnessMobile/HMStreamReveal.swift 的 HMStreamRevealQueue + HMStreamRevealPolicy：
 - 所有可揭示单元（prose / 列表每行 / 引用）共享一条全局字符流；原子单元（代码 / 表格 / 分隔线）
   在游标轮到（revealed >= startOffset）时整块出现；
 - 流式中新块到达只增长 received，已揭示进度保留（旧块不再 snap）；
-- 生成结束进入排水，drainRate 按全部未揭示字符总量定速并跨块保持线性；
+- build 134：流式与收尾排水全程固定 baseRate=18 字符/秒（不做 backlog/elapsed 追赶加速、排水不冲 60）；
+  硬约束单次 advance 最多揭示 1 个字符（maxCharsPerFrame=1、carry 封顶 <1），掉帧/低帧率宁可慢也不跳；
 - reduceMotion / 非尾条 / 历史 / 消息身份变化 / 极端积压 → 全文立即对齐。
 
 build 130 起另核对 P0-C：首帧解析时机（缓存 / 增量 / 短文本同步，冷长文本占位 + 后台解析）
@@ -29,16 +30,12 @@ MAX_FILE_LINES = 1200
 
 class Policy:
     base_rate = 18.0
-    max_rate = 30.0
-    max_lag = 1.5
+    max_chars_per_frame = 1
+    max_carry = 0.999
     max_step = 0.1
     resume_gap = 0.5
-    attach_threshold = 120
-    attach_tail = 2
-    drain_target = 3.0
-    drain_max_rate = 60.0
     hard_backlog_limit = 20000
-    hard_lag = 120.0
+    hard_lag = 600.0
 
     def __init__(self) -> None:
         self.message_id: str | None = None
@@ -130,8 +127,8 @@ class Policy:
         if self.phase != "draining":
             self.phase = "draining"
             self.drain_since = 0.0
-            self.drain_rate = min(self.drain_max_rate,
-                                  max(self.base_rate, (clamped - self.revealed) / self.drain_target))
+            # build 134：全程匀速——排水速率固定等于 base_rate，不按积压定速、不冲 60。
+            self.drain_rate = self.base_rate
         return self.revealed
 
     def snap(self, received: int, message_id: str) -> None:
@@ -176,7 +173,6 @@ class Policy:
             self.backlog_since = now
         if self.phase == "draining" and self.drain_since == 0:
             self.drain_since = now
-        elapsed = now - self.backlog_since
         backlog = self.received - self.revealed
         if backlog > self.hard_backlog_limit or (
                 self.phase == "draining" and self.drain_since > 0
@@ -190,16 +186,12 @@ class Policy:
             return self.revealed
         gap = now - previous
         dt = 0.0 if previous <= 0 or gap <= 0 else (0.0 if gap > self.resume_gap else min(gap, self.max_step))
-        if self.phase == "streaming":
-            remaining = max(self.max_lag - elapsed, 0.25)
-            rate = min(self.max_rate, max(self.base_rate, backlog / remaining))
-        elif self.phase == "draining":
-            rate = self.drain_rate if self.drain_rate > 0 else self.base_rate
-        else:
-            rate = self.base_rate
+        # build 134：全程匀速——流式与排水都按 base_rate，不再有 backlog / elapsed 追赶加速。
+        rate = self.drain_rate if (self.phase == "draining" and self.drain_rate > 0) else self.base_rate
         amount = dt * rate + self.carry
-        whole = int(amount)
-        self.carry = amount - whole
+        # 硬约束：单次 advance 最多揭示 max_chars_per_frame（1）个字符；carry 封顶 <1。
+        whole = min(self.max_chars_per_frame, int(amount))
+        self.carry = min(amount - whole, self.max_carry)
         if whole > 0:
             self.revealed = min(self.received, self.revealed + whole)
         if self.revealed >= self.received:
@@ -440,7 +432,7 @@ def main() -> None:
     assert q.progress("prose-2") == "revealing" and q.revealed < 20
     print("PASS new block mid-reveal: progress kept, queued behind current block")
 
-    # 5) 生成结束：跨块排水，总积压定速、按顺序、速率不重算
+    # 5) 生成结束：跨块排水，全程匀速 baseRate=18（不冲 60）、按顺序、每帧 ≤1 字、速率不重算
     q = Queue()
     units = [unit("prose-0", 20), atom("code-1"), unit("prose-2", 20), atom("table-3"), unit("prose-4", 20)]
     stream_sync(q, units)
@@ -453,13 +445,15 @@ def main() -> None:
     assert 0 < before < 20
     q.sync(units, "m1", False, False, True)
     assert q.is_draining and q.is_revealing
-    expected = min(Policy.drain_max_rate, max(Policy.base_rate, (60 - before) / Policy.drain_target))
-    assert abs(q.policy.drain_rate - expected) < 1e-9
+    assert abs(q.policy.drain_rate - Policy.base_rate) < 1e-9, "build 134：drainRate == baseRate"
     rate = q.policy.drain_rate
+    assert rate == 18.0, f"排水不得冲 60（drainMaxRate 已删除），实际 {rate}"
     last, worst, frames, saw_order = before, 0, 0, False
+    deltas = []
     while q.revealed < 60 and frames < 400:
         now[0] += STEP
         value = q.advance(False, now[0])
+        deltas.append(value - last)
         worst = max(worst, value - last)
         last = value
         frames += 1
@@ -469,13 +463,14 @@ def main() -> None:
         if q.revealed < 60:
             assert abs(q.policy.drain_rate - rate) < 1e-9, "跨块排水不得重算速率"
     assert q.revealed == 60 and saw_order
-    assert worst <= 2, f"排水 30fps 每帧最多 2 字（drainMaxRate 60），实际 {worst}"
+    assert worst <= 1, f"排水 30fps 每帧最多 1 字（build 134 硬约束），实际 {worst}"
+    assert all(d in (0, 1) for d in deltas), f"排水每帧 delta 必须 ∈ {{0,1}}：{deltas}"
     assert frames <= int((60 - before) / rate * 30.0) + 5, \
-        f"排水应按 drainTarget 3s / drainMaxRate 60 的预算内完成，实际 {frames} 帧"
+        f"排水应按 baseRate 18cps 匀速完成（不再按 drainTarget 3s 预算），实际 {frames} 帧"
     assert not q.is_revealing and not q.is_draining and q.active_unit_id() is None
-    print(f"PASS finish drains across blocks in order: rate={rate:.1f}/s, frames={frames}, max_step={worst}")
+    print(f"PASS finish drains across blocks in order at constant baseRate: rate={rate:.1f}/s, frames={frames}, max_step={worst}")
 
-    # 6) 跨块 backlog：drainRate 按全部未揭示字符总量，而不是只看当前块
+    # 6) 跨块 backlog：drainRate 恒为 baseRate（build 134 不再按全部未揭示字符总量提速）
     q = Queue()
     stream_sync(q, [unit("prose-0", 100)])
     now = [100.0]
@@ -487,11 +482,22 @@ def main() -> None:
     revealed = q.revealed
     assert 0 < revealed < 5
     q.sync([unit("prose-0", 100), unit("prose-1", 104)], "m1", False, False, True)
-    expected = min(Policy.drain_max_rate, max(Policy.base_rate, (204 - revealed) / Policy.drain_target))
-    assert abs(q.policy.drain_rate - expected) < 1e-9
-    assert q.policy.drain_rate > Policy.base_rate
-    assert q.policy.drain_rate > (100 - revealed) / Policy.drain_target, "不能只按当前块剩余定速"
-    print(f"PASS backlog counts all unrevealed chars across blocks: drainRate={q.policy.drain_rate:.1f}/s")
+    drain_rate = q.policy.drain_rate
+    assert abs(drain_rate - Policy.base_rate) < 1e-9, "drainRate 固定 baseRate，不按积压定速"
+    assert drain_rate <= Policy.base_rate, "不得再有追赶加速段"
+    # 全队列 204 字仍按 18cps 逐帧打完（无加速、无 snap）；单帧 ≤1 字、每帧 delta ∈ {0,1}。
+    last, worst, frames, deltas = revealed, 0, 0, []
+    while q.revealed < 204 and frames < 600:
+        now[0] += STEP
+        value = q.advance(False, now[0])
+        deltas.append(value - last)
+        worst = max(worst, value - last)
+        last = value
+        frames += 1
+    assert q.revealed == 204 and worst <= 1, f"跨块 204 字排水每帧 ≤1，实际 worst={worst}"
+    assert all(d in (0, 1) for d in deltas), "跨块排水每帧 delta 必须 ∈ {0,1}"
+    assert frames >= int((204 - revealed) / Policy.base_rate * 30.0), "长积压按 18cps 匀速而非冲刺"
+    print(f"PASS backlog drains at constant baseRate across blocks: drainRate={drain_rate:.1f}/s, frames={frames}")
 
     # 7) snap：reduceMotion / 非尾条 / 历史 / 消息切换 / 极端积压
     units = [unit("prose-0", 10), atom("code-1"), unit("prose-2", 10)]
@@ -542,7 +548,7 @@ def main() -> None:
     assert not q.is_revealing and q.active_unit_id() is None
     print("PASS snap semantics: reduceMotion / non-tail / history / message switch / 25k backlog guard")
 
-    # 8) 首帧大文本不再 attach 瞬现：一律从 0 逐字（maxRate 30 → 逐帧 ≤1 字、单调增长、非一次性全文）+ 短单段回归 + 空队列
+    # 8) 首帧大文本不再 attach 瞬现：一律从 0 逐字（baseRate 18 + 每帧 ≤1 字 → 逐帧 ≤1 字、单调增长、非一次性全文）+ 短单段回归 + 空队列
     q = Queue()
     stream_sync(q, [unit("prose-0", 100), unit("prose-1", 100)])
     assert q.revealed == 0 and q.active_unit_id() == "prose-0"
@@ -556,7 +562,7 @@ def main() -> None:
     assert values[-1] > 0 and values[-1] < 200, values
     assert all(0 <= values[i + 1] - values[i] <= 1 for i in range(len(values) - 1)), values
     frames = run_until(q, now, lambda x: x.revealed >= 200)
-    assert q.revealed == 200 and frames > 100
+    assert q.revealed == 200 and frames > 250, f"baseRate 18 下 200 字需约 333 帧逐帧推进，实际 {frames}"
 
     q = Queue()
     stream_sync(q, [unit("prose-0", 5)])
@@ -590,14 +596,18 @@ def main() -> None:
     q.sync([unit("prose-0", 26)], "m1", False, False, True)
     assert q.revealed == 10, "收口同批新增文本不得 snap 成全文"
     assert q.is_draining and q.is_revealing
+    assert abs(q.policy.drain_rate - Policy.base_rate) < 1e-9, "收口同批排水也必须 baseRate 18"
     last, worst, frames = q.revealed, 0, 0
+    deltas = []
     while q.revealed < 26 and frames < 100:
         now[0] += STEP
         value = q.advance(False, now[0])
+        deltas.append(value - last)
         worst = max(worst, value - last)
         last = value
         frames += 1
-    assert q.revealed == 26 and worst <= 2 and frames >= 5
+    assert q.revealed == 26 and worst <= 1 and frames >= 5
+    assert all(d in (0, 1) for d in deltas), f"排水每帧 delta ∈ {{0,1}}：{deltas}"
     print(f"PASS caught-up stream + finish with new text drains per frame (max={worst}, frames={frames}) not snap")
 
     # 8a3) 两拍 body（旧 blocks 先非流式 sync 一次，再新 blocks sync）：粘性 was_streaming 保证第二拍仍排水不 snap。
@@ -612,14 +622,18 @@ def main() -> None:
     q.sync([unit("prose-0", 26)], "m1", False, False, True)   # 第 2 拍：新 blocks 同批收口
     assert q.revealed == 10, "两拍 sync 第二拍不得 snap 全文"
     assert q.is_draining and q.is_revealing
+    assert abs(q.policy.drain_rate - Policy.base_rate) < 1e-9, "两拍 sync 排水也必须 baseRate 18"
     last, worst, frames = q.revealed, 0, 0
+    deltas = []
     while q.revealed < 26 and frames < 100:
         now[0] += STEP
         value = q.advance(False, now[0])
+        deltas.append(value - last)
         worst = max(worst, value - last)
         last = value
         frames += 1
-    assert q.revealed == 26 and worst <= 2 and frames >= 5
+    assert q.revealed == 26 and worst <= 1 and frames >= 5
+    assert all(d in (0, 1) for d in deltas), f"排水每帧 delta ∈ {{0,1}}：{deltas}"
     print("PASS two-beat sync (old units then new units, both non-streaming) drains instead of snap")
 
     # 8b) Markdown 重分类：游标锚定单元身份，新出现的单元从 0 开始（P2-1）
@@ -675,6 +689,83 @@ def main() -> None:
     assert q.progress("prose-2") == "revealing" and q.active_unit_id() == "prose-2"
     assert q.revealed_in_unit("prose-2") == 0
     print("PASS zero-length revealable unit stays hidden until the cursor reaches its start")
+
+    # 8d) build 134：全程匀速（baseRate 18）+ 硬约束每帧最多 1 字；快流/低帧率/长流排水均不跳。
+    #     100cps 快流：66 次 flush（7–8 字/75ms）期间每帧 delta ∈ {0,1}，不因积压加速。
+    p = Policy()
+    p.update(0, "m1", True, False)
+    now = 100.0
+    p.advance(now)
+    received, last, worst, stream_deltas = 0, 0, 0, []
+    for flush in range(66):
+        received += 8 if flush % 2 == 0 else 7
+        p.update(received, "m1", True, False)
+        for _ in range(3 if flush % 2 == 0 else 2):
+            now += STEP
+            value = p.advance(now)
+            stream_deltas.append(value - last)
+            worst = max(worst, value - last)
+            last = value
+    assert received == 495 and p.revealed == 98, (received, p.revealed)
+    assert worst <= 1 and all(d in (0, 1) for d in stream_deltas), "流式每帧 delta 必须 ∈ {0,1}"
+    # 生成结束：排水同样 baseRate 18、每帧 delta ∈ {0,1}，不冲 60。
+    p.finish(received, "m1", False)
+    assert p.phase == "draining" and p.drain_rate == 18.0, p.drain_rate
+    drain_deltas, drain_frames = [], 0
+    while p.revealed < received and drain_frames < 800:
+        now += STEP
+        value = p.advance(now)
+        drain_deltas.append(value - last)
+        last = value
+        drain_frames += 1
+    assert p.revealed == 495 and p.phase == "idle"
+    assert drain_frames == 661, f"397 字积压按 18cps 匀速应约 661 帧，实际 {drain_frames}"
+    assert all(d in (0, 1) for d in drain_deltas), "排水每帧 delta 必须 ∈ {0,1}"
+    # 低帧率（0.12s/帧，dt 封顶 maxStep=0.1s）：每帧恰好 1 字，carry 封顶 <1 不补吐 2 字。
+    p = Policy()
+    p.update(10, "m1", True, False)
+    now = 100.0
+    p.advance(now)
+    low_values = []
+    for _ in range(6):
+        now += 0.12
+        low_values.append(p.advance(now))
+    assert low_values == [1, 2, 3, 4, 5, 6], f"低帧率每帧恰好 1 字：{low_values}"
+    # 长流（约 100cps × 130s）：流式全程每帧 ≤1 字、不因 elapsed 加速、不因 hardLag 硬截；
+    # 排水按 18cps 打 10661 字 ≈ 592s < hardLag 600s，全程不提前 snap。
+    p = Policy()
+    p.update(0, "m1", True, False)
+    now = 100.0
+    p.advance(now)
+    received, last, worst = 0, 0, 0
+    for frame in range(130 * 30):
+        received += 4 if frame % 3 == 2 else 3
+        p.update(received, "m1", True, False)
+        now += STEP
+        value = p.advance(now)
+        worst = max(worst, value - last)
+        last = value
+    assert received == 13000 and p.revealed == 2339, (received, p.revealed)
+    assert worst <= 1 and p.phase == "streaming", "流式全程每帧 ≤1 字，不因 elapsed 加速/硬截"
+    p.finish(received, "m1", False)
+    assert p.drain_rate == 18.0
+    last, worst_drain, snapped, frames = p.revealed, 0, False, 0
+    while p.revealed < received and frames < 25000:
+        now += STEP
+        value = p.advance(now)
+        delta = value - last
+        if delta > 1:
+            snapped = True
+        else:
+            worst_drain = max(worst_drain, delta)
+        last = value
+        frames += 1
+    assert p.revealed == 13000 and p.phase == "idle"
+    assert not snapped, "10661 字积压按 18cps 排水约 592s < hardLag 600s，不应提前 snap"
+    assert worst_drain <= 1 and frames == 17767, (worst_drain, frames)
+    assert frames < int(Policy.hard_lag * 30.0), "在 hardLag 600s 兜底之前自然排完"
+    print(f"PASS build 134 constant speed: stream deltas in {{0,1}}, drainRate=baseRate=18, "
+          f"fast drain {drain_frames}f, low-fps {low_values}, long drain {frames}f (< hardLag 600s, no snap)")
 
     # 9) 源码不变量：三处接入 + 行数上限
     reveal_src = open(os.path.join(HM, "HMStreamReveal.swift"), encoding="utf-8").read()
@@ -770,13 +861,46 @@ def main() -> None:
         "流式→收口同批追加全文走 finish/drain，不因旧队列已追平而 snap"
     assert "self.wasStreaming = self.wasStreaming || isStreaming" in reveal_src, \
         "wasStreaming 粘性：两拍 sync 第二拍仍排水不 snap"
-    # 9d) build 132：默认打字节奏调慢（与镜像常量一致）。
-    for token in ("static let baseRate: Double = 18", "static let maxRate: Double = 30",
-                  "static let drainTarget: Double = 3.0", "static let drainMaxRate: Double = 60",
-                  "static let maxLag: Double = 1.5", "static let maxStep: Double = 0.1",
+    # 9d) build 134：全程匀速 + 每帧最多 1 字（与镜像常量一致；旧追赶/排水加速常量已删除）。
+    for token in ("static let baseRate: Double = 18", "static let maxCharsPerFrame: Int = 1",
+                  "static let maxCarry: Double = 0.999", "static let maxStep: Double = 0.1",
                   "static let resumeGap: Double = 0.5", "static let hardBacklogLimit: Int = 20_000",
-                  "static let hardLag: Double = 120"):
+                  "static let hardLag: Double = 600"):
         assert token in reveal_src, f"HMStreamRevealPolicy 常量与镜像不一致：缺 {token}"
+    for dead in ("static let maxRate", "static let maxLag", "static let drainTarget",
+                 "static let drainMaxRate", "static let attachThreshold", "static let attachTail"):
+        assert dead not in reveal_src, f"build 134 应删除无语义死常量 {dead}"
+    for old_formula in ("Self.maxLag", "Self.maxRate", "Self.drainMaxRate", "Self.drainTarget"):
+        assert old_formula not in reveal_src, f"旧追赶/排水加速公式残留 {old_formula}"
+    assert "let remaining = max(Self.maxLag - elapsed, 0.25)" not in reveal_src, \
+        "不得再有 backlog / elapsed 追赶公式"
+    assert "rate = min(Self.maxRate, max(Self.baseRate, Double(backlog) / remaining))" not in reveal_src, \
+        "不得再有流式追赶加速"
+    assert "drainRate = Self.baseRate" in reveal_src, "排水速率固定 baseRate（不再冲 60）"
+    assert "let rate: Double = phase == .draining && drainRate > 0 ? drainRate : Self.baseRate" in reveal_src, \
+        "流式与排水统一按 baseRate"
+    assert "let whole = min(Self.maxCharsPerFrame, Int(amount))" in reveal_src, \
+        "硬约束每帧最多揭示 1 个字符"
+    assert "carry = min(amount - Double(whole), Self.maxCarry)" in reveal_src, \
+        "carry 封顶 <1，避免后续帧一次性补吐多字"
+    # 9e) build 134：HMStreamRevealTests 按职责拆成 3 个测试文件，50 个用例总数不变。
+    tests_dir = os.path.join(ROOT, "HarnessMobileTests")
+    split_files = ["HMStreamRevealPolicyTests.swift", "HMStreamRevealQueueTests.swift",
+                   "HMStreamRevealBoxTests.swift"]
+    counts = []
+    split_src = {}
+    for name in split_files:
+        tsrc = open(os.path.join(tests_dir, name), encoding="utf-8").read()
+        split_src[name] = tsrc
+        counts.append(tsrc.count("\n    func test"))
+    assert counts == [23, 20, 7], f"测试拆分用例分布应为 [23, 20, 7]，实际 {counts}"
+    assert sum(counts) == 50, f"50 个用例总数不变，实际 {sum(counts)}"
+    assert not os.path.exists(os.path.join(tests_dir, "HMStreamRevealTests.swift")), \
+        "旧 HMStreamRevealTests.swift 应已拆分删除"
+    for token in ("HMStreamRevealPolicyTests", "HMStreamRevealQueueTests",
+                  "HMStreamRevealBoxTests", "HMStreamRevealPrefixTests"):
+        assert any(token in tsrc for tsrc in split_src.values()), f"拆分后缺少测试类 {token}"
+    print(f"PASS test split: HMStreamRevealTests -> 3 files, 50 cases {counts} (Policy/Queue/Box+Prefix)")
     print(f"PASS source invariants: queue + cursor wiring + settled footer gate; "
           f"MarkdownView={len(view_src.splitlines())}/1200 HMStreamReveal={len(reveal_src.splitlines())}/1200")
     print("PASS prefix layout invariants: reveal branch slices revealed prefix Text; "
