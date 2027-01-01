@@ -27,7 +27,7 @@ F. 崩溃修复与安全：applyBottomObstructionImmediately 无 layoutIfNeeded�
 G. 行高重核与闲置 reload：noteReportedRowHeight / performPendingHeightRechecks 定向 snapshot.reconfigureItems +
    applySnapshotWithPositionRestore（build 141 P0：diffable 禁止直接 reconfigureRows/reloadRows；异步空闲，
    lastHeightRecheckValue 防循环、0.08s 间隔、120/180ms 重试）；无 performBatchUpdates；idleRepaint hasDeferredApply。
-H. 测试与行数：PolicyTests=47、全库=329（17 文件）；相关 Swift 与脚本自身行数严格 <1200（实测，不硬编码行数）。
+H. 测试与行数：PolicyTests=47、全库=356（19 文件）；相关 Swift 与脚本自身行数严格 <1200（实测，不硬编码行数）。
 不检查 docs / version / project.yml / HANDOFF。
 """
 from __future__ import annotations
@@ -1090,11 +1090,11 @@ def main() -> None:
     policy_test_count = len(re.findall(r"(?m)^\s*func test\w*\s*\(", tests_src))
     require(policy_test_count == 47, f"PolicyTests 应 47 例，实际 {policy_test_count}")
     test_files = sorted(f for f in os.listdir(TESTS) if f.endswith(".swift"))
-    require(len(test_files) == 17, f"应 17 个测试文件，实际 {len(test_files)}")
+    require(len(test_files) == 19, f"应 19 个测试文件，实际 {len(test_files)}")
     total_tests = sum(len(re.findall(r"(?m)^\s*func test\w*\s*\(", read_text(os.path.join(TESTS, f))))
                       for f in test_files)
-    require(total_tests == 329, f"全库应 329 例，实际 {total_tests}")
-    pass_check(f"Test counts verified: HMChatTimelinePolicyTests=47, HarnessMobileTests=329 ({len(test_files)} files)")
+    require(total_tests == 356, f"全库应 356 例，实际 {total_tests}")
+    pass_check(f"Test counts verified: HMChatTimelinePolicyTests=47, HarnessMobileTests=356 ({len(test_files)} files)")
 
     related_names = [
         "ChatView.swift", "ChatView+UIKitTimeline.swift", "ChatTimelineRowView.swift", "HMChatHostingCell.swift",

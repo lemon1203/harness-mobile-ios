@@ -228,7 +228,9 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
             // 消息区占满整个聊天页高度并延伸到 composer 之下；底部列经 safeAreaInset 浮在滚动内容上，
             // 滚动底部 inset 随底部列高度自适应（提示条/多行输入/键盘），末条消息仍能完整滚到 composer 上方。
             Group {
-                if HMChatTimelineFeature.useUIKitList {
+                if HMNativeTimelineFeature.isEnabled {
+                    nativeMessagesArea
+                } else if HMChatTimelineFeature.useUIKitList {
                     uikitMessagesArea
                 } else {
                     legacyMessagesArea

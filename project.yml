@@ -103,6 +103,10 @@ targets:
       - path: HarnessMobile/HMMarkdownParser.swift
       - path: HarnessMobile/HMMarkdownBlockCache.swift
       - path: HarnessMobile/HMSessionDeepLink.swift
+      - path: HarnessMobile/HMNativeMarkdownLayout.swift
+      - path: HarnessMobile/HMNativeRowModel.swift
+      - path: HarnessMobile/HMNativeTimelineGeometry.swift
+      - path: HarnessMobile/HMNativeRevealCoordinator.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.lemon1203.harnessmobile.tests
