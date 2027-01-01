@@ -467,8 +467,8 @@ def run_source_invariants():
         check(f"line limit <=1200: {name} ({lines})", lines <= 1200)
 
     # project / docs
-    check("project.yml current build 140 + AIHubQueueRules in test sources",
-          'CURRENT_PROJECT_VERSION: "140"' in project
+    check("project.yml current build 141 + AIHubQueueRules in test sources",
+          'CURRENT_PROJECT_VERSION: "141"' in project
           and '- path: HarnessMobile/AIHubQueueRules.swift' in project)
     check("UI spec v1.14 header + build 133 queue action slot + capability table",
           '# UI 统一总审计与冻结规范 v1.14' in audit
@@ -479,8 +479,8 @@ def run_source_invariants():
           '17 个测试文件（329 个用例）' in xctest
           and 'AIHubQueueRulesTests.swift` | 14' in xctest
           and 'AIHubQueueRules.swift` | 被测（build 133）' in xctest)
-    check("docs: README build 140/133 sections + current 191/17 counts",
-          'build 140（' in readme and 'build 133（远程排队条动作' in readme
+    check("docs: README build 141/133 sections + current 191/17 counts",
+          'build 141（' in readme and 'build 133（远程排队条动作' in readme
           and '17 文件 / 329 用例' in readme and '191 个 Swift 文件' in readme)
     check("docs: source-map lists new files",
           '`HMBusyQueueStrip.swift` | 278' in sourcemap

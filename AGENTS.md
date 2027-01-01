@@ -18,7 +18,7 @@ $node = 'C:\Users\Administrator\.dsh\dsh-runtimes\dsh-primary-runtime\dependenci
 Push-Location nodejs-project; & $node tests/container-path-repair.test.mjs; Pop-Location  # 必须直跑
 ```
 - Node 测试不要默认 `node --test`（Windows 沙箱 isolation spawn 会 EPERM），直接 `node <file>` 运行。
-- 本地 replay 共 **13 套**（`HarnessMobile/DevChecks/*_replay.py`；`timeline_stability_replay.py` 在 build 140 随倒置时间线重写，覆盖 flipped UITableView 几何与翻转变换、automaticDimension、无高度缓存/无强制 `layoutIfNeeded`、`canApplySnapshot` 保守钟控、分页/下拉/跳转坐标、VoiceOver 分页与测试计数等源码不变量与数值镜像，**47 checks**）。
+- 本地 replay 共 **13 套**（`HarnessMobile/DevChecks/*_replay.py`；`timeline_stability_replay.py` 在 build 140 随倒置时间线重写，覆盖 flipped UITableView 几何与翻转变换、automaticDimension、无高度缓存/无强制 `layoutIfNeeded`、`canApplySnapshot` 保守钟控、分页/下拉/跳转坐标、VoiceOver 分页、禁直接 `tableView.reconfigureRows`/`reloadRows`（diffable 走 `snapshot.reconfigureItems`）与测试计数等源码不变量与数值镜像，**48 checks**）。build 141 起强制约束：**使用 `UITableViewDiffableDataSource` 时禁止直接调用 `reconfigureRows(at:)`/`reloadRows`**（会触发 `NSAssertionHandler` 崩溃），必须经 `snapshot.reconfigureItems` 提交。
 - 跑完清理临时自检脚本与 `__pycache__`；Windows 无 `swiftc`/Xcode，Swift 真编译靠 CI 与独立审查。
 
 ## 命名与文件约定
@@ -32,7 +32,7 @@ Push-Location nodejs-project; & $node tests/container-path-repair.test.mjs; Pop-
 
 ## 测试目标
 - `HarnessMobileTests` 为 **unhosted** `bundle.unit-test`：被测纯逻辑 Swift 直接编入测试 bundle，不依赖 app target、不链 NodeMobile、不启动 app/NodeHost，**不打包进 app**。
-- 计划、用例与「22 个被测源文件闭包（17 个测试文件 / 329 用例）」清单见 `docs/xctest-plan.md`；新增被测文件须同步 `project.yml` 的 `HarnessMobileTests.sources` 与该文档。CI 独立 `test` job 跑 `xcodebuild test -scheme HarnessMobileTests`。build 136 起默认时间线为 UIKit 列表（`ChatView+UIKitTimeline.swift` 等）；**build 140 起改为 flipped UITableView**（table `scaleY:-1` + cell `contentView` 反翻转 + `automaticDimension` 自撑高，含未推送 build 139 的崩溃回退/止血），无跨 cell 高度缓存与 `preferredLayoutAttributesFitting`、SwiftUI 更新/布局回调内禁止强制 `layoutIfNeeded`、配置与外部命令经 `main.async` 移出 SwiftUI 栈，防止 iOS 27 `_updateVisibleCellsNow` 递归崩溃；`ChatTimelineWindow.swift` 与 `ChatTimelineWindowTests.swift` 为 `-legacyTimeline` 回退暂留，下一批清理。
+- 计划、用例与「22 个被测源文件闭包（17 个测试文件 / 329 用例）」清单见 `docs/xctest-plan.md`；新增被测文件须同步 `project.yml` 的 `HarnessMobileTests.sources` 与该文档。CI 独立 `test` job 跑 `xcodebuild test -scheme HarnessMobileTests`。build 136 起默认时间线为 UIKit 列表（`ChatView+UIKitTimeline.swift` 等）；**build 140 起改为 flipped UITableView**（table `scaleY:-1` + cell `contentView` 反翻转 + `automaticDimension` 自撑高，含未推送 build 139 的崩溃回退/止血），无跨 cell 高度缓存与 `preferredLayoutAttributesFitting`、SwiftUI 更新/布局回调内禁止强制 `layoutIfNeeded`、配置与外部命令经 `main.async` 移出 SwiftUI 栈，防止 iOS 27 `_updateVisibleCellsNow` 递归崩溃；**build 141** 修正 140 在 diffable dataSource 上直接 `reconfigureRows` 导致的真机启动即崩（P0）；`ChatTimelineWindow.swift` 与 `ChatTimelineWindowTests.swift` 为 `-legacyTimeline` 回退暂留，下一批清理。
 
 ## WIP 永不提交清单（4 项）
 1. `nodejs-project/patches/plugins/ios-runtime/node-cli.mjs` — **已跟踪文件的本地修改**

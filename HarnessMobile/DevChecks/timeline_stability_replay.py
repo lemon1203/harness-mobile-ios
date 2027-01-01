@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""build 140 flipped UITableView 时间线稳定性回放（只读源码不变量 + 纯函数数值镜像，无需 Xcode）。
+"""build 141 flipped UITableView 时间线稳定性回放（只读源码不变量 + 纯函数数值镜像，无需 Xcode）。
 
 覆盖冻结后的 build 140 架构不变量：
 A. 翻转架构：HMChatHostingCell: UITableViewCell，只反翻转 contentView；HMChatFlippedTableView scaleY:-1 +
@@ -24,8 +24,9 @@ F. 崩溃修复与安全：applyBottomObstructionImmediately 无 layoutIfNeeded�
    expectedSessionKey/expectedGeneration 的 executeExternalCommand；切会话经 main.async commitPendingSessionSwitchIfNeeded；
    VoiceOver accessibilityScroll（up=+pageHeight、down=-pageHeight、clamp、端点无副作用消费仅播报、token/0.55s 兜底）；
    scrollViewShouldScrollToTop 先 interruptJump/cancelAccessibilityScroll 再滚到 maxContentOffsetY() 返回 false。
-G. 行高重核与闲置 reload：noteReportedRowHeight / performPendingHeightRechecks 定向 reconfigureRows + layoutIfNeeded
-   （异步空闲，lastHeightRecheckValue 防循环、0.08s 间隔、120/180ms 重试）；无 performBatchUpdates；idleRepaint hasDeferredApply。
+G. 行高重核与闲置 reload：noteReportedRowHeight / performPendingHeightRechecks 定向 snapshot.reconfigureItems +
+   applySnapshotWithPositionRestore（build 141 P0：diffable 禁止直接 reconfigureRows/reloadRows；异步空闲，
+   lastHeightRecheckValue 防循环、0.08s 间隔、120/180ms 重试）；无 performBatchUpdates；idleRepaint hasDeferredApply。
 H. 测试与行数：PolicyTests=47、全库=329（17 文件）；相关 Swift 与脚本自身行数严格 <1200（实测，不硬编码行数）。
 不检查 docs / version / project.yml / HANDOFF。
 """
@@ -417,7 +418,7 @@ def main() -> None:
         require(gap_map[it] == top_gap_for_item(orig_idx, roles), "重排后 item 对应 topGap 值不变")
     pass_check("topGapForItem numeric mirror matches XCTest and per-item gaps unchanged by display reversal")
 
-    # 空态 minHeight 铺满可用视口（冻结修复：HMChatCellRootView minHeight + follow-up reconfigureRows）
+    # 空态 minHeight 铺满可用视口（HMChatCellRootView minHeight + diffable follow-up reconfigureItems）
     root_vc = slice_code(cell_src, "struct HMChatCellRootView: View {", "\n}\n")
     require_tokens(root_vc, [
         "var minHeight: CGFloat = 0",
@@ -795,13 +796,22 @@ def main() -> None:
     forbid_tokens(follow_up, ["layoutIfNeeded", "moveOffset"], "调度函数不直接 layout/offset")
     async_follow = slice_code(scroll_src, "func handleAsyncLayoutFollowUp() {", "func makeScrollMetrics(")
     require_tokens(async_follow, [
-        "lastAppliedItems.contains(.emptyState)", "tableView.reconfigureRows(at: [emptyPath])",
+        "lastAppliedItems.contains(.emptyState)",
         "if hasPendingInitialPin, tableView.bounds.height > 0 {", "startInitialBottomReveal()",
         "if policy.mode == .following, !isUserScrollingActive, !isJumpScrolling, !isProgrammaticScrollAnimating {",
         "} else if !isUserScrollingActive, !isJumpScrolling, !isProgrammaticScrollAnimating {",
         "layoutAndPinBottom()",
     ], "handleAsyncLayoutFollowUp 空态 recheck 与浏览排除 programmatic")
-    pass_check("viewDidLayoutSubviews only bounds/center + scheduleLayoutFollowUp; async follow-up rechecks emptyState")
+    require_tokens(async_follow, [
+        "var snapshot = dataSource.snapshot()",
+        "if snapshot.indexOfItem(.emptyState) != nil {",
+        "snapshot.reconfigureItems([.emptyState])",
+        "applySnapshotWithPositionRestore(",
+        "preserveAnchor: false,",
+        "allowImmediateLayout: true",
+    ], "空态 minHeight diffable reconfigureItems + apply 路径")
+    forbid_tokens(async_follow, ["tableView.reconfigureRows", "reloadRows("], "空态分支禁止直接行操作")
+    pass_check("viewDidLayoutSubviews only bounds/center; emptyState follow-up uses diffable reconfigureItems + apply")
 
     upd_vc = slice_code(bridge_src, "func updateUIViewController(_ uiViewController: HMChatListViewController",
                         "private func resolvedCallbacks()")
@@ -961,15 +971,36 @@ def main() -> None:
         "if isUserScrollingActive || tableView.isTracking || isJumpScrolling",
         "|| isProgrammaticScrollAnimating || pendingConfiguration != nil {",
         "scheduleHeightRecheckRetry(delayMs: 180)", "let minInterval: CFTimeInterval = 0.08",
-        "targetPaths.sort()", "isUpdatingRowHeights = true", "self.tableView.reconfigureRows(at: targetPaths)",
-        "self.tableView.layoutIfNeeded()", "self.pinBottomNow()", "self.restorePositionAnchor(anchor)",
-        "isUpdatingRowHeights = false", "hosted.lastHeightRecheckValue = max(height, hosted.lastReportedHeight)",
-    ], "performPendingHeightRechecks")
-    forbid_tokens(recheck, ["reloadData", "snapshot.reloadItems"], "重核不整表 reload")
+        "var targetItems: [HMChatListItem] = []", "targetItems.append(item)",
+        "cell?.lastHeightRecheckValue = reported", "pendingHeightRecheckItems.removeAll()",
+        "guard !targetItems.isEmpty else { return }",
+        "let existing = targetItems.filter { snapshot.indexOfItem($0) != nil }",
+        "snapshot.reconfigureItems(existing)",
+        "let preserve = policy.mode == .browsing", "isUpdatingRowHeights = true",
+        "applySnapshotWithPositionRestore(", "preserveAnchor: preserve,", "allowImmediateLayout: true",
+        "isUpdatingRowHeights = false",
+        "hosted.lastHeightRecheckValue = max(height, hosted.lastReportedHeight)",
+    ], "performPendingHeightRechecks diffable 重核")
+    forbid_tokens(recheck, [
+        "reloadData", "snapshot.reloadItems", "targetPaths", "reconfigureRows", "reloadRows",
+        "self.pinBottomNow()", "restorePositionAnchor(",
+    ], "重核必须走 snapshot.reconfigureItems + applySnapshotWithPositionRestore，不直接操作行/offset")
     forbid_tokens(vc_code + anchoring_code + scroll_code, ["performBatchUpdates"], "不得 performBatchUpdates")
-    require(recheck.index("if isUserScrollingActive || tableView.isTracking") < recheck.index("self.tableView.reconfigureRows(at: targetPaths)"),
-            "空闲守卫在 reconfigureRows 前")
-    pass_check("performPendingHeightRechecks defers on scroll/programmatic/pendingConfig (180ms) & apply (120ms), pacing 0.08s")
+    require(recheck.index("if isUserScrollingActive || tableView.isTracking")
+            < recheck.index("snapshot.reconfigureItems(existing)")
+            < recheck.index("isUpdatingRowHeights = true")
+            < recheck.index("applySnapshotWithPositionRestore(")
+            < recheck.index("isUpdatingRowHeights = false")
+            < recheck.index("hosted.lastHeightRecheckValue = max(height, hosted.lastReportedHeight)"),
+            "顺序：空闲守卫 → 组 snapshot reconfigureItems → 置 isUpdatingRowHeights → apply → 清标志 → 回填防重值")
+    pass_check("performPendingHeightRechecks diffable snapshot.reconfigureItems(existing) + apply + lastHeightRecheckValue guard")
+
+    # 全容器（VC 主文件 + ScrollEngine + Anchoring 两个扩展）反向 forbid 直接行操作（build 141 P0 防 NSAssertion）
+    all_container_code = "\n".join([vc_code, scroll_code, anchoring_code])
+    forbid_tokens(all_container_code, [
+        "tableView.reconfigureRows(", "reconfigureRows(at:", "reloadRows(at:", ".reconfigureRows(",
+    ], "UITableViewDiffableDataSource 禁止直接调 tableView.reconfigureRows / reloadRows(at:)（真机 NSAssertion 崩溃）")
+    pass_check("diffable-only invariant: zero direct tableView.reconfigureRows / reloadRows(at:) across VC and extensions")
 
     require_tokens(policy_src, [
         "static func shouldRunIdleRepaint(isUserScrollingActive: Bool,", "hasDeferredApply: Bool = false",
@@ -1083,7 +1114,7 @@ def main() -> None:
     require(38 <= CHECK_COUNT + 1 <= 55, f"最终 checks 数应落在 [38, 55] 区间，实际 {CHECK_COUNT + 1}")
     pass_check(f"10 Swift files + replay itself ({self_lines} lines) all < 1200: " + ", ".join(line_report))
 
-    print(f"Timeline stability replay summary: {CHECK_COUNT} checks passed (build 140 frozen flipped UITableView), "
+    print(f"Timeline stability replay summary: {CHECK_COUNT} checks passed (build 141 frozen flipped UITableView), "
           f"HMChatTimelinePolicyTests={policy_test_count}, HarnessMobileTests={total_tests}, "
           f"all 10 Swift files and script < {MAX_SWIFT_LINES} lines")
     print("ALL TIMELINE STABILITY REPLAY CHECKS PASSED")

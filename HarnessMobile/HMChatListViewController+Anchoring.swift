@@ -306,43 +306,45 @@ extension HMChatListViewController {
         }
 
         // 只处理当前 table 高度仍与 cell 自报告高度不一致的项；已对齐的项直接记录已核值并丢弃。
-        var targetPaths: [IndexPath] = []
+        // 记录即写 lastHeightRecheckValue：apply 期间 reporter 同高度回调直接被防重守卫挡下，不会自触发循环。
+        var targetItems: [HMChatListItem] = []
         var attemptedHeights: [HMChatListItem: CGFloat] = [:]
-        for item in pendingHeightRecheckItems where lastAppliedItems.contains(item) {
+        for item in lastAppliedItems where pendingHeightRecheckItems.contains(item) {
             guard let indexPath = dataSource.indexPath(for: item),
+                  indexPath.section < tableView.numberOfSections,
                   indexPath.row < tableView.numberOfRows(inSection: indexPath.section) else { continue }
-            let reported = (tableView.cellForRow(at: indexPath) as? HMChatHostingCell)?.lastReportedHeight ?? 0
+            let cell = tableView.cellForRow(at: indexPath) as? HMChatHostingCell
+            let reported = cell?.lastReportedHeight ?? 0
             guard reported > 0.5, abs(tableView.rectForRow(at: indexPath).height - reported) > 0.5 else {
-                (tableView.cellForRow(at: indexPath) as? HMChatHostingCell)?.lastHeightRecheckValue = reported
+                cell?.lastHeightRecheckValue = reported
                 continue
             }
-            targetPaths.append(indexPath)
+            targetItems.append(item)
             attemptedHeights[item] = reported
+            cell?.lastHeightRecheckValue = reported
         }
         pendingHeightRecheckItems.removeAll()
-        guard !targetPaths.isEmpty else { return }
-        targetPaths.sort()
+        guard !targetItems.isEmpty else { return }
+
+        var snapshot = dataSource.snapshot()
+        let existing = targetItems.filter { snapshot.indexOfItem($0) != nil }
+        guard !existing.isEmpty else { return }
+        snapshot.reconfigureItems(existing)
         lastHeightRecheckAt = now
 
-        let anchor = policy.mode == .browsing ? capturePositionAnchor() : nil
+        // diffable dataSource 禁止直接调 tableView.reconfigureRows（真机 NSAssertion 崩溃）；
+        // 与 idle repaint 同走 snapshot.reconfigureItems + apply，由 automaticDimension 重测并保持浏览锚/贴底。
+        let preserve = policy.mode == .browsing
         isUpdatingRowHeights = true
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        UIView.performWithoutAnimation {
-            // reconfigureRows 原地重配（同 .id 保 SwiftUI state），强制 automaticDimension 重测指定行高度。
-            self.tableView.reconfigureRows(at: targetPaths)
-            self.tableView.layoutIfNeeded()
-            if self.policy.mode == .following, !self.isUserScrollingActive, !self.isJumpScrolling {
-                self.pinBottomNow()
-            } else if let anchor {
-                self.restorePositionAnchor(anchor)
-            }
-            self.tableView.layoutIfNeeded()
-        }
-        CATransaction.commit()
+        applySnapshotWithPositionRestore(
+            snapshot,
+            preserveAnchor: preserve,
+            isInitialOrPin: false,
+            allowImmediateLayout: true
+        )
         isUpdatingRowHeights = false
 
-        // reconfigure 可能重置 cell 报告值：恢复本次已核高度记忆，确保同高度回调不会无限重试。
+        // reconfigure 若触发 cell 复用/重建报告值：回填本次已核高度记忆，同高度不再触发二次重核。
         for (item, height) in attemptedHeights {
             guard let indexPath = dataSource.indexPath(for: item),
                   let hosted = tableView.cellForRow(at: indexPath) as? HMChatHostingCell else { continue }

@@ -1,6 +1,6 @@
 # XCTest 基建与第一批纯逻辑单测（task-51）
 
-状态：已落地 `HarnessMobileTests` unhosted 测试 target + **17 个测试文件（329 个用例）**（build 140 口径）+
+状态：已落地 `HarnessMobileTests` unhosted 测试 target + **17 个测试文件（329 个用例）**（build 141 口径）+
 CI 独立 `test` job。本机（Windows）无 swiftc/Xcode，未实际编译；首次编译验证在 CI。
 
 ## 1. 架构决策：unhosted 逻辑测试 target（不依赖 app target）
@@ -202,6 +202,8 @@ xcodebuild test \
 
 15. **build 140（flipped UITableView 倒置时间线重做 + 崩溃修复 + 导航坐标重算；本地完成未发布，含 139 未推送内容）**：`HMChatTimelinePolicy.swift` 随 flipped 几何重写（`insetTop`=底部遮挡、`insetBottom`=header、2.8 屏预取、`bottomOffsetY` 最小 −1 保状态栏出口、`canApplySnapshot` 保守钟控、`isPureHistoryAppend`/`anchorRestoredOffset`/`jumpOffsetY` 新符号、`noteJumpInterrupted`/`handlePullReleased` 等，闭包仍 **22 个 App 源文件**）；`HMChatTimelinePolicyTests.swift` 重写为 **47 用例**（782 行；五组分布 [8, 11, 5, 17, 6]，删除旧 `estimatedPrependShift`/短内容 `shortContentTopInset`/旧缓存相关测试），全库 **17 文件 / 329 用例**；`project.yml`=140。未入 unhosted target 的 UIKit 部分（flipped `UITableView` + `HMChatFlippedTableView` VoiceOver/三指分页、cell `contentView` 反翻转 + `automaticDimension`、纯历史 append 不捕获锚 + browsing 非纯 append `convert` 锚恢复、停稳 flush apply、跳转视觉顶有限重试 + 用户拖动取消 + `onJumpCompleted` 清绑定、状态栏 `scrollViewShouldScrollToTop=false` 滚 `maxContentOffsetY`、行高自报告定向重核 + idle 守卫、`main.async` 配置/命令派发与无高度缓存）由更新后的 `HarnessMobile/DevChecks/timeline_stability_replay.py`（`1093` 行，**`47` checks**）覆盖，本地 replay **13 套**。热修补充：`bottomOffsetY=-max(0,insetTop)-1`（贴底再退 1pt 保证状态栏 `scrollViewShouldScrollToTop` 在 insetTop>1 时也回调）、空态仅 inset 变化时 `scheduleLayoutFollowUp` 异步重算、高度重核与被动 flush 加 `isProgrammaticScrollAnimating` 护栏、`preserveAnchor` 仅真尾部 append 免锚（同 ID reconfigure 恢复锚）、`resetForSessionChange` 取消 VO、`isJumpScrolling` 计入 scrolling 隐藏回底钮且回底钮打断跳转、`handleUIKitJumpTask` chosen≠target 先归一化 binding 重跑。复核：无 P0；P1（状态栏贴底）/测试断言已修，最终编译/API 与逻辑复核通过（Windows 无 swiftc，CI/真机待验）。
 
+16. **build 141（P0 启动即崩热修：diffable dataSource 下禁直接 `reconfigureRows`；无新增 XCTest）**：根因是 build 140 在 `UITableViewDiffableDataSource` 列表直接调用 `tableView.reconfigureRows(at:)`（行高重核 `performPendingHeightRechecks` 与空态 `handleAsyncLayoutFollowUp`），真机启动约 4.4s 触发 `NSAssertionHandler` → `reconfigureRowsAtIndexPaths:` 崩溃（`040d5d9` 虽 CI #142 全绿但真机不可用）。修复改为 `snapshot.reconfigureItems` + `applySnapshotWithPositionRestore`（高度重核收集 `targetItems` 并预写 `lastHeightRecheckValue` 防重入），全仓 App 无直接 `reconfigureRows`/`reloadRows`。测试仍 **17 文件 / 329 用例**（PolicyTests **47**，闭包 **22** 不变，`project.yml`=141）；UIKit 接线修复由更新后的 `HarnessMobile/DevChecks/timeline_stability_replay.py`（`1124` 行，**`48` checks**）源码不变量覆盖，本地 replay **13 套全过**。复核：141 的 P0 修复经编译/API 与逻辑复核（Windows 无 swiftc，CI/真机待验）；本地完成，待授权推送。
+
 ## 9. 首次 CI 失败可能点与排查
 
 | 风险 | 现象 | 排查 |
@@ -212,7 +214,7 @@ xcodebuild test \
 | XcodeGen 版本差异 | generate 报 unknown key/scheme 缺失 | 看 xcodegen --version；对照 ProjectSpec.md |
 | 断言失败 | Failing tests 列表 | 断言含精确期望值；窗口逻辑可对照 timeline_window_replay.py |
 
-另注：本地 `check.py --root .` 当前基线为 PASS（build 140 工作树 **208** 个 Swift 文件 =
+另注：本地 `check.py --root .` 当前基线为 PASS（build 141 工作树 **208** 个 Swift 文件 =
 **191** App + **17** Test，即 208 = 191 + 17；JS/JSON/YAML 全部通过，0 FAIL）；测试目标闭包源 **22** 个 App 文件；
 17 文件 **329** 用例（`HMChatTimelinePolicyTests.swift` 47 + `HMMarkdownParseTests.swift` 21）。
-CI 仍只跑 `check.py` + `xcodebuild test`；13 套 Python replay 为本地/门禁手跑（build 140 工作树：**13 套全过**，`queue_actions_replay.py` 已同步 build 140 / 329 口径）。
+CI 仍只跑 `check.py` + `xcodebuild test`；13 套 Python replay 为本地/门禁手跑（build 141 工作树：**13 套全过**，`queue_actions_replay.py` 已同步 build 141 / 329 口径）。

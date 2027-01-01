@@ -51,14 +51,23 @@ extension HMChatListViewController {
         for case let hosted as HMChatHostingCell in tableView.visibleCells {
             hosted.lastHeightRecheckValue = 0
         }
-        // 空态 minHeight 随可用视口尺寸更新（异步路径，非布局回调；仅行高目标变化时才 reconfigure）。
+        // 空态 minHeight 随可用视口尺寸更新（异步路径，非布局回调；仅行高目标变化时才走 diffable reconfigure）。
         if lastAppliedItems.contains(.emptyState),
            let emptyPath = dataSource.indexPath(for: .emptyState),
            emptyPath.section < tableView.numberOfSections,
            emptyPath.row < tableView.numberOfRows(inSection: emptyPath.section) {
             let availableHeight = max(0, tableView.bounds.height - tableView.contentInset.top - tableView.contentInset.bottom)
             if abs(tableView.rectForRow(at: emptyPath).height - availableHeight) > 0.5 {
-                tableView.reconfigureRows(at: [emptyPath])
+                var snapshot = dataSource.snapshot()
+                if snapshot.indexOfItem(.emptyState) != nil {
+                    snapshot.reconfigureItems([.emptyState])
+                    applySnapshotWithPositionRestore(
+                        snapshot,
+                        preserveAnchor: false,
+                        isInitialOrPin: hasPendingInitialPin,
+                        allowImmediateLayout: true
+                    )
+                }
             }
         }
         if hasPendingInitialPin, tableView.bounds.height > 0 {
