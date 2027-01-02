@@ -3,7 +3,15 @@ import Foundation
 @MainActor
 extension RemoteConversationStore {
 
-    // MARK: - 远程 Goal/Todo 投影（stats 基线 + SSE 整帧 + 状态机同步）
+    // MARK: - 远程 Goal/Todo/团队投影（stats 基线 + SSE 整帧 + 状态机同步）
+
+    /// 面板打开/团队开关回执时补一次 stats 基线（ModelPanelView 与协作面板 onAppear 共用）。
+    /// 复用既有 scheduleStatsRefresh：取消旧任务单飞、按 sessionID + 代次丢弃迟到响应；
+    /// 不轮询、不重拉历史/权限，只请求一次 session/stats 并走与 SSE 相同的整帧/projectionVersion 守卫。
+    func refreshTeamProjection() {
+        guard !sessionID.isEmpty else { return }
+        scheduleStatsRefresh()
+    }
 
     /// stats 基线：把 `/session/stats` 的 projections 交给纯状态机；请求期间已被 SSE 推进则丢弃（不倒退）。
     internal func applyGoalStatsBaseline(_ projections: JSONObject,
@@ -24,23 +32,32 @@ extension RemoteConversationStore {
 
     /// 切会话/停流/resync：清空投影与在途目标动作令牌，避免旧会话目标/待发状态串到新状态。
     internal func resetGoalProjection(reason: String) {
-        goalProjection.reset()
+        // 不能让重置前发出的无 seq 基线在重置后又复活旧任务板。
+        statsTask?.cancel()
+        statsTask = nil
+        statsGeneration = UUID()
+        let reconnect = reason == "resync" || reason == "stopStreaming"
+        goalProjection.reset(sessionID: reconnect ? sessionID : nil, preservingObservations: reconnect)
+        applyTeamProjection(nil)
+        syncGoalObservations()
         if goal != nil { goal = nil }
         if !todos.isEmpty { todos = [] }
         appendDiagnostic("goal projection reset \(reason)")
     }
 
-    private func syncGoalProjectionResult(_ result: AIHubGoalProjectionApplyResult, source: String) {
+    private func syncGoalObservations() {
+        if goalObservations != goalProjection.observations.entries {
+            goalObservations = goalProjection.observations.entries
+        }
+    }
+
+    private func syncGoalProjectionResult(_ result: AIHubGoalProjectionApplyResult, source: String, wholeFrame: Bool = true) {
         switch result {
         case .applied(let goalChanged, let todosChanged):
+            if wholeFrame { applyTeamProjection(goalProjection.agentTeam) }
+            syncGoalObservations()
             if goalChanged {
-                goal = goalProjection.goal.map {
-                    SessionGoal(id: $0.id,
-                                revision: $0.revision,
-                                objective: $0.objective,
-                                phase: $0.phase,
-                                blockedMessage: $0.blockedMessage)
-                }
+                goal = goalProjection.goal
             }
             if todosChanged {
                 todos = goalProjection.todos.map { SessionTodoItem(content: $0.content, status: $0.status) }
@@ -108,7 +125,12 @@ extension RemoteConversationStore {
             case .goal(let parsed):
                 newGoal = parsed
             case .cleared:
-                newGoal = nil
+                if action == .clear {
+                    newGoal = nil
+                } else {
+                    // complete 与 clear 都隐藏目标条，但前者是完成快照，而非清除操作。
+                    newGoal = AIHubGoalRules.parseGoalSummary(reply, includingFinished: true)
+                }
             case .invalid:
                 scheduleStatsRefresh()
                 throw AIHubDirectError.invalidResponse
@@ -117,7 +139,7 @@ extension RemoteConversationStore {
             let applied = goalProjection.applyActionResponse(sessionID: sid,
                                                              goal: newGoal,
                                                              seqAtRequestStart: seqAtRequestStart)
-            syncGoalProjectionResult(applied, source: "action:\(action.rawValue)")
+            syncGoalProjectionResult(applied, source: "action:\(action.rawValue)", wholeFrame: false)
             appendDiagnostic("goal action \(action.rawValue) ok")
             scheduleStatsRefresh()
         } catch is CancellationError {

@@ -73,6 +73,10 @@ struct HMSessionInfoModel: Equatable {
     var permissionOptions: [PermissionOption] = []
     /// 权限异步加载/切换失败的真实原因（仅非空显示，不造假状态）。
     var permissionError: String? = nil
+    /// 当前会话本身是子代理（目录 `rootSessionId` 与当前会话 ID 不一致）；无法确认时保守为 false。
+    var parentIsSubagent: Bool = false
+    /// 远程子智能体只读目录行（空数组/旧宿主/请求失败均不渲染整节；本机默认空不显示）。
+    var subagentEntries: [AIHubSubagentEntry] = []
 }
 
 enum HMSessionInfoActionOutcome: Equatable {
@@ -235,6 +239,7 @@ struct HMSessionInfoSheet: View {
                     .id("hm-permission-row")
 
                 detailsCard
+                subagentSection
                 mediaCard
                 notificationCard
                 if !model.isRemote && model.canTrash {
@@ -483,6 +488,54 @@ struct HMSessionInfoSheet: View {
         .accessibilityValue(modelAccessibilityValue)
         .accessibilityHint(canOpenModelRow ? "打开模型与推理设置" : (model.modelBlockedReason ?? "当前不可切换模型"))
         .accessibilityAddTraits(canOpenModelRow ? .isButton : [])
+    }
+
+    // MARK: - 子智能体只读目录（规范 §6.4 方案 B；只读行，不提供打开/发送/打断入口）
+
+    @ViewBuilder
+    private var subagentSection: some View {
+        if AIHubSubagentDirectory.shouldRenderSection(isRemoteSession: model.isRemote,
+                                                       parentIsSubagent: model.parentIsSubagent,
+                                                       entries: model.subagentEntries) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("子智能体")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(HMColor.textSecondary)
+                    .padding(.horizontal, HMSheetMetrics.rowHorizontalPadding)
+                    .accessibilityAddTraits(.isHeader)
+                VStack(spacing: 8) {
+                    ForEach(model.subagentEntries) { entry in
+                        subagentRow(entry)
+                    }
+                }
+            }
+        }
+    }
+
+    private func subagentRow(_ entry: AIHubSubagentEntry) -> some View {
+        return HStack(alignment: .center, spacing: HMSettingsTokens.glyphSpacing) {
+            HMSettingGlyph(systemName: "person.2")
+            VStack(alignment: .leading, spacing: 2) {
+                Text(entry.title)
+                    .font(.system(size: 16.5, weight: .medium))
+                    .foregroundStyle(HMColor.textPrimary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                Text(entry.subtitle)
+                    .font(.system(size: 14, weight: .regular))
+                    .foregroundStyle(HMColor.textSecondary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, HMSheetMetrics.rowHorizontalPadding)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+        .background(HMSheetRowFill(), in: RoundedRectangle(cornerRadius: HMSheetMetrics.rowCornerRadius, style: .continuous))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(entry.title)
+        .accessibilityValue(entry.subtitle)
     }
 
     // MARK: - 媒体行

@@ -49,6 +49,8 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
     var headerReveal: HMChatHeaderReveal? = nil
     /// 打开权限选择面板前回调（远程注入按需重试加载；默认 nil 兼容本机/草稿调用）。
     var onPermissionPanelOpened: (() -> Void)? = nil
+    /// 协作悬浮球子智能体只读目录加载能力：仅远程会话宿主注入；nil（本机/草稿）时不显示子智能体节。
+    var subagentDirectoryLoader: (@MainActor () async -> AIHubSubagentDirectory?)? = nil
     @EnvironmentObject internal var settings: AppSettings
     @Environment(\.accessibilityReduceMotion) internal var reduceMotion
     @Environment(\.horizontalSizeClass) internal var horizontalSizeClass
@@ -152,6 +154,7 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
     @State internal var showModeSheet = false
     @State internal var showAddWorkspace = false
     @State private var showGoalSheet = false
+    @State internal var showCollaborationPanel = false
     @State private var showStatsDetail = false
     @State private var statsDetailSection: StatsDetailSection = .session
     @State internal var showPermissionPicker = false
@@ -261,6 +264,15 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
         // 只忽略 container 底部安全区，让输入栏/统计条贴近屏幕底部；键盘安全区仍由系统正常上推 composer。
         .coordinateSpace(name: "hmChatRoot")
         .ignoresSafeArea(.container, edges: .bottom)
+        .overlay(alignment: .topTrailing) {
+            ChatCollaborationBallOverlay(
+                store: store,
+                sessionScope: "\(store.currentSessionID ?? "")|\(store.currentDraftKey)",
+                topContentInset: topContentInset,
+                subagentDirectoryLoader: subagentDirectoryLoader,
+                isPresented: $showCollaborationPanel
+            )
+        }
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { newHeight in
             chatRootHeight = newHeight
         }
@@ -456,6 +468,7 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
             || showGoalSheet || showStatsDetail || showCameraPicker || showPhotoPicker
             || imagePreview.item != nil || imagePreview.galleryRequest != nil
             || interactionPresented || store.pendingApproval != nil || store.pendingQuestion != nil
+            || showCollaborationPanel
     }
 
     private var focusableDraft: PresentationScope? {
@@ -656,6 +669,7 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
         showCameraPicker = false
         showPermissionPicker = false
         showGoalSheet = false
+        showCollaborationPanel = false
         showStatsDetail = false
         showModelPanel = false
         showModeSheet = false

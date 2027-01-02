@@ -12,13 +12,131 @@ struct AIHubGoalRef: Equatable {
     let revision: Int
 }
 
-/// 投影 `values.goal` 归一化结果（SessionGoal 的纯逻辑镜像；store 再映射为 SessionGoal）。
+/// `values.goal` 和动作回执共用的目标快照。时间保留宿主毫秒值，不以设备收包时间补齐。
 struct AIHubGoalSummary: Equatable {
     let id: String
     let revision: Int
     let objective: String
     let phase: String
     let blockedMessage: String?
+    var roundsStarted: Int? = nil
+    var maxGoalRounds: Int? = nil
+    var createdAt: Int? = nil
+    var updatedAt: Int? = nil
+
+    var roundText: String? {
+        guard let roundsStarted else { return nil }
+        let progress = maxGoalRounds.map { "\(roundsStarted)/\($0)" } ?? String(roundsStarted)
+        return roundsStarted == 0 ? "已启动 \(progress) 轮" : "第 \(progress) 轮"
+    }
+}
+
+/// 缺键、旧宿主或坏值不等同于清除；complete 也是一个可观察的快照，但不进可操作的目标条。
+enum GoalObservationInput: Equatable {
+    case unavailable
+    case cleared
+    case snapshot(AIHubGoalSummary)
+
+    var visibleGoal: AIHubGoalSummary? {
+        if case .snapshot(let goal) = self, goal.phase != "complete" { return goal }
+        return nil
+    }
+}
+
+struct GoalObservation: Identifiable, Equatable {
+    /// 清除项关联上一份实际快照，不把上一版的时间或修订号当作清除发生的时间或版本。
+    let goal: AIHubGoalSummary
+    let isClear: Bool
+    var id: String { "\(goal.id):\(goal.revision):\(isClear)" }
+}
+
+/// 单会话内存观察记录，最新在前。只消费通过会话/seq 守卫的快照，拒绝旧版本。
+/// clear 记录保留为历史，只拦截同/更低 revision 的迟到快照；清除后同 id 以更高 revision
+/// 重建的目标视为新目标，追加到 clear 记录之前，仍受去重与 50 条上限约束。
+struct GoalObservationHistory: Equatable {
+    static let limit = 50
+    private(set) var entries: [GoalObservation] = []
+
+    /// false 表示目标部分倒退；同帧的其他投影仍可独立更新。
+    mutating func accept(_ input: GoalObservationInput) -> Bool {
+        switch input {
+        case .unavailable:
+            return true
+        case .cleared:
+            guard let last = entries.first, !last.isClear, last.goal.phase != "complete" else { return true }
+            entries.insert(GoalObservation(goal: last.goal, isClear: true), at: 0)
+        case .snapshot(let goal):
+            let observation = GoalObservation(goal: goal, isClear: false)
+            if let index = entries.firstIndex(where: { $0.goal.id == goal.id }) {
+                let last = entries[index]
+                if last.isClear {
+                    // clear 保留为历史；更高 revision 是清除后重建的新目标，同/更低 revision 仍是迟到副本。
+                    // 即使清除后已有别的目标（clear 不在 index 0），也按该 id 最新的一条 clear 判断。
+                    guard goal.revision > last.goal.revision else { return false }
+                } else {
+                    guard index == 0, goal.revision >= last.goal.revision else { return false }
+                    if goal.revision == last.goal.revision {
+                        if let old = last.goal.updatedAt, let new = goal.updatedAt, new < old { return false }
+                        // 同版的轮次等附加信息也会变化；就地更新而不增加记录。
+                        if last != observation { entries[0] = observation }
+                        return true
+                    }
+                }
+            }
+            entries.insert(observation, at: 0)
+        }
+        if entries.count > Self.limit { entries.removeLast() }
+        return true
+    }
+}
+
+/// 只读任务板，独立于 input / 团队开关写权限；旧版 members + tasks 没有开关值。
+struct AgentTeamProjection: Equatable {
+    let enabled: Bool?
+    let board: SharedTaskBoard?
+}
+
+struct SharedTaskBoard: Equatable {
+    let tasks: [SharedTeamTask]
+    let failure: String?
+}
+
+struct SharedTeamTask: Identifiable, Equatable {
+    enum Status: String, Equatable {
+        case pending
+        case inProgress = "in_progress"
+        case done = "completed"
+        case unknown
+
+        var title: String {
+            switch self {
+            case .pending: return "待处理"
+            case .inProgress: return "进行中"
+            case .done: return "已完成"
+            case .unknown: return "状态未知"
+            }
+        }
+    }
+
+    let id: String
+    let revision: Int?
+    let subject: String
+    let description: String?
+    let status: Status
+    let blockedBy: [String]
+    let writeScopes: [String]
+    let ownerID: String?
+    let ownerName: String?
+    let ready: Bool?
+    let writeScopeWarnings: [String]
+
+    var ownerLabel: String { ownerName ?? ownerID ?? "未分配" }
+
+    var readinessLabel: String? {
+        guard status == .pending || status == .inProgress, let ready else { return nil }
+        if !ready { return blockedBy.isEmpty ? "已阻塞" : "被依赖阻塞" }
+        return status == .pending ? "可开始" : nil
+    }
 }
 
 /// 投影 `values.todos` 单项（SessionTodoItem 的纯逻辑镜像）。
@@ -114,8 +232,10 @@ enum AIHubGoalActionResponse: Equatable {
 struct AIHubGoalProjectionFrame: Equatable {
     let sessionID: String
     let seq: Int?
-    let goal: AIHubGoalSummary?
+    let observedGoal: GoalObservationInput
+    var goal: AIHubGoalSummary? { observedGoal.visibleGoal }
     let todos: [AIHubGoalTodo]
+    let agentTeam: AgentTeamProjection?
 }
 
 /// reducer 应用结果（仅真实变化才改 @Published 投影）。
@@ -141,6 +261,10 @@ struct AIHubGoalProjectionState: Equatable {
     private(set) var sessionID: String?
     private(set) var lastSeq: Int?
     private(set) var goal: AIHubGoalSummary?
+    private(set) var observations = GoalObservationHistory()
+    private(set) var agentTeam: AgentTeamProjection?
+    /// 仅供请求竞态校验：同 seq 或无 seq 的整帧也会换代，绝非会话续传游标。
+    private(set) var projectionVersion: UInt64 = 0
     private(set) var todos: [AIHubGoalTodo] = []
     private(set) var actionToken: UUID?
 
@@ -148,13 +272,24 @@ struct AIHubGoalProjectionState: Equatable {
         self.sessionID = sessionID.flatMap { $0.isEmpty ? nil : $0 }
     }
 
-    /// 清空投影与在途动作令牌（resync / 取消 / 切会话）；`sessionID` 为空时解绑。
-    mutating func reset(sessionID: String? = nil) {
+    /// 同一会话重连可保留已观察的记录，永不跨会话继承；投影和在途令牌仍全部清空。
+    mutating func reset(sessionID: String? = nil, preservingObservations: Bool = false) {
+        if !preservingObservations || sessionID == nil || self.sessionID != sessionID {
+            observations = GoalObservationHistory()
+        }
         self.sessionID = sessionID.flatMap { $0.isEmpty ? nil : $0 }
         lastSeq = nil
         goal = nil
+        agentTeam = nil
+        projectionVersion &+= 1
         todos = []
         actionToken = nil
+    }
+
+    /// 断流不等于关闭团队：丢弃旧任务板及动态开关来源，保留其他投影的水位。
+    mutating func invalidateTeam() {
+        agentTeam = nil
+        projectionVersion &+= 1
     }
 
     /// 应用 stats 基线：仅当 `lastSeq == seqAtRequestStart`（请求期间没有更新的 SSE 投影帧）才覆盖。
@@ -169,7 +304,8 @@ struct AIHubGoalProjectionState: Equatable {
         if !switched {
             guard lastSeq == seqAtRequestStart else { return .ignored(.supersededByStream) }
         }
-        let result = overwrite(goal: AIHubGoalRules.parseGoal(values), todos: AIHubGoalRules.parseTodos(values))
+        let result = overwrite(observation: AIHubGoalRules.goalObservation(values),
+                               todos: AIHubGoalRules.parseTodos(values), team: AIHubGoalRules.parseAgentTeam(values))
         if switched {
             // 切会话：reset 已清掉旧值；即使新基线也是空，也必须报告变化让 @Published 同步清除旧会话投影。
             return .applied(goalChanged: previousGoal != goal, todosChanged: previousTodos != todos)
@@ -189,7 +325,8 @@ struct AIHubGoalProjectionState: Equatable {
         let previousTodos = todos
         let switched = ensureSession(expectedSessionID)
         if let seq = frame.seq, let last = lastSeq, seq < last { return .ignored(.staleSeq) }
-        let result = overwrite(goal: frame.goal, todos: frame.todos)
+        projectionVersion &+= 1
+        let result = overwrite(observation: frame.observedGoal, todos: frame.todos, team: frame.agentTeam)
         if let seq = frame.seq { lastSeq = max(lastSeq ?? seq, seq) }
         if switched {
             return .applied(goalChanged: previousGoal != goal, todosChanged: previousTodos != todos)
@@ -209,11 +346,13 @@ struct AIHubGoalProjectionState: Equatable {
         if !switched {
             guard lastSeq == seqAtRequestStart else { return .ignored(.supersededByStream) }
         }
-        goal = newGoal
+        let input = newGoal.map(GoalObservationInput.snapshot) ?? .cleared
+        if observations.accept(input) { goal = input.visibleGoal }
+        projectionVersion &+= 1
         if switched {
             return .applied(goalChanged: previousGoal != goal, todosChanged: previousTodos != todos)
         }
-        return .applied(goalChanged: previousGoal != newGoal, todosChanged: false)
+        return .applied(goalChanged: previousGoal != goal, todosChanged: false)
     }
 
     /// 占用动作令牌：已有在途动作时返回 nil（同一时间一个）。
@@ -241,12 +380,14 @@ struct AIHubGoalProjectionState: Equatable {
         return true
     }
 
-    private mutating func overwrite(goal newGoal: AIHubGoalSummary?, todos newTodos: [AIHubGoalTodo]) -> AIHubGoalProjectionApplyResult {
-        let goalChanged = goal != newGoal
+    private mutating func overwrite(observation: GoalObservationInput, todos newTodos: [AIHubGoalTodo],
+                                    team: AgentTeamProjection?) -> AIHubGoalProjectionApplyResult {
+        let previousGoal = goal
         let todosChanged = todos != newTodos
-        goal = newGoal
+        if observations.accept(observation) { goal = observation.visibleGoal }
         todos = newTodos
-        return .applied(goalChanged: goalChanged, todosChanged: todosChanged)
+        agentTeam = team
+        return .applied(goalChanged: previousGoal != goal, todosChanged: todosChanged)
     }
 }
 
@@ -255,22 +396,103 @@ enum AIHubGoalRules {
 
     // MARK: - 投影 values 解析（口径对齐本机 ConversationStore.parseGoal / parseTodos）
 
-    /// 解析 `values.goal`：null/缺失/phase==complete/缺字段 → nil；`blockedReason.message` → blockedMessage。
+    /// 投影缺失或损坏时可见目标为空，但不冒充服务端清除。
+    static func goalObservation(_ values: JSONObject) -> GoalObservationInput {
+        if values["goal"] is NSNull { return .cleared }
+        guard let raw = values["goal"] as? JSONObject else { return .unavailable }
+        if raw["goal"] is NSNull { return .cleared }
+        guard let summary = parseGoalSummary(raw, includingFinished: true) else { return .unavailable }
+        return .snapshot(summary)
+    }
+
     static func parseGoal(_ values: JSONObject) -> AIHubGoalSummary? {
-        guard let raw = values["goal"] as? JSONObject else { return nil }
-        return parseGoalSummary(raw)
+        goalObservation(values).visibleGoal
     }
 
     /// 解析一个目标对象（兼容 `{goal:{...}}` 包装与 GoalView 扁平形状；`ok` 等额外键忽略）。
-    static func parseGoalSummary(_ raw: JSONObject) -> AIHubGoalSummary? {
+    static func parseGoalSummary(_ raw: JSONObject, includingFinished: Bool = false) -> AIHubGoalSummary? {
         var obj = raw
         if let nested = raw["goal"] as? JSONObject { obj = nested }
         guard let id = obj["id"] as? String, !id.isEmpty,
               let objective = obj["objective"] as? String, !objective.isEmpty,
-              let phase = obj["phase"] as? String, !phase.isEmpty, phase != "complete" else { return nil }
+              let phase = obj["phase"] as? String, !phase.isEmpty,
+              includingFinished || phase != "complete" else { return nil }
         let revision = intValue(obj["revision"]) ?? 0
         let blocked = (obj["blockedReason"] as? JSONObject)?["message"] as? String
-        return AIHubGoalSummary(id: id, revision: revision, objective: objective, phase: phase, blockedMessage: blocked)
+        return AIHubGoalSummary(id: id, revision: revision, objective: objective, phase: phase, blockedMessage: blocked,
+                                roundsStarted: nonnegativeInteger(raw["roundsStarted"] ?? obj["roundsStarted"]),
+                                maxGoalRounds: nonnegativeInteger(obj["maxGoalRounds"] ?? raw["maxGoalRounds"]).flatMap { $0 > 0 ? $0 : nil },
+                                createdAt: nonnegativeInteger(raw["createdAt"] ?? obj["createdAt"]),
+                                updatedAt: nonnegativeInteger(raw["updatedAt"] ?? obj["updatedAt"]))
+    }
+
+    // MARK: - 智能体团队投影（只读任务板与可写开关分开判断）
+
+    static func parseAgentTeam(_ values: JSONObject) -> AgentTeamProjection? {
+        guard let team = values["agentTeam"] as? JSONObject else { return nil }
+        let enabled = boolean(team["enabled"])
+        let rows = team["tasks"] as? [Any]
+        let legacy = team["enabled"] == nil && team["members"] is [Any] && rows != nil
+        guard enabled != nil || legacy else { return nil }
+        let noBoard = AgentTeamProjection(enabled: enabled, board: nil)
+        guard enabled != false else { return noBoard }
+        let failure = text(team["failure"])
+        guard rows != nil || failure != nil else { return noBoard }
+
+        // 先按 id 收口同帧修订，再过滤删除墓碑，避免 SwiftUI 重复身份或旧版残留。
+        var order: [String] = []
+        var latest: [String: JSONObject] = [:]
+        for case let row as JSONObject in rows ?? [] {
+            guard let id = identifier(row["id"]) else { continue }
+            if let old = latest[id] {
+                if (nonnegativeInteger(row["revision"]) ?? 0) < (nonnegativeInteger(old["revision"]) ?? 0) { continue }
+            } else {
+                order.append(id)
+            }
+            latest[id] = row
+        }
+        var tasks: [SharedTeamTask] = []
+        var sawDeleted = false
+        for id in order {
+            guard let item = latest[id] else { continue }
+            let status = text(item["status"]) ?? ""
+            if status == "deleted" { sawDeleted = true; continue }
+            guard let subject = text(item["subject"]) else { continue }
+            let dependencies = (item["blockedBy"] as? [Any] ?? []).compactMap { identifier($0) }
+            let scopes = (item["writeScopes"] as? [Any] ?? []).compactMap { text($0) }
+            let warnings = (item["writeScopeWarnings"] as? [Any] ?? []).compactMap { warning in
+                text(warning) ?? text((warning as? JSONObject)?["message"])
+            }
+            tasks.append(SharedTeamTask(id: id, revision: nonnegativeInteger(item["revision"]), subject: subject,
+                                        description: text(item["description"]), status: SharedTeamTask.Status(rawValue: status) ?? .unknown,
+                                        blockedBy: dependencies, writeScopes: scopes, ownerID: identifier(item["ownerId"]),
+                                        ownerName: text(item["ownerName"]), ready: boolean(item["ready"]),
+                                        writeScopeWarnings: warnings))
+        }
+        // 旧 schema 没有 enabled，只有真实任务/失败才足以显示。整组坏值也不能宣称“暂无任务”。
+        if tasks.isEmpty, failure == nil, legacy || (rows?.isEmpty == false && !sawDeleted) { return noBoard }
+        return AgentTeamProjection(enabled: enabled, board: SharedTaskBoard(tasks: tasks, failure: failure))
+    }
+
+    private static func text(_ raw: Any?) -> String? {
+        guard let value = (raw as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else { return nil }
+        return value
+    }
+
+    private static func identifier(_ raw: Any?) -> String? {
+        text(raw) ?? nonnegativeInteger(raw).map(String.init)
+    }
+
+    /// JSONSerialization 将布尔和数字都桥接为 NSNumber；不能把 enabled:1 或 ready:0 当作真实布尔值。
+    private static func boolean(_ raw: Any?) -> Bool? {
+        guard let value = raw as? NSNumber, CFGetTypeID(value) == CFBooleanGetTypeID() else { return nil }
+        return value.boolValue
+    }
+
+    private static func nonnegativeInteger(_ raw: Any?) -> Int? {
+        guard let value = raw as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID(),
+              let integer = Int(exactly: value), integer >= 0 else { return nil }
+        return integer
     }
 
     /// 解析 `values.todos`：null/缺失/非数组 → []；坏项跳过（content 非空、status ∈ pending/in_progress/completed）。
@@ -287,15 +509,8 @@ enum AIHubGoalRules {
     /// 归一化 `/session/goal` 成功回执：clear → cleared；其余按 GoalView 解析，complete 视为 cleared（投影隐藏）。
     static func parseActionGoalResponse(_ reply: JSONObject, action: AIHubGoalAction) -> AIHubGoalActionResponse {
         if action == .clear { return .cleared }
-        var obj = reply
-        if let nested = reply["goal"] as? JSONObject { obj = nested }
-        guard let id = obj["id"] as? String, !id.isEmpty,
-              let objective = obj["objective"] as? String, !objective.isEmpty,
-              let phase = obj["phase"] as? String, !phase.isEmpty else { return .invalid }
-        if phase == "complete" { return .cleared }
-        let revision = intValue(obj["revision"]) ?? 0
-        let blocked = (obj["blockedReason"] as? JSONObject)?["message"] as? String
-        return .goal(AIHubGoalSummary(id: id, revision: revision, objective: objective, phase: phase, blockedMessage: blocked))
+        guard let goal = parseGoalSummary(reply, includingFinished: true) else { return .invalid }
+        return goal.phase == "complete" ? .cleared : .goal(goal)
     }
 
     /// 解析一帧 `session/projection`：type / 非空 sessionId / values 对象缺失 → nil；seq 非负整数才保留。
@@ -303,11 +518,12 @@ enum AIHubGoalRules {
         guard (payload["type"] as? String) == "session/projection" else { return nil }
         guard let sid = payload["sessionId"] as? String, !sid.isEmpty else { return nil }
         guard let values = payload["values"] as? JSONObject else { return nil }
-        let seq = intValue(payload["seq"]).flatMap { $0 >= 0 ? $0 : nil }
+        let seq = nonnegativeInteger(payload["seq"])
         return AIHubGoalProjectionFrame(sessionID: sid,
                                         seq: seq,
-                                        goal: parseGoal(values),
-                                        todos: parseTodos(values))
+                                        observedGoal: goalObservation(values),
+                                        todos: parseTodos(values),
+                                        agentTeam: parseAgentTeam(values))
     }
 
     // MARK: - `/session/goal` 动作体与本地校验

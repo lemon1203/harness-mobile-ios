@@ -5,6 +5,7 @@ import SwiftUI
 /// 宽度/内边距、自适应 detent 与行胶囊规格（无标题栏 / X / 第二层玻璃背景）。
 struct ModelPanelView<Store: ConversationStoreProtocol>: View {
     @ObservedObject var store: Store
+    var modelBlockedReason: String? = nil
     let onClose: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -14,6 +15,16 @@ struct ModelPanelView<Store: ConversationStoreProtocol>: View {
     @State private var previewIndex: Double = 0
     @State private var selectionError: String?
     @State private var contentHeight: CGFloat = 360
+    @State private var detail: Detail?
+
+    private enum Detail: String, Identifiable {
+        case tasks, goals
+        var id: String { rawValue }
+    }
+
+    private var blockedReason: String? {
+        modelBlockedReason ?? (store.capabilities.canSend ? nil : "当前连接仅可查看，无法修改模型或团队设置。")
+    }
 
     private var current: ModelChoice? { store.selectedModel }
     private var efforts: [String] { current?.efforts ?? [] }
@@ -21,13 +32,18 @@ struct ModelPanelView<Store: ConversationStoreProtocol>: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                if let selectionError, !selectionError.isEmpty {
-                    HMNotice(text: selectionError, tone: .error, icon: "exclamationmark.triangle.fill")
-                }
-                if showModelList {
-                    modelList
+                if let blockedReason {
+                    HMNotice(text: blockedReason, tone: .info)
+                    readOnlyRows
                 } else {
-                    menu
+                    if let selectionError, !selectionError.isEmpty {
+                        HMNotice(text: selectionError, tone: .error, icon: "exclamationmark.triangle.fill")
+                    }
+                    if showModelList {
+                        modelList
+                    } else {
+                        menu
+                    }
                 }
             }
             .padding(.horizontal, HMSheetMetrics.horizontalPadding)
@@ -46,8 +62,24 @@ struct ModelPanelView<Store: ConversationStoreProtocol>: View {
         .scrollContentBackground(.hidden)
         .presentationDetents([.height(contentHeight), .large])
         .presentationDragIndicator(.visible)
-        .onAppear { syncPreview(current) }
+        .onAppear {
+            syncPreview(current)
+            store.refreshTeamProjection()
+        }
         .onChange(of: store.selectedModel?.id) { _ in syncPreview(current) }
+        .onChange(of: store.currentSessionID) { _, _ in detail = nil }
+        .onChange(of: store.canOpenSharedTasks) { _, available in
+            if !available && detail == .tasks { detail = nil }
+        }
+        .onChange(of: store.hasObservedGoalHistory) { _, available in
+            if !available && detail == .goals { detail = nil }
+        }
+        .sheet(item: $detail) { item in
+            switch item {
+            case .tasks: SharedTasksSheetView(store: store)
+            case .goals: GoalActionSheet(store: store, observationsOnly: true)
+            }
+        }
     }
 
     private var menu: some View {
@@ -120,7 +152,10 @@ struct ModelPanelView<Store: ConversationStoreProtocol>: View {
                         get: { store.teamEnabled },
                         set: { value in
                             HMHaptics.select()
-                            Task { await store.setTeamEnabled(value) }
+                            Task {
+                                await store.setTeamEnabled(value)
+                                store.refreshTeamProjection()
+                            }
                         }
                     ))
                     .labelsHidden()
@@ -134,7 +169,52 @@ struct ModelPanelView<Store: ConversationStoreProtocol>: View {
                 .background(HMSheetRowFill(), in: RoundedRectangle(cornerRadius: HMSheetMetrics.rowCornerRadius, style: .continuous))
                 .opacity(store.isReady ? 1 : 0.6)
             }
+            readOnlyRows
         }
+    }
+
+    @ViewBuilder
+    private var readOnlyRows: some View {
+        if store.canOpenSharedTasks || store.hasObservedGoalHistory {
+            if let board = store.sharedTaskBoard {
+                let count = board.tasks.isEmpty && board.failure != nil ? "读取失败" : "\(board.tasks.count) 项"
+                detailRow(.tasks, icon: "checklist", title: "共享任务", value: count)
+            }
+            if store.hasObservedGoalHistory {
+                detailRow(.goals, icon: "clock.arrow.circlepath", title: "目标观察记录", value: "\(store.goalObservations.count) 条")
+            }
+        }
+    }
+
+    private func detailRow(_ item: Detail, icon: String, title: String, value: String) -> some View {
+        return Button {
+            HMHaptics.tap()
+            detail = item
+        } label: {
+            HStack(spacing: 10) {
+                HMIconTile(systemName: icon, tint: HMColor.textSecondary, size: 22, iconSize: 16)
+                Text(title)
+                    .font(.system(size: 16.5, weight: .medium))
+                    .foregroundStyle(HMColor.textPrimary)
+                    .layoutPriority(1)
+                Spacer(minLength: 4)
+                Text(value)
+                    .font(.system(size: 14))
+                    .foregroundStyle(HMColor.textSecondary)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(HMColor.textTertiary)
+                    .accessibilityHidden(true)
+            }
+            .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+            .padding(.horizontal, HMSheetMetrics.rowHorizontalPadding)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .background(HMSheetRowFill(), in: RoundedRectangle(cornerRadius: HMSheetMetrics.rowCornerRadius, style: .continuous))
+        .accessibilityLabel(title)
+        .accessibilityValue(value)
+        .accessibilityHint("打开只读列表")
     }
 
     private func normalizedErrorText() -> String? {

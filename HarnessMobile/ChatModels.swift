@@ -215,6 +215,9 @@ struct SessionStatsSummary: Equatable {
     var toolsTokens: Int = 0
     var messageTokens: Int = 0
 
+    /// 本机随 session/projections 快照一起发布；远程有独立 SSE reducer，不从统计副本读取。
+    var localProjection: AIHubGoalProjectionState?
+
     var hasVisibleStats: Bool {
         turns > 0 || steps > 0 || totalTokens > 0 || tokensPerSecond != nil || cacheHitPercent != nil || contextPercent != nil
     }
@@ -226,13 +229,8 @@ struct SessionTodoItem: Identifiable, Equatable {
     var id: String { content }
 }
 
-struct SessionGoal: Equatable {
-    let id: String
-    let revision: Int
-    let objective: String
-    let phase: String
-    let blockedMessage: String?
-}
+/// 本机与远程共用同一份目标快照，避免动作回执与投影之间漏传轮次/时间字段。
+typealias SessionGoal = AIHubGoalSummary
 
 /// 官方 `agentPresets/list` 返回的预设条目（只展示官方名称/说明，不携带任何提示词或技能）。
 struct AgentPresetOption: Identifiable, Equatable {

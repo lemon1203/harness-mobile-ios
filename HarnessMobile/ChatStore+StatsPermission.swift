@@ -82,16 +82,6 @@ extension ConversationStore {
         return summary
     }
 
-    nonisolated static func parseTodos(_ values: JSONObject) -> [SessionTodoItem] {
-        guard let raw = values["todos"] as? [JSONObject] else { return [] }
-        return raw.compactMap { item in
-            guard let content = item["content"] as? String, !content.isEmpty,
-                  let status = item["status"] as? String,
-                  ["pending", "in_progress", "completed"].contains(status) else { return nil }
-            return SessionTodoItem(content: content, status: status)
-        }
-    }
-
     /// 解析官方 `session/projections` → `values.turnOutline`（缺失/空数组/字段非法→空/跳过该条）。
     nonisolated static func parseTurnOutline(_ values: JSONObject) -> [TurnOutlineEntry] {
         guard let raw = values["turnOutline"] as? [JSONObject] else { return [] }
@@ -105,15 +95,49 @@ extension ConversationStore {
         }
     }
 
-    nonisolated static func parseGoal(_ values: JSONObject) -> SessionGoal? {
-        guard var raw = values["goal"] as? JSONObject else { return nil }
-        if let nested = raw["goal"] as? JSONObject { raw = nested }
-        guard let id = raw["id"] as? String, !id.isEmpty,
-              let objective = raw["objective"] as? String, !objective.isEmpty,
-              let phase = raw["phase"] as? String, phase != "complete" else { return nil }
-        let revision = (raw["revision"] as? NSNumber)?.intValue ?? 0
-        let blocked = (raw["blockedReason"] as? JSONObject)?["message"] as? String
-        return SessionGoal(id: id, revision: revision, objective: objective, phase: phase, blockedMessage: blocked)
+    // MARK: - 本机 follow 快照和 session/projections 共用整帧解析
+
+    private var currentProjection: AIHubGoalProjectionState? {
+        guard let sessionId, let projection = sessionStats.localProjection,
+              projection.sessionID == sessionId else { return nil }
+        return projection
+    }
+
+    var sharedTaskBoard: SharedTaskBoard? {
+        guard let team = currentProjection?.agentTeam, team.enabled == nil || teamEnabled else { return nil }
+        return team.board
+    }
+
+    var goalObservations: [GoalObservation] { currentProjection?.observations.entries ?? [] }
+
+    func refreshTeamProjection() {
+        // 本机没有独立任务 SSE；进面板和开关回执后用原有防抖请求补一次快照。
+        scheduleStatsRefresh()
+    }
+
+    internal func applyLocalProjections(_ values: JSONObject, sessionID sid: String) {
+        guard sid == sessionId, !sid.isEmpty else { return }
+        var projection = currentProjection ?? AIHubGoalProjectionState(sessionID: sid)
+        projection.applyStatsBaseline(sessionID: sid, values: values, seqAtRequestStart: nil)
+        var stats = Self.parseSessionStats(values)
+        stats.localProjection = projection
+        if sessionStats != stats { sessionStats = stats }
+        let newTodos = projection.todos.map { SessionTodoItem(content: $0.content, status: $0.status) }
+        let newTurnOutline = Self.parseTurnOutline(values)
+        let enabled = projection.agentTeam?.enabled ?? false
+        if teamEnabled != enabled { teamEnabled = enabled }
+        if todos != newTodos { todos = newTodos }
+        if goal != projection.goal { goal = projection.goal }
+        if turnOutline != newTurnOutline { turnOutline = newTurnOutline }
+    }
+
+    internal func invalidateLocalTeamProjection() {
+        if teamEnabled { teamEnabled = false }
+        if currentProjection == nil {
+            if sessionStats.localProjection != nil { sessionStats.localProjection = nil }
+        } else if sessionStats.localProjection?.agentTeam != nil {
+            sessionStats.localProjection?.invalidateTeam()
+        }
     }
 
     internal func scheduleStatsRefresh() {
@@ -125,16 +149,7 @@ extension ConversationStore {
                 guard !Task.isCancelled else { return }
                 let value = try await client.call("session/projections", args: ["request": ["sessionId": sid]]) as? JSONObject
                 guard !Task.isCancelled, let self, self.sessionId == sid else { return }
-                if let values = value?["values"] as? JSONObject {
-                    let newStats = ConversationStore.parseSessionStats(values)
-                    let newTodos = ConversationStore.parseTodos(values)
-                    let newGoal = ConversationStore.parseGoal(values)
-                    let newTurnOutline = ConversationStore.parseTurnOutline(values)
-                    if self.sessionStats != newStats { self.sessionStats = newStats }
-                    if self.todos != newTodos { self.todos = newTodos }
-                    if self.goal != newGoal { self.goal = newGoal }
-                    if self.turnOutline != newTurnOutline { self.turnOutline = newTurnOutline }
-                }
+                if let values = value?["values"] as? JSONObject { self.applyLocalProjections(values, sessionID: sid) }
             } catch is CancellationError {
             } catch {
                 // 统计条是辅助信息；投影读取失败不影响聊天和错误提示。
@@ -146,6 +161,7 @@ extension ConversationStore {
         statsRefreshTask?.cancel()
         statsRefreshTask = nil
         sessionStats = SessionStatsSummary()
+        teamEnabled = false
         todos = []
         goal = nil
         turnOutline = []
@@ -392,10 +408,25 @@ extension ConversationStore {
 
     private func runGoalAction(_ action: String, verb: String, request: JSONObject? = nil) async throws {
         let target = try goalTarget()
+        let navigation = localNavigationGeneration
+        let connection = connectionGeneration
+        let originalGoal = goal
         var args = target.args
         if let request { args["request"] = request }
         do {
-            _ = try await target.client.call("goals/\(action)", args: args)
+            let reply = try await target.client.call("goals/\(action)", args: args) as? JSONObject
+            guard navigation == localNavigationGeneration, connection == connectionGeneration,
+                  let sid = sessionId, sid == target.args["agentId"] as? String else { return }
+            // 只接收真实成功回执；目标已被更新则由后续投影裁决，绝不跨会话或重连套用响应。
+            if goal == originalGoal, var projection = currentProjection, (reply?["ok"] as? Bool) != false {
+                let snapshot = reply.flatMap { AIHubGoalRules.parseGoalSummary($0, includingFinished: true) }
+                if action == "clear" || (snapshot != nil && snapshot?.id == originalGoal?.id) {
+                    projection.applyActionResponse(sessionID: sid, goal: action == "clear" ? nil : snapshot,
+                                                   seqAtRequestStart: nil)
+                    sessionStats.localProjection = projection
+                    if goal != projection.goal { goal = projection.goal }
+                }
+            }
             scheduleStatsRefresh()
         } catch {
             scheduleStatsRefresh()

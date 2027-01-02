@@ -115,6 +115,16 @@ extension AIHubDirectClient {
         return try await send(method: "GET", path: "session/turn-outline", query: Self.queryString(pairs))
     }
 
+    /// GET `/api/mobile/v1/subagents?sessionId=…`（view 权限）：宿主归一化的子代理目录（只读）。
+    /// 返回原始 JSON 由 `AIHubSubagentDirectory.parse` 容错解析；旧宿主无路由（404）或网络/权限失败由 send 抛出。
+    func listSubagents(sessionId: String) async throws -> JSONObject {
+        let trimmed = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw AIHubDirectError.invalidRequest("缺少 sessionId。") }
+        return try await send(method: "GET",
+                              path: "subagents",
+                              query: Self.queryString([("sessionId", trimmed)]))
+    }
+
     /// GET `/api/mobile/v1/session/turn-steps`：一轮步骤清单向前翻页（不透明 cursor 由页面从当前最老一步身份构造）。
     /// 插件要求正整数 turn（0 号轮直接 400）；limit 1...200，默认 24。
     func sessionTurnSteps(sessionId: String,

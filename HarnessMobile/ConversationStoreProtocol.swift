@@ -92,6 +92,11 @@ protocol ConversationStoreProtocol: ObservableObject {
     var selectedPreset: String { get }
     var slashCommands: [SlashCommandOption] { get }
     var teamEnabled: Bool { get }
+    /// 有真实投影才开放；这两个只读入口不要求 input、canManageTeam 或 canEditGoal。
+    var sharedTaskBoard: SharedTaskBoard? { get }
+    var canOpenSharedTasks: Bool { get }
+    var goalObservations: [GoalObservation] { get }
+    var hasObservedGoalHistory: Bool { get }
 
     // MARK: - 会话列表 / 统计 / 目标待办（只读）
 
@@ -178,6 +183,7 @@ protocol ConversationStoreProtocol: ObservableObject {
     func switchPreset(_ preset: String) async
     func selectModel(_ choice: ModelChoice, effort: String?) async
     func setTeamEnabled(_ enabled: Bool) async
+    func refreshTeamProjection()
 
     // MARK: - 会话入口与目标命令
 
@@ -209,6 +215,11 @@ extension ConversationStoreProtocol {
     var welcomeSelectionLocked: Bool { false }
     var hidesAgentChip: Bool { false }
     var hidesPermissionChip: Bool { false }
+    var sharedTaskBoard: SharedTaskBoard? { nil }
+    var canOpenSharedTasks: Bool { sharedTaskBoard != nil }
+    var goalObservations: [GoalObservation] { [] }
+    var hasObservedGoalHistory: Bool { !goalObservations.isEmpty }
+    func refreshTeamProjection() { }
     var queuedBusyItems: [AIHubQueuedMessage] { [] }
     var busyQueueActionItemID: String? { nil }
     var busyQueueActionsAvailable: Bool { false }

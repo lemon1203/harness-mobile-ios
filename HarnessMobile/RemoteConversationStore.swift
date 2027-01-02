@@ -171,8 +171,10 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     @Published internal(set) var selectedEffort: String?
     @Published internal(set) var modelCatalogState: RemoteModelCatalogState = .idle
     @Published internal(set) var modelErrorText: String?
-    /// 远程会话智能体团队协作开关（来自 `/session/stats` projections.agentTeam.enabled）。
+    /// 团队开关与只读任务板由 stats 基线和 SSE 整帧共同驱动。
     @Published internal(set) var teamEnabled = false
+    @Published internal(set) var sharedTaskBoard: SharedTaskBoard?
+    @Published internal(set) var goalObservations: [GoalObservation] = []
     /// 远程 Goal/Todo 投影（build 135）：stats 基线 + SSE `session/projection` 整帧覆盖；切会话/resync 清空。
     @Published internal(set) var goal: SessionGoal?
     @Published internal(set) var todos: [SessionTodoItem] = []

@@ -14,7 +14,7 @@ struct GoalBarView: View {
         case "active": return "进行中"
         case "paused": return "已暂停"
         case "blocked": return "已阻塞"
-        case "completed": return "已完成"
+        case "complete", "completed": return "已完成"
         default: return "已结束"
         }
     }
@@ -54,6 +54,12 @@ struct GoalBarView: View {
                         Text(phaseText)
                             .font(.system(size: 13, weight: .medium))
                             .foregroundStyle(phaseTint)
+                        if let rounds = goal.roundText {
+                            Text(rounds)
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(HMColor.textSecondary)
+                                .lineLimit(1)
+                        }
                     }
                     Text(goal.blockedMessage ?? goal.objective)
                         .font(.system(size: 14, weight: .medium))
@@ -71,6 +77,7 @@ struct GoalBarView: View {
         .padding(.horizontal, 12)
         .padding(.top, 6)
         .accessibilityLabel("目标：\(goal.blockedMessage ?? goal.objective)，\(phaseText)")
+        .accessibilityValue(goal.roundText ?? "")
         .accessibilityHint(onOpen != nil ? "轻点打开目标面板" : "")
     }
 }

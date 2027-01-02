@@ -9,6 +9,7 @@ extension RemoteConversationStore {
     internal func runStreamLoop(token: UUID) async {
         var attempt = 0
         var serverRetryMs: Int?
+        var needsTeamBaseline = false
         while !Task.isCancelled, streamTaskToken == token {
             var receivedAny = false
             var needsResync = false
@@ -22,6 +23,10 @@ extension RemoteConversationStore {
                 let stream = client.sessionStream(sessionId: sessionID, lastSeq: cursor)
                 for try await event in stream {
                     if Task.isCancelled || streamTaskToken != token { return }
+                    if needsTeamBaseline {
+                        needsTeamBaseline = false
+                        if event.type != "session/projection" { scheduleStatsRefresh() }
+                    }
                     receivedAny = true
                     if let retry = event.retryMs, retry > 0 { serverRetryMs = retry }
                     // build 135 不变量：只有真实会话事件的 seq 才能推进续传游标。`session/projection` 顶层 seq 是
@@ -65,6 +70,9 @@ extension RemoteConversationStore {
             }
             if Task.isCancelled || streamTaskToken != token { return }
             isQueueFeedReady = false
+            // 不让断线前的任务板和开关留在新连接；同会话的观察记录不随网络抖动丢失。
+            invalidateTeamProjection()
+            needsTeamBaseline = true
             let retryAttempt = receivedAny ? 0 : attempt
             let delayMs = reconnectDelayMs(attempt: retryAttempt,
                                            serverRetryMs: serverRetryMs,
@@ -174,6 +182,7 @@ extension RemoteConversationStore {
             turnEndedAt = nil
         }
         reconcileRuntimeStateWithAuthoritativeHistory("resync")
+        scheduleStatsRefresh()
         if cold { scheduleSparseOpeningFill() }
         appendDiagnostic("resync done \(diagnosticHistorySummary()) before[\(before)] after[\(diagnosticSnapshot())]")
     }
@@ -732,7 +741,7 @@ extension RemoteConversationStore {
 
         case "session/projection":
             // 插件整帧 `{type, sessionId, seq, values}`：seq 为投影 asOfSeq，不推进 streamCursor（见上）。
-            // 只认本会话、seq 单调；整帧覆盖 values.goal / values.todos（null 覆盖成 nil/空）。
+            // 只认本会话、seq 单调；整帧覆盖 values.goal / values.todos / values.agentTeam。
             applyGoalProjectionFrame(payload)
 
         case "tool/result":

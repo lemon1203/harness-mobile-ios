@@ -396,6 +396,7 @@ extension ConversationStore {
         promptLookupTask = nil
         statsRefreshTask?.cancel()
         statsRefreshTask = nil
+        invalidateLocalTeamProjection()
         settlementTimeout?.cancel()
         settlementTimeout = nil
         openingFollow?.task.cancel()
@@ -579,12 +580,8 @@ extension ConversationStore {
             hasMoreHistory = window.more
             historySnapshotVersion &+= 1
             if promptErrorID == nil { errorText = nil }
-            todos = []; goal = nil; turnOutline = []
             if let projections = frame["projections"] as? JSONObject,
                let values = projections["values"] as? JSONObject {
-                if let team = values["agentTeam"] as? JSONObject {
-                    teamEnabled = (team["enabled"] as? Bool) ?? false
-                }
                 if let permissions = values["permissions"] as? JSONObject,
                    let current = permissions["currentValue"] as? String, !current.isEmpty {
                     currentPermission = current
@@ -592,10 +589,9 @@ extension ConversationStore {
                 if let preset = values["agentPreset"] as? String, !preset.isEmpty {
                     selectedPreset = preset
                 }
-                sessionStats = ConversationStore.parseSessionStats(values)
-                todos = ConversationStore.parseTodos(values)
-                goal = ConversationStore.parseGoal(values)
-                turnOutline = ConversationStore.parseTurnOutline(values)
+                applyLocalProjections(values, sessionID: followSessionID)
+            } else {
+                applyLocalProjections([:], sessionID: followSessionID)
             }
             replayFollowSnapshot(frame["assistantStream"] as? JSONObject)
             loadMissingAttachments(sessionID: followSessionID)

@@ -51,6 +51,9 @@ struct RemoteChatView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var activeSheet: RemoteChatSheet?
     @State private var infoSheetFocus: HMSessionInfoFocus? = nil
+    @State private var subagentDirectory: AIHubSubagentDirectory? = nil
+    /// 当前会话本身是子代理（目录 `rootSessionId` 与当前会话 ID 不一致）；与目录同时写入/清空。
+    @State private var subagentParentIsSubagent = false
     @State private var pendingJumpMessageID: UUID?
     @State private var turnJump = HMTurnJumpCoordinator()
     @State private var turnJumpError: String?
@@ -153,7 +156,8 @@ struct RemoteChatView: View {
                      externalPanelPresented: showModelPanel,
                      headerSheetPresented: activeSheet != nil || turnJumpError != nil,
                      headerReveal: headerReveal,
-                     onPermissionPanelOpened: { self.handleRemotePermissionPanelOpened() })
+                     onPermissionPanelOpened: { self.handleRemotePermissionPanelOpened() },
+                     subagentDirectoryLoader: { await fetchSubagentDirectoryForCollaboration() })
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             HMChatHeaderBackdrop(reveal: headerReveal)
             remoteRootHeader
@@ -169,7 +173,7 @@ struct RemoteChatView: View {
                 .environment(\.hmSheetDismissing, activeSheet == nil)
         }
         .sheet(isPresented: $showModelPanel) {
-            ModelPanelView(store: store) {
+            ModelPanelView(store: store, modelBlockedReason: remoteModelBlockedReason()) {
                 showModelPanel = false
             }
             .environment(\.hmSheetDismissing, !showModelPanel)
@@ -253,6 +257,8 @@ struct RemoteChatView: View {
             notice.clear()
             infoSheetFocus = nil
             activeSheet = nil
+            subagentDirectory = nil
+            subagentParentIsSubagent = false
             turnJump.cancel()
             pendingJumpMessageID = nil
             turnJumpError = nil
@@ -369,7 +375,10 @@ struct RemoteChatView: View {
                 HMSessionInfoSheet(model: remoteSessionInfoModel,
                                    actions: remoteSessionInfoActions,
                                    focus: infoSheetFocus,
-                                   modelPanel: { AnyView(ModelPanelView(store: store) { }) })
+                                   modelPanel: { AnyView(ModelPanelView(store: store, modelBlockedReason: remoteModelBlockedReason()) { }) })
+                    .task(id: store.sessionID) {
+                        await loadSubagentDirectoryForSessionInfo()
+                    }
             }
         case .turnNavigation:
             TurnNavigationSheet(source: .remote(shell.turnLoader)) { entry, nextSeq in
@@ -397,7 +406,7 @@ struct RemoteChatView: View {
             informComposerPlaceholder("当前未连接电脑，无法查看或切换远程模型。")
             return
         }
-        if let reason = remoteModelBlockedReason() {
+        if !canOpenRemoteModelPanel, let reason = remoteModelBlockedReason() {
             informComposerPlaceholder(reason)
             return
         }
@@ -629,6 +638,61 @@ struct RemoteChatView: View {
         return nil
     }
 
+    /// 模型/团队写操作仍按原阻断原因门控；仅在共享任务或目标历史只读入口可用时放宽面板打开。
+    private var canOpenRemoteModelPanel: Bool {
+        remoteModelBlockedReason() == nil || store.canOpenSharedTasks || store.hasObservedGoalHistory
+    }
+
+    /// SessionInfo 打开/会话切换时重拉只读子代理目录；关闭 sheet 由 SwiftUI `.task` 自动取消。
+    /// 旧响应不写入新会话；404（旧宿主）、权限或网络失败一律静默清空，不写全局错误。
+    @MainActor
+    private func loadSubagentDirectoryForSessionInfo() async {
+        let sid = store.sessionID.trimmingCharacters(in: .whitespacesAndNewlines)
+        subagentDirectory = nil
+        subagentParentIsSubagent = false
+        guard !sid.isEmpty, !Task.isCancelled else { return }
+        do {
+            let client = try store.makeClient()
+            let reply = try await client.listSubagents(sessionId: sid)
+            guard !Task.isCancelled, store.sessionID == sid else { return }
+            let directory = AIHubSubagentDirectory.parse(reply)
+            subagentDirectory = directory
+            subagentParentIsSubagent = isSubagentParent(directory: directory, sessionID: sid)
+        } catch {
+            guard !Task.isCancelled, store.sessionID == sid else { return }
+            subagentDirectory = nil
+            subagentParentIsSubagent = false
+        }
+    }
+
+    /// 当前会话本身是否为子代理：远程会话列表在解析时已过滤 `origin == "subagent"` 与带
+    /// `parentSessionId` 的行，`RemoteSessionRow` 不携带这些字段，因此以 `/subagents` 返回的
+    /// `rootSessionId` 是否等于当前会话 ID 为准。目录缺失/旧宿主/未返回 rootSessionId 时无法确认，
+    /// 沿用 helper 默认 false（服务端对子代理父级返回空 entries，仍由真实 entries 门控）。
+    private func isSubagentParent(directory: AIHubSubagentDirectory?, sessionID: String) -> Bool {
+        let sid = sessionID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !sid.isEmpty,
+              let root = directory?.rootSessionId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !root.isEmpty else { return false }
+        return root != sid
+    }
+
+    /// 协作悬浮球打开面板时按需读取子智能体目录；不写 SessionInfo 的 `subagentDirectory`，
+    /// 失败/旧宿主 404/权限受限一律返回 nil 由面板静默隐藏该节，切会话或取消后丢弃旧响应。
+    @MainActor
+    private func fetchSubagentDirectoryForCollaboration() async -> AIHubSubagentDirectory? {
+        let sid = store.sessionID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !sid.isEmpty, !Task.isCancelled else { return nil }
+        do {
+            let client = try store.makeClient()
+            let reply = try await client.listSubagents(sessionId: sid)
+            guard !Task.isCancelled, store.sessionID == sid else { return nil }
+            return AIHubSubagentDirectory.parse(reply)
+        } catch {
+            return nil
+        }
+    }
+
     private var remoteSessionInfoModel: HMSessionInfoModel {
         let _ = remoteStateRevision
         let live = liveRemoteRow
@@ -699,6 +763,7 @@ struct RemoteChatView: View {
         let canFork = forkBlockedReason == nil
 
         let sid = store.sessionID
+        let parentIsSubagent = subagentParentIsSubagent
         let scope = remoteNotificationScope
         let hasSessionID = !sid.isEmpty
         let isMuted = hasSessionID ? taskNotificationPreferences.isSessionMuted(scope: scope, sessionID: sid) : false
@@ -711,7 +776,7 @@ struct RemoteChatView: View {
             isRemote: true,
             modelTitle: modelTitle,
             modelBlockedReason: modelBlocked,
-            canOpenModel: modelBlocked == nil,
+            canOpenModel: canOpenRemoteModelPanel,
             isPinned: !archived && live.pinned,
             canPin: canPin,
             pinBlockedReason: pinBlockedReason,
@@ -728,7 +793,10 @@ struct RemoteChatView: View {
             permissionValue: store.remotePermissionValue,
             permissionName: store.remotePermissionName,
             permissionOptions: store.remotePermissionOptions,
-            permissionError: store.remotePermissionErrorText
+            permissionError: store.remotePermissionErrorText,
+            parentIsSubagent: parentIsSubagent,
+            subagentEntries: AIHubSubagentDirectory.displayEntries(from: subagentDirectory,
+                                                                    parentIsSubagent: parentIsSubagent)
         )
     }
 

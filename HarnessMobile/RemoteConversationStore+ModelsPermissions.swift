@@ -204,35 +204,45 @@ extension RemoteConversationStore {
                 let client = try self.makeClient()
                 // 基线请求开始时记录投影 seq：期间若 SSE 已推进 `session/projection`，迟到基线不得覆盖新值（防来回闪）。
                 let projectionSeqAtStart = self.goalProjection.lastSeq
+                let projectionVersion = self.goalProjection.projectionVersion
                 let projections = try await client.sessionStats(sessionId: sid)
                 guard !Task.isCancelled,
                       self.sessionID == sid,
                       self.statsGeneration == generation,
                       self.statsSessionID == nil || self.statsSessionID == sid else { return }
                 self.sessionStats = ConversationStore.parseSessionStats(projections)
-                self.applyTeamProjection(projections)
-                self.applyGoalStatsBaseline(projections, sessionID: sid, seqAtRequestStart: projectionSeqAtStart)
+                // 同 seq 的完整投影、动作回执和连接重置也能取代正在加载的基线。
+                if projectionVersion == self.goalProjection.projectionVersion {
+                    self.applyGoalStatsBaseline(projections, sessionID: sid, seqAtRequestStart: projectionSeqAtStart)
+                }
                 self.statsSessionID = sid
                 self.reconcileRuntimeStateWithAuthoritativeHistory("stats")
             } catch is CancellationError {
                 // 被更新的请求或取消取代。
             } catch {
-                // 统计是辅助信息：保留已有值（或空态），不打断聊天、不写错误横幅。
+                guard !Task.isCancelled, self.sessionID == sid, self.statsGeneration == generation else { return }
+                // 普通网络失败保留上次快照；读取权限被撤销时不能继续展示上次的任务板。
+                if AIHubGoalRules.failureKind(for: error) == .permissionDenied {
+                    self.downgradeToReadOnly()
+                    self.invalidateTeamProjection()
+                }
             }
         }
     }
 
-    /// 仅当 host 在 projections 中返回 `agentTeam` 键时开启 canManageTeam，旧宿主诚实隐藏该行。
-    private func applyTeamProjection(_ projections: JSONObject) {
+    /// 与目标/待办共用整帧守卫，不能先于 reducer 单独应用一份可能已过时的 stats 团队值。
+    internal func applyTeamProjection(_ team: AgentTeamProjection?) {
         var updated = capabilities
-        if let agentTeam = projections["agentTeam"] as? JSONObject {
-            updated.canManageTeam = true
-            teamEnabled = (agentTeam["enabled"] as? Bool) ?? false
-        } else {
-            updated.canManageTeam = false
-            teamEnabled = false
-        }
-        capabilities = updated
+        updated.canManageTeam = updated.canSend && team?.enabled != nil
+        if capabilities != updated { capabilities = updated }
+        let enabled = team?.enabled ?? false
+        if teamEnabled != enabled { teamEnabled = enabled }
+        if sharedTaskBoard != team?.board { sharedTaskBoard = team?.board }
+    }
+
+    internal func invalidateTeamProjection() {
+        goalProjection.invalidateTeam()
+        applyTeamProjection(nil)
     }
 
 
@@ -362,21 +372,26 @@ extension RemoteConversationStore {
             transientErrorText = "远程会话尚未就绪，无法切换智能体团队协作。"
             return
         }
-        let previous = teamEnabled
+        let version = goalProjection.projectionVersion
+        let streamToken = streamTaskToken
         do {
             let client = try makeClient()
             let reply = try await client.setTeamMode(sessionId: sid, enabled: enabled)
             try Task.checkCancellation()
-            guard sessionID == sid else { return }
+            guard sessionID == sid, streamTaskToken == streamToken else { return }
             guard (reply["ok"] as? Bool) != false else { throw AIHubDirectError.invalidResponse }
-            teamEnabled = (reply["enabled"] as? Bool) ?? enabled
+            if version == goalProjection.projectionVersion, capabilities.canManageTeam {
+                teamEnabled = (reply["enabled"] as? Bool) ?? enabled
+                if !teamEnabled { sharedTaskBoard = nil }
+            }
             transientErrorText = nil
             scheduleStatsRefresh()
         } catch is CancellationError {
             return
         } catch {
-            guard sessionID == sid else { return }
-            teamEnabled = previous
+            guard sessionID == sid, streamTaskToken == streamToken else { return }
+            // 没有乐观写开关，无需把期间来自其他端的新投影回滚到发请求时的值。
+            if AIHubGoalRules.failureKind(for: error) == .permissionDenied { downgradeToReadOnly() }
             transientErrorText = Self.teamModeErrorMessage(error, enabled: enabled)
             appendDiagnostic("team mode set failed \(diagnosticErrorSummary(error))")
         }

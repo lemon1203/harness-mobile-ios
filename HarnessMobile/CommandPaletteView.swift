@@ -135,6 +135,8 @@ struct SlashCommandPanel: View {
 
 struct GoalActionSheet<Store: ConversationStoreProtocol>: View {
     @ObservedObject var store: Store
+    /// 模型面板里的记录入口只读，当前目标已清除也可重入；目标条仍走原有操作页。
+    var observationsOnly = false
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var editing = false
@@ -159,56 +161,11 @@ struct GoalActionSheet<Store: ConversationStoreProtocol>: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: HMSheetMetrics.sectionSpacing) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "scope").font(.system(size: 13, weight: .medium)).foregroundStyle(phaseTint)
-                        if store.goal != nil {
-                            Text(phaseText).font(.system(size: 12, weight: .medium)).foregroundStyle(phaseTint)
-                        }
-                        Text(store.capabilities.canEditGoal ? "暂停、恢复、编辑或清除当前会话目标" : "查看当前会话目标内容")
-                            .font(.system(size: 12, weight: .regular))
-                            .foregroundStyle(HMColor.textSecondary)
-                            .lineLimit(1)
+                    if !observationsOnly {
+                        currentGoalContent
                     }
-
-                    if let errorText {
-                        HMNotice(text: errorText, tone: .error, icon: "exclamationmark.triangle.fill")
-                            .transition(.opacity)
-                    }
-
-                    if let goal = store.goal {
-                        objectiveCard(goal)
-                        if store.capabilities.canEditGoal {
-                            if editing {
-                                editCard(goal)
-                            } else {
-                                actionsCard(goal)
-                            }
-                        } else {
-                            HMNotice(text: "当前连接不支持修改目标，仅可查看。", tone: .info)
-                        }
-                        if store.capabilities.canEditGoal {
-                            Text("目标由官方 goal 工具/命令持久化；这里的暂停、恢复、编辑、清除直接调用官方 goals 接口，成功后刷新投影，不做本地假更新。")
-                                .font(.system(size: 14, weight: .regular))
-                                .foregroundStyle(HMColor.textSecondary)
-                                .lineSpacing(2)
-                                .padding(.horizontal, 4)
-                        }
-                    } else {
-                        VStack(spacing: 12) {
-                            HMIconTile(systemName: "scope", tint: HMColor.textSecondary, size: 58, iconSize: 24)
-                            Text("当前会话没有进行中的目标")
-                                .font(.system(size: 15, weight: .semibold))
-                                .foregroundStyle(HMColor.textPrimary)
-                            Text("可以在支持目标的模式下让 Agent 用目标工具创建目标；目标出现后，这里可暂停、恢复、编辑或清除。")
-                                .font(.system(size: 12.5))
-                                .foregroundStyle(HMColor.textSecondary)
-                                .multilineTextAlignment(.center)
-                                .lineSpacing(2)
-                                .padding(.horizontal, 20)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 26)
-                        .hmCard(radius: 22, fill: HMColor.surface, shadow: false)
+                    if store.hasObservedGoalHistory {
+                        GoalObservationList(entries: store.goalObservations)
                     }
                 }
                 .padding(.horizontal, HMSheetMetrics.pageHorizontalPadding)
@@ -217,11 +174,11 @@ struct GoalActionSheet<Store: ConversationStoreProtocol>: View {
                 .frame(maxWidth: HMSheetMetrics.maxWidth)
                 .frame(maxWidth: .infinity)
             }
-            .navigationTitle("目标")
+            .navigationTitle(observationsOnly ? "目标观察记录" : "目标")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    HMSheetCloseButton(accessibilityLabel: "关闭目标") {
+                    HMSheetCloseButton(accessibilityLabel: observationsOnly ? "关闭目标观察记录" : "关闭目标") {
                         dismiss()
                     }
                 }
@@ -231,14 +188,70 @@ struct GoalActionSheet<Store: ConversationStoreProtocol>: View {
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
         .confirmationDialog("清除当前目标？", isPresented: $confirmClear, titleVisibility: .visible) {
-            Button("确认清除目标", role: .destructive) {
-                perform("清除目标", dismissOnSuccess: true) {
-                    try await store.clearGoal()
+            if !observationsOnly && store.capabilities.canEditGoal {
+                Button("确认清除目标", role: .destructive) {
+                    perform("清除目标", dismissOnSuccess: true) {
+                        try await store.clearGoal()
+                    }
                 }
             }
             Button("取消", role: .cancel) {}
         } message: {
             Text("清除后模型不会继续朝这个目标推进；会话历史会保留。")
+        }
+    }
+
+    @ViewBuilder
+    private var currentGoalContent: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "scope").font(.system(size: 13, weight: .medium)).foregroundStyle(phaseTint)
+            if store.goal != nil {
+                Text(phaseText).font(.system(size: 12, weight: .medium)).foregroundStyle(phaseTint)
+            }
+            Text(store.capabilities.canEditGoal ? "暂停、恢复、编辑或清除当前会话目标" : "查看当前会话目标内容")
+                .font(.system(size: 12, weight: .regular))
+                .foregroundStyle(HMColor.textSecondary)
+                .lineLimit(1)
+        }
+        if let errorText {
+            HMNotice(text: errorText, tone: .error, icon: "exclamationmark.triangle.fill")
+                .transition(.opacity)
+        }
+        if !store.capabilities.canEditGoal {
+            HMNotice(text: "当前连接不支持修改目标，仅可查看。", tone: .info)
+        }
+        if let goal = store.goal {
+            objectiveCard(goal)
+            if store.capabilities.canEditGoal {
+                if editing {
+                    editCard(goal)
+                } else {
+                    actionsCard(goal)
+                }
+                Text("目标由官方 goal 工具/命令持久化；这里的暂停、恢复、编辑、清除直接调用官方 goals 接口，成功后刷新投影，不做本地假更新。")
+                    .font(.system(size: 14, weight: .regular))
+                    .foregroundStyle(HMColor.textSecondary)
+                    .lineSpacing(2)
+                    .padding(.horizontal, 4)
+            }
+        } else {
+            VStack(spacing: 12) {
+                HMIconTile(systemName: "scope", tint: HMColor.textSecondary, size: 58, iconSize: 24)
+                Text("当前会话没有进行中的目标")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(HMColor.textPrimary)
+                if store.capabilities.canEditGoal {
+                    Text("可以在支持目标的模式下让 Agent 用目标工具创建目标；目标出现后，这里可暂停、恢复、编辑或清除。")
+                        .font(.system(size: 14))
+                        .foregroundStyle(HMColor.textSecondary)
+                        .multilineTextAlignment(.center)
+                        .lineSpacing(2)
+                        .padding(.horizontal, 20)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 26)
+            .hmCard(radius: 22, fill: HMColor.surface, shadow: false)
         }
     }
 
@@ -249,6 +262,11 @@ struct GoalActionSheet<Store: ConversationStoreProtocol>: View {
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundStyle(HMColor.textSecondary)
                     .tracking(0.4)
+                if let rounds = goal.roundText {
+                    Text(rounds)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(HMColor.textSecondary)
+                }
                 Spacer(minLength: 4)
                 Text("修订 \(goal.revision)")
                     .font(.system(size: 10.5, weight: .medium, design: .monospaced))
@@ -397,7 +415,7 @@ struct GoalActionSheet<Store: ConversationStoreProtocol>: View {
     }
 
     private func perform(_ busyKey: String, dismissOnSuccess: Bool, action: @escaping () async throws -> Void) {
-        guard busyAction == nil else { return }
+        guard !observationsOnly, store.capabilities.canEditGoal, busyAction == nil else { return }
         busyAction = busyKey
         errorText = nil
         HMHaptics.select()
@@ -417,5 +435,57 @@ struct GoalActionSheet<Store: ConversationStoreProtocol>: View {
                 }
             }
         }
+    }
+}
+
+/// 展示观察顺序，不根据收包时间伪造目标变更时间；清除项只引用最后一次看到的正文。
+private struct GoalObservationList: View {
+    let entries: [GoalObservation]
+
+    var body: some View {
+        LazyVStack(alignment: .leading, spacing: 10) {
+            Text("本次运行观察到的目标变化")
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(HMColor.textSecondary)
+                .accessibilityAddTraits(.isHeader)
+            Text("仅保留本次打开会话时看到的最近 \(GoalObservationHistory.limit) 条，最新在前。这不是完整历史；重启、切换会话或未打开期间的变化可能缺失。")
+                .font(.system(size: 14))
+                .foregroundStyle(HMColor.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+            ForEach(entries) { entry in
+                observationCard(entry)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func observationCard(_ entry: GoalObservation) -> some View {
+        let goal = entry.goal
+        VStack(alignment: .leading, spacing: 6) {
+            Text(entry.isClear ? "已清除目标" : GoalBarView.phaseText(for: goal.phase))
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(HMColor.textPrimary)
+            Text(goal.objective)
+                .font(.system(size: 14))
+                .foregroundStyle(HMColor.textPrimary)
+                .fixedSize(horizontal: false, vertical: true)
+            if !entry.isClear {
+                if let blocked = goal.blockedMessage, !blocked.isEmpty {
+                    Text(blocked)
+                        .font(.system(size: 14))
+                        .foregroundStyle(HMColor.textSecondary)
+                }
+                HStack(spacing: 10) {
+                    if goal.revision > 0 { Text("修订 \(goal.revision)") }
+                    if let rounds = goal.roundText { Text(rounds) }
+                }
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(HMColor.textSecondary)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+        .hmCard(radius: 18, fill: HMColor.surface, shadow: false)
+        .accessibilityElement(children: .combine)
     }
 }

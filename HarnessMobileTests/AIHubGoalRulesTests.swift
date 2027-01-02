@@ -66,6 +66,323 @@ final class AIHubGoalRulesTests: XCTestCase {
         XCTAssertEqual(goal?.objective, "跑测试")
     }
 
+    func testNestedGoalRoundsAndTimestampsMatchFlatActionReceipt() throws {
+        let inner: JSONObject = ["id": "g", "revision": 3, "objective": "发布", "phase": "paused", "maxGoalRounds": 8]
+        let wrapper: JSONObject = ["goal": inner, "roundsStarted": 2, "createdAt": 1_700_000_000_000,
+                                   "updatedAt": 1_700_000_001_000]
+        let goal = try XCTUnwrap(AIHubGoalRules.parseGoal(goalValues(goal: wrapper)))
+        XCTAssertEqual(goal.roundsStarted, 2)
+        XCTAssertEqual(goal.maxGoalRounds, 8)
+        XCTAssertEqual(goal.roundText, "第 2/8 轮")
+        XCTAssertEqual(goal.createdAt, 1_700_000_000_000)
+        XCTAssertEqual(goal.updatedAt, 1_700_000_001_000)
+        var flat = inner
+        flat["roundsStarted"] = 2
+        flat["createdAt"] = 1_700_000_000_000
+        flat["updatedAt"] = 1_700_000_001_000
+        XCTAssertEqual(AIHubGoalRules.parseActionGoalResponse(flat, action: .pause), .goal(goal))
+        XCTAssertEqual(AIHubGoalRules.parseActionGoalResponse(wrapper, action: .pause), .goal(goal))
+    }
+
+    func testGoalMetadataIsOptionalAndRejectsBadNumbers() throws {
+        var raw: JSONObject = ["id": "g", "revision": 1, "objective": "测试", "phase": "active"]
+        let sparse = try XCTUnwrap(AIHubGoalRules.parseGoalSummary(raw))
+        XCTAssertNil(sparse.roundText)
+        XCTAssertNil(sparse.maxGoalRounds)
+        XCTAssertNil(sparse.createdAt)
+        XCTAssertNil(sparse.updatedAt)
+        raw["roundsStarted"] = true
+        raw["maxGoalRounds"] = 0
+        raw["createdAt"] = -1
+        raw["updatedAt"] = 1.5
+        XCTAssertEqual(AIHubGoalRules.parseGoalSummary(raw), sparse)
+        raw["roundsStarted"] = 0
+        XCTAssertEqual(AIHubGoalRules.parseGoalSummary(raw)?.roundText, "已启动 0 轮")
+        raw["roundsStarted"] = 3
+        XCTAssertEqual(AIHubGoalRules.parseGoalSummary(raw)?.roundText, "第 3 轮")
+    }
+
+    // MARK: - 真实 agentTeam 投影 / 任务板可用性
+
+    private func teamValues(_ team: JSONObject) -> JSONObject { ["agentTeam": team] }
+
+    func testSharedTasksParseDetailsWarningsAndFailure() throws {
+        let task: JSONObject = ["id": "a", "revision": 4, "subject": " 实现列表 ", "description": " 第一行\n第二行 ",
+                                "status": "pending", "ownerId": "worker-1", "ownerName": "开发者", "ready": false,
+                                "blockedBy": ["b", "c"], "writeScopes": ["Sources/", "Tests/"],
+                                "writeScopeWarnings": ["范围重合", ["message": "冲突"]] as [Any]]
+        let values = teamValues(["enabled": true, "tasks": [task], "failure": "部分数据不可用"])
+        let team = try XCTUnwrap(AIHubGoalRules.parseAgentTeam(values))
+        XCTAssertEqual(team.enabled, true)
+        XCTAssertEqual(team.board?.failure, "部分数据不可用")
+        let item = try XCTUnwrap(team.board?.tasks.first)
+        XCTAssertEqual(item.id, "a")
+        XCTAssertEqual(item.revision, 4)
+        XCTAssertEqual(item.subject, "实现列表")
+        XCTAssertEqual(item.description, "第一行\n第二行")
+        XCTAssertEqual(item.status.title, "待处理")
+        XCTAssertEqual(item.ownerID, "worker-1")
+        XCTAssertEqual(item.ownerLabel, "开发者")
+        XCTAssertEqual(item.ready, false)
+        XCTAssertEqual(item.readinessLabel, "被依赖阻塞")
+        XCTAssertEqual(item.blockedBy, ["b", "c"])
+        XCTAssertEqual(item.writeScopes, ["Sources/", "Tests/"])
+        XCTAssertEqual(item.writeScopeWarnings, ["范围重合", "冲突"])
+    }
+
+    func testSharedTasksLegacyMembersAndStatuses() throws {
+        let tasks: [JSONObject] = [
+            ["id": 1, "subject": "一", "status": "pending", "ready": true],
+            ["id": 2, "subject": "二", "status": "in_progress", "ready": false, "ownerId": "a"],
+            ["id": 3, "subject": "三", "status": "completed", "ready": false],
+            ["id": 4, "subject": "四", "status": "deleted"]
+        ]
+        let values = teamValues(["members": [["id": "a"]], "tasks": tasks])
+        let team = try XCTUnwrap(AIHubGoalRules.parseAgentTeam(values))
+        XCTAssertNil(team.enabled)
+        let rows = try XCTUnwrap(team.board?.tasks)
+        XCTAssertEqual(rows.map(\.id), ["1", "2", "3"])
+        XCTAssertEqual(rows.map { $0.status.title }, ["待处理", "进行中", "已完成"])
+        XCTAssertEqual(rows.map(\.ownerLabel), ["未分配", "a", "未分配"])
+        XCTAssertEqual(rows.map(\.readinessLabel), ["可开始", "已阻塞", nil])
+    }
+
+    func testSharedTasksSkipBadRowsAndDoNotGuessReadiness() throws {
+        let mixed: [Any] = [NSNull(), "bad", ["subject": "无 ID"], ["id": "empty", "subject": " "],
+                            ["id": "1", "subject": "保留", "ready": 1, "status": "new-state", "ownerName": " ",
+                             "blockedBy": [1, " ", false] as [Any], "writeScopes": [1, "lib/"] as [Any],
+                             "writeScopeWarnings": [NSNull()], "revision": -4] as JSONObject,
+                            ["id": "2", "subject": "缺可选字段"]]
+        let board = AIHubGoalRules.parseAgentTeam(teamValues(["enabled": true, "tasks": mixed]))?.board
+        let item = try XCTUnwrap(board?.tasks.first)
+        XCTAssertEqual(board?.tasks.count, 2)
+        XCTAssertEqual(item.status.title, "状态未知")
+        XCTAssertNil(item.ready)
+        XCTAssertNil(item.readinessLabel)
+        XCTAssertNil(item.revision)
+        XCTAssertNil(item.description)
+        XCTAssertEqual(item.ownerLabel, "未分配")
+        XCTAssertEqual(item.blockedBy, ["1"])
+        XCTAssertEqual(item.writeScopes, ["lib/"])
+        XCTAssertEqual(item.writeScopeWarnings, [])
+        XCTAssertNil(board?.tasks.last?.ready)
+    }
+
+    func testSharedTasksNewestRevisionWinsIncludingDeletion() {
+        let tasks: [JSONObject] = [
+            ["id": "x", "subject": "旧", "revision": 1], ["id": "y", "subject": "新", "revision": 3],
+            ["id": "x", "status": "deleted", "revision": 2], ["id": "y", "subject": "迟到", "revision": 2]
+        ]
+        let board = AIHubGoalRules.parseAgentTeam(teamValues(["enabled": true, "tasks": tasks]))?.board
+        XCTAssertEqual(board?.tasks.map(\.subject), ["新"])
+    }
+
+    func testSharedTasksAvailabilityDistinguishesDisabledLegacyAndEmpty() {
+        XCTAssertNil(AIHubGoalRules.parseAgentTeam([:]))
+        XCTAssertNil(AIHubGoalRules.parseAgentTeam(["agentTeam": NSNull()]))
+        XCTAssertNil(AIHubGoalRules.parseAgentTeam(teamValues(["enabled": 1, "tasks": []])))
+        XCTAssertNil(AIHubGoalRules.parseAgentTeam(teamValues(["members": [], "tasks": []]))?.board)
+        XCTAssertNil(AIHubGoalRules.parseAgentTeam(teamValues(["enabled": true]))?.board)
+        XCTAssertNil(AIHubGoalRules.parseAgentTeam(teamValues(["enabled": true, "tasks": "bad"]))?.board)
+        XCTAssertNil(AIHubGoalRules.parseAgentTeam(teamValues(["enabled": true, "tasks": ["bad"]]))?.board)
+        let off = AIHubGoalRules.parseAgentTeam(teamValues(["enabled": false, "tasks": [["id": "x", "subject": "旧"]]]))
+        XCTAssertEqual(off?.enabled, false)
+        XCTAssertNil(off?.board)
+        let empty = AIHubGoalRules.parseAgentTeam(teamValues(["enabled": true, "tasks": []]))
+        XCTAssertEqual(empty?.board, SharedTaskBoard(tasks: [], failure: nil))
+        let failure = AIHubGoalRules.parseAgentTeam(teamValues(["enabled": true, "failure": "团队读取失败"]))
+        XCTAssertEqual(failure?.board?.failure, "团队读取失败")
+    }
+
+    func testTeamUsesWholeFrameAndSameSequenceGuardAsGoal() {
+        var state = AIHubGoalProjectionState()
+        let on = teamValues(["enabled": true, "tasks": [["id": "a", "subject": "测试"]]])
+        let off = teamValues(["enabled": false, "tasks": []])
+        state.applyStatsBaseline(sessionID: "s1", values: on, seqAtRequestStart: nil)
+        XCTAssertEqual(state.agentTeam?.board?.tasks.first?.id, "a")
+        state.applyStreamFrame(projectionFrame(seq: 9, values: off), expectedSessionID: "s1")
+        XCTAssertEqual(state.agentTeam?.enabled, false)
+        XCTAssertNil(state.agentTeam?.board)
+        let version = state.projectionVersion
+        state.applyStatsBaseline(sessionID: "s1", values: on, seqAtRequestStart: nil)
+        state.applyStreamFrame(projectionFrame(seq: 8, values: on), expectedSessionID: "s1")
+        state.applyStreamFrame(projectionFrame(sessionId: "other", seq: 10, values: on), expectedSessionID: "s1")
+        XCTAssertEqual(state.agentTeam?.enabled, false)
+        XCTAssertEqual(state.projectionVersion, version)
+        state.applyStreamFrame(projectionFrame(seq: 9, values: on), expectedSessionID: "s1")
+        XCTAssertNotEqual(state.projectionVersion, version)
+        XCTAssertNotNil(state.agentTeam?.board)
+        state.applyActionResponse(sessionID: "s1", goal: nil, seqAtRequestStart: 9)
+        XCTAssertNotNil(state.agentTeam?.board)
+        state.applyStreamFrame(projectionFrame(seq: 10, values: [:]), expectedSessionID: "s1")
+        XCTAssertNil(state.agentTeam)
+        XCTAssertEqual(state.lastSeq, 10)
+        XCTAssertNil(AIHubGoalRules.cursorAdvancingSeq(type: "session/projection", payloadSeq: state.lastSeq))
+    }
+
+    // MARK: - 单会话目标观察记录
+
+    func testGoalObservationsDeduplicateBaselineActionAndStream() throws {
+        var state = AIHubGoalProjectionState()
+        let active = goalValues(goal: nestedGoal(revision: 1))
+        let paused = goalValues(goal: nestedGoal(revision: 2, phase: "paused"))
+        state.applyStatsBaseline(sessionID: "s1", values: active, seqAtRequestStart: nil)
+        let reply = try XCTUnwrap(AIHubGoalRules.parseGoal(paused))
+        state.applyActionResponse(sessionID: "s1", goal: reply, seqAtRequestStart: nil)
+        state.applyStreamFrame(projectionFrame(seq: 3, values: paused), expectedSessionID: "s1")
+        state.applyStatsBaseline(sessionID: "s1", values: paused, seqAtRequestStart: 3)
+        XCTAssertEqual(state.observations.entries.map { $0.goal.phase }, ["paused", "active"])
+        var moreRounds = nestedGoal(revision: 2, phase: "paused")
+        moreRounds["roundsStarted"] = 3
+        state.applyStreamFrame(projectionFrame(seq: 4, values: goalValues(goal: moreRounds)), expectedSessionID: "s1")
+        XCTAssertEqual(state.observations.entries.count, 2)
+        XCTAssertEqual(state.observations.entries.first?.goal.roundsStarted, 3)
+    }
+
+    func testGoalObservationsIgnoreOlderVersionsAndLateSnapshotsAfterClear() {
+        var state = AIHubGoalProjectionState()
+        let active = goalValues(goal: nestedGoal(revision: 5))
+        state.applyStreamFrame(projectionFrame(seq: 8, values: active), expectedSessionID: "s1")
+        state.applyStreamFrame(projectionFrame(seq: 7, values: goalValues()), expectedSessionID: "s1")
+        state.applyStreamFrame(projectionFrame(seq: 8, values: goalValues(goal: nestedGoal(revision: 3))), expectedSessionID: "s1")
+        state.applyActionResponse(sessionID: "s1", goal: nil, seqAtRequestStart: 7)
+        XCTAssertEqual(state.goal?.revision, 5)
+        XCTAssertEqual(state.observations.entries.count, 1)
+        state.applyActionResponse(sessionID: "s1", goal: nil, seqAtRequestStart: 8)
+        state.applyStreamFrame(projectionFrame(seq: 9, values: goalValues()), expectedSessionID: "s1")
+        state.applyStatsBaseline(sessionID: "s1", values: active, seqAtRequestStart: 9)
+        XCTAssertNil(state.goal)
+        XCTAssertEqual(state.observations.entries.map(\.isClear), [true, false])
+        let next = goalValues(goal: nestedGoal(id: "g2", revision: 5))
+        state.applyStreamFrame(projectionFrame(seq: 10, values: next), expectedSessionID: "s1")
+        XCTAssertEqual(state.observations.entries.map { $0.goal.id }, ["g2", "g1", "g1"])
+        XCTAssertEqual(Set(state.observations.entries.map(\.id)).count, 3)
+
+        // 清除后复用同一 id：clear 之前的同/低 revision 仍被拒绝，不改变当前目标与历史。
+        state.applyStreamFrame(projectionFrame(seq: 11, values: goalValues(goal: nestedGoal(id: "g1", revision: 5))), expectedSessionID: "s1")
+        state.applyStreamFrame(projectionFrame(seq: 12, values: goalValues(goal: nestedGoal(id: "g1", revision: 4))), expectedSessionID: "s1")
+        XCTAssertEqual(state.goal?.id, "g2")
+        XCTAssertEqual(state.goal?.revision, 5)
+        XCTAssertEqual(state.observations.entries.count, 3)
+
+        // 清除后同 id 更高 revision 视为新目标：越过 clear 历史条成为当前目标，clear 与旧快照仍保留。
+        state.applyStreamFrame(projectionFrame(seq: 13, values: goalValues(goal: nestedGoal(id: "g1", revision: 6, objective: "重建目标"))), expectedSessionID: "s1")
+        XCTAssertEqual(state.goal?.id, "g1")
+        XCTAssertEqual(state.goal?.revision, 6)
+        XCTAssertEqual(state.goal?.objective, "重建目标")
+        XCTAssertEqual(state.observations.entries.map { $0.goal.id }, ["g1", "g2", "g1", "g1"])
+        XCTAssertEqual(state.observations.entries.map(\.isClear), [false, false, true, false])
+        XCTAssertEqual(Set(state.observations.entries.map(\.id)).count, 4)
+
+        // 同 revision 重复帧就地去重；连续更高 revision 正常追加且不重复。
+        state.applyStreamFrame(projectionFrame(seq: 14, values: goalValues(goal: nestedGoal(id: "g1", revision: 6, objective: "重建目标"))), expectedSessionID: "s1")
+        XCTAssertEqual(state.observations.entries.count, 4)
+        XCTAssertEqual(state.goal?.revision, 6)
+        state.applyStreamFrame(projectionFrame(seq: 15, values: goalValues(goal: nestedGoal(id: "g1", revision: 7, objective: "继续"))), expectedSessionID: "s1")
+        XCTAssertEqual(state.goal?.revision, 7)
+        XCTAssertEqual(state.goal?.objective, "继续")
+        XCTAssertEqual(state.observations.entries.map { $0.goal.id }, ["g1", "g1", "g2", "g1", "g1"])
+        XCTAssertEqual(state.observations.entries.map(\.isClear), [false, false, false, true, false])
+        XCTAssertEqual(Set(state.observations.entries.map(\.id)).count, 5)
+        state.applyStreamFrame(projectionFrame(seq: 16, values: goalValues(goal: nestedGoal(id: "g1", revision: 7, objective: "继续"))), expectedSessionID: "s1")
+        XCTAssertEqual(state.observations.entries.count, 5)
+        // 低于当前快照的 revision 仍被拒绝。
+        state.applyStreamFrame(projectionFrame(seq: 17, values: goalValues(goal: nestedGoal(id: "g1", revision: 6, objective: "迟到"))), expectedSessionID: "s1")
+        XCTAssertEqual(state.goal?.revision, 7)
+        XCTAssertEqual(state.goal?.objective, "继续")
+        XCTAssertEqual(state.observations.entries.count, 5)
+
+        // clear 仍在最新位时：同/低 revision 被拒；更高 revision 追加在其前，clear 保留为历史条。
+        var reopened = AIHubGoalProjectionState()
+        reopened.applyStreamFrame(projectionFrame(seq: 1, values: goalValues(goal: nestedGoal(id: "g1", revision: 5, objective: "旧目标"))), expectedSessionID: "s1")
+        reopened.applyStreamFrame(projectionFrame(seq: 2, values: goalValues()), expectedSessionID: "s1")
+        XCTAssertNil(reopened.goal)
+        XCTAssertEqual(reopened.observations.entries.map(\.isClear), [true, false])
+        reopened.applyStreamFrame(projectionFrame(seq: 3, values: goalValues(goal: nestedGoal(id: "g1", revision: 5))), expectedSessionID: "s1")
+        reopened.applyStreamFrame(projectionFrame(seq: 4, values: goalValues(goal: nestedGoal(id: "g1", revision: 4))), expectedSessionID: "s1")
+        XCTAssertNil(reopened.goal)
+        XCTAssertEqual(reopened.observations.entries.map(\.isClear), [true, false])
+        reopened.applyStreamFrame(projectionFrame(seq: 5, values: goalValues(goal: nestedGoal(id: "g1", revision: 6, objective: "新目标"))), expectedSessionID: "s1")
+        XCTAssertEqual(reopened.goal?.revision, 6)
+        XCTAssertEqual(reopened.goal?.objective, "新目标")
+        XCTAssertEqual(reopened.observations.entries.map(\.isClear), [false, true, false])
+        XCTAssertEqual(reopened.observations.entries.map { $0.goal.revision }, [6, 5, 5])
+        XCTAssertEqual(Set(reopened.observations.entries.map(\.id)).count, 3)
+        // complete 仍是可观察记录，但不展示为当前可操作目标。
+        reopened.applyStreamFrame(projectionFrame(seq: 6, values: goalValues(goal: nestedGoal(id: "g1", revision: 7, phase: "complete"))), expectedSessionID: "s1")
+        XCTAssertNil(reopened.goal)
+        XCTAssertEqual(reopened.observations.entries.first?.goal.phase, "complete")
+        XCTAssertEqual(reopened.observations.entries.first?.isClear, false)
+    }
+
+    func testGoalObservationOnlyExplicitNullClearsAndCompleteIsNotClear() {
+        var state = AIHubGoalProjectionState()
+        state.applyStatsBaseline(sessionID: "s1", values: goalValues(), seqAtRequestStart: nil)
+        XCTAssertTrue(state.observations.entries.isEmpty)
+        state.applyStatsBaseline(sessionID: "s1", values: goalValues(goal: nestedGoal()), seqAtRequestStart: nil)
+        state.applyStatsBaseline(sessionID: "s1", values: [:], seqAtRequestStart: nil)
+        state.applyStatsBaseline(sessionID: "s1", values: ["goal": "bad"], seqAtRequestStart: nil)
+        XCTAssertNil(state.goal)
+        XCTAssertEqual(state.observations.entries.count, 1)
+        state.applyStatsBaseline(sessionID: "s1", values: goalValues(), seqAtRequestStart: nil)
+        XCTAssertEqual(state.observations.entries.first?.isClear, true)
+        let finished = goalValues(goal: nestedGoal(id: "done", phase: "complete"))
+        state.applyStatsBaseline(sessionID: "s1", values: finished, seqAtRequestStart: nil)
+        XCTAssertNil(state.goal)
+        XCTAssertEqual(state.observations.entries.first?.goal.phase, "complete")
+        XCTAssertEqual(state.observations.entries.first?.isClear, false)
+        XCTAssertEqual(state.observations.entries.count, 3)
+    }
+
+    func testGoalObservationLimitIncludesClearAndRetainsNewestFirst() {
+        var state = AIHubGoalProjectionState()
+        for revision in 1...60 {
+            let values = goalValues(goal: nestedGoal(revision: revision))
+            state.applyStreamFrame(projectionFrame(seq: revision, values: values), expectedSessionID: "s1")
+        }
+        state.applyStreamFrame(projectionFrame(seq: 61, values: goalValues()), expectedSessionID: "s1")
+        XCTAssertEqual(state.observations.entries.count, 50)
+        XCTAssertEqual(state.observations.entries.first?.isClear, true)
+        XCTAssertEqual(state.observations.entries.first?.goal.revision, 60)
+        XCTAssertEqual(state.observations.entries.last?.goal.revision, 12)
+
+        // clear 之后同 id 更高 revision 仍可作为新目标；clear 保留为历史并随 50 条上限淘汰最旧快照。
+        state.applyStreamFrame(projectionFrame(seq: 62, values: goalValues(goal: nestedGoal(revision: 61))), expectedSessionID: "s1")
+        XCTAssertEqual(state.goal?.revision, 61)
+        XCTAssertEqual(state.observations.entries.count, 50)
+        XCTAssertEqual(state.observations.entries.prefix(2).map(\.isClear), [false, true])
+        XCTAssertEqual(state.observations.entries.prefix(3).map { $0.goal.revision }, [61, 60, 60])
+        XCTAssertEqual(state.observations.entries.last?.goal.revision, 13)
+    }
+
+    func testTeamAndObservationLifetimeAcrossReconnectSwitchAndReset() {
+        var state = AIHubGoalProjectionState()
+        var values = teamValues(["enabled": true, "tasks": []])
+        values["goal"] = nestedGoal(id: "old")
+        state.applyStreamFrame(projectionFrame(seq: 100, values: values), expectedSessionID: "s1")
+        state.invalidateTeam()
+        XCTAssertNil(state.agentTeam)
+        XCTAssertEqual(state.lastSeq, 100)
+        XCTAssertEqual(state.goal?.id, "old")
+        state.reset(sessionID: "s1", preservingObservations: true)
+        XCTAssertNil(state.goal)
+        XCTAssertNil(state.lastSeq)
+        XCTAssertEqual(state.observations.entries.count, 1)
+        state.applyStatsBaseline(sessionID: "s1", values: values, seqAtRequestStart: nil)
+        XCTAssertEqual(state.observations.entries.count, 1)
+        XCTAssertNotNil(state.agentTeam?.board)
+        let other = goalValues(goal: nestedGoal(id: "new", revision: 1))
+        state.applyStreamFrame(projectionFrame(sessionId: "s2", seq: 1, values: other), expectedSessionID: "s2")
+        XCTAssertNil(state.agentTeam)
+        XCTAssertEqual(state.observations.entries.map { $0.goal.id }, ["new"])
+        state.reset(sessionID: "s3", preservingObservations: true)
+        XCTAssertTrue(state.observations.entries.isEmpty)
+        state.applyStatsBaseline(sessionID: "s3", values: values, seqAtRequestStart: nil)
+        state.reset()
+        XCTAssertTrue(state.observations.entries.isEmpty)
+        XCTAssertNil(state.agentTeam)
+    }
+
     func testParseTodosFiltersInvalidItemsAndHandlesNull() {
         let todos: [JSONObject] = [
             ["content": "第一步", "status": "completed"],
