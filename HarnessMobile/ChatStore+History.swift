@@ -12,6 +12,383 @@ extension ConversationStore {
         (event["seq"] as? NSNumber)?.intValue
     }
 
+    /// activeProcessTurn 供过程视图使用，重放工具结果也会改变它，不能用作轮次所有权。
+    struct LocalRun {
+        var turn: Int?
+        var startSeq: Int?
+        var step: Int?
+        var stepStartSeq: Int?
+        var attemptID: String?
+        var closedThrough = 0
+        var closedSeq = -1
+        var inactiveThrough = 0
+        var stateRunning = false
+        var latestTurn: Int { max(closedThrough, inactiveThrough, turn ?? 0) }
+        var running: Bool { turn != nil || stateRunning }
+    }
+
+    internal var localCursor: Int { max(historyLastAppendedSeq ?? -1, historyCursor ?? -1) }
+
+    internal func refreshLocalSending() {
+        let waiting = ordinaryRequestID.flatMap { promptLedger[$0] }.map { !$0.ended } ?? false
+        let sending = waiting || localRun.running || streamAttempt != nil || !localApprovals.isEmpty
+            || busySendInFlight || !pendingBusySends.isEmpty
+        if sending != isSending { isSending = sending }
+    }
+
+    /// user/message 未带 turn 时按 seq 所在的 turn/start..turn/end 区间归属，不按时间或当前猜测绑定。
+    internal func turnIntervalOwner(forSeq seq: Int?, explicit: Int? = nil) -> Int? {
+        if let explicit { return explicit }
+        guard let seq else { return nil }
+        var openTurn: Int?
+        for event in historyEvents {
+            guard let eventSeq = Self.eventSeq(event), eventSeq <= seq,
+                  let type = event["type"] as? String,
+                  type == "turn/start" || type == "turn/end" else { continue }
+            let data = event["data"] as? JSONObject ?? [:]
+            guard let turn = ConversationActivitySupport.intValue(data["turn"]) else { continue }
+            if type == "turn/start" { openTurn = turn } else if openTurn == turn { openTurn = nil }
+        }
+        return openTurn
+    }
+
+    /// 先前在 turn 外提前到达的已回显消息，在边界事件到齐后按 seq 区间补齐已证实的 turn。
+    private func refreshUnboundEchoTurns() {
+        for (id, entry) in promptLedger where entry.echoed && entry.turn == nil && !entry.ended {
+            if let owner = turnIntervalOwner(forSeq: entry.message.sourceSeq) {
+                observePromptEcho(id, seq: entry.message.sourceSeq, turn: owner)
+            }
+        }
+    }
+
+    private func endPrompt(_ id: String) {
+        guard var entry = promptLedger[id], !entry.ended else { return }
+        entry.ended = true
+        acceptLocalPrompt(&entry)
+        promptLedger[id] = entry
+        if ordinaryRequestID == id { ordinaryRequestID = nil }
+    }
+
+    /// 仅接收单调的轮次边界。DSH 的 turn/end 通常只有 turn 和 reason；
+    /// 若携带 attemptId，还必须匹配该轮最近一次已验证的流。
+    @discardableResult
+    internal func observeLocalBoundary(_ event: JSONObject, replay: Bool) -> Bool {
+        guard let data = event["data"] as? JSONObject, let seq = Self.eventSeq(event),
+              let turn = ConversationActivitySupport.intValue(data["turn"]),
+              turn > localRun.closedThrough, turn >= localRun.latestTurn else { return false }
+        switch event["type"] as? String {
+        case "turn/start":
+            guard turn > localRun.inactiveThrough else { return false }
+            if localRun.turn == turn, let start = localRun.startSeq, seq <= start { return false }
+            if !replay, let old = localRun.turn { finishStreamAtTurnEnd(old) }
+            localRun.turn = turn
+            localRun.startSeq = seq
+            localRun.step = nil
+            localRun.stepStartSeq = nil
+            localRun.attemptID = data["attemptId"] as? String
+            localRun.stateRunning = false
+            // 不凭 turn 号/seq/时间把未回显普通请求绑进本 turn；只认本请求 rpcId 的 user/message/inbox。
+            idleStateSamples = 0
+            lastIdleStateCursor = nil
+            if !replay { refreshUnboundEchoTurns() }
+        case "step/start":
+            guard localRun.turn == turn, let step = ConversationActivitySupport.intValue(data["step"]),
+                  step >= (localRun.step ?? 0) else { return false }
+            localRun.step = step
+            localRun.stepStartSeq = seq
+        case "turn/end":
+            let attemptID = data["attemptId"] as? String
+            if let attemptID, let current = localRun.attemptID, current != attemptID { return false }
+            if let step = ConversationActivitySupport.intValue(data["step"]), let current = localRun.step,
+               step != current { return false }
+            if let start = localRun.startSeq, seq <= start { return false }
+            if !replay, let open = localRun.turn, open != turn { return false }
+            if !replay { refreshUnboundEchoTurns() }
+            for (id, entry) in promptLedger where !entry.ended && entry.turn == turn {
+                if let attemptID, let owned = entry.streamAttemptID, owned != attemptID { continue }
+                endPrompt(id)
+            }
+            localRun = LocalRun(closedThrough: turn, closedSeq: seq)
+            if !replay {
+                finishStreamAtTurnEnd(turn)
+                checkLocalState(after: 1)
+            }
+        default:
+            return false
+        }
+        if !replay {
+            if event["type"] as? String == "turn/start" {
+                checkLocalState(after: !pendingBusySends.isEmpty ? 1 : 15)
+            }
+            refreshLocalSending()
+        }
+        return true
+    }
+
+    internal func observeLocalInbox(_ data: JSONObject, seq: Int) {
+        for message in data["inserted"] as? [JSONObject] ?? [] {
+            guard let source = message["source"] as? JSONObject, source["kind"] as? String == "user",
+                  let id = source["rpcId"] as? String, var entry = promptLedger[id],
+                  !entry.ended, !entry.echoed, entry.inboxSeq == nil else { continue }
+            entry.inboxSeq = seq
+            acceptLocalPrompt(&entry)
+            promptLedger[id] = entry
+            if entry.busyMode == nil && ordinaryRequestID == nil { ordinaryRequestID = id }
+        }
+    }
+
+    /// user/message 本身可不带 turn，按同一日志里前置的 turn/start 补齐。分页不推进运行状态。
+    private func reconcileHistoryEchoes() {
+        guard promptLedger.values.contains(where: { !$0.echoed }) else { return }
+        var turn: Int?
+        var unbound: [(id: String, seq: Int)] = []
+        for event in historyEvents {
+            let data = event["data"] as? JSONObject ?? [:]
+            switch event["type"] as? String {
+            case "turn/start":
+                for item in unbound { observePromptEcho(item.id, seq: item.seq, turn: nil) }
+                unbound.removeAll()
+                turn = ConversationActivitySupport.intValue(data["turn"])
+            case "turn/end":
+                let endedTurn = ConversationActivitySupport.intValue(data["turn"])
+                for item in unbound { observePromptEcho(item.id, seq: item.seq, turn: endedTurn) }
+                unbound.removeAll()
+                turn = nil
+            case "user/message":
+                guard let source = data["source"] as? JSONObject, source["kind"] as? String == "user",
+                      let id = source["rpcId"] as? String, let seq = Self.eventSeq(event),
+                      let entry = promptLedger[id], !entry.echoed else { continue }
+                if let owner = ConversationActivitySupport.intValue(data["turn"]) ?? turn ?? entry.turn {
+                    observePromptEcho(id, seq: seq, turn: owner)
+                } else {
+                    unbound.append((id, seq))
+                }
+            default: break
+            }
+        }
+        for item in unbound { observePromptEcho(item.id, seq: item.seq, turn: nil) }
+        refreshUnboundEchoTurns()
+    }
+
+    /// 一次 MainActor 事务。先重建持久化视图，再折叠边界，最后只发布一次当前发送态。
+    internal func replayFollowSnapshot(_ baseline: JSONObject?) {
+        cancelStateCheck()
+        promptLookupTask?.cancel()
+        promptLookupTask = nil
+        let wasSending = isSending
+        let previousAttempt = streamAttempt
+        let previousRevision = assistantRevision
+        var latestStart: Date?
+        var latestEnd: JSONObject?
+        resetStreamAttempt()
+        resetMessageDerivedStateForHistory()
+        for event in historyEvents { applyEvent(event, fromSnapshot: true) }
+        reconcileHistoryEchoes()
+        for event in historyEvents {
+            switch event["type"] as? String {
+            case "turn/start":
+                if observeLocalBoundary(event, replay: true) {
+                    latestStart = eventDate(event)
+                    latestEnd = nil
+                }
+            case "turn/end":
+                if observeLocalBoundary(event, replay: true) { latestEnd = event }
+            case "step/start": observeLocalBoundary(event, replay: true)
+            case "agent/inbox/spliced":
+                if let data = event["data"] as? JSONObject, let seq = Self.eventSeq(event) {
+                    observeLocalInbox(data, seq: seq)
+                }
+            default: break
+            }
+        }
+        idleStateSamples = 0
+        lastIdleStateCursor = nil
+        restoreAssistantBaseline(baseline, previous: previousAttempt, previousRevision: previousRevision)
+        // 快照折叠后的活动轮也不凭 turn 猜测认领未回显普通请求；归属只由 rpcId 回显或分页反查证明。
+        restoreLocalUserMessages()
+        if let latestStart { turnStartedAt = latestStart }
+        if let turn = localRun.turn {
+            activeProcessTurn = turn
+            turnEndedAt = nil
+            lastTurnFailed = false
+        } else if let id = ordinaryRequestID, let prompt = promptLedger[id], !prompt.ended {
+            prepareProcessForNewSend()
+            resetActivity(at: prompt.startedAt)
+        } else if let latestEnd {
+            let data = latestEnd["data"] as? JSONObject
+            let reason = data?["reason"] as? JSONObject
+            turnEndedAt = eventDate(latestEnd)
+            lastTurnFailed = reason?["kind"] as? String != "completed"
+        } else if wasSending {
+            // 没有新的边界时保留运行态，直到带水位的 state 核对完成。
+            localRun.stateRunning = true
+        }
+        refreshLocalSending()
+        resolveTruncatedPrompt()
+        checkLocalState(after: 0)
+    }
+
+    internal func cancelStateCheck() {
+        stateCheckTask?.cancel()
+        stateCheckTask = nil
+        stateCheckID = nil
+    }
+
+    /// 整轮都在断线期间发生时，窗口可能只含结尾。只向前查本请求的 rpcId，
+    /// 以已经见过的 turn/end 水位结算。不修改分页窗口，也不根据正文或工具事件推测运行态。
+    private func resolveTruncatedPrompt() {
+        guard let id = ordinaryRequestID, let prompt = promptLedger[id], prompt.turn == nil,
+              !prompt.echoed, !prompt.ended, prompt.hadBaseline, let client,
+              let first = historyEvents.first.flatMap(Self.eventSeq), first > prompt.afterSeq + 1,
+              localRun.closedSeq >= first, let cursor = historyCursor else { return }
+        let generation = historyGeneration
+        let scope = prompt.scope
+        let closedSeq = localRun.closedSeq
+        promptLookupTask = Task { [weak self] in
+            var before = first
+            var pagesRead = 0
+            while !Task.isCancelled, before > prompt.afterSeq + 1, pagesRead < 12 {
+                pagesRead += 1
+                let request: JSONObject = [
+                    "address": ["kind": "session", "sessionId": scope.sessionID],
+                    "throughSeq": cursor, "beforeSeq": before, "maxMessages": 500,
+                ]
+                let page = try? await client.call("session/page", args: ["request": request]) as? JSONObject
+                guard let self, !Task.isCancelled, self.historyGeneration == generation,
+                      self.sessionId == scope.sessionID, self.localNavigationGeneration == scope.navigationGeneration,
+                      let current = self.promptLedger[id], current.scope == scope, !current.echoed,
+                      let records = page?["records"] as? [JSONObject] else { return }
+                let previous = before
+                var pageTurn: Int?
+                for record in records {
+                    guard let event = record["event"] as? JSONObject, let seq = Self.eventSeq(event),
+                          seq < previous, let data = event["data"] as? JSONObject else { continue }
+                    before = min(before, seq)
+                    if event["type"] as? String == "turn/start" {
+                        pageTurn = ConversationActivitySupport.intValue(data["turn"])
+                    }
+                    guard seq > prompt.afterSeq, seq < closedSeq, event["type"] as? String == "user/message",
+                          let source = data["source"] as? JSONObject, source["kind"] as? String == "user",
+                          source["rpcId"] as? String == id else { continue }
+                    let turn = ConversationActivitySupport.intValue(data["turn"]) ?? pageTurn
+                    self.observePromptEcho(id, seq: seq, turn: turn)
+                    self.historyMessageIDs[seq] = current.localMessageID
+                    if let message = self.promptLedger[id]?.message {
+                        self.messages.removeAll { $0.id == message.id }
+                        self.insertLocalUserMessage(message)
+                    }
+                    self.refreshLocalSending()
+                    return
+                }
+                if before >= previous || page?["hasMore"] as? Bool != true { return }
+            }
+        }
+    }
+
+    /// 所有状态采样均受导航、连接、订阅及日志水位保护。网络失败或字段缺失不等于空闲。
+    internal func checkLocalState(after delay: Int) {
+        scheduleStateCheck(after: delay, failures: 0)
+    }
+
+    private func scheduleStateCheck(after delay: Int, failures: Int) {
+        cancelStateCheck()
+        guard let client, let sid = sessionId else { return }
+        let ticket = UUID()
+        let navigation = localNavigationGeneration
+        let connection = connectionGeneration
+        let subscription = followSubscription
+        stateCheckID = ticket
+        stateCheckTask = Task { [weak self] in
+            if delay > 0 { try? await Task.sleep(for: .seconds(delay)) }
+            guard let self, !Task.isCancelled, self.stateCheckID == ticket else { return }
+            let state = try? await client.call("session/state", args: ["request": ["sessionId": sid]],
+                                               timeout: 8) as? JSONObject
+            guard !Task.isCancelled, self.stateCheckID == ticket, self.sessionId == sid,
+                  self.localNavigationGeneration == navigation, self.connectionGeneration == connection,
+                  self.followSubscription == subscription else { return }
+            self.stateCheckTask = nil
+            self.stateCheckID = nil
+            // cursor/running 必须真实存在；queue 缺失按空数组兼容（协议允许 null）；pendingInput 缺失/不可解析保持 nil，不当作无审批。
+            if let state, let cursor = ConversationActivitySupport.intValue(state["cursor"]),
+               let running = state["running"] as? Bool, cursor >= self.localCursor {
+                let queue = state["queue"] as? [JSONObject] ?? []
+                let inputs = state["pendingInput"] as? [String]
+                self.reconcileLocalState(cursor: cursor, running: running, queue: queue, pendingInput: inputs)
+            } else {
+                self.handleStateCheckFailure(afterFailures: failures + 1)
+            }
+        }
+    }
+
+    /// 有界退避（2/4/8/16/30s），最多 5 次重试；超限保留现有运行态并报真实诊断，不制造无限 2s 轮询/重连。
+    private func handleStateCheckFailure(afterFailures failures: Int) {
+        let delays = [2, 4, 8, 16, 30]
+        guard failures <= delays.count else {
+            LocalConnectionDiagnostics.record("session/state 核对连续 \(failures - 1) 次失败或水位/字段不符，已暂停轮询并保留当前状态")
+            if isSending || ordinaryRequestID != nil {
+                errorText = errorText ?? "会话状态核对连续失败，已保留当前状态；请稍后重试或重新进入会话。"
+            }
+            return
+        }
+        scheduleStateCheck(after: delays[failures - 1], failures: failures)
+    }
+
+    private func reconcileLocalState(cursor: Int, running: Bool, queue: [JSONObject], pendingInput: [String]?) {
+        let queued = Set(queue.compactMap { $0["rpcId"] as? String })
+        for id in queued {
+            guard var entry = promptLedger[id], !entry.ended, !entry.echoed else { continue }
+            entry.inboxSeq = entry.inboxSeq ?? cursor
+            acceptLocalPrompt(&entry)
+            promptLedger[id] = entry
+        }
+        if running {
+            idleStateSamples = 0
+            lastIdleStateCursor = nil
+            localRun.stateRunning = true
+            turnEndedAt = nil
+            lastTurnFailed = false
+            refreshLocalSending()
+            // running 期间始终保留低频 watchdog，直到 turn/end、流结束或显式 idle。
+            checkLocalState(after: 15)
+            return
+        }
+        let openOrdinary = ordinaryRequestID.flatMap { promptLedger[$0] }.map { !$0.ended } ?? false
+        let unresolved = openOrdinary || !pendingBusySends.isEmpty || localRun.turn != nil || streamAttempt != nil || isSending
+        if unresolved {
+            if lastIdleStateCursor.map({ cursor >= $0 }) == true { idleStateSamples += 1 } else { idleStateSamples = 1 }
+            lastIdleStateCursor = cursor
+            // 第一次稳定空闲只登记水位并安排一次短延迟核对，不提前清掉跨提交请求。
+            if idleStateSamples < 2 {
+                checkLocalState(after: 1)
+                return
+            }
+        } else {
+            idleStateSamples = 0
+            lastIdleStateCursor = nil
+        }
+        // 仅 pendingInput 明确提供且不含 approval 时才清审批卡；缺失/不可解析（nil）时保留现有本地审批。
+        if let pendingInput, !pendingInput.contains("approval"), !localApprovals.isEmpty { clearLocalApprovals() }
+        if let id = ordinaryRequestID, let entry = promptLedger[id], !entry.ended, !queued.contains(id) {
+            if entry.receipt == .accepted || entry.hasEvidence {
+                endPrompt(id)
+            } else {
+                // 第二次稳定空闲且 queue 无该 id：waiting 无证据 ordinary 显式结算回滚；迟到 echo/HTTP 幂等处理。
+                rollbackUnprovenOrdinaryPrompt(id, reason: "发送未获会话确认，已恢复原稿，可重试")
+            }
+        }
+        for item in pendingBusySends where !queued.contains(item.id) { endPrompt(item.id) }
+        restoreLocalUserMessages()
+        if let turn = localRun.turn { finishStreamAtTurnEnd(turn) }
+        let missedEvents = cursor > localCursor && (localRun.running || isSending)
+        // state 确认空闲只释放运行态。迟到的真实 turn/end 仍须生成 footer、用量与失败原因。
+        localRun = LocalRun(closedThrough: localRun.closedThrough, closedSeq: localRun.closedSeq,
+                            inactiveThrough: localRun.latestTurn)
+        refreshLocalSending()
+        if missedEvents { scheduleReconnect() }
+        // pendingBusy 残余只做有限次补充核对；isSending 若仅因审批卡存在则不空转轮询。
+        if !pendingBusySends.isEmpty && idleStateSamples < 6 { checkLocalState(after: 4) }
+    }
+
     /// 仅清理由持久化历史事件重放得到的消息/活动/工具/用量/文件改动状态；不动草稿、发送队列、投影统计与待审批。
     internal func resetMessageDerivedStateForHistory() {
         // 重建/快照会清空 messages 与 live id：丢弃未落定的流式缓冲，避免把旧缓冲写进重建后的新数组。
@@ -23,11 +400,9 @@ extension ConversationStore {
         activityItems = []
         activityIndexByCallId = [:]
         reasoningIndex = nil
-        turnStartedAt = nil
-        turnEndedAt = nil
-        lastTurnFailed = false
         turnUsage.removeAll()
         lastAssistantByTurn.removeAll()
+        turnEndDates.removeAll()
         pendingFileCalls.removeAll()
         turnFiles.removeAll()
         turnPresentedFiles.removeAll()
@@ -54,6 +429,7 @@ extension ConversationStore {
         historyMessageIDs.removeAll()
         historySnapshotVersion &+= 1
         turnPresentedFiles.removeAll()
+        turnEndDates.removeAll()
     }
 
     private func resetProcessEventState() {
@@ -119,24 +495,13 @@ extension ConversationStore {
     /// 用完整原始历史事件（已拉到的更早页 + 当前 snapshot + live events）重建消息、思考/工具活动、用量 footer 与文件改动。
     /// 不调用 `resetSessionStats`：投影统计、todos、goal 来自官方 projections，不由事件重放重算；当前错误与待审批保持。
     private func rebuildMessagesFromHistory() {
-        let savedErrorText = errorText
-        let savedPendingApproval = pendingApproval
-        // 重放 historyEvents 里的旧轮 turn/end 会把 isSending 置 false，旧轮 turn/end 也会覆盖
-        // 当前 turn 的结束态；重建前保存、重放后无条件恢复，保证生成中翻页不会让流式态"假结束"。
-        let savedIsSending = isSending
-        let savedTurnStartedAt = turnStartedAt
-        let savedTurnEndedAt = turnEndedAt
-        let savedLastTurnFailed = lastTurnFailed
+        // 分页只重建展示，既不重放生命周期，也不提前发布尚在等待流式 end 的落盘记录。
         resetMessageDerivedStateForHistory()
-        for event in historyEvents {
+        for event in historyEvents where !isStagedSettlement(event) {
             applyEvent(event, fromSnapshot: true)
         }
-        isSending = savedIsSending
-        turnStartedAt = savedTurnStartedAt
-        turnEndedAt = savedTurnEndedAt
-        lastTurnFailed = savedLastTurnFailed
-        errorText = savedErrorText
-        pendingApproval = savedPendingApproval
+        reconcileHistoryEchoes()
+        restoreLocalUserMessages()
     }
 
     // MARK: - 统一过程块（本机历史/实时折出，按 turn 保留）
@@ -272,12 +637,8 @@ extension ConversationStore {
     /// 生成中翻页重建时暂存的 live 流式状态（见 `loadOlderHistory`）。
     private struct LocalLiveStreamSnapshot {
         let liveMessage: ChatMessage?
-        let wasSending: Bool
         let liveAssistantId: UUID?
         let activeProcessTurn: Int?
-        let turnStartedAt: Date?
-        let turnEndedAt: Date?
-        let lastTurnFailed: Bool
         let liveThinkStepIDsByBlockIndex: [Int: String]
         let liveThinkRawByID: [String: String]
         let liveChunkToolCallIDByIndex: [Int: String]
@@ -298,12 +659,8 @@ extension ConversationStore {
         let liveMessage = liveAssistantId.flatMap { id in messages.first(where: { $0.id == id }) }
         return LocalLiveStreamSnapshot(
             liveMessage: liveMessage,
-            wasSending: isSending,
             liveAssistantId: liveAssistantId,
             activeProcessTurn: activeProcessTurn,
-            turnStartedAt: turnStartedAt,
-            turnEndedAt: turnEndedAt,
-            lastTurnFailed: lastTurnFailed,
             liveThinkStepIDsByBlockIndex: liveThinkStepIDsByBlockIndex,
             liveThinkRawByID: liveThinkRawByID,
             liveChunkToolCallIDByIndex: liveChunkToolCallIDByIndex,
@@ -322,12 +679,6 @@ extension ConversationStore {
     private func restoreLocalLiveStreamSnapshot(_ snapshot: LocalLiveStreamSnapshot) {
         // 重建已按历史事件恢复既有轮次与消息；live 轮次的正文 / 过程态以快照为准接回。
         // 若最终 assistant/message 已落定并在重建中复用了同一 live ID，则不重复追加。
-        // 进行中状态（isSending / turnEndedAt / lastTurnFailed / turnStartedAt）无条件按快照恢复：
-        // 重建重放的旧页旧轮 turn/end 不得覆盖当前活动轮的运行态。
-        isSending = snapshot.wasSending
-        turnEndedAt = snapshot.turnEndedAt
-        lastTurnFailed = snapshot.lastTurnFailed
-        if let started = snapshot.turnStartedAt { turnStartedAt = started }
         if let liveMessage = snapshot.liveMessage, !messages.contains(where: { $0.id == liveMessage.id }) {
             messages.append(liveMessage)
         }
@@ -336,8 +687,8 @@ extension ConversationStore {
            liveAssistantId == nil {
             liveAssistantId = liveID
         }
+        activeProcessTurn = snapshot.activeProcessTurn
         if let turn = snapshot.activeProcessTurn {
-            activeProcessTurn = turn
             if let group = snapshot.liveProcessGroup { processGroupsByTurn[turn] = group }
         }
         liveThinkStepIDsByBlockIndex = snapshot.liveThinkStepIDsByBlockIndex

@@ -59,6 +59,8 @@ extension RemoteConversationStore {
             applyTimelineDelta(delta)
             startMissingRemoteAttachmentLoads(for: delta.changedItems)
         }
+        reconcileUnsequencedUsersWithHistory()
+        reconcileReplyWindows()
         rebuildMessagesSnapshot()
         reconcilePendingBusySendsWithHistory(items)
     }
@@ -299,35 +301,401 @@ extension RemoteConversationStore {
         }
     }
 
+    // MARK: - 尚未被权威正文替换的流式回复
+
+    internal func beginStreamingReply(seq: Int?) {
+        guard streamingReply == nil, let id = streamingDraftMessageID else { return }
+        let earlier = liveMessages.lazy.filter { $0.sourceSeq == nil && self.sealedReplies[$0.id] == nil }
+        var window = ReplyWindow(id: id, firstSeq: seq, afterSeq: replyBoundarySeq ?? streamCursor,
+                                 precedingIDs: Set(earlier.map(\.id)).union(optimisticSends.map(\.message.id)))
+        streamingReply = window
+        if let seq { noteReplyBoundary(seq) }
+    }
+
+    /// 旧宿主可能缺轮号。下一轮的首个明确事件封住上一个区间，后来的同文不能跨轮认领。
+    internal func noteReplyBoundary(_ seq: Int?) {
+        guard let seq else { return }
+        if let replyBoundarySeq, seq < replyBoundarySeq { return }
+        replyBoundarySeq = seq
+        boundSealedWindows(before: seq)
+    }
+
+    /// 用新边界 seq 收紧旧 sealed 窗口的 nextSeq（不越过各自 position，不改已更紧的上界）。
+    internal func boundSealedWindows(before seq: Int?) {
+        guard let seq else { return }
+        for id in Array(sealedReplies.keys) {
+            guard let window = sealedReplies[id], seq > window.position else { continue }
+            if window.nextSeq == nil || seq < (window.nextSeq ?? seq) { sealedReplies[id]?.nextSeq = seq }
+        }
+    }
+
+    /// 最终事件使用 streamingReply.historyReplyID 前的身份复核：必须就是本次最终 seq/正文，且非空步骤残留。
+    internal func validatedHistoryReplyID(_ window: ReplyWindow?, seq: Int?, text: String) -> UUID? {
+        guard let window, !window.sawEmptyMessage, let bound = window.historyReplyID,
+              window.finalSeq == nil || window.finalSeq == seq else { return nil }
+        guard let index = timelineHistoryMessages.indices.first(where: { timelineHistoryMessages[$0].id == bound }) else {
+            return nil
+        }
+        let item = timelineHistory[index]
+        guard item.role == "assistant", !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        if let seq, item.seq != seq { return nil }
+        if item.text != text, item.text.trimmingCharacters(in: .whitespacesAndNewlines) != text.trimmingCharacters(in: .whitespacesAndNewlines) {
+            return nil
+        }
+        return bound
+    }
+
+    /// 记录本轮最终 assistant ID 并挂 tail/footer（若历史已有本轮尾行则不重复挂到 live 上一步）。
+    internal func markFinalAssistantTail(forTurn turn: Int?, at time: Date?) {
+        if let turn, metadataRowIDByTurn[turn] != nil { return }
+        guard let id = currentTurnFinalAssistantID ?? lastLiveAssistantID,
+              let index = liveMessages.firstIndex(where: { $0.id == id && $0.role == .assistant }) else { return }
+        if let seq = liveMessages[index].sourceSeq, timelineBaselineSeqs.contains(seq) { return }
+        if let turn, let rowTurn = liveMessages[index].turn, rowTurn != turn { return }
+        liveMessages[index].isTurnTail = true
+        if liveMessages[index].footer == nil, let time {
+            liveMessages[index].footer = TurnUsageFooter(totalTokens: 0, time: time)
+        }
+    }
+
+    /// 窗口对应的权威最终 assistant：
+    /// ① assistant/message 已落定身份（message id / 事件 seq）时按历史项精确对应，未落盘前不拿别的行顶替；
+    /// ② 否则只在窗口边界 [lower, nextSeq/endSeq] 内取同 turn 的最后一条 assistant（空文本/纯工具同样是最终项）；
+    /// ③ 没有结束边界时不认同轮中间 assistant，避免隐藏仍在流式的最终草稿。
+    private func authoritativeReplyID(_ window: ReplyWindow, turn: Int?, text: String? = nil) -> UUID? {
+        if let wireID = window.finalWireID, !wireID.isEmpty {
+            for index in timelineHistory.indices where timelineHistory[index].id == wireID {
+                if let id = finalReplyMessageID(at: index, window: window, turn: turn) { return id }
+            }
+            if window.finalSeq == nil { return nil }
+        }
+        if let finalSeq = window.finalSeq {
+            // P2-3：遍历所有同 seq 的 assistant 候选，取满足轮次/边界者，不因第一条不符直接放弃。
+            for index in timelineHistory.indices where timelineHistory[index].seq == finalSeq
+                && timelineHistory[index].role == "assistant" {
+                if let id = finalReplyMessageID(at: index, window: window, turn: turn) { return id }
+            }
+            // 已知最终项身份但尚未落盘：不能用同轮其它 assistant 顶替。
+            return nil
+        }
+        let lower = window.firstSeq ?? window.afterSeq
+        var index = insertionIndex(after: lower, in: timelineHistoryMessages)
+        if window.firstSeq != nil {
+            while index > 0, timelineHistory[index - 1].seq == lower { index -= 1 }
+        }
+        // 缺轮号且没有结束边界时，下一条用户消息就是本轮上界。
+        var nextSeq = window.nextSeq
+        let endSeq = window.endSeq
+        if turn == nil, nextSeq == nil, endSeq == nil,
+           let nextUser = timelineHistory.first(where: { $0.seq > lower && $0.role == "user" })?.seq {
+            nextSeq = nextUser
+        }
+        var best: (id: UUID, text: String)?
+        while index < timelineHistory.count {
+            let item = timelineHistory[index]
+            // 无论 turn 是否已知，先检查窗口边界；时间线按 (seq,id) 有序，越界即可停止。
+            if let nextSeq, item.seq >= nextSeq { break }
+            if let endSeq, item.seq > endSeq { break }
+            if item.role == "assistant", turn == nil || item.turn == nil || item.turn == turn {
+                best = (timelineHistoryMessages[index].id, item.text)
+            }
+            index += 1
+        }
+        guard let best else { return nil }
+        // 正文兜底只认非空窗口正文（防止空窗口/空步骤误绑历史中间或空行）。
+        guard let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        // 没有 assistant/message 的精确身份时，必须证明历史已追平窗口边界：
+        // 终态轮的 lifecycle 行已入历史，或历史水位已越过 endSeq/nextSeq。
+        // 否则窗口里的 assistant 可能只是落盘滞后的中间行，不能拿它替换 sealed 残文。
+        if window.finalSeq == nil {
+            let caughtUp: Bool
+            if let turn {
+                caughtUp = historyHasTerminalTurn(turn)
+                    || (nextSeq.map { historyReached($0) } ?? false)
+                    || (endSeq.map { historyReached($0) } ?? false)
+            } else if let nextSeq {
+                caughtUp = historyReached(nextSeq)
+            } else {
+                caughtUp = (endSeq.map { historyReached($0) } ?? false) || best.text == text
+            }
+            guard caughtUp else { return nil }
+        }
+        // 历史项必须至少覆盖窗口已流出的非空正文；空行或更短的中间行不能替换窗口/残文。
+        if best.text.isEmpty || !best.text.hasPrefix(text) { return nil }
+        return best.id
+    }
+
+    /// 精确身份对应的历史最终项必须仍在该窗口边界与轮次内。
+    private func finalReplyMessageID(at index: Int, window: ReplyWindow, turn: Int?) -> UUID? {
+        guard timelineHistory.indices.contains(index),
+              timelineHistoryMessages.indices.contains(index) else { return nil }
+        let item = timelineHistory[index]
+        guard item.role == "assistant" else { return nil }
+        if let turn, let other = item.turn, other != turn { return nil }
+        if item.seq < (window.firstSeq ?? window.afterSeq) { return nil }
+        if let next = window.nextSeq, item.seq >= next { return nil }
+        if let end = window.endSeq, item.seq > end { return nil }
+        return timelineHistoryMessages[index].id
+    }
+
+    /// 只认权威历史证据（不用 SSE 的 turn/end）：该轮的终态 lifecycle 行是否已落盘。
+    private func historyHasTerminalTurn(_ turn: Int) -> Bool {
+        if historyTerminalTurns.contains(turn) { return true }
+        return history.items.contains { $0.turn == turn && canonicalTerminalKind($0.turnLifecycleState) != nil }
+    }
+
+    /// 历史快照的最后一个 seq 是否已越过给定边界（历史已追平该事件）。
+    private func historyReached(_ seq: Int?) -> Bool {
+        guard let seq else { return false }
+        return (history.items.last?.seq ?? Int.min) >= seq
+    }
+
+    /// 新快照的起点已经越过窗口边界：旧临时行在已加载窗口里再也找不到自己的位置。
+    private func historyStartsAfterReplyWindow(_ window: ReplyWindow) -> Bool {
+        // P2-1：已知最终身份但当前窗口找不到对应行时保留唯一 live 残文，不能历史/残文都无。
+        if window.finalSeq != nil || !(window.finalWireID ?? "").isEmpty { return false }
+        guard let first = timelineHistory.first?.seq else { return false }
+        if let next = window.nextSeq, first >= next { return true }
+        if let end = window.endSeq, first > end { return true }
+        return false
+    }
+
+    /// history.$items 的发布发生在赋值前，始终查询已经更新的 timelineHistory。
+    private func reconcileReplyWindows() {
+        if var current = streamingReply {
+            let liveText = streamingDraftText + pendingStreamingText
+            current.historyReplyID = authoritativeReplyID(current, turn: streamingDraftTurn, text: liveText)
+            streamingReply = current
+            if current.historyReplyID != nil { removeOfficialReplies([current.id]) }
+        }
+        guard !sealedReplies.isEmpty else { return }
+        var replaced = Set<UUID>()
+        for row in liveMessages {
+            guard let window = sealedReplies[row.id] else { continue }
+            // 只按该窗口自己的最终 assistant 或“新窗口首 seq 已越过窗口边界”移除；
+            // 旧分页被截断、落盘滞后、空文本最终行未到都不能连带清掉当前残文。
+            if authoritativeReplyID(window, turn: row.turn, text: row.text) != nil
+                || historyStartsAfterReplyWindow(window) {
+                replaced.insert(row.id)
+            }
+        }
+        if !replaced.isEmpty { liveMessages.removeAll { replaced.contains($0.id) } }
+    }
+
+    /// 官方过程也按 messageID 合并。只撤对应的临时 reply，保留工具、思考和待收口区间。
+    internal func removeOfficialReplies(_ ids: Set<UUID>) {
+        guard !ids.isEmpty, var timeline = officialLiveTimeline else { return }
+        let keys = Set(ids.map(\.uuidString))
+        let oldCount = timeline.entries.count
+        var pending = officialLivePendingStartIndex
+        for index in timeline.entries.indices.reversed() {
+            guard case .reply(let reply) = timeline.entries[index], keys.contains(reply.messageID) else { continue }
+            timeline.entries.remove(at: index)
+            if let start = pending, index < start { pending = start - 1 }
+        }
+        guard oldCount != timeline.entries.count else { return }
+        officialLivePendingStartIndex = pending
+        officialLiveTimeline = timeline
+        bumpActivityRevision()
+    }
+
+    /// SSE 结束、权威历史先结束、插话换轮共用此出口。先取走未刷新的最后一批字，再清缓冲。
+    @discardableResult
+    internal func sealStreamingReply(turn: Int?, endSeq: Int?, at time: Date?) -> Bool {
+        guard var window = streamingReply, window.id == streamingDraftMessageID else { return false }
+        let text = streamingDraftText + pendingStreamingText
+        streamingReply = nil
+        resetStreamingDraftText()
+        window.endSeq = endSeq
+        let owner = streamingDraftTurn ?? turn
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              authoritativeReplyID(window, turn: owner, text: text) == nil else {
+            removeOfficialReplies([window.id])
+            return false
+        }
+        var row = ChatMessage(role: .assistant, text: text, id: window.id, sourceSeq: nil, turn: owner)
+        row.isTurnTail = true
+        if let time { row.footer = TurnUsageFooter(totalTokens: 0, time: time) }
+        sealedReplies[row.id] = window
+        upsertLiveMessage(row, seq: nil)
+        return true
+    }
+
+    /// 历史始终按 (seq,id) 有序。二分查插槽，不把 chunk/end 的序号写入消息或 UUID 映射。
+    private func insertionIndex(after seq: Int, in rows: [ChatMessage]) -> Int {
+        var low = 0
+        var high = rows.count
+        while low < high {
+            let mid = low + (high - low) / 2
+            if let value = rows[mid].sourceSeq, value <= seq { low = mid + 1 }
+            else { high = mid }
+        }
+        return low
+    }
+
+    /// 无 seq 行按各自锚点落位：sealed 回复按窗口区间；live/乐观用户按 turn、发送边界 seq、clientMessageId；
+    /// 其余保持接收顺序。历史行先固定，再按槽位一次性插入。
+    private func appendUnsequenced(_ rows: [ChatMessage], to result: inout [ChatMessage]) {
+        guard !rows.isEmpty else { return }
+        let realRows = result
+        var boundaries = unsequencedUserBoundarySeq
+        for optimistic in optimisticSends {
+            boundaries[optimistic.message.id] = optimistic.boundarySeq
+        }
+        var sealedSlots: [UUID: Int] = [:]
+        var precedingAnchors: [UUID: Int] = [:]
+        for row in rows {
+            guard let window = sealedReplies[row.id] else { continue }
+            var slot = insertionIndex(after: window.position, in: realRows)
+            if let turn = row.turn {
+                while slot > 0, let prior = realRows[slot - 1].turn, prior > turn { slot -= 1 }
+                while slot < realRows.count, let next = realRows[slot].turn, next < turn { slot += 1 }
+            }
+            sealedSlots[row.id] = slot
+            for id in window.precedingIDs {
+                precedingAnchors[id] = min(precedingAnchors[id] ?? slot, slot)
+            }
+        }
+        var placements: [(slot: Int, priority: Int, order: Int, row: ChatMessage)] = []
+        for (order, row) in rows.enumerated() {
+            let slot: Int
+            var priority = 0
+            if let sealed = sealedSlots[row.id] {
+                slot = sealed
+                priority = 1
+            } else if row.role == .user {
+                var userSlot = unsequencedUserSlot(row, in: realRows, boundaries: boundaries)
+                // 更早的无 seq 用户行曾排在某个 sealed 回复之前：没有更准锚点时仍贴着该回复。
+                if userSlot == realRows.count, let anchor = precedingAnchors[row.id] { userSlot = anchor }
+                slot = userSlot
+            } else {
+                slot = realRows.count
+                priority = 1
+            }
+            placements.append((slot: slot, priority: priority, order: order, row: row))
+        }
+        placements.sort { lhs, rhs in
+            if lhs.slot != rhs.slot { return lhs.slot < rhs.slot }
+            if lhs.priority != rhs.priority { return lhs.priority < rhs.priority }
+            return lhs.order < rhs.order
+        }
+        var inserted = 0
+        for placement in placements {
+            result.insert(placement.row, at: min(placement.slot + inserted, result.count))
+            inserted += 1
+        }
+    }
+
+    /// 无 seq 用户行的落位：同 turn 的历史 user → 该 turn 首个 assistant → 发送边界 seq → 历史最后一条 user 之后的 assistant。
+    private func unsequencedUserSlot(_ row: ChatMessage,
+                                     in realRows: [ChatMessage],
+                                     boundaries: [UUID: Int]) -> Int {
+        if let turn = row.turn {
+            // P2-2：放在该 turn 最后一条 user 之后、第一条 assistant 之前；同槽位由 order 保持到达顺序。
+            if let lastUser = realRows.lastIndex(where: { $0.role == .user && $0.turn == turn }) { return lastUser + 1 }
+            if let index = realRows.firstIndex(where: { $0.role == .assistant && $0.turn == turn }) { return index }
+        }
+        if let boundary = boundaries[row.id] {
+            return insertionIndex(after: boundary, in: realRows)
+        }
+        // 没有 turn/边界：至少落在历史最后一条用户消息之后的下一轮 assistant 之前。
+        if let lastUser = realRows.lastIndex(where: { $0.role == .user }),
+           let assistant = realRows[(lastUser + 1)...].firstIndex(where: { $0.role == .assistant }) {
+            return assistant
+        }
+        return realRows.count
+    }
+
+    /// 记录无 seq 用户行的定位/对账身份；带 seq 的行由 seq 直接对账。
+    internal func noteLiveUserIdentity(_ message: ChatMessage, clientMessageID: String?, boundary: Int?) {
+        if let cid = normalizedClientMessageID(clientMessageID) {
+            liveUserClientMessageIDs[message.id] = cid
+        }
+        if message.sourceSeq == nil, let boundary {
+            unsequencedUserBoundarySeq[message.id] = boundary
+        }
+    }
+
+    /// 历史确认后删除无 seq 的乐观/live 用户行。
+    /// R3：在途普通提交只认自己的 cid/UUID 精确命中结算；boundary+同文只做已落位展示去重，
+    /// 绝不清除在途 activeSendClientMessageID / activeRestoreSnapshot / pendingRetry / sendTask。
+    internal func reconcileUnsequencedUsersWithHistory() {
+        let historyUsers = timelineHistory.filter { $0.role == "user" }
+        let confirmedCIDs = timelineBaselineClientIDs
+        if !optimisticSends.isEmpty {
+            var exactConfirmed = Set<String>()
+            var displayOnlyConfirmed = Set<String>()
+            for optimistic in optimisticSends {
+                let cid = optimistic.clientMessageId
+                if confirmedCIDs.contains(cid) || timelineMessageIDs.contains(optimistic.message.id) {
+                    exactConfirmed.insert(cid)
+                    continue
+                }
+                // 在途 submission（activeSend / activeRestoreSnapshot / pendingRetry）绝不走文本兜底。
+                let inFlight = activeSendClientMessageID == cid
+                    || activeRestoreSnapshot?.clientMessageId == cid
+                    || pendingRetry?.clientMessageId == cid
+                if !inFlight, let boundary = optimistic.boundarySeq,
+                   historyUsers.contains(where: { $0.seq > boundary && Self.busySendTextMatches(optimistic.text, $0.text) }) {
+                    displayOnlyConfirmed.insert(cid)
+                }
+            }
+            let removedCIDs = exactConfirmed.union(displayOnlyConfirmed)
+            if !removedCIDs.isEmpty { optimisticSends.removeAll { removedCIDs.contains($0.clientMessageId) } }
+            // 只有自己的 cid/UUID 精确确认才结算在途运行态；文本兜底连 activeSend 都不碰。
+            if let active = activeSendClientMessageID, exactConfirmed.contains(active),
+               !optimisticSends.contains(where: { $0.clientMessageId == active }) {
+                if let snapshot = activeRestoreSnapshot, exactConfirmed.contains(snapshot.clientMessageId) {
+                    draftStore.finish(snapshot, accepted: true)
+                    cleanupStagedFiles(snapshot.content.files)
+                }
+                activeSendClientMessageID = nil
+                didHandOffActiveSend = false
+                activeRestoreSnapshot = nil
+                activeRestoreFiles = []
+                sendTask = nil
+            }
+            if let retry = pendingRetry, exactConfirmed.contains(retry.clientMessageId) { clearPendingRetry() }
+        }
+        guard liveMessages.contains(where: { $0.role == .user && $0.sourceSeq == nil }) else { return }
+        var removed = Set<UUID>()
+        for row in liveMessages where row.role == .user && row.sourceSeq == nil {
+            if timelineMessageIDs.contains(row.id) { removed.insert(row.id); continue }
+            if let cid = liveUserClientMessageIDs[row.id], confirmedCIDs.contains(cid) {
+                removed.insert(row.id)
+                continue
+            }
+            if let boundary = unsequencedUserBoundarySeq[row.id],
+               historyUsers.contains(where: { $0.seq > boundary && Self.busySendTextMatches(row.text, $0.text) }) {
+                removed.insert(row.id)
+            }
+        }
+        if !removed.isEmpty { liveMessages.removeAll { removed.contains($0.id) } }
+    }
+
     /// 组合 history 基线与 live/乐观/流式草稿，写入完整消息快照（只在输入变化时调用）。
     internal func rebuildMessagesSnapshot() {
         var result = timelineHistoryMessages
         var seenSeqs = timelineBaselineSeqs
         var seenIDs = timelineMessageIDs
-        let orderedLive: [ChatMessage]
-        if liveMessages.count <= 1 {
-            orderedLive = liveMessages
-        } else {
-            orderedLive = liveMessages.sorted { lhs, rhs in
-                switch (lhs.sourceSeq, rhs.sourceSeq) {
-                case let (left?, right?): return left < right
-                case (_?, nil): return true
-                case (nil, _?): return false
-                default: return false
-                }
+        // upsertLiveMessage 已对带 seq 的 live 排序，nil 部分保留接收顺序。
+        var loose: [ChatMessage] = []
+        for live in liveMessages {
+            if let seq = live.sourceSeq, seenSeqs.contains(seq) { continue }
+            guard seenIDs.insert(live.id).inserted else { continue }
+            guard let seq = live.sourceSeq else { loose.append(live); continue }
+            seenSeqs.insert(seq)
+            if let last = result.last?.sourceSeq, last > seq {
+                result.insert(live, at: insertionIndex(after: seq, in: result))
+            } else {
+                result.append(live)
             }
         }
-        for live in orderedLive {
-            if let seq = live.sourceSeq, seenSeqs.contains(seq) { continue }
-            if seenIDs.contains(live.id) { continue }
-            result.append(live)
-            seenIDs.insert(live.id)
-            if let seq = live.sourceSeq { seenSeqs.insert(seq) }
-        }
         for optimistic in optimisticSends where !timelineBaselineClientIDs.contains(optimistic.clientMessageId) {
-            result.append(optimistic.message)
+            loose.append(optimistic.message)
         }
-        if isSending, !hasFinalAssistantForCurrentTurn,
+        appendUnsequenced(loose, to: &result)
+        if isSending, !hasFinalAssistantForCurrentTurn, streamingReply?.historyReplyID == nil,
            !streamingDraftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let draftID: UUID
             if let existing = streamingDraftMessageID {

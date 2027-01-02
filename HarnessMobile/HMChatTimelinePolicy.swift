@@ -40,6 +40,8 @@ struct HMChatScrollPolicy: Equatable, Sendable {
         var isInitialLanding: Bool
         var prefetchArmed: Bool
         var now: TimeInterval
+        /// 原生方案 B 的当前 effective bottom（已揭示前缀贴底 offset）；nil 保持 141 fallback 的 bottomOffsetY 行为。
+        var followBottomOffsetY: CGFloat? = nil
 
         init(offsetY: CGFloat = 0,
              contentHeight: CGFloat = 0,
@@ -54,7 +56,8 @@ struct HMChatScrollPolicy: Equatable, Sendable {
              isJumping: Bool = false,
              isInitialLanding: Bool = false,
              prefetchArmed: Bool = false,
-             now: TimeInterval = 0) {
+             now: TimeInterval = 0,
+             followBottomOffsetY: CGFloat? = nil) {
             self.offsetY = offsetY
             self.contentHeight = contentHeight
             self.boundsHeight = boundsHeight
@@ -69,6 +72,7 @@ struct HMChatScrollPolicy: Equatable, Sendable {
             self.isInitialLanding = isInitialLanding
             self.prefetchArmed = prefetchArmed
             self.now = now
+            self.followBottomOffsetY = followBottomOffsetY
         }
     }
 
@@ -105,7 +109,7 @@ struct HMChatScrollPolicy: Equatable, Sendable {
 
     static let bottomThreshold: CGFloat = 25
     /// 按已提交的内容高度预留视觉顶部跑道。短页提交后仍在此范围内就继续补。
-    static let prefetchLookaheadScreens: CGFloat = 6
+    static let prefetchLookaheadScreens: CGFloat = 10
     /// UITableView.estimatedRowHeight（仅首测估算提示，非跨 cell 测量缓存）。
     static let estimatedRowHeight: CGFloat = 120
     /// 两次请求起点的最短间隔，网络与落表耗时均计入。
@@ -397,7 +401,7 @@ struct HMChatScrollPolicy: Equatable, Sendable {
     }
 
     static func distanceFromBottom(_ m: Metrics) -> CGFloat {
-        distanceFromBottom(offsetY: m.offsetY, insetTop: m.insetTop)
+        m.offsetY - (m.followBottomOffsetY ?? bottomOffsetY(insetTop: m.insetTop))
     }
 
     static func isAtBottom(offsetY: CGFloat, insetTop: CGFloat, threshold: CGFloat = HMChatScrollPolicy.bottomThreshold) -> Bool {

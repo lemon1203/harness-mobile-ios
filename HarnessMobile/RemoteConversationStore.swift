@@ -22,7 +22,8 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         let clientMessageId: String
         let text: String
         let message: ChatMessage
-        let restoreImages: [PendingImageAttachment]
+        /// 发送时已知的最大 seq：历史行落位时据此把无 seq 的用户气泡放到下一轮 assistant 之前。
+        let boundarySeq: Int?
 
         var id: String { clientMessageId }
     }
@@ -65,7 +66,15 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     /// 首屏 load 完成（无论成功或失败）后置 true；用于区分「正在加载」与「已加载但为空/出错」。
     @Published internal(set) var isReady = false
     @Published internal(set) var isSending = false {
-        didSet { if oldValue != isSending { rebuildMessagesSnapshot() } }
+        didSet {
+            guard oldValue != isSending else { return }
+            // Lifecycle 的权威历史终态也可能先于 SSE 收口，随后会清掉 75ms 缓冲。
+            if !isSending {
+                let endedAt = streamingDraftTurn.flatMap { terminalTurnEndedAt[$0] }
+                sealStreamingReply(turn: streamingDraftTurn, endSeq: nil, at: endedAt ?? turnEndedAt)
+            }
+            rebuildMessagesSnapshot()
+        }
     }
     /// 生成中已受理（`session/send` 回执 accepted，mode=queue/steer）、尚未在对话流中落位的发送。
     /// 仅用于底部待发条展示与对账；不改当前回复的 isSending / streamingDraft* / activeSend 状态。
@@ -93,8 +102,54 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         didSet { if oldValue != optimisticSends { rebuildMessagesSnapshot() } }
     }
     @Published internal(set) var liveMessages: [ChatMessage] = [] {
-        didSet { if oldValue != liveMessages { rebuildMessagesSnapshot() } }
+        didSet {
+            guard oldValue != liveMessages else { return }
+            if !sealedReplies.isEmpty {
+                let remaining = Set(liveMessages.map(\.id))
+                let removed = Set(sealedReplies.keys).subtracting(remaining)
+                for id in removed { sealedReplies.removeValue(forKey: id) }
+                removeOfficialReplies(removed)
+            }
+            if !unsequencedUserBoundarySeq.isEmpty || !liveUserClientMessageIDs.isEmpty {
+                let remaining = Set(liveMessages.map(\.id))
+                unsequencedUserBoundarySeq = unsequencedUserBoundarySeq.filter { remaining.contains($0.key) }
+                liveUserClientMessageIDs = liveUserClientMessageIDs.filter { remaining.contains($0.key) }
+            }
+            rebuildMessagesSnapshot()
+        }
     }
+    /// 只有真实消息才使用 sourceSeq。流式正文的事件区间只用于定位与对账。
+    struct ReplyWindow {
+        let id: UUID
+        let firstSeq: Int?
+        let afterSeq: Int
+        let precedingIDs: Set<UUID>
+        var endSeq: Int?
+        var nextSeq: Int?
+        var historyReplyID: UUID?
+        var sawEmptyMessage = false
+        /// assistant/message 的落定事件 seq：历史项可按 seq 精确对应，避免误认同轮中间助手。
+        var finalSeq: Int?
+        /// assistant/message 的 wire message id：历史项 id 可直接对应时优先使用。
+        var finalWireID: String?
+
+        var position: Int { firstSeq ?? endSeq ?? afterSeq }
+    }
+
+    internal var streamingReply: ReplyWindow?
+    internal var sealedReplies: [UUID: ReplyWindow] = [:]
+    /// 无 seq 的 live 用户行 → 发送/到达时已知的最大 seq（仅用于历史行之间定位，不参与消息身份）。
+    internal var unsequencedUserBoundarySeq: [UUID: Int] = [:]
+    /// 无 seq 的 live 用户行 → clientMessageId（历史确认后按 cid 对账删除）。
+    internal var liveUserClientMessageIDs: [UUID: String] = [:]
+    internal var replyBoundarySeq: Int?
+    internal var latestTurnEventSeq: Int?
+    /// 已被下一次 start 取代、但还没有收到 end 的最高明确轮号。
+    internal var supersededTurn: Int?
+    internal var lastLiveAssistantID: UUID?
+    /// 当前 turn 最近一次落定 assistant/message 的最终 ID（turn/end 挂 tail/footer 用，不取过期步骤）。
+    internal var currentTurnFinalAssistantID: UUID?
+
     @Published internal(set) var streamingDraftText = "" {
         didSet { if oldValue != streamingDraftText { rebuildMessagesSnapshot() } }
     }
@@ -198,10 +253,26 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     internal var dismissedErrorMessage: String?
     internal var streamNoticeText: String?
     internal var activeSendClientMessageID: String?
-    internal var pendingRetry: PendingRetry?
-    internal var sendTask: Task<Void, Never>?
+    internal let fileRetainerToken = UUID()
+    internal var pendingRetry: PendingRetry? {
+        didSet {
+            // 集中兜底所有赋值点（含 ActivityProcess/Lifecycle 直接置 nil）：同步外部 URL 引用并清理孤儿暂存文件。
+            let newFiles = pendingRetry?.files ?? []
+            draftStore.setExternalRetainer(fileRetainerToken,
+                                           urls: Set(newFiles.compactMap(\.localFileURL)))
+            let oldFiles = oldValue?.files ?? []
+            let removedURLs = Set(oldFiles.compactMap(\.localFileURL))
+                .subtracting(newFiles.compactMap(\.localFileURL))
+            let removedFiles = oldFiles.filter { file in
+                guard let url = file.localFileURL else { return false }
+                return removedURLs.contains(url)
+            }
+            if !removedFiles.isEmpty { cleanupStagedFiles(removedFiles) }
+        }
+    }
+    internal var sendTask: PendingSendTask?
     internal var didHandOffActiveSend = false
-    internal var activeRestoreSnapshot: (clientMessageId: String, text: String, images: [PendingImageAttachment])?
+    internal var activeRestoreSnapshot: RemoteChatDraftStore.Submission?
     /// 当前发送附带的远程文件草稿快照；失败/取消恢复时与文字、图片一起回填，成功受理后清理本地暂存副本。
     internal var activeRestoreFiles: [PendingFileAttachment] = []
     internal var stopRequestInFlight = false
@@ -276,11 +347,20 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     internal let diagnosticEntryLimit = 200
     internal var diagnosticCurrentEventFlags: [String] = []
 
-    internal var streamTask: Task<Void, Never>?
+    internal var streamTask: Task<Void, Never>? {
+        didSet {
+            // stopStreaming 在页面离开时使令牌失效。流内部重连不会替换外层任务。
+            if streamTask == nil, oldValue != nil { discardReplyWindows() }
+        }
+    }
     internal var streamTaskToken = UUID()
     internal var streamCursor = 0
     internal var streamingDraftMessageID: UUID? {
-        didSet { if oldValue != streamingDraftMessageID { rebuildMessagesSnapshot() } }
+        didSet {
+            guard oldValue != streamingDraftMessageID else { return }
+            streamingReply = nil
+            rebuildMessagesSnapshot()
+        }
     }
     internal var streamingDraftTurn: Int? {
         didSet { if oldValue != streamingDraftTurn { rebuildMessagesSnapshot() } }
@@ -302,6 +382,12 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
         self.draftStore = drafts
         let history = RemoteHistoryStore(profile: profile, session: session)
         self.history = history
+        drafts.settled
+            .sink { [weak self] key in
+                guard let self, self.currentDraftKey == key else { return }
+                self.objectWillChange.send()
+            }
+            .store(in: &cancellables)
         history.objectWillChange
             .sink { [weak self] _ in
                 guard let self, !self.jumpBatchActive else { return }

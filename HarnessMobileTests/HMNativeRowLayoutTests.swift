@@ -331,6 +331,143 @@ final class HMNativeRowLayoutTests: XCTestCase {
         XCTAssertEqual(doc.size.height, sizeBefore.height, accuracy: 0)
         XCTAssertEqual(doc.items.map(\.frame), framesBefore)
         XCTAssertEqual(doc.items.map(\.id), idsBefore)
+        verifyRevealedPrefixHeightContract()
+    }
+
+    /// 独立 TextKit 1 栈（与 `HMNativeMarkdownRevealTextView` 渲染同参）取行 fragment，校验预计算与高度换算。
+    private func independentLineFragments(for item: HMNativeMarkdownItemLayout) -> [(range: NSRange, bottom: CGFloat)] {
+        guard let attr = item.attributed, attr.length > 0 else { return [] }
+        let storage = HMNativeTextMeasurer.storageWithParagraphStyle(attr, lineSpacing: item.lineSpacing, wrap: true)
+        let manager = NSLayoutManager()
+        manager.usesFontLeading = true
+        let container = NSTextContainer(size: CGSize(width: max(1, item.textRect.width),
+                                                     height: CGFloat.greatestFiniteMagnitude))
+        container.lineFragmentPadding = 0
+        manager.addTextContainer(container)
+        storage.addLayoutManager(manager)
+        manager.ensureLayout(for: container)
+        var out: [(range: NSRange, bottom: CGFloat)] = []
+        var glyph = 0
+        while glyph < manager.numberOfGlyphs {
+            var eff = NSRange(location: 0, length: 0)
+            let rect = manager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: &eff)
+            let chars = manager.characterRange(forGlyphRange: eff, actualGlyphRange: nil)
+            out.append((chars, rect.maxY))
+            if eff.length == 0 { break }
+            glyph = NSMaxRange(eff)
+        }
+        return out
+    }
+
+    private func expectedPrefixHeight(_ doc: HMNativeMarkdownDocumentLayout, item: HMNativeMarkdownItemLayout,
+                                      cursor: Int, charCount: Int,
+                                      fragments: [(range: NSRange, bottom: CGFloat)]) -> CGFloat {
+        guard cursor > 0 else { return 0 }
+        if cursor >= charCount { return min(doc.size.height, item.frame.maxY) }
+        let utf16 = item.utf16Length(forRevealedCharacters: cursor)
+        let revealed = NSRange(location: 0, length: utf16)
+        guard let frag = fragments.last(where: { NSIntersectionRange($0.range, revealed).length > 0 }) else { return 0 }
+        return min(doc.size.height, max(0, item.frame.minY + item.textRect.minY + frag.bottom))
+    }
+
+    private func verifyRevealedPrefixHeightContract() {
+        let doc = markdownDoc(width: contentWidth)
+        XCTAssertEqual(doc.revealedPrefixHeight(for: nil), doc.size.height, accuracy: 0.0001)
+        XCTAssertEqual(doc.revealedPrefixHeight(for: [:]), 0, accuracy: 0.0001)
+        var full: [String: Int] = [:]
+        for unit in doc.revealUnits { full[unit.id] = unit.isRevealable ? unit.charCount : 0 }
+        XCTAssertEqual(doc.revealedPrefixHeight(for: full), doc.size.height, accuracy: 0.0001)
+
+        // 1) 行粒度 + 与独立 TextKit 行底逐像素一致（非字符比例估算）+ 同一行内逐字高度不变。
+        let longProse = (1...14).map { "第\($0)行中文 English mixed words wrapping content" }.joined(separator: " ")
+        let proseDoc = HMNativeMarkdownDocumentLayout.make(blocks: [.paragraph(longProse)], width: 180, scale: 1)
+        guard let item = proseDoc.items.first, let unit = proseDoc.revealUnits.first else {
+            return XCTFail("prose fixture missing")
+        }
+        let frags = independentLineFragments(for: item)
+        XCTAssertGreaterThan(frags.count, 5)
+        XCTAssertEqual(item.lineFragments.count, frags.count, "precomputed line fragment count must match TextKit")
+        for (pre, indep) in zip(item.lineFragments, frags) {
+            XCTAssertEqual(pre.characterRange, indep.range)
+            XCTAssertEqual(pre.bottom, indep.bottom, accuracy: 0.0001)
+        }
+        var previous: CGFloat = -1
+        var distinctHeights = Set<String>()
+        var repeatedWithinLine = 0
+        var lastExpected: CGFloat = -1
+        for cursor in 0...unit.charCount {
+            let expected = expectedPrefixHeight(proseDoc, item: item, cursor: cursor,
+                                                charCount: unit.charCount, fragments: frags)
+            let actual = proseDoc.revealedPrefixHeight(for: [unit.id: cursor])
+            XCTAssertEqual(actual, expected, accuracy: 0.01, "cursor=\(cursor)")
+            XCTAssertGreaterThanOrEqual(actual, previous - 0.0001, "monotonic non-decreasing")
+            previous = actual
+            distinctHeights.insert(String(format: "%.3f", Double(actual)))
+            if cursor > 0, cursor < unit.charCount, actual == lastExpected { repeatedWithinLine += 1 }
+            lastExpected = actual
+        }
+        XCTAssertGreaterThan(repeatedWithinLine, frags.count, "characters on same line must share identical height")
+        XCTAssertLessThan(distinctHeights.count, unit.charCount, "height changes by line, not by character")
+
+        // 2) emoji（surrogate pair + ZWJ 族 emoji）按 grapheme 游标 → UTF-16 边界映射，不切半字符。
+        let family = "👨‍👩‍👧‍👦"
+        let emojiDoc = HMNativeMarkdownDocumentLayout.make(
+            blocks: [.paragraph(Array(repeating: family, count: 30).joined(separator: " "))], width: 160, scale: 1)
+        guard let emojiItem = emojiDoc.items.first, let emojiUnit = emojiDoc.revealUnits.first else {
+            return XCTFail("emoji fixture missing")
+        }
+        XCTAssertEqual(emojiItem.utf16Length(forRevealedCharacters: 1), family.utf16.count)
+        let emojiFrags = independentLineFragments(for: emojiItem)
+        for cursor in 0...emojiUnit.charCount {
+            let expected = expectedPrefixHeight(emojiDoc, item: emojiItem, cursor: cursor,
+                                                charCount: emojiUnit.charCount, fragments: emojiFrags)
+            XCTAssertEqual(emojiDoc.revealedPrefixHeight(for: [emojiUnit.id: cursor]), expected, accuracy: 0.01)
+        }
+        XCTAssertEqual(emojiDoc.revealedPrefixHeight(for: [emojiUnit.id: -5]), 0, accuracy: 0.0001)
+        XCTAssertEqual(emojiDoc.revealedPrefixHeight(for: [emojiUnit.id: 9_999_999]), emojiDoc.size.height, accuracy: 0.01)
+
+        // 3) 列表与 quote：textRect.minY / listGap / quoteVertical 计入前缀底部，缺 key 停止延伸前缀。
+        let listQuote = HMNativeMarkdownDocumentLayout.make(
+            blocks: [
+                .bullet(level: 0, text: "列表第一项需要换行的长文本内容用于测试列表缩进宽度"),
+                .bullet(level: 0, text: "列表第二项也保持足够长度以便产生多行折行"),
+                .quote("引用块内容需要多行折行以验证 quoteVertical 偏移是否正确计入已揭示前缀高度"),
+            ], width: 210, scale: 1)
+        XCTAssertEqual(listQuote.items.map(\.kind), [.listItem, .listItem, .quote])
+        let i0 = listQuote.items[0], i1 = listQuote.items[1], quoteItem = listQuote.items[2]
+        let u0 = listQuote.revealUnits[0], u1 = listQuote.revealUnits[1], uq = listQuote.revealUnits[2]
+        XCTAssertEqual(listQuote.revealedPrefixHeight(for: [i0.id: u0.charCount]), i0.frame.maxY, accuracy: 0.01)
+        let lFrags = independentLineFragments(for: i1)
+        XCTAssertEqual(listQuote.revealedPrefixHeight(for: [i0.id: u0.charCount, i1.id: 1]),
+                       i1.frame.minY + i1.textRect.minY + lFrags[0].bottom, accuracy: 0.01)
+        XCTAssertGreaterThan(listQuote.revealedPrefixHeight(for: [i0.id: u0.charCount, i1.id: 1]), i0.frame.maxY)
+        // 中间 item 缺 key（隐藏）时，即使后面的 unit 出现在字典里也不跨过空洞。
+        XCTAssertEqual(listQuote.revealedPrefixHeight(for: [i0.id: u0.charCount, quoteItem.id: 5]),
+                       i0.frame.maxY, accuracy: 0.01)
+        let qFrags = independentLineFragments(for: quoteItem)
+        XCTAssertEqual(quoteItem.textRect.minY, HMNativeMarkdownStyle.quoteVertical, accuracy: 0.0001)
+        let qPartial = listQuote.revealedPrefixHeight(
+            for: [i0.id: u0.charCount, i1.id: u1.charCount, quoteItem.id: 1])
+        XCTAssertEqual(qPartial, quoteItem.frame.minY + HMNativeMarkdownStyle.quoteVertical + qFrags[0].bottom, accuracy: 0.01)
+        XCTAssertLessThanOrEqual(listQuote.revealedPrefixHeight(
+            for: [i0.id: u0.charCount, i1.id: u1.charCount, quoteItem.id: uq.charCount]) - quoteItem.frame.maxY, 1.0)
+
+        // 4) 原子块（code/table/rule）出现即整块，值为 0 也给整块高度；结果 clamp 到 [0, size.height]。
+        let atomicDoc = HMNativeMarkdownDocumentLayout.make(
+            blocks: [.code(language: "swift", content: "let a = 1\nlet b = 2"), .paragraph("代码后正文"),
+                     .rule, .table(header: ["A"], rows: [["1"]])], width: 240, scale: 1)
+        let codeItem = atomicDoc.items[0], afterCode = atomicDoc.items[1]
+        let codeID = codeItem.revealUnitID ?? codeItem.id
+        let afterID = afterCode.revealUnitID ?? afterCode.id
+        let codeOnly = atomicDoc.revealedPrefixHeight(for: [codeID: 0])
+        XCTAssertEqual(codeOnly, codeItem.frame.maxY, accuracy: 0.01)
+        XCTAssertGreaterThan(codeOnly, 0)
+        XCTAssertEqual(atomicDoc.revealedPrefixHeight(for: [codeID: 0, afterID: 0]), afterCode.frame.maxY, accuracy: 0.01)
+        XCTAssertEqual(atomicDoc.revealedPrefixHeight(for: [afterID: 10]), 0, accuracy: 0.01, "缺首项 key 即隐藏")
+        XCTAssertGreaterThanOrEqual(codeOnly, 0)
+        XCTAssertLessThanOrEqual(atomicDoc.revealedPrefixHeight(for: [codeID: 9_999]), atomicDoc.size.height)
+        // 文档布局本身在行高不变契约下不受 revealedPrefixHeight 查询影响。
+        XCTAssertEqual(doc.revealedPrefixHeight(for: nil), doc.size.height, accuracy: 0)
     }
 
     // MARK: - UTF-16 boundaries

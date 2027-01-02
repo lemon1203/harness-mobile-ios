@@ -113,6 +113,7 @@ extension RemoteConversationStore {
     private func recoverFromResync(token: UUID) async {
         let before = diagnosticSnapshot()
         appendDiagnostic("resync begin \(diagnosticSnapshot())")
+        discardReplyWindows()
         liveMessages.removeAll()
         rawLiveActivityGroup = nil
         officialLiveTimeline = nil
@@ -190,12 +191,135 @@ extension RemoteConversationStore {
         return result
     }
 
+    internal func discardReplyWindows() {
+        let removed = Set(sealedReplies.keys)
+        if !removed.isEmpty {
+            liveMessages.removeAll { removed.contains($0.id) }
+            removeOfficialReplies(removed)
+        }
+        sealedReplies.removeAll()
+        if let current = streamingReply {
+            removeOfficialReplies([current.id])
+            streamingReply = nil
+            resetStreamingDraftText()
+            streamingDraftMessageID = nil
+        }
+        replyBoundarySeq = nil
+        latestTurnEventSeq = nil
+        supersededTurn = nil
+        lastLiveAssistantID = nil
+        currentTurnFinalAssistantID = nil
+        // resync / 切会话 / 停流统一重置：终态轮集合与发送对账态不跨轮/跨会话残留。
+        terminalLiveTurns.removeAll()
+        historyTerminalTurns.removeAll()
+        terminalTurnKinds.removeAll()
+        terminalTurnEndedAt.removeAll()
+        lastEndedLiveTurn = nil
+        clearPendingRetry()
+        pendingBusySends.removeAll()
+        busySendBaselineSeq.removeAll()
+    }
+
+    /// 当前轮只取已观察到的轮号。迟到的旧轮终态可以登记，但不能操作当前任务或缓冲。
+    private var observedTurn: Int? {
+        [streamingDraftTurn, rawLiveActivityGroup?.turn].compactMap { $0 }.max()
+    }
+
+    private func shouldCloseTurn(_ turn: Int?, seq: Int?, kind: String, at time: Date?) -> Bool {
+        let current = observedTurn
+        if let turn, let current, turn < current {
+            if !isFinishedTurnNumber(turn) { markTurnTerminal(turn: turn, kind: kind, endedAt: time) }
+            return false
+        }
+        if let turn, isFinishedTurnNumber(turn) { return false }
+        if let turn, current == nil {
+            if let old = supersededTurn, turn <= old { return false }
+            if let baseline = steerInterruptBaselineTurn, turn <= baseline { return false }
+        }
+        if let seq, let latestTurnEventSeq, seq <= latestTurnEventSeq { return false }
+        // 缺 turn 且缺 seq 的结束帧无法证明属于当前新轮（旧轮迟到帧可能同形）；交给权威历史收口。
+        if turn == nil, seq == nil, isSending, latestTurnEventSeq != nil {
+            schedulePostTurnHistoryRefresh()
+            return false
+        }
+        if activeSendClientMessageID != nil, !didHandOffActiveSend { return false }
+        // 新发送尚无本轮证据，或有轮号的流收到无号/不同轮号的结束帧。等待权威历史，不猜轮号。
+        if isSending, (current != nil && turn != current)
+            || (current == nil && streamingReply == nil && turnStartedAt == nil && !hasFinalAssistantForCurrentTurn) {
+            schedulePostTurnHistoryRefresh()
+            return false
+        }
+        if !isSending, current != nil, turn != current { return false }
+        return isSending || turn != nil
+    }
+
+    /// steer、漏掉 start、下一轮先到时，先保存旧段，再分配新的草稿身份。
+    private func advanceReplyTurn(_ turn: Int?, seq: Int?, at time: Date?) {
+        guard let turn, let old = observedTurn, turn > old else { return }
+        supersededTurn = max(supersededTurn ?? old, old)
+        lastLiveAssistantID = nil
+        currentTurnFinalAssistantID = nil
+        streamingReply?.nextSeq = seq
+        sealStreamingReply(turn: streamingDraftTurn, endSeq: nil, at: time)
+        noteReplyBoundary(seq)
+        resetStreamingDraftText()
+        streamingDraftMessageID = nil
+        streamingDraftTurn = turn
+        hasFinalAssistantForCurrentTurn = false
+        turnStartedAt = time ?? Date()
+        turnEndedAt = nil
+        lastTurnFailed = false
+        beginLiveActivityTurn(turn: turn)
+        officialLiveReset(turn: turn, startedAt: turnStartedAt)
+    }
+
+    /// 迟到的落定正文只能更新原临时行。真实历史到达后仍由原历史 UUID 接管。
+    /// 无论 turn 是否已知都先按 seq 检查窗口边界；命中后记录 assistant/message 的最终身份。
+    private func updateSealedReply(text: String, turn: Int?, seq: Int?, rawID: String?) -> Bool {
+        guard !sealedReplies.isEmpty else { return false }
+        for index in liveMessages.indices.reversed() {
+            let row = liveMessages[index]
+            guard let window = sealedReplies[row.id] else { continue }
+            if let seq {
+                if let first = window.firstSeq, seq < first { continue }
+                if window.firstSeq == nil && seq <= window.afterSeq { continue }
+                if let next = window.nextSeq, seq >= next { continue }
+                if let end = window.endSeq, seq > end { continue }
+                if let turn, let owner = row.turn, owner != turn { continue }
+            } else {
+                guard let turn, let owner = row.turn, owner == turn else { continue }
+            }
+            if let seq { sealedReplies[row.id]?.finalSeq = seq }
+            if let rawID, !rawID.isEmpty { sealedReplies[row.id]?.finalWireID = rawID }
+            if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                liveMessages[index].text = text
+                removeOfficialReplies([row.id])
+            }
+            return true
+        }
+        return false
+    }
+
     private func applyStreamEventBody(_ event: AIHubSSEEvent) -> StreamApplyResult {
         let payload = event.payload
         let type = event.type ?? ""
         let data = payload["data"] as? JSONObject ?? [:]
         let seq = event.seq
         let eventTime = normalizedDate(numberValue(payload["time"]))
+        let dataTurn = intValue(data["turn"])
+        let payloadTurn = intValue(payload["turn"])
+        let wireTurn = dataTurn ?? payloadTurn
+        if let dataTurn, let payloadTurn, dataTurn != payloadTurn,
+           ["turn/start", "turn/end", "assistant/chunk", "assistant/message", "user/message"].contains(type) {
+            diagnosticFlag("conflictingTurns")
+            if type == "turn/end" { schedulePostTurnHistoryRefresh() }
+            return .applied
+        }
+
+        if let wireTurn, let old = supersededTurn, wireTurn <= old, observedTurn == nil,
+           type == "turn/start" || type == "assistant/chunk" || type == "session/live-steps" {
+            return .applied
+        }
 
         switch type {
         case "session/resync-required":
@@ -210,24 +334,52 @@ extension RemoteConversationStore {
             return isFinal ? .reconnectOnly : .resyncRequired
 
         case "turn/start":
-            let incomingTurn = intValue(data["turn"])
+            let incomingTurn = wireTurn
+            if let incomingTurn, let current = observedTurn, incomingTurn < current { break }
+            if let seq, let latestTurnEventSeq, seq < latestTurnEventSeq { break }
             if let incomingTurn, isFinishedTurnNumber(incomingTurn) {
                 // 重放/迟到的旧轮 turn/start：turn/end 已权威收口，直接忽略。
                 break
             }
+            // P2-5：缺 turn 的 start 不 supersede 当前轮、不封掉当前流式窗口、不清 streamingDraftTurn。
+            if let incomingTurn, let old = observedTurn, incomingTurn != old, streamingReply != nil || turnStartedAt != nil {
+                supersededTurn = max(supersededTurn ?? old, old)
+            }
+            if incomingTurn == nil, observedTurn != nil || turnStartedAt != nil || streamingReply != nil {
+                // 当前轮仍在进行（含 assistant/message 已封口中间步但无新轮证据）：缺 turn start 不重置任何轮次字段。
+                if let seq { latestTurnEventSeq = max(latestTurnEventSeq ?? seq, seq) }
+                isSending = true
+                if turnStartedAt == nil { turnStartedAt = eventTime ?? Date() }
+                break
+            }
+            if streamingReply != nil {
+                if incomingTurn == nil || incomingTurn == streamingDraftTurn {
+                    if let seq { latestTurnEventSeq = max(latestTurnEventSeq ?? seq, seq) }
+                    isSending = true
+                    if turnStartedAt == nil { turnStartedAt = eventTime ?? Date() }
+                    break
+                }
+                streamingReply?.nextSeq = seq
+                sealStreamingReply(turn: streamingDraftTurn, endSeq: nil, at: eventTime)
+                streamingDraftMessageID = nil
+            }
+            if let seq { latestTurnEventSeq = seq }
+            lastLiveAssistantID = nil
+            currentTurnFinalAssistantID = nil
+            noteReplyBoundary(seq)
             isSending = true
             lastTurnFailed = false
             turnStartedAt = eventTime ?? Date()
             turnEndedAt = nil
             activityItems = []
             resetStreamingDraftText()
-            let turn = incomingTurn
+            let turn = incomingTurn ?? streamingDraftTurn
             if streamingDraftMessageID == nil
                 || (streamingDraftTurn != nil && turn != nil && streamingDraftTurn != turn)
                 || hasFinalAssistantForCurrentTurn {
                 streamingDraftMessageID = UUID()
             }
-            streamingDraftTurn = turn ?? streamingDraftTurn
+            streamingDraftTurn = turn
             hasFinalAssistantForCurrentTurn = false
             transientErrorText = nil
             streamNoticeText = nil
@@ -238,7 +390,12 @@ extension RemoteConversationStore {
         case "assistant/chunk":
             guard let chunk = data["chunk"] as? JSONObject else { break }
             let chunkType = chunk["type"] as? String
-            let chunkTurn = intValue(data["turn"])
+            let chunkTurn = wireTurn
+            if let chunkTurn, let current = observedTurn, chunkTurn < current { break }
+            if let seq, let latestTurnEventSeq, seq < latestTurnEventSeq { break }
+            if let chunkTurn, isFinishedTurnNumber(chunkTurn) { break }
+            advanceReplyTurn(chunkTurn, seq: seq, at: eventTime)
+            if let seq { latestTurnEventSeq = seq }
             if chunkType == "tool-call-delta" {
                 applyLiveToolCallDelta(chunk, turn: chunkTurn)
                 officialLiveApplyToolDelta(chunk, turn: chunkTurn, at: eventTime)
@@ -252,11 +409,8 @@ extension RemoteConversationStore {
             }
             guard chunkType == "text-delta",
                   let text = chunk["text"] as? String, !text.isEmpty else { break }
-            let turn = intValue(data["turn"])
-            if isFinishedLiveTurn(turn) {
-                // 同一轮在 turn/end 之后迟到的正文增量：不复活 isSending / 草稿。
-                break
-            }
+            let turn = chunkTurn ?? streamingDraftTurn
+            if turn == nil, !isSending, turnEndedAt != nil { break }
             if !isSending {
                 clearLiveActivityForNewSendIfNeeded()
                 isSending = true
@@ -264,7 +418,7 @@ extension RemoteConversationStore {
                 turnEndedAt = nil
                 if turnStartedAt == nil { turnStartedAt = eventTime ?? Date() }
             }
-            if hasFinalAssistantForCurrentTurn {
+            if hasFinalAssistantForCurrentTurn || streamingReply?.sawEmptyMessage == true {
                 // 同一轮里新的步骤开始重新流式输出：分配新的草稿 UUID，避免复用已落定的 assistant 消息。
                 hasFinalAssistantForCurrentTurn = false
                 resetStreamingDraftText()
@@ -273,50 +427,85 @@ extension RemoteConversationStore {
             } else if streamingDraftMessageID == nil {
                 streamingDraftMessageID = UUID()
                 streamingDraftTurn = turn
-            } else if let turn, let current = streamingDraftTurn, turn != current {
-                // 没收到 turn/start 的换轮兜底。
-                resetStreamingDraftText()
-                streamingDraftMessageID = UUID()
-                streamingDraftTurn = turn
-                turnStartedAt = eventTime ?? Date()
-                turnEndedAt = nil
-                lastTurnFailed = false
             } else if let turn, streamingDraftTurn == nil {
                 streamingDraftTurn = turn
             }
+            if streamingReply == nil, officialLiveTimeline?.isOpen == false {
+                officialLiveReset(turn: turn, startedAt: turnStartedAt)
+            }
+            beginStreamingReply(seq: seq)
             appendStreamingTextDelta(text)
-            officialLiveApplyTextDelta(text, turn: turn, messageID: streamingDraftMessageID, at: eventTime)
+            if streamingReply?.historyReplyID == nil {
+                officialLiveApplyTextDelta(text, turn: turn, messageID: streamingDraftMessageID, at: eventTime)
+            }
 
         case "assistant/message":
             guard let messageObject = data["message"] as? JSONObject else { break }
             let text = textFromBlocks(messageObject["content"])
-            let turn = intValue(data["turn"])
-            if isFinishedLiveTurn(turn) {
-                // 已终态轮的迟到/重放落定消息由权威历史负责展示，不重新打开本轮草稿/终态标记。
+            let rawMessageID = stringValue(messageObject["id"]) ?? stringValue(data["id"])
+            if updateSealedReply(text: text, turn: wireTurn, seq: seq, rawID: rawMessageID) { break }
+            if let wireTurn, let old = supersededTurn, wireTurn <= old, observedTurn == nil { break }
+            if let wireTurn, let current = observedTurn, wireTurn < current { break }
+            if let wireTurn, isFinishedTurnNumber(wireTurn) { break }
+            if let seq, let latestTurnEventSeq, seq < latestTurnEventSeq { break }
+            if wireTurn == nil, !isSending, turnEndedAt != nil { break }
+            advanceReplyTurn(wireTurn, seq: seq, at: eventTime)
+            if let seq { latestTurnEventSeq = seq }
+            let turn = wireTurn ?? streamingDraftTurn
+            if let seq { noteReplyBoundary(seq) }
+            if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                // R2：任何 assistant/message（含空文本/纯工具）都封口当前步骤/窗口。
+                // 后续 text-delta 必分配独立草稿 UUID 与新 ReplyWindow，绝不复用空步骤的 historyReplyID。
+                if let window = streamingReply {
+                    let streamed = streamingDraftText + pendingStreamingText
+                    streamingReply = nil
+                    resetStreamingDraftText()
+                    if !streamed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        var sealedWindow = window
+                        sealedWindow.historyReplyID = nil
+                        if let seq {
+                            if let next = sealedWindow.nextSeq {
+                                if seq < next { sealedWindow.nextSeq = seq }
+                            } else {
+                                sealedWindow.nextSeq = seq
+                            }
+                        }
+                        var row = ChatMessage(role: .assistant, text: streamed, id: window.id,
+                                              sourceSeq: nil, turn: turn)
+                        row.isTurnTail = false
+                        sealedReplies[row.id] = sealedWindow
+                        upsertLiveMessage(row, seq: nil)
+                    } else {
+                        removeOfficialReplies([window.id])
+                    }
+                }
+                streamingDraftMessageID = nil
+                streamingDraftTurn = turn
+                hasFinalAssistantForCurrentTurn = false
+                officialLiveApplyAssistantMessage(data, messageObject: messageObject, turn: turn,
+                                                  at: eventTime, replyMessageID: nil)
+                schedulePostTurnHistoryRefresh(delayMilliseconds: 400)
                 break
             }
+            // 非空最终 assistant：historyReplyID 仅在 finalSeq/正文身份与本次一致时才复用。
             hasFinalAssistantForCurrentTurn = true
-            var finalizedMessageID: UUID?
-            if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                let rawID = stringValue(messageObject["id"]) ?? stringValue(data["id"])
-                let id = finalMessageID(seq: seq, rawID: rawID, preferDraft: true)
-                finalizedMessageID = id
-                var message = ChatMessage(role: .assistant, text: text, id: id, sourceSeq: seq, turn: turn)
-                if let eventTime {
-                    let usageSource: Any? = data["usage"] ?? messageObject["usage"]
-                    message.footer = TurnUsageFooter(totalTokens: usageTotal(usageSource), time: eventTime)
-                }
-                upsertLiveMessage(message, seq: seq)
+            let boundID = validatedHistoryReplyID(streamingReply, seq: seq, text: text)
+            let finalID = boundID ?? finalMessageID(seq: seq, rawID: rawMessageID, preferDraft: true)
+            var message = ChatMessage(role: .assistant, text: text, id: finalID, sourceSeq: seq, turn: turn)
+            if let eventTime {
+                let usageSource: Any? = data["usage"] ?? messageObject["usage"]
+                message.footer = TurnUsageFooter(totalTokens: usageTotal(usageSource), time: eventTime)
             }
+            if boundID == nil { upsertLiveMessage(message, seq: seq) }
+            lastLiveAssistantID = finalID
+            currentTurnFinalAssistantID = finalID
             officialLiveApplyAssistantMessage(data, messageObject: messageObject, turn: turn,
-                                               at: eventTime, replyMessageID: finalizedMessageID)
-            // 无论正文是否为空（纯工具步骤）：收口草稿；isSending 仍由 turn/end 决定。
+                                               at: eventTime, replyMessageID: finalID)
+            streamingReply = nil
             resetStreamingDraftText()
             streamingDraftMessageID = nil
             streamingDraftTurn = turn
-            if isSending,
-               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                || data["usage"] != nil || messageObject["usage"] != nil {
+            if isSending || data["usage"] != nil || messageObject["usage"] != nil {
                 // turn/end 可能丢失/乱序/在收尾时断流：最终 assistant/message 后短延迟拉权威历史与终态对账。
                 schedulePostTurnHistoryRefresh(delayMilliseconds: 400)
             }
@@ -352,7 +541,15 @@ extension RemoteConversationStore {
                 break
             }
             let text = userVisibleText(messageObject["content"])
-            let turn = intValue(data["turn"])
+            let turn = wireTurn
+            let userBoundary = max(streamCursor, history.lastSeq)
+            if let turn, !isFinishedTurnNumber(turn) {
+                advanceReplyTurn(turn, seq: seq, at: eventTime)
+            }
+            if streamingReply == nil, let seq, seq >= (latestTurnEventSeq ?? 0) {
+                noteReplyBoundary(seq)
+                latestTurnEventSeq = seq
+            }
             if !(officialLiveTimeline?.entries.isEmpty ?? true) {
                 officialLiveTimeline?.hasInterleavedInput = true
             }
@@ -373,14 +570,17 @@ extension RemoteConversationStore {
                     if let seq { seqMessageIDs[seq] = id }
                 }
                 if activeSendClientMessageID == optimistic.clientMessageId {
+                    if let snapshot = activeRestoreSnapshot { draftStore.finish(snapshot, accepted: true) }
                     activeSendClientMessageID = nil
-                }
-                if pendingRetry?.clientMessageId == optimistic.clientMessageId { pendingRetry = nil }
-                if activeRestoreSnapshot?.clientMessageId == optimistic.clientMessageId {
                     activeRestoreSnapshot = nil
+                    activeRestoreFiles = []
+                    didHandOffActiveSend = false
+                    sendTask = nil
+                    if let turn, streamingDraftTurn == nil, !isFinishedTurnNumber(turn) {
+                        streamingDraftTurn = turn
+                    }
                 }
-                didHandOffActiveSend = false
-                if sendTask != nil { sendTask = nil }
+                if pendingRetry?.clientMessageId == optimistic.clientMessageId { clearPendingRetry() }
                 let finalText = text.isEmpty ? optimistic.text : text
                 let localImages = localSentImagesByClientID[optimistic.clientMessageId]
                     ?? optimistic.message.images
@@ -395,6 +595,8 @@ extension RemoteConversationStore {
                                        sourceSeq: seq,
                                        turn: turn)
                 upsertLiveMessage(live, seq: seq)
+                noteLiveUserIdentity(live, clientMessageID: optimistic.clientMessageId,
+                                     boundary: optimistic.boundarySeq ?? userBoundary)
             } else if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 let rawID = stringValue(messageObject["id"]) ?? stringValue(data["id"])
                 let id = finalMessageID(seq: seq, rawID: rawID, preferDraft: false)
@@ -418,23 +620,16 @@ extension RemoteConversationStore {
                                        sourceSeq: seq,
                                        turn: turn)
                 upsertLiveMessage(live, seq: seq)
+                noteLiveUserIdentity(live, clientMessageID: clientID, boundary: userBoundary)
             }
+            // 历史可能已先到（或本轮 assistant 已到）：立即按 cid/UUID/正文对账，避免用户气泡重复或落到 assistant 之后。
+            reconcileUnsequencedUsersWithHistory()
 
         case "turn/end":
             let reason = data["reason"] as? JSONObject
             let kind = stringValue(reason?["kind"]) ?? "completed"
-            let endedTurn = intValue(data["turn"]) ?? rawLiveActivityGroup?.turn ?? streamingDraftTurn
-            let currentLiveTurn = [rawLiveActivityGroup?.turn, streamingDraftTurn].compactMap { $0 }.max()
-            if let endedTurn, let currentLiveTurn, currentLiveTurn > endedTurn,
-               let steerBaseline = steerInterruptBaselineTurn, endedTurn <= steerBaseline {
-                // steer 插话打断的旧轮迟到收口：只登记旧轮终态；新轮（turn > endedTurn）的流式状态/草稿/活动不受影响。
-                markTurnTerminal(turn: endedTurn, kind: kind, endedAt: eventTime)
-                if var raw = rawLiveActivityGroup, raw.turn == nil {
-                    raw.turn = endedTurn
-                    rawLiveActivityGroup = raw
-                }
-                break
-            }
+            let endedTurn = wireTurn
+            guard shouldCloseTurn(endedTurn, seq: seq, kind: kind, at: eventTime) else { break }
             if let endedTurn {
                 markTurnTerminal(turn: endedTurn, kind: kind, endedAt: eventTime)
                 if var raw = rawLiveActivityGroup, raw.turn == nil {
@@ -442,8 +637,14 @@ extension RemoteConversationStore {
                     rawLiveActivityGroup = raw
                 }
             }
-            isSending = false
             turnEndedAt = eventTime ?? Date()
+            let hadStreamingReply = streamingReply != nil
+            sealStreamingReply(turn: endedTurn, endSeq: seq, at: turnEndedAt)
+            if let seq {
+                latestTurnEventSeq = seq
+                noteReplyBoundary(seq)
+            }
+            isSending = false
             lastTurnFailed = kind != "completed"
             if kind == "error" {
                 let err = reason?["error"] as? JSONObject
@@ -457,21 +658,14 @@ extension RemoteConversationStore {
             } else if kind == "max-tokens" {
                 setActionError("本轮达到最大输出长度（max-tokens），未完整完成。")
             }
-            // 若流式正文未被 assistant/message 收口，保留已显示的草稿正文为最终可见消息，避免回复消失。
-            flushStreamingTextDelta()
-            if !streamingDraftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                let draftID = streamingDraftMessageID ?? UUID()
-                let leftover = ChatMessage(role: .assistant,
-                                           text: streamingDraftText,
-                                           id: draftID,
-                                           sourceSeq: nil,
-                                           turn: streamingDraftTurn)
-                upsertLiveMessage(leftover, seq: nil)
-            }
             finishLiveActivityTurn(kind: kind)
             officialLiveClose(turn: endedTurn, kind: kind, reason: reason, at: eventTime)
-            markLiveTurnTail(turn: endedTurn, at: eventTime ?? turnEndedAt ?? Date())
-            if rawLiveActivityGroup != nil {
+            if !hadStreamingReply {
+                markFinalAssistantTail(forTurn: endedTurn ?? streamingDraftTurn, at: turnEndedAt)
+            }
+            lastLiveAssistantID = nil
+            currentTurnFinalAssistantID = nil
+            if rawLiveActivityGroup != nil || hadStreamingReply {
                 // 历史刷新完成时 refreshRemote() 会拉取权威统计，无需再发一次。
                 schedulePostTurnHistoryRefresh()
             } else {
@@ -489,9 +683,14 @@ extension RemoteConversationStore {
                     await self?.refreshRemote()
                 }
             }
+            if didHandOffActiveSend, let snapshot = activeRestoreSnapshot {
+                draftStore.finish(snapshot, accepted: true)
+                cleanupStagedFiles(snapshot.content.files)
+            }
             activeSendClientMessageID = nil
             didHandOffActiveSend = false
             activeRestoreSnapshot = nil
+            activeRestoreFiles = []
             sendTask = nil
             // steer 后的新一轮（编号大于被打断旧轮）正常收口：退出旧轮迟到保护窗口。
             if let steerBaseline = steerInterruptBaselineTurn, let endedTurn, endedTurn > steerBaseline {
@@ -502,9 +701,16 @@ extension RemoteConversationStore {
             guard let sid = ConversationActivitySupport.stringValue(payload["sessionId"]),
                   sid == sessionID else { break }
             let full = ConversationActivitySupport.boolValue(payload["full"]) ?? false
-            let turn = intValue(payload["turn"])
+            let turn = wireTurn
+            if let turn, let current = observedTurn, turn < current { break }
+            if let turn, !isFinishedTurnNumber(turn) {
+                advanceReplyTurn(turn, seq: seq, at: eventTime)
+            }
             let rawSteps = payload["steps"] as? [JSONObject] ?? []
             applyLiveStepsFrame(full: full, turn: turn, rawSteps: rawSteps)
+            if let turn, !isFinishedTurnNumber(turn), streamingDraftTurn == nil, isSending {
+                streamingDraftTurn = turn
+            }
 
         case "session/queue":
             // 插件整帧转发 `{type, sessionId, items}`（无 seq、非会话事件）：只认本会话，权威重建排队项。

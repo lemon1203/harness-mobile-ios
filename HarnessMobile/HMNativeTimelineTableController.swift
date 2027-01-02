@@ -186,6 +186,7 @@ final class HMNativeTimelineTableController: UIViewController, UITableViewDataSo
 
     /// key = messageID：最近一次 reveal（sectionID == nil 才缓存）；新 cell 配置时回放。
     var revealByMessage: [UUID: [String: Int]] = [:]
+    var revealFollowInset: CGFloat = 0
 
     // MARK: 待处理输入（公开 API → main.async flush）
 
@@ -347,6 +348,7 @@ final class HMNativeTimelineTableController: UIViewController, UITableViewDataSo
                    precomputedLayouts: [HMNativeRowID: HMNativeRowLayout] = [:],
                    refreshRowIDs: Set<HMNativeRowID> = []) {
         loadViewIfNeeded()
+        if reason == .initial || reason == .sessionSwitch { revealFollowInset = 0 }
         let clean = deduplicatedRows(rows)
         let incomingIDs = Set(clean.map(\.id))
         // Host 增量缓存可能已计入这些补丁，改由最新快照刷新对应行，避免沿用提交前的旧布局。
@@ -476,7 +478,7 @@ final class HMNativeTimelineTableController: UIViewController, UITableViewDataSo
         let contentHeight = geometry.totalHeight
         var targetOffset: CGFloat?
         if boundsHeight > 0.5, !isUserScrolling, activeAnimator == nil, jumpSession == nil {
-            let newBottom = bottomOffsetY(insetTop: targetTop)
+            let newBottom = effectiveBottomOffsetY(contentHeight: contentHeight, boundsHeight: boundsHeight, insetTop: targetTop, insetBottom: targetBottom)
             if topChanged {
                 if rows.isEmpty {
                     targetOffset = policy.mode == .following
@@ -484,7 +486,7 @@ final class HMNativeTimelineTableController: UIViewController, UITableViewDataSo
                         : clampOffset(oldOffset, contentHeight: contentHeight, boundsHeight: boundsHeight,
                                       insetTop: targetTop, insetBottom: targetBottom)
                 } else {
-                    let oldBottom = bottomOffsetY(insetTop: current.top)
+                    let oldBottom = currentBottomOffsetY()
                     let distanceBefore = oldOffset - oldBottom
                     var proposed = oldOffset
                     if policy.mode == .following || distanceBefore <= HMChatScrollPolicy.bottomThreshold {
@@ -579,7 +581,7 @@ final class HMNativeTimelineTableController: UIViewController, UITableViewDataSo
     var appliedInsetTop: CGFloat { isViewLoaded ? max(0, tableView.contentInset.top) : 0 }
     var appliedInsetBottom: CGFloat { isViewLoaded ? max(0, tableView.contentInset.bottom) : 0 }
 
-    func currentBottomOffsetY() -> CGFloat { bottomOffsetY(insetTop: appliedInsetTop) }
+    func currentBottomOffsetY() -> CGFloat { effectiveBottomOffsetY(contentHeight: geometry.totalHeight, boundsHeight: tableView.bounds.height, insetTop: appliedInsetTop, insetBottom: appliedInsetBottom) }
 
     func currentMaxOffsetY() -> CGFloat {
         maxOffsetY(contentHeight: geometry.totalHeight, boundsHeight: tableView.bounds.height,
@@ -587,8 +589,8 @@ final class HMNativeTimelineTableController: UIViewController, UITableViewDataSo
     }
 
     func currentClampOffset(_ proposed: CGFloat) -> CGFloat {
-        clampOffset(proposed, contentHeight: geometry.totalHeight, boundsHeight: tableView.bounds.height,
-                    insetTop: appliedInsetTop, insetBottom: appliedInsetBottom)
+        let lower = policy.mode == .following ? currentBottomOffsetY() : bottomOffsetY(insetTop: appliedInsetTop)
+        return min(max(proposed.isFinite ? proposed : lower, lower), max(lower, currentMaxOffsetY()))
     }
 
     func distanceFromTop() -> CGFloat {
@@ -653,8 +655,8 @@ final class HMNativeTimelineTableController: UIViewController, UITableViewDataSo
         let insetTop = appliedInsetTop
         let insetBottom = appliedInsetBottom
         if policy.mode == .following {
-            return clampOffset(bottomOffsetY(insetTop: insetTop), contentHeight: newGeo.totalHeight,
-                               boundsHeight: newBoundsHeight, insetTop: insetTop, insetBottom: insetBottom)
+            return clampOffset(effectiveBottomOffsetY(contentHeight: newGeo.totalHeight, boundsHeight: newBoundsHeight, insetTop: insetTop, insetBottom: insetBottom),
+                               contentHeight: newGeo.totalHeight, boundsHeight: newBoundsHeight, insetTop: insetTop, insetBottom: insetBottom)
         }
         let preferred = readingAnchorRowIndex(in: oldGeo, offsetY: oldOffset,
                                               boundsHeight: oldBoundsHeight, insetBottom: insetBottom)
@@ -943,8 +945,8 @@ final class HMNativeTimelineTableController: UIViewController, UITableViewDataSo
         let target: CGFloat
         if resetLike {
             if policy.mode == .following {
-                target = clampOffset(bottomOffsetY(insetTop: appliedInsetTop), contentHeight: newGeo.totalHeight,
-                                     boundsHeight: newH, insetTop: appliedInsetTop, insetBottom: appliedInsetBottom)
+                target = clampOffset(effectiveBottomOffsetY(contentHeight: newGeo.totalHeight, boundsHeight: newH, insetTop: appliedInsetTop, insetBottom: appliedInsetBottom),
+                                     contentHeight: newGeo.totalHeight, boundsHeight: newH, insetTop: appliedInsetTop, insetBottom: appliedInsetBottom)
             } else {
                 target = clampOffset(oldOffset, contentHeight: newGeo.totalHeight, boundsHeight: newH,
                                      insetTop: appliedInsetTop, insetBottom: appliedInsetBottom)

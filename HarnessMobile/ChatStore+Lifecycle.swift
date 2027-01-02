@@ -21,12 +21,8 @@ extension ConversationStore {
         guard !isReady else { return }
         configureTask?.cancel()
         configureTask = nil
-        eventsTask?.cancel()
-        eventsTask = nil
-        workspaceTask?.cancel()
-        workspaceTask = nil
+        replaceConnection(with: nil)
         client = nil
-        mux = nil
         didConfigure = false
         errorText = nil
         LocalConnectionDiagnostics.record("retry requested")
@@ -58,7 +54,10 @@ extension ConversationStore {
     func configure(transport: ChatTransport) {
         guard !didConfigure else { return }
         didConfigure = true
-        Task { [weak self] in await self?.setUp(transport: transport) }
+        configureTask = Task { [weak self] in
+            guard !Task.isCancelled else { return }
+            await self?.setUp(transport: transport)
+        }
     }
 
     private func setUp(transport: ChatTransport) async {
@@ -66,7 +65,7 @@ extension ConversationStore {
             let client = transport
             self.client = client
             guard let mux = client.makeMux() else { throw WebEngineError(message: "无法创建官方流式通道") }
-            self.mux = mux
+            replaceConnection(with: mux)
             try await openEvents(mux)
             try await openWorkspaceFollow(mux)
 
@@ -77,6 +76,7 @@ extension ConversationStore {
             } catch {
                 catalog = [:]
             }
+            guard !Task.isCancelled, self.client === client else { return }
             parseCatalog(catalog)
             await loadPermissionCatalog(client)
             await refreshBusyEnterSetting()
@@ -91,6 +91,7 @@ extension ConversationStore {
             } else {
                 workspace = nil
             }
+            guard !Task.isCancelled, self.client === client else { return }
             defaultWorkspaceId = workspace?.id
             // 冷启动只准备默认工作区并加载已有会话列表；不自动创建/复用空白会话，也不占用 follow 通道。
             // 无论 models / selectedModel 是否为空，握手、事件通道与工作区就绪后引擎即就绪；
@@ -99,6 +100,7 @@ extension ConversationStore {
             errorText = nil
             await loadSessions()
         } catch {
+            guard !Task.isCancelled, self.client === transport else { return }
             errorText = error.localizedDescription
             LocalConnectionDiagnostics.recordHandshakeFailure(stage: "本机引擎初始化", error: error)
         }
@@ -171,32 +173,48 @@ extension ConversationStore {
     }
 
     private func openEvents(_ mux: WebEngineStreamMux) async throws {
+        let generation = connectionGeneration
         let stream = try await mux.open("$events", [:])
+        guard !Task.isCancelled, self.mux === mux, generation == connectionGeneration else {
+            throw CancellationError()
+        }
         eventsTask = Task { [weak self] in
             do {
                 for try await frame in stream {
-                    guard let self else { return }
-                    await self.handleEventFrame(frame)
+                    guard let self, !Task.isCancelled, self.connectionGeneration == generation,
+                          self.mux === mux else { return }
+                    await self.handleEventFrame(frame, connection: generation)
                 }
             } catch {
-                guard !Task.isCancelled else { return }
-                await self?.scheduleReconnect()
+                // 正常 EOF 和异常关闭都需要重新订阅。
             }
+            guard let self, !Task.isCancelled, self.connectionGeneration == generation, self.mux === mux else { return }
+            self.eventsTask = nil
+            self.eventsClientId = nil
+            self.clearLocalApprovals()
+            self.scheduleReconnect()
         }
     }
 
     private func openWorkspaceFollow(_ mux: WebEngineStreamMux) async throws {
+        let generation = connectionGeneration
         let stream = try await mux.open("workspace/follow", [:])
+        guard !Task.isCancelled, self.mux === mux, generation == connectionGeneration else {
+            throw CancellationError()
+        }
         workspaceTask = Task { [weak self] in
             do {
                 for try await frame in stream {
-                    guard let self else { return }
-                    await self.handleWorkspaceFrame(frame)
+                    guard let self, !Task.isCancelled, self.connectionGeneration == generation,
+                          self.mux === mux else { return }
+                    self.handleWorkspaceFrame(frame)
                 }
             } catch {
-                guard !Task.isCancelled else { return }
-                await self?.scheduleReconnect()
+                // 与事件流共用重连任务。
             }
+            guard let self, !Task.isCancelled, self.connectionGeneration == generation, self.mux === mux else { return }
+            self.workspaceTask = nil
+            self.scheduleReconnect()
         }
     }
 
@@ -236,112 +254,313 @@ extension ConversationStore {
                             sessionIds: view["sessionIds"] as? [String] ?? [])
     }
 
-    private func handleEventFrame(_ frame: JSONObject) async {
-        let type = frame["type"] as? String ?? ""
+    struct ApprovalKey: Hashable {
+        let agentID: String
+        let eventID: String
+    }
+
+    struct LocalApproval {
+        let key: ApprovalKey
+        let info: ApprovalInfo
+    }
+
+    internal func clearLocalApprovals() {
+        localApprovals.removeAll()
+        pendingApproval = nil
+        approvalResponseID = nil
+        isRespondingApproval = false
+    }
+
+    private func retireApproval(_ key: ApprovalKey) {
+        guard key.agentID == sessionId,
+              let index = localApprovals.firstIndex(where: { $0.key == key }) else { return }
+        localApprovals.remove(at: index)
+        if index == 0 {
+            pendingApproval = localApprovals.first?.info
+            approvalResponseID = nil
+            isRespondingApproval = false
+        }
+        // 工具可能还在执行。没有轮次边界时保持现状到 state 返回。
+        if isSending && localRun.turn == nil { localRun.stateRunning = true }
+        checkLocalState(after: 0)
+    }
+
+    private func handleEventFrame(_ frame: JSONObject, connection: Int) async {
+        guard connection == connectionGeneration else { return }
+        let type = frame["type"] as? String
         if type == "ready" {
-            eventsClientId = frame["clientId"] as? String
+            if let clientID = frame["clientId"] as? String { eventsClientId = clientID }
             return
         }
+        guard let eventID = frame["eventId"] as? String, let clientID = eventsClientId else { return }
         if type == "cancel" {
-            if let eventId = frame["eventId"] as? String, pendingApproval?.requestId == eventId { pendingApproval = nil }
+            // 官方 cancel 只有 eventId，外层消费任务已校验 mux 和连接代次。
+            guard let sid = sessionId, (frame["agentId"] as? String ?? sid) == sid else { return }
+            retireApproval(ApprovalKey(agentID: sid, eventID: eventID))
             return
         }
         guard type == "waterfall" else { return }
-        guard let eventId = frame["eventId"] as? String else { return }
-        let event = frame["event"] as? String ?? ""
-        if event == "approval/request" {
-            let request = frame["request"] as? JSONObject ?? [:]
-            let toolName = request["toolName"] as? String ?? "tool"
-            let callId = request["callId"] as? String
-            var reason: String?
-            if let text = request["displayReason"] as? String { reason = text }
-            else if let text = request["reason"] as? String { reason = text }
-            let detail = callId.flatMap { toolCalls[$0]?.detail }
-            pendingApproval = ApprovalInfo(requestId: eventId, toolName: toolName, callId: callId, detail: detail, reason: reason)
-        } else {
-            await respond(eventId: eventId, outcome: ["kind": "next"])
+        guard frame["event"] as? String == "approval/request",
+              let owner = frame["agentId"] as? String, owner == sessionId,
+              let request = frame["request"] as? JSONObject else {
+            let generation = connectionGeneration
+            do {
+                try await respond(clientID: clientID, eventID: eventID, outcome: ["kind": "next"])
+            } catch {
+                if !Task.isCancelled, generation == connectionGeneration { scheduleReconnect() }
+            }
+            return
+        }
+        let identity = ApprovalKey(agentID: owner, eventID: eventID)
+        guard !acceptedApprovals.contains(identity), !localApprovals.contains(where: { $0.key == identity }) else { return }
+        let callID = request["callId"] as? String
+        let reason = request["displayReason"] as? String ?? request["reason"] as? String
+        let info = ApprovalInfo(requestId: eventID, toolName: request["toolName"] as? String ?? "tool",
+                                callId: callID, detail: callID.flatMap { toolCalls[$0]?.detail }, reason: reason)
+        localApprovals.append(LocalApproval(key: identity, info: info))
+        if localApprovals.count == 1 { pendingApproval = info }
+        checkLocalState(after: 15)
+        refreshLocalSending()
+    }
+
+    private func respond(clientID: String, eventID: String, outcome: JSONObject) async throws {
+        guard let client else { throw WebEngineError(message: "事件通道尚未就绪") }
+        let args: JSONObject = ["clientId": clientID, "eventId": eventID, "outcome": outcome]
+        let response = try await client.call("$events/result", args: args)
+        // WebEngineClient 已解包 RPC 的 ok/error。当前协议成功值为空，显式拒绝仍算失败。
+        if let result = response as? JSONObject {
+            if result["accepted"] as? Bool == false || result["ok"] as? Bool == false || result["error"] != nil {
+                throw WebEngineError(message: "审批结果未被接受")
+            }
+        } else if !(response is NSNull), response as? Bool != true {
+            throw WebEngineError(message: "审批结果未被确认")
         }
     }
 
-    private func respond(eventId: String, outcome: JSONObject) async {
-        guard let client, let eventsClientId else { return }
-        let args: JSONObject = ["clientId": eventsClientId, "eventId": eventId, "outcome": outcome]
-        do { _ = try await client.call("$events/result", args: args) }
-        catch { errorText = error.localizedDescription }
+    /// 上游 $events/result 对已消费事件返回幂等成功；若后续版本返回明确 not-pending/已消费错误也按已接受收口。
+    private func isApprovalAlreadySettledError(_ error: Error) -> Bool {
+        let code = ((error as? WebEngineError)?.code ?? "").lowercased()
+        let message = error.localizedDescription.lowercased()
+        let needles = ["not-pending", "not_pending", "no longer pending", "already answered",
+                       "already consumed", "already settled", "event not found", "unknown event"]
+        return needles.contains { code.contains($0) || message.contains($0) }
+    }
+
+    /// “服务端已接受事实”与“当前 UI 等待态”分离：连接代次/clientId 变化不抹掉 accepted，只在同会话/导航下按 key 收卡。
+    private func recordAcceptedApproval(_ key: ApprovalKey, navigation: Int) {
+        guard localNavigationGeneration == navigation, sessionId == key.agentID else { return }
+        acceptedApprovals.insert(key)
+        retireApproval(key)
     }
 
     func respondApproval(allow: Bool) {
-        guard let approval = pendingApproval, !isRespondingApproval else { return }
+        guard let approval = localApprovals.first, approval.key.agentID == sessionId,
+              let clientID = eventsClientId, !isRespondingApproval else { return }
+        let key = approval.key
+        let responseID = UUID()
+        let navigation = localNavigationGeneration
+        approvalResponseID = responseID
         isRespondingApproval = true
         Task { [weak self] in
-            guard let self else { return }
-            defer { self.isRespondingApproval = false }
-            await self.respond(eventId: approval.requestId, outcome: ["kind": "result", "value": allow ? "allowed-once" : "rejected"])
-            if self.pendingApproval?.requestId == approval.requestId { self.pendingApproval = nil }
-        }
-    }
-
-    /// 期望代次非空时，在 mux.open 返回后、创建消费 Task 前校验：代次已变则丢弃 stream，不污染 messages。
-    internal func openFollow(_ mux: WebEngineStreamMux, sessionId: String, expectedGeneration: Int? = nil) async throws {
-        let request: JSONObject = [
-            "address": ["kind": "session", "sessionId": sessionId],
-            "assistantStream": true,
-            "maxMessages": 500,
-            "turnWindow": ["minMessages": 50, "minTurns": 2],
-        ]
-        let stream = try await mux.open("session/follow", ["request": request])
-        if let expectedGeneration, localNavigationGeneration != expectedGeneration { return }
-        followTask?.cancel()
-        activeFollowSessionID = sessionId
-        followTask = Task { [weak self] in
+            guard let self, self.localNavigationGeneration == navigation,
+                  self.sessionId == key.agentID else { return }
             do {
-                for try await frame in stream {
-                    guard let self else { return }
-                    await self.handleFollowFrame(frame, followSessionID: sessionId)
-                }
+                try await self.respond(clientID: clientID, eventID: key.eventID,
+                                       outcome: ["kind": "result", "value": allow ? "allowed-once" : "rejected"])
+                // 不校验 connectionGeneration/eventsClientId/approvalResponseID：RPC 期间 EOF/重连不能丢已接受事实。
+                self.recordAcceptedApproval(key, navigation: navigation)
             } catch {
-                guard !Task.isCancelled else { return }
-                if let self { self.errorText = error.localizedDescription }
-                await self?.scheduleReconnect()
+                if self.isApprovalAlreadySettledError(error) {
+                    self.recordAcceptedApproval(key, navigation: navigation)
+                } else {
+                    // 普通失败保留卡可重试；旧 UI 票据只能清理自己的等待态，绝不动新卡或新票据。
+                    guard self.approvalResponseID == responseID,
+                          self.localNavigationGeneration == navigation else { return }
+                    self.approvalResponseID = nil
+                    self.isRespondingApproval = false
+                    if self.sessionId == key.agentID { self.errorText = error.localizedDescription }
+                }
             }
         }
     }
 
-    private func scheduleReconnect() {
-        guard reconnectTask == nil else { return }
-        reconnectTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(1))
-            guard let self else { return }
-            self.reconnectTask = nil
-            await self.reconnectStreams()
+    struct FollowSubscription: Equatable {
+        let sessionID: String
+        let navigation: Int
+        let connection: Int
+        let id = UUID()
+    }
+
+    internal func invalidateFollow() {
+        promptLookupTask?.cancel()
+        promptLookupTask = nil
+        statsRefreshTask?.cancel()
+        statsRefreshTask = nil
+        settlementTimeout?.cancel()
+        settlementTimeout = nil
+        openingFollow?.task.cancel()
+        openingFollow = nil
+        followSubscription = nil
+        followTask?.cancel()
+        followTask = nil
+        activeFollowSessionID = nil
+        lastSnapshotAppliedSessionID = nil
+        cancelStateCheck()
+    }
+
+    /// 导航可能在创建会话或绑定模型前捕获 mux。每次尝试均重新读取当前连接。
+    internal func openFollow(_: WebEngineStreamMux, sessionId: String, expectedGeneration: Int? = nil) async throws {
+        let navigation = expectedGeneration ?? localNavigationGeneration
+        guard navigation == localNavigationGeneration, self.sessionId == sessionId else { return }
+        followTargetSessionID = sessionId
+        var attempt = 0
+        let maxAttempts = 6
+        while navigation == localNavigationGeneration, self.sessionId == sessionId, followTargetSessionID == sessionId {
+            try Task.checkCancellation()
+            guard let current = mux else { throw WebEngineError(message: "事件通道尚未就绪") }
+            let generation = connectionGeneration
+            if let active = followSubscription, active.sessionID == sessionId, active.navigation == navigation,
+               active.connection == generation, followTask?.isCancelled == false { return }
+            let opening: (subscription: FollowSubscription, task: Task<Void, Error>)
+            if let existing = openingFollow, existing.subscription.sessionID == sessionId,
+               existing.subscription.navigation == navigation, existing.subscription.connection == generation {
+                opening = existing
+            } else {
+                let subscription = FollowSubscription(sessionID: sessionId, navigation: navigation, connection: generation)
+                let task = Task<Void, Error> { [weak self] in
+                    guard let self, !Task.isCancelled, self.openingFollow?.subscription == subscription,
+                          self.mux === current else { return }
+                    let request: JSONObject = [
+                        "address": ["kind": "session", "sessionId": sessionId],
+                        "assistantStream": true,
+                        "maxMessages": 500,
+                        "turnWindow": ["minMessages": 50, "minTurns": 2],
+                    ]
+                    let stream = try await current.open("session/follow", ["request": request])
+                    guard !Task.isCancelled, self.mux === current, self.connectionGeneration == generation,
+                          self.localNavigationGeneration == navigation, self.sessionId == sessionId,
+                          self.openingFollow?.subscription == subscription else { return }
+                    self.installFollow(stream, subscription: subscription)
+                }
+                opening = (subscription, task)
+                openingFollow = opening
+            }
+            let result = await opening.task.result
+            if openingFollow?.subscription == opening.subscription { openingFollow = nil }
+            try Task.checkCancellation()
+            guard navigation == localNavigationGeneration, self.sessionId == sessionId else { return }
+            if generation == connectionGeneration, mux === current {
+                try result.get()
+                if followSubscription == opening.subscription { return }
+            }
+            // 连接代次变化或订阅未装上：有界退避后重试，超限明确抛错，绝不无限 continue。
+            attempt += 1
+            guard attempt < maxAttempts else {
+                throw WebEngineError(message: "会话订阅多次被连接变化中断，请稍后重试")
+            }
+            try await Task.sleep(for: .milliseconds(200 * (1 << min(attempt, 4))))
         }
     }
 
-    /// 回到前台后调用：官方监听恢复由 Node 宿主插件完成，这里重建 WebSocket 与三个逻辑流。
-    func reconnectAfterForeground() async {
-        await reconnectStreams()
+    private func installFollow(_ stream: AsyncThrowingStream<JSONObject, Error>, subscription: FollowSubscription) {
+        followTask?.cancel()
+        followSubscription = subscription
+        activeFollowSessionID = subscription.sessionID
+        followTask = Task { [weak self] in
+            var failure: Error?
+            do {
+                for try await frame in stream {
+                    guard let self, !Task.isCancelled, self.ownsFollow(subscription) else { return }
+                    self.handleFollowFrame(frame, followSessionID: subscription.sessionID)
+                }
+            } catch { failure = error }
+            guard let self, !Task.isCancelled, self.ownsFollow(subscription) else { return }
+            self.invalidateFollow()
+            if let failure { self.errorText = failure.localizedDescription }
+            self.scheduleReconnect()
+        }
     }
 
-    private func reconnectStreams() async {
-        guard let client, let oldMux = mux, !isReconnecting else { return }
-        isReconnecting = true
-        defer { isReconnecting = false }
-        oldMux.close()
-        eventsTask?.cancel(); followTask?.cancel(); workspaceTask?.cancel()
-        guard let newMux = client.makeMux() else { return }
+    private func ownsFollow(_ subscription: FollowSubscription) -> Bool {
+        followSubscription == subscription && connectionGeneration == subscription.connection
+            && localNavigationGeneration == subscription.navigation && sessionId == subscription.sessionID
+    }
+
+    private func cancelScheduledReconnect() {
+        reconnectTicket = nil
+        reconnectTask?.cancel()
+        reconnectTask = nil
+    }
+
+    internal func scheduleReconnect() {
+        guard reconnectTask == nil, client != nil else { return }
+        let ticket = UUID()
+        let generation = connectionGeneration
+        reconnectTicket = ticket
+        reconnectTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1))
+            guard let self, !Task.isCancelled, self.reconnectTicket == ticket,
+                  self.connectionGeneration == generation else { return }
+            self.reconnectTicket = nil
+            self.reconnectTask = nil
+            if self.isReconnecting {
+                self.scheduleReconnect()
+                return
+            }
+            await self.reconnectStreams(expectedConnection: generation)
+        }
+    }
+
+    private func replaceConnection(with newMux: WebEngineStreamMux?) {
+        cancelScheduledReconnect()
+        connectionGeneration &+= 1
+        eventsTask?.cancel()
+        eventsTask = nil
+        workspaceTask?.cancel()
+        workspaceTask = nil
+        eventsClientId = nil
+        // 新一代只展示真正重投的 waterfall；没有重投时不留下无法作答的旧按钮。
+        clearLocalApprovals()
+        invalidateFollow()
+        mux?.close()
         mux = newMux
+        isReconnecting = false
+    }
+
+    func reconnectAfterForeground() async {
+        guard isReady, !isReconnecting else { return }
+        cancelScheduledReconnect()
+        await reconnectStreams(expectedConnection: connectionGeneration)
+    }
+
+    private func reconnectStreams(expectedConnection: Int) async {
+        guard expectedConnection == connectionGeneration, !isReconnecting, let client else { return }
+        guard let newMux = client.makeMux() else {
+            scheduleReconnect()
+            return
+        }
+        replaceConnection(with: newMux)
+        let generation = connectionGeneration
+        isReconnecting = true
+        defer { if connectionGeneration == generation { isReconnecting = false } }
         do {
             try await openEvents(newMux)
             try await openWorkspaceFollow(newMux)
-            if let sid = sessionId { try await openFollow(newMux, sessionId: sid) }
-            errorText = nil
+            guard connectionGeneration == generation, mux === newMux else { return }
+            if let sid = followTargetSessionID, sid == sessionId {
+                try await openFollow(newMux, sessionId: sid, expectedGeneration: localNavigationGeneration)
+            }
+            guard connectionGeneration == generation, mux === newMux else { return }
+            if eventsTask == nil || workspaceTask == nil { scheduleReconnect() }
         } catch {
+            guard connectionGeneration == generation, mux === newMux else { return }
             errorText = error.localizedDescription
             scheduleReconnect()
         }
     }
 
     private func handleFollowFrame(_ frame: JSONObject, followSessionID: String) {
+        guard followSessionID == sessionId, followSessionID == activeFollowSessionID else { return }
         let type = frame["type"] as? String ?? ""
         switch type {
         case "snapshot":
@@ -357,9 +576,7 @@ extension ConversationStore {
             historyCursor = snapshotCursor ?? snapshotEvents.compactMap(Self.eventSeq).max()
             hasMoreHistory = (frame["hasMore"] as? Bool) ?? false
             historySnapshotVersion &+= 1
-            resetMessageDerivedStateForHistory()
-            // 新的权威快照到达：清掉上一次会话/实时请求留下的 transient 错误，历史失败轮只保留 lastTurnFailed/footer。
-            errorText = nil
+            if promptErrorID == nil { errorText = nil }
             todos = []; goal = nil; turnOutline = []
             if let projections = frame["projections"] as? JSONObject,
                let values = projections["values"] as? JSONObject {
@@ -378,26 +595,12 @@ extension ConversationStore {
                 goal = ConversationStore.parseGoal(values)
                 turnOutline = ConversationStore.parseTurnOutline(values)
             }
-            for event in historyEvents { applyEvent(event, fromSnapshot: true) }
-            if let sid = sessionId {
-                // 快照若已包含某条待落位繁忙发送的正文，说明它已经进入对话流，清掉待落位条目避免重复落位。
-                let snapshotUserTexts = Set(messages.filter { $0.role == .user && !$0.text.isEmpty }.map(\.text))
-                if !snapshotUserTexts.isEmpty {
-                    pendingBusySends.removeAll { $0.sessionID == sid && !$0.text.isEmpty && snapshotUserTexts.contains($0.text) }
-                }
-                loadMissingAttachments(sessionID: sid)
-            }
-            // 首帧就绪信号（P0-A）：快照完整应用（含空会话）后置位；仅当该流仍归属当前会话与当前活动 follow，
-            // 避免旧 follow 的迟到快照把新会话误标为就绪。切换/重置时 resetHistoryState 已清 nil。
-            if followSessionID == sessionId, followSessionID == activeFollowSessionID {
-                lastSnapshotAppliedSessionID = followSessionID
-            }
+            replayFollowSnapshot(frame["assistantStream"] as? JSONObject)
+            loadMissingAttachments(sessionID: followSessionID)
+            lastSnapshotAppliedSessionID = followSessionID
             scheduleStatsRefresh()
         case "event":
-            if let event = frame["event"] as? JSONObject {
-                appendLiveHistoryEvent(event)
-                applyEvent(event, fromSnapshot: false)
-            }
+            if let event = frame["event"] as? JSONObject { receiveDurableEvent(event) }
         case "assistant-stream":
             if let inner = frame["frame"] as? JSONObject { applyStream(inner) }
         default:

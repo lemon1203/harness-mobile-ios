@@ -6,16 +6,379 @@ import UIKit
 @MainActor
 extension ConversationStore {
 
-    internal func applyStream(_ frame: JSONObject) {
-        let type = frame["type"] as? String ?? ""
-        if type == "start" {
-            // 新一条助手流开始：先把上一条的缓冲落定，再清 live id，避免把旧缓冲写进新气泡。
-            flushLocalStreamBuffers()
-            liveAssistantId = nil
+    struct StreamAttempt {
+        let id: String
+        let turn: Int
+        let step: Int
+        let startedAfterSeq: Int
+        var nextIndex: Int
+        let groupBefore: ConversationActivityGroup?
+        let activityBefore: [ActivityItem]
+        let reasoningBefore: Int?
+        let orderBefore: [String: Int]
+        var restoredReplyID: UUID?
+        var replyID: UUID?
+        var staged: JSONObject?
+        var committed: (seq: Int, type: String)?
+
+        func matches(_ event: JSONObject) -> Bool {
+            guard let seq = ConversationStore.eventSeq(event), seq > startedAfterSeq,
+                  let data = event["data"] as? JSONObject,
+                  (data["turn"] as? NSNumber)?.intValue == turn,
+                  (data["step"] as? NSNumber)?.intValue == step else { return false }
+            if let named = data["attemptId"] as? String, named != id { return false }
+            let surface = event["surfaceOp"]
+            let isAppend: Bool
+            if surface == nil || surface is NSNull {
+                isAppend = true
+            } else if let op = surface as? String {
+                isAppend = op == "append"
+            } else if let obj = surface as? JSONObject {
+                isAppend = ((obj["op"] as? String) ?? (obj["kind"] as? String)) == "append"
+            } else {
+                isAppend = false
+            }
+            switch event["type"] as? String {
+            case "assistant/message": return isAppend
+            case "assistant/attempt": return surface == nil || surface is NSNull
+            default: return false
+            }
+        }
+    }
+
+    internal func resetStreamAttempt() {
+        settlementTimeout?.cancel()
+        settlementTimeout = nil
+        streamAttempt = nil
+        liveAssistantId = nil
+        discardLocalStreamBuffers()
+    }
+
+    private func abandonStreamAttempt() {
+        guard let attempt = streamAttempt else { return }
+        resetStreamAttempt()
+        if let id = attempt.replyID {
+            messages.removeAll { $0.id == id && $0.sourceSeq == nil && $0.turn == attempt.turn }
+            officialLiveOrderByReplyID.removeValue(forKey: id.uuidString)
+        }
+        processGroupsByTurn[attempt.turn] = attempt.groupBefore
+        activityItems = attempt.activityBefore
+        reasoningIndex = attempt.reasoningBefore
+        officialLiveOrderByStepID = attempt.orderBefore
+        liveThinkStepIDsByBlockIndex.removeAll()
+        liveThinkRawByID.removeAll()
+        liveChunkToolCallIDByIndex.removeAll()
+        liveChunkActiveToolCallID = nil
+    }
+
+    internal func finishStreamAtTurnEnd(_ turn: Int) {
+        guard let attempt = streamAttempt, attempt.turn == turn else { return }
+        flushLocalStreamBuffers()
+        if let staged = attempt.staged, attempt.matches(staged) {
+            if attempt.committed != nil {
+                settleAssistantIfReady()
+            } else {
+                // turn/end 先于 stream end：保留 staged/live 文本与 UUID，宽限期内等 end，逾期直接按已落盘 staged 收口。
+                armSettlementTimeout(for: attempt)
+            }
             return
         }
-        guard type == "chunk" else { return }
-        let chunk = frame["chunk"] as? JSONObject ?? [:]
+        if attempt.committed != nil {
+            // stream end 已到、落盘事件在路上：保留 live 气泡，不先删后闪。
+            armSettlementTimeout(for: attempt)
+            return
+        }
+        abandonStreamAttempt()
+    }
+
+    private func armSettlementTimeout(for attempt: StreamAttempt) {
+        guard settlementTimeout == nil else { return }
+        settlementTimeout = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled, let self, self.streamAttempt?.id == attempt.id else { return }
+            self.settlementTimeout = nil
+            self.resolveStalledStreamAttempt(attempt)
+        }
+    }
+
+    private func resolveStalledStreamAttempt(_ attempt: StreamAttempt) {
+        guard let current = streamAttempt, current.id == attempt.id else { return }
+        let turnClosed = turnEndDates[attempt.turn] != nil || localRun.closedThrough >= attempt.turn
+            || localRun.inactiveThrough >= attempt.turn
+        if let staged = current.staged, current.matches(staged), turnClosed,
+           current.committed == nil || (Self.eventSeq(staged) == current.committed?.seq
+                                        && staged["type"] as? String == current.committed?.type) {
+            commitStagedAssistant(current, event: staged)
+            return
+        }
+        handleSettlementMismatch("流式落定缺少匹配的持久事件/end")
+    }
+
+    private func handleSettlementMismatch(_ detail: String) {
+        settlementReconnectCount += 1
+        guard settlementReconnectCount <= 3 else {
+            LocalConnectionDiagnostics.record("assistant stream 结算中止：\(detail)，保留当前显示并停止自动重开")
+            errorText = errorText ?? "回复结算同步未完成，已保留当前内容；请稍后重进会话核对。"
+            return
+        }
+        scheduleReconnect()
+    }
+
+    private func handleStreamBaselineFailure(_ detail: String) {
+        streamBaselineFailures += 1
+        guard streamBaselineFailures <= 3 else {
+            LocalConnectionDiagnostics.record("assistantStream baseline 连续不符：\(detail)，已停止自动重开")
+            errorText = errorText ?? "会话流式快照与事件流不一致，已暂停自动重连；请稍后重进会话。"
+            return
+        }
+        scheduleReconnect()
+    }
+
+    private func commitStagedAssistant(_ attempt: StreamAttempt, event: JSONObject) {
+        flushLocalStreamBuffers()
+        let replyID = attempt.replyID
+        let data = event["data"] as? JSONObject
+        let message = data?["message"] as? JSONObject
+        if textBlocks(message?["content"]).isEmpty, let replyID {
+            messages.removeAll { $0.id == replyID && $0.sourceSeq == nil }
+            officialLiveOrderByReplyID.removeValue(forKey: replyID.uuidString)
+        }
+        resetStreamAttempt()
+        settlementReconnectCount = 0
+        applyEvent(event, fromSnapshot: false, settlementID: replyID)
+        applyTurnTailMetadata(attempt.turn)
+        refreshLocalSending()
+    }
+
+    /// turn/end 已先到时记录时间，并在最终助手消息落位（或已到）后统一补写 footer/tail/changedFiles/presented。
+    internal func applyTurnTailMetadata(_ turn: Int) {
+        guard let date = turnEndDates[turn],
+              let messageID = lastAssistantByTurn[turn],
+              let index = messages.firstIndex(where: { $0.id == messageID }) else { return }
+        messages[index].footer = TurnUsageFooter(totalTokens: turnUsage[turn]?.total ?? 0, time: date)
+        messages[index].isTurnTail = true
+        messages[index].changedFiles = finalizedChangedFiles(for: turn)
+        applyPresentedFiles(turn: turn)
+    }
+
+    private func beginAttempt(_ value: JSONObject, nextIndex: Int, restoring: Bool) -> Bool {
+        guard let id = value["attemptId"] as? String, !id.isEmpty,
+              let turn = ConversationActivitySupport.intValue(value["turn"]),
+              let step = ConversationActivitySupport.intValue(value["step"]), step >= 0,
+              let after = ConversationActivitySupport.intValue(value["startedAfterSeq"]),
+              after >= -1, after <= localCursor, turn > max(localRun.closedThrough, localRun.inactiveThrough),
+              localRun.turn == nil || localRun.turn == turn,
+              localRun.startSeq.map({ after >= $0 }) ?? true,
+              localRun.stepStartSeq.map({ after >= $0 }) ?? true,
+              localRun.step == nil || localRun.step == step, streamAttempt == nil else { return false }
+        let attempt = StreamAttempt(id: id, turn: turn, step: step, startedAfterSeq: after,
+                                    nextIndex: nextIndex, groupBefore: processGroupsByTurn[turn],
+                                    activityBefore: activityItems, reasoningBefore: reasoningIndex,
+                                    orderBefore: officialLiveOrderByStepID)
+        if restoring, historyEventsByTurn[turn]?.contains(where: attempt.matches) == true {
+            // snapshot 横跨落盘和 end 时已经发布了这一步，不能再挂上瞬态前缀。
+            return false
+        }
+        localRun.turn = turn
+        localRun.step = step
+        localRun.attemptID = id
+        activeProcessTurn = turn
+        turnEndedAt = nil
+        lastTurnFailed = false
+        liveAssistantId = nil
+        streamAttempt = attempt
+        return true
+    }
+
+    /// 压缩记录里的 index 是内容块号，nextIndex 计的是展开后的帧数。
+    private func unpackAssistantRecords(_ records: [JSONObject], count: Int) -> [JSONObject]? {
+        var chunks: [JSONObject] = []
+        var position = 0
+        for record in records {
+            let type = record["type"] as? String
+            if type == "chunk" {
+                guard let chunk = record["chunk"] as? JSONObject else { return nil }
+                chunks.append(chunk)
+                position += 1
+                continue
+            }
+            guard let index = ConversationActivitySupport.intValue(record["index"]), index >= 0,
+                  let parts = record[type == "tool-call-chunks" ? "args" : "texts"] as? [String],
+                  !parts.isEmpty, (record["dt"] as? [NSNumber])?.count == parts.count - 1 else { return nil }
+            position += parts.count
+            var chunk: JSONObject = ["index": index]
+            switch type {
+            case "text-chunks", "reasoning-chunks":
+                chunk["type"] = type == "text-chunks" ? "text-delta" : "reasoning-delta"
+                chunk["text"] = parts.joined()
+            case "tool-call-chunks":
+                guard let callID = record["id"] as? String else { return nil }
+                chunk["type"] = "tool-call-delta"
+                chunk["id"] = callID
+                chunk["name"] = record["name"]
+                chunk["argumentsDelta"] = parts.joined()
+            default: return nil
+            }
+            chunks.append(chunk)
+        }
+        return position == count ? chunks : nil
+    }
+
+    internal func restoreAssistantBaseline(_ baseline: JSONObject?, previous: StreamAttempt?, previousRevision: Int) {
+        assistantRevision = ConversationActivitySupport.intValue(baseline?["revision"]) ?? 0
+        if baseline?["activeAttempt"] == nil || baseline?["activeAttempt"] is NSNull {
+            streamBaselineFailures = 0
+            return
+        }
+        guard let value = baseline?["activeAttempt"] as? JSONObject,
+              let count = ConversationActivitySupport.intValue(value["nextIndex"]), count >= 0,
+              assistantRevision > count, let records = value["stream"] as? [JSONObject],
+              let chunks = unpackAssistantRecords(records, count: count) else {
+            handleStreamBaselineFailure("activeAttempt/nextIndex/stream 字段不符")
+            return
+        }
+        if let previous, value["attemptId"] as? String == previous.id {
+            guard assistantRevision >= previousRevision, count >= previous.nextIndex,
+                  ConversationActivitySupport.intValue(value["turn"]) == previous.turn,
+                  ConversationActivitySupport.intValue(value["step"]) == previous.step,
+                  ConversationActivitySupport.intValue(value["startedAfterSeq"]) == previous.startedAfterSeq else {
+                handleStreamBaselineFailure("activeAttempt 与先前流身份/游标不符")
+                return
+            }
+        }
+        guard beginAttempt(value, nextIndex: count, restoring: true), let attempt = streamAttempt else {
+            handleStreamBaselineFailure("activeAttempt 无法归属当前轮次")
+            return
+        }
+        streamBaselineFailures = 0
+        if let previous, previous.id == attempt.id { streamAttempt?.restoredReplyID = previous.replyID }
+        for chunk in chunks { applyValidatedChunk(chunk, turn: attempt.turn) }
+        flushLocalStreamBuffers()
+        checkLocalState(after: 15)
+    }
+
+    internal func applyStream(_ frame: JSONObject) {
+        guard let revision = ConversationActivitySupport.intValue(frame["revision"]),
+              revision > assistantRevision else { return }
+        guard revision == assistantRevision + 1, let id = frame["attemptId"] as? String else {
+            scheduleReconnect()
+            return
+        }
+        let type = frame["type"] as? String
+        if type == "start" {
+            guard beginAttempt(frame, nextIndex: 0, restoring: false) else {
+                scheduleReconnect()
+                return
+            }
+            assistantRevision = revision
+            checkLocalState(after: 15)
+            refreshLocalSending()
+            return
+        }
+        guard let attempt = streamAttempt else {
+            // 开场已包含落盘，或监听晚于 start。跳过无法归属的后缀，仍保持连接 revision 连续。
+            assistantRevision = revision
+            return
+        }
+        // turn/end 先到且保留 staged 等待结算时，localRun.turn/step 已复位，仍允许尾帧 end 完成正常结算。
+        guard attempt.id == id,
+              localRun.turn == attempt.turn || localRun.closedThrough >= attempt.turn
+                || localRun.inactiveThrough >= attempt.turn,
+              localRun.step == nil || localRun.step == attempt.step,
+              attempt.committed == nil else { return }
+        guard ConversationActivitySupport.intValue(frame["index"]) == attempt.nextIndex,
+              frame["turn"] == nil || ConversationActivitySupport.intValue(frame["turn"]) == attempt.turn,
+              frame["step"] == nil || ConversationActivitySupport.intValue(frame["step"]) == attempt.step else {
+            scheduleReconnect()
+            return
+        }
+        if type == "chunk", let chunk = frame["chunk"] as? JSONObject {
+            assistantRevision = revision
+            streamAttempt?.nextIndex += 1
+            applyValidatedChunk(chunk, turn: attempt.turn)
+            return
+        }
+        guard type == "end", let outcome = frame["outcome"] as? JSONObject else {
+            scheduleReconnect()
+            return
+        }
+        if outcome["kind"] as? String == "abandoned" {
+            assistantRevision = revision
+            abandonStreamAttempt()
+            if attempt.staged != nil { scheduleReconnect() }
+            return
+        }
+        guard outcome["kind"] as? String == "committed",
+              let seq = ConversationActivitySupport.intValue(outcome["seq"]), seq > attempt.startedAfterSeq,
+              let eventType = outcome["eventType"] as? String,
+              eventType == "assistant/message" || eventType == "assistant/attempt" else {
+            handleSettlementMismatch("stream end outcome 字段不符")
+            return
+        }
+        assistantRevision = revision
+        streamAttempt?.committed = (seq, eventType)
+        settleAssistantIfReady()
+    }
+
+    internal func isStagedSettlement(_ event: JSONObject) -> Bool {
+        guard let staged = streamAttempt?.staged else { return false }
+        return Self.eventSeq(staged) == Self.eventSeq(event)
+    }
+
+    /// 落盘和 end 走两路。只有二者都到且 seq/type 对齐才允许接管此 attempt 的气泡。
+    private func settleAssistantIfReady() {
+        guard let attempt = streamAttempt else { return }
+        guard let event = attempt.staged, let commit = attempt.committed else {
+            armSettlementTimeout(for: attempt)
+            return
+        }
+        guard attempt.matches(event), Self.eventSeq(event) == commit.seq,
+              event["type"] as? String == commit.type else {
+            handleSettlementMismatch("落盘事件与 stream end 的 seq/type 不一致")
+            return
+        }
+        if commit.type == "assistant/attempt" {
+            abandonStreamAttempt()
+            settlementReconnectCount = 0
+            refreshLocalSending()
+        } else {
+            commitStagedAssistant(attempt, event: event)
+        }
+    }
+
+    internal func receiveDurableEvent(_ event: JSONObject) {
+        guard let seq = Self.eventSeq(event), let type = event["type"] as? String else { return }
+        if seq <= localCursor {
+            // 已结束轮的迟到回显仍可补齐映射；其它迟到事件不能再次推进过程状态。
+            guard type == "user/message", let data = event["data"] as? JSONObject,
+                  let source = data["source"] as? JSONObject, let id = source["rpcId"] as? String,
+                  promptLedger[id]?.echoed == false, !historyEvents.contains(where: { Self.eventSeq($0) == seq }) else { return }
+            let index = historyEvents.firstIndex { (Self.eventSeq($0) ?? -1) > seq } ?? historyEvents.endIndex
+            historyEvents.insert(event, at: index)
+            rebuildHistoryEventIndexes()
+            applyUserMessage(data, seq: seq, fromSnapshot: false)
+            return
+        }
+        if type == "turn/start" || type == "turn/end" {
+            guard observeLocalBoundary(event, replay: false) else { return }
+        } else if type == "step/start" {
+            observeLocalBoundary(event, replay: false)
+        }
+        appendLiveHistoryEvent(event)
+        if type == "assistant/message" || type == "assistant/attempt", let attempt = streamAttempt {
+            guard attempt.matches(event), attempt.staged == nil else {
+                // 不相关的持久化记录不得触碰当前流的气泡和过程索引；冲突走有界重开而非无限重连。
+                handleSettlementMismatch("持久化 assistant 事件与当前流 attempt 冲突")
+                return
+            }
+            streamAttempt?.staged = event
+            settleAssistantIfReady()
+            return
+        }
+        applyEvent(event, fromSnapshot: false)
+    }
+
+    private func applyValidatedChunk(_ chunk: JSONObject, turn: Int) {
         let chunkType = chunk["type"] as? String ?? ""
         if chunkType == "reasoning-delta" {
             if let delta = chunk["text"] as? String, !delta.isEmpty {
@@ -37,7 +400,6 @@ extension ConversationStore {
             return
         }
         guard chunkType == "text-delta", let delta = chunk["text"] as? String, !delta.isEmpty else { return }
-        let turn = ConversationActivitySupport.intValue(frame["turn"]) ?? activeProcessTurn
         // 推理必须先于正文落定：否则 finish 之后回放推理会把已 ok 的思考步复活为 running。
         flushLocalReasoningDeltas()
         finishLocalStreamingReasoning()
@@ -104,21 +466,17 @@ extension ConversationStore {
         pendingLocalStreamText = ""
         pendingLocalStreamTurn = nil
         pendingLocalStreamTarget = nil
-        if let target, let index = messages.firstIndex(where: { $0.id == target }) {
+        guard let attempt = streamAttempt, attempt.turn == turn, attempt.replyID == target else { return }
+        if let target {
+            guard target == liveAssistantId, let index = messages.firstIndex(where: { $0.id == target }),
+                  messages[index].turn == turn, messages[index].sourceSeq == nil else { return }
             messages[index].text += text
-            if messages[index].turn == nil { messages[index].turn = turn }
             recordOfficialLiveReplyOrder(target)
             return
         }
-        if let live = liveAssistantId, let index = messages.firstIndex(where: { $0.id == live }) {
-            messages[index].text += text
-            if messages[index].turn == nil { messages[index].turn = turn }
-            recordOfficialLiveReplyOrder(live)
-            return
-        }
-        // 仅当缓冲开始时就没有 live 气泡（首字未落定）才新建；target 丢失说明已被权威落定/清理取代。
-        guard target == nil, liveAssistantId == nil else { return }
-        let message = ChatMessage(role: .assistant, text: text, turn: turn)
+        guard liveAssistantId == nil else { return }
+        let message = ChatMessage(role: .assistant, text: text, id: attempt.restoredReplyID ?? UUID(), turn: turn)
+        streamAttempt?.replyID = message.id
         liveAssistantId = message.id
         messages.append(message)
         recordOfficialLiveReplyOrder(message.id)
@@ -149,7 +507,7 @@ extension ConversationStore {
         if changed { saveProcessGroup(group, turn: turn) }
     }
 
-    internal func applyEvent(_ event: JSONObject, fromSnapshot: Bool) {
+    internal func applyEvent(_ event: JSONObject, fromSnapshot: Bool, settlementID: UUID? = nil) {
         // 任何权威事件（assistant/message 落定、turn/start、turn/end、user/message 回显等）处理前
         // 先落定缓冲：保证不丢字、footer/落定替换看到完整正文、用户气泡顺序不漂移。
         flushLocalStreamBuffers()
@@ -161,40 +519,21 @@ extension ConversationStore {
                 fileAccumulator(for: turnNumber.intValue).complete = true
             }
             if fromSnapshot {
-                resetActivity(at: eventDate(event))
+                activityItems = []
+                activityIndexByCallId = [:]
+                reasoningIndex = nil
             } else {
-                // 排队/插话被接受后，官方开始下一轮时恢复“生成中”并把最早一条待落位消息放进对话。
-                isSending = true
                 liveAssistantId = nil
-                let materialized = sessionId.map {
-                    materializePendingBusySend(for: $0, turn: (data["turn"] as? NSNumber)?.intValue)
-                } ?? false
-                if turnStartedAt == nil || materialized { resetActivity() }
+                if turnStartedAt == nil || turnEndedAt != nil { resetActivity(at: eventDate(event)) }
+            }
+        case "agent/inbox/spliced":
+            if !fromSnapshot, let seq = Self.eventSeq(event) {
+                observeLocalInbox(data, seq: seq)
+                refreshLocalSending()
+                checkLocalState(after: 1)
             }
         case "user/message":
-            guard let source = data["source"] as? JSONObject, source["kind"] as? String == "user" else { break }
-            if fromSnapshot {
-                let seq = Self.eventSeq(event)
-                let stableID = seq.map { stableHistoryMessageID(for: $0) } ?? UUID()
-                let turn = (data["turn"] as? NSNumber)?.intValue
-                if let message = parseUserMessageEvent(data, messageID: stableID, sourceSeq: seq, turn: turn) {
-                    messages.append(message)
-                    if let seq { historyMessageIDs[seq] = message.id }
-                }
-            } else if let sid = sessionId, pendingBusySends.contains(where: { $0.sessionID == sid }) {
-                // 繁忙发送已接受：用本地内容落位（保留本地图片数据），不依赖事件里的附件读取。
-                _ = materializePendingBusySend(for: sid,
-                                               sourceSeq: Self.eventSeq(event),
-                                               turn: (data["turn"] as? NSNumber)?.intValue)
-            } else if let seq = Self.eventSeq(event) {
-                // 普通发送的本地乐观气泡已在 messages 中：把官方回显的 seq 绑定到它，重建时复用该 UUID。
-                let echoedText = textBlocks(data["content"])
-                if let index = messages.lastIndex(where: { $0.role == .user && $0.sourceSeq == nil && $0.text == echoedText }) {
-                    messages[index].sourceSeq = seq
-                    messages[index].turn = (data["turn"] as? NSNumber)?.intValue ?? activeProcessTurn
-                    historyMessageIDs[seq] = messages[index].id
-                }
-            }
+            applyUserMessage(data, seq: Self.eventSeq(event), fromSnapshot: fromSnapshot)
         case "assistant/message":
             let message = data["message"] as? JSONObject ?? [:]
             let text = textBlocks(message["content"])
@@ -209,16 +548,21 @@ extension ConversationStore {
             var assistantMessageID: UUID?
             let assistantTurn = (data["turn"] as? NSNumber)?.intValue
             if !text.isEmpty {
-                if let live = liveAssistantId, let index = messages.firstIndex(where: { $0.id == live }) {
+                let seq = Self.eventSeq(event)
+                if let live = settlementID, let index = messages.firstIndex(where: { $0.id == live }),
+                   messages[index].turn == assistantTurn, messages[index].sourceSeq == nil {
                     messages[index].text = text
                     if messages[index].turn == nil { messages[index].turn = assistantTurn ?? activeProcessTurn }
-                    if let seq = Self.eventSeq(event) {
+                    if let seq {
                         messages[index].sourceSeq = seq
                         historyMessageIDs[seq] = live
                     }
                     assistantMessageID = live
+                } else if let seq, let existing = messages.firstIndex(where: { $0.sourceSeq == seq }) {
+                    // 同一持久化 seq 重放/迟到只更新原气泡，绝不重复追加。
+                    messages[existing].text = text
+                    assistantMessageID = messages[existing].id
                 } else {
-                    let seq = Self.eventSeq(event)
                     let stableID = seq.map { stableHistoryMessageID(for: $0) } ?? UUID()
                     let appended = ChatMessage(role: .assistant,
                                                text: text,
@@ -229,7 +573,6 @@ extension ConversationStore {
                     if let seq { historyMessageIDs[seq] = appended.id }
                     assistantMessageID = appended.id
                 }
-                liveAssistantId = nil
             }
             if let turnNumber = data["turn"] as? NSNumber {
                 let turn = turnNumber.intValue
@@ -241,6 +584,10 @@ extension ConversationStore {
                     totals.cacheRead += integerValue(usage["cacheReadTokens"])
                     totals.cacheWrite += integerValue(usage["cacheWriteTokens"])
                     turnUsage[turn] = totals
+                }
+                if turnEndDates[turn] != nil {
+                    applyTurnTailMetadata(turn)
+                    applyPresentedFiles(turn: turn)
                 }
             }
             if !fromSnapshot { scheduleStatsRefresh() }
@@ -267,25 +614,20 @@ extension ConversationStore {
         case "step/end":
             if !fromSnapshot { scheduleStatsRefresh() }
         case "turn/end":
-            isSending = false
-            pendingApproval = nil
-            turnEndedAt = fromSnapshot ? eventDate(event) : Date()
-            let reason = data["reason"] as? JSONObject
-            let kind = reason?["kind"] as? String ?? "unknown"
-            lastTurnFailed = kind != "completed"
-            if kind != "completed", !fromSnapshot {
-                let error = reason?["error"] as? JSONObject
-                errorText = error?["message"] as? String ?? "本轮未正常完成（\(kind)）"
+            if !fromSnapshot, ordinaryRequestID == nil {
+                turnEndedAt = Date()
+                let reason = data["reason"] as? JSONObject
+                let kind = reason?["kind"] as? String ?? "unknown"
+                lastTurnFailed = kind != "completed"
+                if kind != "completed" {
+                    let error = reason?["error"] as? JSONObject
+                    errorText = error?["message"] as? String ?? "本轮未正常完成（\(kind)）"
+                }
             }
             if let turnNumber = data["turn"] as? NSNumber {
                 let turn = turnNumber.intValue
-                if let messageID = lastAssistantByTurn[turn],
-                   let index = messages.firstIndex(where: { $0.id == messageID }) {
-                    let total = turnUsage[turn]?.total ?? 0
-                    messages[index].footer = TurnUsageFooter(totalTokens: total, time: eventDate(event))
-                    messages[index].isTurnTail = true
-                    messages[index].changedFiles = finalizedChangedFiles(for: turn)
-                }
+                turnEndDates[turn] = eventDate(event)
+                applyTurnTailMetadata(turn)
             } else if let index = messages.lastIndex(where: { $0.role == .assistant && !$0.text.isEmpty }) {
                 // 旧快照缺失 turn 号时仍按 turn/end 收口最后一条助手回复，避免复制/时间入口消失。
                 messages[index].isTurnTail = true
@@ -294,12 +636,6 @@ extension ConversationStore {
                 }
             }
             if !fromSnapshot { scheduleStatsRefresh() }
-            if !fromSnapshot, let sid = sessionId, pendingBusySends.contains(where: { $0.sessionID == sid }) {
-                Task { [weak self] in
-                    try? await Task.sleep(for: .seconds(1.0))
-                    await self?.reconcilePendingBusySends(sessionID: sid)
-                }
-            }
         case "permission/preset":
             if let preset = data["preset"] as? String, !preset.isEmpty { currentPermission = preset }
         case "sandbox/mode", "approval/policy":
@@ -363,19 +699,39 @@ extension ConversationStore {
                            turn: turn)
     }
 
-    /// 一轮结束后若仍有已接受的繁忙发送待落位，稍后读官方 `session/state`：
-    /// 若既非 running 且 queue 为空（事件缺失但回执已接受），把待落位条目落位到对话流；否则继续等待 live turn/start。
-    private func reconcilePendingBusySends(sessionID: String) async {
-        guard let client, pendingBusySends.contains(where: { $0.sessionID == sessionID }) else { return }
-        do {
-            let value = try await client.call("session/state", args: ["request": ["sessionId": sessionID]]) as? JSONObject
-            let running = (value?["running"] as? Bool) ?? false
-            let queue = value?["queue"] as? [JSONObject] ?? []
-            if !running, queue.isEmpty {
-                while materializePendingBusySend(for: sessionID) {}
+    /// 同一 rpcId 始终复用同一个 UUID。旧日志无 rpcId 时仅按持久化 seq 识别。
+    private func applyUserMessage(_ data: JSONObject, seq: Int?, fromSnapshot: Bool) {
+        guard let source = data["source"] as? JSONObject, source["kind"] as? String == "user" else { return }
+        let id = source["rpcId"] as? String
+        let local = id.flatMap { promptLedger[$0] }
+        let explicitTurn = ConversationActivitySupport.intValue(data["turn"])
+        // 无显式 turn 时按 seq 所在 turn/start..turn/end 区间归属，避免把提前到达的回显错挂到当前轮。
+        let intervalTurn = turnIntervalOwner(forSeq: seq, explicit: explicitTurn)
+        let fallbackTurn = local == nil && fromSnapshot ? activeProcessTurn : nil
+        let turn = intervalTurn ?? local?.turn ?? fallbackTurn
+        var message: ChatMessage
+        if let local {
+            message = local.message
+            message.turn = turn
+            message.sourceSeq = seq
+            if !fromSnapshot {
+                observePromptEcho(local.scope.requestID, seq: seq, turn: turn)
+                refreshLocalSending()
+                if !local.ended { checkLocalState(after: 1) }
             }
-        } catch {
-            // 保留待落位条目，等待官方事件或下一次结束再核对。
+        } else {
+            let stableID = seq.map { stableHistoryMessageID(for: $0) } ?? UUID()
+            guard let parsed = parseUserMessageEvent(data, messageID: stableID, sourceSeq: seq, turn: turn) else { return }
+            message = parsed
+        }
+        if let seq { historyMessageIDs[seq] = message.id }
+        if local != nil, let index = messages.lastIndex(where: { $0.id == message.id }) {
+            if messages[index].sourceSeq == nil { messages[index] = message }
+        } else if fromSnapshot {
+            messages.append(message)
+        } else {
+            insertLocalUserMessage(message)
+            if !message.images.isEmpty, let sessionId { loadMissingAttachments(sessionID: sessionId) }
         }
     }
 

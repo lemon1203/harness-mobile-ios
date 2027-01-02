@@ -4,15 +4,12 @@ import UIKit
 
 /// 一次远程忙时发送（queue/steer）的本地快照：只属于本次请求，不共享 activeRestore* / pendingRetry 等普通发送状态。
 private struct RemoteBusySendContext {
-    let clientMessageId: String
+    let request: RemoteChatDraftStore.Submission
     let text: String
     let mode: BusyEnterMode
-    let draftKey: String
-    let draftTextSnapshot: String
-    let draftImageSnapshot: [PendingImageAttachment]
-    let restoreText: String
-    let restoreImages: [PendingImageAttachment]
-    let files: [PendingFileAttachment]
+    var clientMessageId: String { request.clientMessageId }
+    var files: [PendingFileAttachment] { request.content.files }
+    var restoreImages: [PendingImageAttachment] { request.content.images }
     let localImages: [ChatImageAttachment]
     /// 发送开始前已知的最大 seq：对账时只认基线之后到达的新用户消息（避免同文旧消息误删待发条）。
     let baselineSeq: Int
@@ -59,9 +56,7 @@ extension RemoteConversationStore {
         objectWillChange.send()
         let removed = draftStore.files(for: resolvedKey).first { $0.id == id }
         draftStore.removeFile(id: id, for: resolvedKey)
-        if let url = removed?.localFileURL {
-            try? FileManager.default.removeItem(at: url)
-        }
+        if let removed { cleanupStagedFiles([removed]) }
     }
 
     func clearDraft(for key: String?) {
@@ -72,12 +67,6 @@ extension RemoteConversationStore {
         cleanupStagedFiles(files)
     }
 
-    /// 发送开始清空草稿时保留已快照的本地暂存副本；上传成功/失败恢复后再决定清理或回填。
-    private func clearDraftKeepingStagedFiles(for key: String?) {
-        objectWillChange.send()
-        draftStore.clear(for: key ?? currentDraftKey)
-    }
-
     func noteDraftFocus(for key: String) {
         draftStore.noteFocus(for: key)
     }
@@ -86,13 +75,15 @@ extension RemoteConversationStore {
         draftStore.consumeFocus(for: key)
     }
 
-    private func restoreDraftIfEmpty(_ text: String, images: [PendingImageAttachment] = []) {
-        let files = activeRestoreFiles
-        guard !text.isEmpty || !images.isEmpty || !files.isEmpty else { return }
-        objectWillChange.send()
-        draftStore.restoreIfEmpty(text: text, images: images, files: files, for: currentDraftKey)
-        if !files.isEmpty {
-            draftStore.appendFilesIfMissing(files, for: currentDraftKey)
+    /// Lifecycle.cancel() 也走这里。任务尚未调度或上传还未响应时，同步回填后才能释放文件。
+    @MainActor
+    struct PendingSendTask {
+        let task: Task<Void, Never>
+        let rollback: @MainActor () -> Void
+
+        func cancel() {
+            task.cancel()
+            rollback()
         }
     }
 
@@ -135,7 +126,7 @@ extension RemoteConversationStore {
         if isSending || activeSendClientMessageID != nil {
             // 生成中：仅带 busyMode 且能力位允许时走远程忙时发送；否则保持原语义（直接忽略）。
             if let mode = busyMode, capabilities.supportsBusySend {
-                sendWhileBusy(text: text, images: images, files: draftFileSnapshot, draftKey: draftKey, mode: mode)
+                sendWhileBusy(text: text, images: images, draftKey: draftKey, mode: mode)
             }
             return
         }
@@ -156,54 +147,47 @@ extension RemoteConversationStore {
         } else {
             clientMessageId = UUID().uuidString.lowercased()
         }
-        pendingRetry = nil
-
-        let draftTextSnapshot = draftStore.text(for: draftKey)
-        let draftImageSnapshot = draftStore.images(for: draftKey)
-        let hadDraft = !draftTextSnapshot.isEmpty
-            || !draftImageSnapshot.isEmpty
-            || !draftFileSnapshot.isEmpty
-        let restoreText = draftTextSnapshot.isEmpty ? text : draftTextSnapshot
-        let restoreImages = draftImageSnapshot.isEmpty
-            ? images.enumerated().map { index, data in
-                PendingImageAttachment(data: data,
-                                       mediaType: "image/jpeg",
-                                       name: "photo-\(index + 1).jpg")
-            }
-            : draftImageSnapshot
-        let restoreFiles = draftFileSnapshot
-        if hadDraft { clearDraftKeepingStagedFiles(for: draftKey) }
-
+        guard let request = draftStore.begin(clientMessageId: clientMessageId, key: draftKey,
+                                             text: text, images: images, busy: false) else {
+            setActionError("上一条发送仍在处理中，请稍候。")
+            return
+        }
+        clearPendingRetry()
+        let restoreImages = request.content.images
+        let restoreFiles = request.content.files
         let localImages = restoreImages.map {
             ChatImageAttachment.local(data: $0.data, name: $0.name, mediaType: $0.mediaType)
         }
         localSentImagesByClientID[clientMessageId] = localImages
         remapHistoryUserItems(clientMessageID: clientMessageId)
-        let optimistic = OptimisticSend(clientMessageId: clientMessageId,
-                                        text: text,
-                                         message: ChatMessage(role: .user,
-                                                              text: optimisticDisplayText(text, files: restoreFiles),
-                                                              imageAttachments: localImages,
-                                                              id: UUID(),
-                                                              sourceSeq: nil),
-                                        restoreImages: restoreImages)
+        let sendBoundary = max(streamCursor, history.lastSeq)
+        let message = ChatMessage(role: .user, text: optimisticDisplayText(text, files: restoreFiles),
+                                  imageAttachments: localImages, id: UUID(), sourceSeq: nil)
+        let optimistic = OptimisticSend(clientMessageId: clientMessageId, text: text, message: message,
+                                        boundarySeq: sendBoundary)
         optimisticSends.append(optimistic)
         activeSendClientMessageID = clientMessageId
-        activeRestoreSnapshot = (clientMessageId, restoreText, restoreImages)
+        activeRestoreSnapshot = request
         activeRestoreFiles = restoreFiles
         didHandOffActiveSend = false
-        sendTask?.cancel()
-        sendTask = Task { @MainActor [weak self] in
-            await self?.performSend(text: text,
-                                    images: images,
-                                    files: restoreFiles,
-                                    clientMessageId: clientMessageId,
-                                    restoreText: restoreText,
-                                    restoreImages: restoreImages)
-            guard let self, self.activeSendClientMessageID == clientMessageId else { return }
-            self.sendTask = nil
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.performSend(text: text, images: images, request: request)
+            if self.activeRestoreSnapshot?.attempt == request.attempt { self.sendTask = nil }
+        }
+        sendTask = PendingSendTask(task: task) { [weak self] in
+            guard let self, !self.didHandOffActiveSend,
+                  self.activeRestoreSnapshot?.attempt == request.attempt else { return }
+            self.failPendingSend(request, errorMessage: "已取消发送，草稿已恢复。", keepRetryID: false)
+            self.transientErrorText = nil
+            self.streamNoticeText = nil
         }
         clearLiveActivityForNewSendIfNeeded()
+        replyBoundarySeq = sendBoundary
+        latestTurnEventSeq = replyBoundarySeq
+        officialLiveTimeline = nil
+        lastLiveAssistantID = nil
+        currentTurnFinalAssistantID = nil
         isSending = true
         lastTurnFailed = false
         turnStartedAt = nil
@@ -224,13 +208,19 @@ extension RemoteConversationStore {
         transientErrorText = message
     }
 
-    private func performSend(text: String,
-                             images: [Data],
-                             files: [PendingFileAttachment],
-                             clientMessageId: String,
-                             restoreText: String,
-                             restoreImages: [PendingImageAttachment]) async {
+    private func performSend(text: String, images: [Data], request: RemoteChatDraftStore.Submission) async {
+        let clientMessageId = request.clientMessageId
+        let files = request.content.files
+        let restoreImages = request.content.images
+        var handedOff = false
+        defer {
+            // 失败/本地取消已原子回填。回声或历史先确认时，HTTP 收尾也只释放本次引用。
+            if !isPendingSend(clientMessageId) { draftStore.finish(request, accepted: true) }
+            cleanupStagedFiles(files)
+            if activeRestoreSnapshot?.attempt == request.attempt { activeRestoreFiles = [] }
+        }
         do {
+            try Task.checkCancellation()
             let client = try makeClient()
             let outboundImages = try await prepareOutboundImages(images,
                                                                  client: client,
@@ -239,8 +229,15 @@ extension RemoteConversationStore {
             let uploadedFiles = try await prepareOutboundFiles(files,
                                                                client: client,
                                                                sessionID: sessionID)
+            try Task.checkCancellation()
             guard isPendingSend(clientMessageId) else { return }
+            guard activeRestoreSnapshot?.attempt == request.attempt else {
+                // 上传期间运行态已被权威快照替换，未投递的旧请求不能误发到新轮。
+                failPendingSend(request, errorMessage: "已取消发送，草稿已恢复。", keepRetryID: false)
+                return
+            }
             // 图片/文件已上传完成、即将投递 prompt：此后取消走 stopSession，而不是本地撤回。
+            handedOff = true
             didHandOffActiveSend = true
             let sendText = composedRemotePromptText(text, files: uploadedFiles)
             let reply = try await client.sendMessage(sessionId: sessionID,
@@ -249,32 +246,24 @@ extension RemoteConversationStore {
                                                      clientMessageId: clientMessageId,
                                                      images: outboundImages)
             if (reply["handledAs"] as? String) == "command" {
-                cleanupStagedFiles(files)
-                activeRestoreFiles = []
-                handleCommandAccepted(clientMessageId: clientMessageId)
+                draftStore.finish(request, accepted: true)
+                handleCommandAccepted(request)
                 return
             }
             guard (reply["accepted"] as? Bool) == true else { throw AIHubDirectError.invalidResponse }
-            cleanupStagedFiles(files)
-            activeRestoreFiles = []
-            guard isPendingSend(clientMessageId) else { return }
+            draftStore.finish(request, accepted: true)
+            guard activeRestoreSnapshot?.attempt == request.attempt else { return }
             // 已受理：保留乐观行/保持 isSending，等待 user/message → assistant/chunk → turn/end。
             transientErrorText = nil
             streamNoticeText = nil
         } catch {
-            guard isPendingSend(clientMessageId) else { return }
-            if !didHandOffActiveSend && (!images.isEmpty || !files.isEmpty) {
-                handleImageUploadFailure(error,
-                                         clientMessageId: clientMessageId,
-                                         restoreText: restoreText,
-                                         restoreImages: restoreImages)
+            // cancel() 已同步结算，不能让旧任务碰到复用同一 clientMessageId 的重试。
+            guard !Task.isCancelled, isPendingSend(clientMessageId) else { return }
+            if !handedOff && (!images.isEmpty || !files.isEmpty) {
+                handleImageUploadFailure(error, request: request)
                 return
             }
-            await handleSendFailure(error,
-                                    text: text,
-                                    clientMessageId: clientMessageId,
-                                    restoreText: restoreText,
-                                    restoreImages: restoreImages)
+            await handleSendFailure(error, request: request)
         }
     }
 
@@ -380,7 +369,21 @@ extension RemoteConversationStore {
     }
 
     internal func cleanupStagedFiles(_ files: [PendingFileAttachment]) {
-        Self.cleanupDraftStagedFiles(files)
+        let unreferenced = draftStore.unreferenced(files)
+        guard !unreferenced.isEmpty else { return }
+        // 失败重试快照也持有暂存副本引用：它存在时不得删除（draftStore 只覆盖草稿与在途 submission）。
+        let retained = Set((pendingRetry?.files ?? []).compactMap(\.localFileURL))
+        Self.cleanupDraftStagedFiles(unreferenced.filter { file in
+            guard let url = file.localFileURL else { return false }
+            return !retained.contains(url)
+        })
+    }
+
+    /// 集中清理 pendingRetry：先取出 files 再置 nil（didSet 同步 externalRetainer），最后清理无引用暂存副本。
+    internal func clearPendingRetry() {
+        guard let retry = pendingRetry else { return }
+        pendingRetry = nil
+        cleanupStagedFiles(retry.files)
     }
 
     /// 与既有会话发送共用的暂存副本清理，供远程新建草稿成功后复用。
@@ -392,24 +395,19 @@ extension RemoteConversationStore {
     }
 
     /// 上传发生在 prompt 投递之前：不清能力位，恢复文字+图片+文件草稿并报真实中文原因。
-    private func handleImageUploadFailure(_ error: Error,
-                                          clientMessageId: String,
-                                          restoreText: String,
-                                          restoreImages: [PendingImageAttachment]) {
+    private func handleImageUploadFailure(_ error: Error, request: RemoteChatDraftStore.Submission) {
         let isPermission = (error as? AIHubDirectError).map { hub in
             if case .permissionDenied = hub { return true }
             if case .http(let status, _, _, _) = hub { return status == 403 }
             return false
         } ?? false
-        let attachmentLabel = activeRestoreFiles.isEmpty ? "图片" : "附件"
-        let retained = activeRestoreFiles.isEmpty ? "文字和图片草稿已保留。" : "文字、图片和文件草稿已保留。"
+        let attachmentLabel = request.content.files.isEmpty ? "图片" : "附件"
+        let retained = request.content.files.isEmpty ? "文字和图片草稿已保留。" : "文字、图片和文件草稿已保留。"
         let message = isPermission
             ? "无法发送\(attachmentLabel)：当前电脑端未授予文件传输（transfer）权限，\(retained)"
             : "\(attachmentLabel)上传失败：\(Self.cleanDetail(errorMessage(of: error)))，草稿已保留。"
         appendDiagnostic("image upload failed \(diagnosticErrorSummary(error))")
-        failPendingSend(clientMessageId: clientMessageId,
-                        restoreText: restoreText,
-                        restoreImages: restoreImages,
+        failPendingSend(request,
                         errorMessage: message,
                         keepRetryID: false)
     }
@@ -420,15 +418,19 @@ extension RemoteConversationStore {
         return detail.hasSuffix("。") ? String(detail.dropLast()) : detail
     }
 
-    private func handleCommandAccepted(clientMessageId: String) {
+    private func handleCommandAccepted(_ request: RemoteChatDraftStore.Submission) {
+        let clientMessageId = request.clientMessageId
         guard let index = optimisticSends.firstIndex(where: { $0.clientMessageId == clientMessageId }) else { return }
         optimisticSends.remove(at: index)
-        if activeSendClientMessageID == clientMessageId { activeSendClientMessageID = nil }
-        if pendingRetry?.clientMessageId == clientMessageId { pendingRetry = nil }
-        if activeRestoreSnapshot?.clientMessageId == clientMessageId { activeRestoreSnapshot = nil }
+        guard activeRestoreSnapshot?.attempt == request.attempt else { return }
+        activeSendClientMessageID = nil
+        if pendingRetry?.clientMessageId == clientMessageId { clearPendingRetry() }
+        activeRestoreSnapshot = nil
         activeRestoreFiles = []
-        if sendTask != nil { sendTask = nil }
+        sendTask = nil
         didHandOffActiveSend = false
+        guard streamingDraftTurn == nil, rawLiveActivityGroup == nil, turnStartedAt == nil,
+              streamingReply == nil else { return }
         isSending = false
         resetStreamingDraftText()
         streamingDraftMessageID = nil
@@ -437,88 +439,56 @@ extension RemoteConversationStore {
         setActionError("已作为电脑端命令处理（当前远程输入暂不显示命令输出）。")
     }
 
-    private func handleSendFailure(_ error: Error,
-                                   text: String,
-                                   clientMessageId: String,
-                                   restoreText: String,
-                                   restoreImages: [PendingImageAttachment]) async {
+    private func handleSendFailure(_ error: Error, request: RemoteChatDraftStore.Submission) async {
         guard let hub = error as? AIHubDirectError else {
-            await resolveUncertainSend(error: error,
-                                       clientMessageId: clientMessageId,
-                                       restoreText: restoreText,
-                                       restoreImages: restoreImages)
+            await resolveUncertainSend(error: error, request: request)
             return
         }
         switch hub {
         case .http(let status, let code, _, _):
             if status == 403 {
                 downgradeToReadOnly()
-                failPendingSend(clientMessageId: clientMessageId,
-                                restoreText: restoreText,
-                                restoreImages: restoreImages,
+                failPendingSend(request,
                                 errorMessage: "发送被拒绝：\(hub.localizedDescription)",
                                 keepRetryID: false)
             } else if status == 404 || code == "session-not-found" {
-                failPendingSend(clientMessageId: clientMessageId,
-                                restoreText: restoreText,
-                                restoreImages: restoreImages,
+                failPendingSend(request,
                                 errorMessage: "会话不存在或已在电脑端删除，无法发送。",
                                 keepRetryID: false)
             } else if status >= 500 {
-                await resolveUncertainSend(error: hub,
-                                           clientMessageId: clientMessageId,
-                                           restoreText: restoreText,
-                                           restoreImages: restoreImages)
+                await resolveUncertainSend(error: hub, request: request)
             } else {
-                failPendingSend(clientMessageId: clientMessageId,
-                                restoreText: restoreText,
-                                restoreImages: restoreImages,
+                failPendingSend(request,
                                 errorMessage: "发送失败：\(hub.localizedDescription)",
                                 keepRetryID: false)
             }
         case .permissionDenied:
             downgradeToReadOnly()
-            failPendingSend(clientMessageId: clientMessageId,
-                            restoreText: restoreText,
-                            restoreImages: restoreImages,
+            failPendingSend(request,
                             errorMessage: "发送被拒绝：\(hub.localizedDescription)",
                             keepRetryID: false)
         case .outsideAllowed, .sessionActive:
-            failPendingSend(clientMessageId: clientMessageId,
-                            restoreText: restoreText,
-                            restoreImages: restoreImages,
+            failPendingSend(request,
                             errorMessage: "发送失败：\(hub.localizedDescription)",
                             keepRetryID: false)
         case .network, .invalidResponse, .invalidTicket:
-            await resolveUncertainSend(error: hub,
-                                       clientMessageId: clientMessageId,
-                                       restoreText: restoreText,
-                                       restoreImages: restoreImages)
+            await resolveUncertainSend(error: hub, request: request)
         case .decryptionFailed, .unsupportedCompression:
             // 服务端已响应但客户端无法解码：结果不明，先确认投递状态再决定恢复草稿/保留等待。
-            await resolveUncertainSend(error: hub,
-                                       clientMessageId: clientMessageId,
-                                       restoreText: restoreText,
-                                       restoreImages: restoreImages)
+            await resolveUncertainSend(error: hub, request: request)
         case .rateLimited:
-            failPendingSend(clientMessageId: clientMessageId,
-                            restoreText: restoreText,
-                            restoreImages: restoreImages,
+            failPendingSend(request,
                             errorMessage: hub.localizedDescription,
                             keepRetryID: true)
         case .unauthorized, .invalidCredentials, .invalidBaseURL, .invalidRequest:
-            failPendingSend(clientMessageId: clientMessageId,
-                            restoreText: restoreText,
-                            restoreImages: restoreImages,
+            failPendingSend(request,
                             errorMessage: "发送失败：\(hub.localizedDescription)",
                             keepRetryID: false)
         }
     }
 
-    private func resolveUncertainSend(error: Error,
-                                      clientMessageId: String,
-                                      restoreText: String,
-                                      restoreImages: [PendingImageAttachment]) async {
+    private func resolveUncertainSend(error: Error, request: RemoteChatDraftStore.Submission) async {
+        let clientMessageId = request.clientMessageId
         guard isPendingSend(clientMessageId) else { return }
         do {
             let client = try makeClient()
@@ -526,16 +496,14 @@ extension RemoteConversationStore {
             guard isPendingSend(clientMessageId) else { return }
             if (reply["delivered"] as? Bool) == true {
                 // 已送达：保留乐观行与 isSending，等待流/快照补齐真实消息与后续回复。
-                cleanupStagedFiles(activeRestoreFiles)
-                activeRestoreFiles = []
+                draftStore.finish(request, accepted: true)
+                guard activeRestoreSnapshot?.attempt == request.attempt else { return }
                 streamNoticeText = nil
                 if transientErrorText == Self.reconnectNotice { transientErrorText = nil }
                 if streamTask == nil { startStreaming() }
                 return
             }
-            failPendingSend(clientMessageId: clientMessageId,
-                            restoreText: restoreText,
-                            restoreImages: restoreImages,
+            failPendingSend(request,
                             errorMessage: "消息未送达电脑端，已恢复草稿；重试将复用同一请求编号。",
                             keepRetryID: true)
         } catch let deliveryError as AIHubDirectError {
@@ -543,83 +511,70 @@ extension RemoteConversationStore {
             switch deliveryError {
             case .http(let status, let code, _, _):
                 if status == 404 || code == "session-not-found" {
-                    failPendingSend(clientMessageId: clientMessageId,
-                                    restoreText: restoreText,
-                                    restoreImages: restoreImages,
+                    failPendingSend(request,
                                     errorMessage: "会话不存在或已在电脑端删除，无法发送。",
                                     keepRetryID: false)
                 } else if status == 403 {
                     downgradeToReadOnly()
-                    failPendingSend(clientMessageId: clientMessageId,
-                                    restoreText: restoreText,
-                                    restoreImages: restoreImages,
+                    failPendingSend(request,
                                     errorMessage: "无法确认发送结果：\(deliveryError.localizedDescription)",
                                     keepRetryID: true)
                 } else {
-                    failPendingSend(clientMessageId: clientMessageId,
-                                    restoreText: restoreText,
-                                    restoreImages: restoreImages,
+                    failPendingSend(request,
                                     errorMessage: "发送结果尚未确认（\(errorMessage(of: deliveryError))），已恢复草稿；可直接重试，将复用同一请求编号。",
                                     keepRetryID: true)
                 }
             case .permissionDenied:
                 downgradeToReadOnly()
-                failPendingSend(clientMessageId: clientMessageId,
-                                restoreText: restoreText,
-                                restoreImages: restoreImages,
+                failPendingSend(request,
                                 errorMessage: "无法确认发送结果：\(deliveryError.localizedDescription)",
                                 keepRetryID: true)
             case .unauthorized, .invalidCredentials, .invalidBaseURL:
-                failPendingSend(clientMessageId: clientMessageId,
-                                restoreText: restoreText,
-                                restoreImages: restoreImages,
+                failPendingSend(request,
                                 errorMessage: "无法确认发送结果：\(deliveryError.localizedDescription)",
                                 keepRetryID: true)
             default:
-                failPendingSend(clientMessageId: clientMessageId,
-                                restoreText: restoreText,
-                                restoreImages: restoreImages,
+                failPendingSend(request,
                                 errorMessage: "发送结果尚未确认（\(errorMessage(of: deliveryError))），已恢复草稿；可直接重试，将复用同一请求编号。",
                                 keepRetryID: true)
             }
         } catch {
             guard isPendingSend(clientMessageId) else { return }
-            failPendingSend(clientMessageId: clientMessageId,
-                            restoreText: restoreText,
-                            restoreImages: restoreImages,
+            failPendingSend(request,
                             errorMessage: "发送结果尚未确认（\(error.localizedDescription)），已恢复草稿；可直接重试，将复用同一请求编号。",
                             keepRetryID: true)
         }
     }
 
-    private func failPendingSend(clientMessageId: String,
-                                 restoreText: String,
-                                 restoreImages: [PendingImageAttachment],
+    private func failPendingSend(_ request: RemoteChatDraftStore.Submission,
                                  errorMessage: String,
                                  keepRetryID: Bool) {
-        let wasPending = optimisticSends.contains { $0.clientMessageId == clientMessageId }
-            || activeSendClientMessageID == clientMessageId
+        let clientMessageId = request.clientMessageId
+        guard isPendingSend(clientMessageId) else { return }
+        draftStore.finish(request, accepted: false)
         optimisticSends.removeAll { $0.clientMessageId == clientMessageId }
-        if activeSendClientMessageID == clientMessageId { activeSendClientMessageID = nil }
-        if keepRetryID {
-            pendingRetry = PendingRetry(text: restoreText.trimmingCharacters(in: .whitespacesAndNewlines),
-                                        clientMessageId: clientMessageId,
-                                        images: restoreImages.map(\.data),
-                                        files: activeRestoreFiles)
-        } else if pendingRetry?.clientMessageId == clientMessageId {
-            pendingRetry = nil
-        }
         localSentImagesByClientID.removeValue(forKey: clientMessageId)
-        if activeRestoreSnapshot?.clientMessageId == clientMessageId { activeRestoreSnapshot = nil }
-        didHandOffActiveSend = false
-        if sendTask != nil { sendTask = nil }
-        if wasPending {
-            isSending = false
-            resetStreamingDraftText()
-            streamingDraftMessageID = nil
-            streamingDraftTurn = nil
-            hasFinalAssistantForCurrentTurn = false
-            restoreDraftIfEmpty(restoreText, images: restoreImages)
+        // turn/end 先到，HTTP 后失败：恢复旧请求，不撤销新一轮的发送与流式正文。
+        let ownsRuntime = activeRestoreSnapshot?.attempt == request.attempt
+        if keepRetryID, ownsRuntime || (activeSendClientMessageID == nil && pendingRetry == nil) {
+            pendingRetry = PendingRetry(text: request.content.text.trimmingCharacters(in: .whitespacesAndNewlines),
+                                        clientMessageId: clientMessageId,
+                                        images: request.content.images.map(\.data),
+                                        files: request.content.files)
+        }
+        if ownsRuntime {
+            activeSendClientMessageID = nil
+            activeRestoreSnapshot = nil
+            activeRestoreFiles = []
+            didHandOffActiveSend = false
+            sendTask = nil
+            if streamingDraftTurn == nil, rawLiveActivityGroup == nil, turnStartedAt == nil,
+               streamingDraftText.isEmpty, pendingStreamingText.isEmpty {
+                isSending = false
+                resetStreamingDraftText()
+                streamingDraftMessageID = nil
+                hasFinalAssistantForCurrentTurn = false
+            }
         }
         setActionError(errorMessage)
     }
@@ -643,7 +598,6 @@ extension RemoteConversationStore {
     /// 草稿在官方 accepted=true 前保留，受理后按快照精确移除，失败按快照恢复（不覆盖用户新输入）。
     private func sendWhileBusy(text: String,
                                images: [Data],
-                               files: [PendingFileAttachment],
                                draftKey: String,
                                mode: BusyEnterMode) {
         guard capabilities.canSend else {
@@ -656,29 +610,16 @@ extension RemoteConversationStore {
             setActionError("生成中暂不能执行斜杠命令，请先停止或等当前回复完成后再发送。")
             return
         }
+        guard let request = draftStore.begin(clientMessageId: UUID().uuidString.lowercased(),
+                                             key: draftKey, text: text, images: images, busy: true) else {
+            setActionError("上一条发送仍在处理中，请稍候。")
+            return
+        }
         busySendInFlight = true
-        let draftTextSnapshot = draftStore.text(for: draftKey)
-        let draftImageSnapshot = draftStore.images(for: draftKey)
-        let restoreText = draftTextSnapshot.isEmpty ? text : draftTextSnapshot
-        let restoreImages = draftImageSnapshot.isEmpty
-            ? images.enumerated().map { index, data in
-                PendingImageAttachment(data: data,
-                                       mediaType: "image/jpeg",
-                                       name: "photo-\(index + 1).jpg")
-            }
-            : draftImageSnapshot
-        let localImages = restoreImages.map {
+        let localImages = request.content.images.map {
             ChatImageAttachment.local(data: $0.data, name: $0.name, mediaType: $0.mediaType)
         }
-        let context = RemoteBusySendContext(clientMessageId: UUID().uuidString.lowercased(),
-                                            text: text,
-                                            mode: mode,
-                                            draftKey: draftKey,
-                                            draftTextSnapshot: draftTextSnapshot,
-                                            draftImageSnapshot: draftImageSnapshot,
-                                            restoreText: restoreText,
-                                            restoreImages: restoreImages,
-                                            files: files,
+        let context = RemoteBusySendContext(request: request, text: text, mode: mode,
                                             localImages: localImages,
                                             baselineSeq: max(history.lastSeq, liveMessages.compactMap(\.sourceSeq).max() ?? 0))
         // 强持有 self 直到回执落定：页面 pop 后仍能按 accepted 正确消费/失败恢复草稿。
@@ -689,7 +630,9 @@ extension RemoteConversationStore {
     }
 
     private func performBusySend(_ context: RemoteBusySendContext, images: [Data]) async {
+        var handedOff = false
         do {
+            try Task.checkCancellation()
             let client = try makeClient()
             let outboundImages = try await prepareOutboundImages(images,
                                                                  client: client,
@@ -698,6 +641,8 @@ extension RemoteConversationStore {
             let uploadedFiles = try await prepareOutboundFiles(context.files,
                                                                client: client,
                                                                sessionID: sessionID)
+            try Task.checkCancellation()
+            handedOff = true
             let sendText = composedRemotePromptText(context.text, files: uploadedFiles)
             // 仅忙时发送显式下发 mode；普通发送仍由 performSend 走 mode: nil。
             let reply = try await client.sendMessage(sessionId: sessionID,
@@ -712,13 +657,17 @@ extension RemoteConversationStore {
             guard (reply["accepted"] as? Bool) == true else { throw AIHubDirectError.invalidResponse }
             acceptBusySend(context)
         } catch {
-            await handleBusySendFailure(error, context: context)
+            if !handedOff {
+                failBusySend(message: "发送失败：\(errorMessage(of: error))", context: context)
+            } else {
+                await handleBusySendFailure(error, context: context)
+            }
         }
     }
 
     /// 官方已受理：精确移除本次发送的草稿部分、缓存本地图片、记录基线；消息若已落位（极快回显/送达核对）则不挂待发条。
     private func acceptBusySend(_ context: RemoteBusySendContext) {
-        consumeAcceptedBusyDraft(context)
+        draftStore.finish(context.request, accepted: true)
         cleanupStagedFiles(context.files)
         localSentImagesByClientID[context.clientMessageId] = context.localImages
         busySendBaselineSeq[context.clientMessageId] = context.baselineSeq
@@ -753,65 +702,12 @@ extension RemoteConversationStore {
         return false
     }
 
-    /// 把已受理的发送内容从草稿移除：只移除快照里的正文前缀与附件；保留等待回执期间用户新输入/新附件。
-    private func consumeAcceptedBusyDraft(_ context: RemoteBusySendContext) {
-        objectWillChange.send()
-        let key = context.draftKey
-        var currentText = draftStore.text(for: key)
-        if currentText == context.draftTextSnapshot {
-            currentText = ""
-        } else if !context.draftTextSnapshot.isEmpty, currentText.hasPrefix(context.draftTextSnapshot) {
-            currentText = String(currentText.dropFirst(context.draftTextSnapshot.count))
-        }
-        if currentText != draftStore.text(for: key) {
-            draftStore.setText(currentText, for: key)
-        }
-        let sentImageIDs = Set(context.draftImageSnapshot.map(\.id))
-        if !sentImageIDs.isEmpty {
-            for image in draftStore.images(for: key) where sentImageIDs.contains(image.id) {
-                draftStore.removeImage(id: image.id, for: key)
-            }
-        }
-        let sentFileIDs = Set(context.files.map(\.id))
-        if !sentFileIDs.isEmpty {
-            for file in draftStore.files(for: key) where sentFileIDs.contains(file.id) {
-                draftStore.removeFile(id: file.id, for: key)
-            }
-        }
-    }
-
-    /// 失败/拒绝后回填草稿：只补缺失内容，不覆盖用户等待回执期间新输入的文字与附件（对齐本机 restoreFailedDraft）。
-    private func restoreFailedBusyDraft(_ context: RemoteBusySendContext) {
-        guard !context.restoreText.isEmpty || !context.restoreImages.isEmpty || !context.files.isEmpty else { return }
-        objectWillChange.send()
-        let key = context.draftKey
-        if !context.restoreText.isEmpty {
-            let currentText = draftStore.text(for: key)
-            if currentText.isEmpty {
-                draftStore.setText(context.restoreText, for: key)
-            } else if !currentText.hasPrefix(context.restoreText) {
-                let separator = context.restoreText.hasSuffix("\n") ? "" : "\n"
-                draftStore.setText(context.restoreText + separator + currentText, for: key)
-            }
-        }
-        let currentImageIDs = Set(draftStore.images(for: key).map(\.id))
-        let missingImages = context.restoreImages.filter { !currentImageIDs.contains($0.id) }
-        if !missingImages.isEmpty {
-            draftStore.appendImages(missingImages, for: key)
-        }
-        let currentFileIDs = Set(draftStore.files(for: key).map(\.id))
-        let missingFiles = context.files.filter { !currentFileIDs.contains($0.id) }
-        if !missingFiles.isEmpty {
-            draftStore.appendFiles(missingFiles, for: key)
-        }
-    }
-
     /// 忙时发送失败：只撤本次快照/缓存并报真实错误；不动当前回复的 isSending / 流式草稿 / 活动 / activeSend*。
     private func failBusySend(message: String, context: RemoteBusySendContext) {
         busySendBaselineSeq.removeValue(forKey: context.clientMessageId)
         localSentImagesByClientID.removeValue(forKey: context.clientMessageId)
         // 暂存文件副本仍被恢复后的草稿引用：此处不清理 localFileURL。
-        restoreFailedBusyDraft(context)
+        draftStore.finish(context.request, accepted: false)
         setActionError(message)
     }
 
@@ -861,7 +757,7 @@ extension RemoteConversationStore {
     // MARK: - 忙时发送对账（历史/SSE 到达后移除已落位的待发条）
 
     /// 历史用户项匹配：优先 clientMessageId 精确匹配；文本兜底要求 seq 在受理基线之后，并容忍远程文件附带的 `@路径` 说明。
-    private static func busySendTextMatches(_ pendingText: String, _ itemText: String) -> Bool {
+    internal static func busySendTextMatches(_ pendingText: String, _ itemText: String) -> Bool {
         let expected = pendingText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !expected.isEmpty else { return false }
         let actual = itemText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -919,24 +815,12 @@ extension RemoteConversationStore {
     // MARK: - 停止（仅请求取消；等 turn/end 决定状态）
 
     func cancelCurrentTurn() {
-        guard isSending, capabilities.canStop, !stopRequestInFlight else { return }
-        if let cid = activeSendClientMessageID, !didHandOffActiveSend {
-            // 上传/等待受理阶段尚未把 prompt 交给电脑端：本地取消并恢复草稿，不发 stopSession。
-            let snapshot = activeRestoreSnapshot
+        guard isSending, capabilities.canStop else { return }
+        if activeSendClientMessageID != nil, !didHandOffActiveSend {
             sendTask?.cancel()
-            sendTask = nil
-            let restoreText = snapshot?.text ?? optimisticSends.first(where: { $0.clientMessageId == cid })?.text ?? ""
-            let restoreImages = snapshot?.images ?? optimisticSends.first(where: { $0.clientMessageId == cid })?.restoreImages ?? []
-            failPendingSend(clientMessageId: cid,
-                            restoreText: restoreText,
-                            restoreImages: restoreImages,
-                            errorMessage: "已取消发送，草稿已恢复。",
-                            keepRetryID: false)
-            // 用户主动取消不是错误：草稿已恢复，不显示红色错误横幅。
-            transientErrorText = nil
-            streamNoticeText = nil
             return
         }
+        guard !stopRequestInFlight else { return }
         stopRequestInFlight = true
         Task { @MainActor [weak self] in
             guard let self else { return }

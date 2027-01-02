@@ -14,6 +14,32 @@ extension HMNativeTimelineTableController {
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
     }
 
+    // MARK: - 方案 B：reveal 前缀底部贴底 inset（只改 follow 目标 offset，不改行高/几何/applyReveal）
+
+    func effectiveBottomOffsetY(contentHeight: CGFloat, boundsHeight: CGFloat,
+                                insetTop: CGFloat, insetBottom: CGFloat) -> CGFloat {
+        min(bottomOffsetY(insetTop: insetTop) + revealFollowInset,
+            maxOffsetY(contentHeight: contentHeight, boundsHeight: boundsHeight,
+                       insetTop: insetTop, insetBottom: insetBottom))
+    }
+
+    /// 只存 inset 值（值变化时才经门控收口 offset，不直接 setContentOffset）；行高/applyReveal 均不受影响。
+    func setRevealFollowInset(_ value: CGFloat) {
+        let next = value.isFinite ? max(0, value) : 0
+        guard abs(revealFollowInset - next) > 0.0001 else { return }
+        revealFollowInset = next
+        pinRevealFollowIfNeeded()
+    }
+
+    /// 只在 following、非拖动/惯性/动画/跳转、无 pending、非内部更新时把 offset 写到 effective bottom。
+    /// pending 存在时由随后的几何事务 `targetOffsetAfterGeometryChange` 在同一提交里写目标 offset，避免先跳旧几何。
+    func pinRevealFollowIfNeeded() {
+        guard isViewLoaded, policy.mode == .following, !isUserScrolling,
+              activeAnimator == nil, jumpSession == nil, !isPerformingInternalUpdate,
+              pendingStructural == nil, pendingRowUpdates.isEmpty, pendingCommands.isEmpty else { return }
+        setOffsetRaw(currentClampOffset(currentBottomOffsetY()))
+    }
+
     // MARK: - 策略 Metrics / 命令执行
 
     func makeMetrics(offsetDelta: CGFloat) -> HMChatScrollPolicy.Metrics {
@@ -35,7 +61,8 @@ extension HMNativeTimelineTableController {
             isJumping: jumpSession != nil,
             isInitialLanding: initialPinPending,
             prefetchArmed: policy.prefetchArmed,
-            now: Date().timeIntervalSinceReferenceDate
+            now: Date().timeIntervalSinceReferenceDate,
+            followBottomOffsetY: currentBottomOffsetY()
         )
     }
 
@@ -396,6 +423,7 @@ extension HMNativeTimelineTableController {
 
     /// 视图离场/桥接 teardown：取消进行中的跳转（回调 false）、程序化动画、排队跳转命令与初始贴底等待；保留 rows/待处理数据。
     func cancel() {
+        revealFollowInset = 0
         cancelPrefetchPump()
         if jumpSession != nil {
             cancelPendingJumpSession(notify: true)

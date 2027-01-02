@@ -176,11 +176,9 @@ extension RemoteConversationStore {
         streamingDraftMessageID = nil
         streamingDraftTurn = nil
         hasFinalAssistantForCurrentTurn = false
-        activeSendClientMessageID = nil
-        didHandOffActiveSend = false
-        activeRestoreSnapshot = nil
-        activeRestoreFiles = []
-        sendTask = nil
+        if activeSendClientMessageID != nil {
+            settleActiveSend(accepted: didHandOffActiveSend)
+        }
         if let raw = rawLiveActivityGroup, raw.turn == nil || (raw.turn ?? 0) <= turn {
             if historyTerminalTurns.contains(turn) {
                 // 权威历史已含该轮终态：清 live 覆盖层，直接改用历史里的已完成过程组与终态元数据。
@@ -207,6 +205,34 @@ extension RemoteConversationStore {
             liveChunkActiveToolCallID = nil
             bumpActivityRevision()
         }
+    }
+
+    /// 统一收口匹配的 activeSend 运行态。确认受理（accepted=true）时先 `finish(accepted:true)` 释放
+    /// submission，再清理无引用暂存文件；未确认受理时不标 accepted，改走 sendTask 回滚恢复草稿。
+    /// 仅处理与 activeSend cid / snapshot cid 一致的请求；不匹配说明可能已属新发送，保持原样不动。
+    internal func settleActiveSend(clientMessageId expectedCID: String? = nil, accepted: Bool) {
+        guard let active = activeSendClientMessageID,
+              expectedCID == nil || expectedCID == active else { return }
+        if let snapshot = activeRestoreSnapshot {
+            guard snapshot.clientMessageId == active else { return }
+            if accepted {
+                draftStore.finish(snapshot, accepted: true)
+                cleanupStagedFiles(snapshot.content.files)
+            } else {
+                draftStore.finish(snapshot, accepted: false)
+            }
+        } else if accepted {
+            cleanupStagedFiles(activeRestoreFiles)
+        }
+        if !accepted, !didHandOffActiveSend {
+            // PendingSendTask.cancel() 同步触发 rollback 收尾；draftStore.finish 按 attempt 幂等，不会二次回填。
+            sendTask?.cancel()
+        }
+        activeSendClientMessageID = nil
+        didHandOffActiveSend = false
+        activeRestoreSnapshot = nil
+        activeRestoreFiles = []
+        sendTask = nil
     }
 
     // MARK: 诊断环（紧凑、无正文/密钥）

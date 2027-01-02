@@ -512,7 +512,7 @@ def main() -> None:
     forbid_tokens(policy_code, ["import SwiftUI", "import UIKit", "import Combine"], "Policy 不 import UI")
     require_tokens(policy_src, [
         "static let bottomThreshold: CGFloat = 25",
-        "static let prefetchLookaheadScreens: CGFloat = 6",
+        "static let prefetchLookaheadScreens: CGFloat = 10",
         "static let estimatedRowHeight: CGFloat = 120",
         "static let manualPullThreshold: CGFloat = 56",
         "static let prefetchMinInterval: TimeInterval = 0.20",
@@ -656,10 +656,11 @@ def main() -> None:
         "guard Self.distanceFromBottom(m) > Self.bottomThreshold else { return nil }",
         "guard Self.distanceFromTop(m) <= Self.prefetchLookaheadScreens * m.boundsHeight else { return nil }",
     ], "预取跑道源码")
-    require(6 * B == 6000.0 and distance_from_top(1081, C, B, IT, IB) <= 6000.0
-            and distance_from_top(1080, C, B, IT, IB) <= 6000.0
-            and not (distance_from_top(1079.9, C, B, IT, IB) <= 6000.0), "6 屏跑道边界")
-    pass_check("prefetchLookaheadScreens=6 top runway boundary mirror (5999 / 6000 inclusive / 6000.1 outside)")
+    # C=8000、maxOffset=7080 时 10 屏（10000pt）跑道边界在 offset=-2920：-2921 距顶 10001 在外，-2920 含等号，-2919.9 距顶 9999.9 在内。
+    require(10 * B == 10000.0 and distance_from_top(-2921, C, B, IT, IB) > 10000.0
+            and distance_from_top(-2920, C, B, IT, IB) <= 10000.0
+            and distance_from_top(-2919.9, C, B, IT, IB) <= 10000.0, "10 屏跑道边界")
+    pass_check("prefetchLookaheadScreens=10 top runway boundary mirror (10000.1 outside / 10000 inclusive / 9999.9 inside)")
 
     # ================= E. apply 钟控与阅读锚恢复 =================
 

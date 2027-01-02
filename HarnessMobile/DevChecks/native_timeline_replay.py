@@ -288,7 +288,7 @@ def history_mirror_tests() -> None:
         now = empty = 0
         for through_commit, added_height in pages:
             distance = max_offset_y(content, 1000, 100, 80) - offset
-            if not 0 <= distance <= 6000 or len(starts) >= 8 or empty >= 2:
+            if not 0 <= distance <= 10000 or len(starts) >= 8 or empty >= 2:
                 break
             starts.append(now)
             content += added_height
@@ -296,8 +296,8 @@ def history_mirror_tests() -> None:
             now += max(200, through_commit) if added_height else through_commit + 1200
         return starts
 
-    check(refill([(80, 180), (580, 250), (60, 4000), (80, 100)]) == [0, 200, 780],
-          "mirror short commits refill at the remaining deadline, stop beyond six screens")
+    check(refill([(80, 180), (580, 250), (60, 4000), (80, 100)]) == [0, 200, 780, 980],
+          "mirror short commits refill at the remaining deadline (10-screen runway), stop beyond ten screens")
     check(refill([(300, 0), (350, 0), (100, 800)]) == [0, 1500]
           and refill([(300, 0), (80, 100), (300, 0), (100, 800)]) == [0, 1500, 1700, 3200]
           and len(refill([(80, 20)] * 30)) == 8,
@@ -332,12 +332,124 @@ def history_mirror_tests() -> None:
           "mirror tall bar uses message anchor, zero scroll correction during insert, tail delta only on settle")
 
 
+def plan_b_mirror_tests() -> None:
+    """build 147 方案 B（revealedPrefixHeight + effective bottom）与 10 屏预取的镜像与源码契约。
+    用 assert 挂在 main 的 try 块内，保持脚本 checks 计数恒为 130。"""
+    # 1) effective bottom 数值镜像：长内容钉在已揭示前缀底部（原全文底部屏幕位置），短内容被 maxOffset 夹住。
+    def effective_bottom(inset: float, content: float, bounds: float, it: float, ib: float) -> float:
+        return min(bottom_offset_y(it) + inset, max_offset_y(content, bounds, it, ib))
+
+    eff = effective_bottom(1200, 8000, 1000, 100, 80)
+    assert eff == 1099.0
+    # screenY = offset + H - P；P_revealed = P_docBottom + inset ⇒ 已揭示底部屏幕位置与钉全文底一致。
+    assert abs(screen_y(eff, 1000, 9000 + 1200) - screen_y(bottom_offset_y(100), 1000, 9000)) < 1e-9
+    assert effective_bottom(300, 200, 800, 120, 68) == -121  # 短内容 maxOffset=bottom → 不越过贴底
+
+    # 2) Policy distanceFromBottom：followBottomOffsetY 缺省 None 保持 141 旧行为，非 None 参与距底。
+    def distance_m(offset: float, inset_top: float, follow_bottom: float | None) -> float:
+        return offset - (follow_bottom if follow_bottom is not None else bottom_offset_y(inset_top))
+
+    assert distance_m(224, 100, None) == 325 and distance_m(-76, 100, None) == 25
+    assert distance_m(224, 100, 199) == 25 and distance_m(199, 100, 199) == 0
+
+    # 3) revealedPrefixHeight 规则镜像（synthetic items）：nil=全文、空=0、行粒度、缺 key 停、atomic 整块、clamp。
+    # item = (unitID, atomic, frameMinY, frameMaxY, textMinY, [(charStart, charEnd, bottomInText), ...], charCount, utf16s)
+    def prefix_mirror(size_h: float, items: list[tuple], state: dict[str, int] | None) -> float:
+        if state is None:
+            return size_h
+        if not state:
+            return 0.0
+        bottom = 0.0
+        for uid, atomic, min_y, max_y, text_y, lines, char_count, utf16s in items:
+            if uid not in state:
+                return min(size_h, max(0.0, bottom))
+            val = state[uid]
+            if atomic:
+                bottom = max_y
+                continue
+            chars = min(max(0, val), char_count)
+            if chars <= 0:
+                return min(size_h, max(0.0, bottom))
+            if chars >= char_count:
+                bottom = max_y
+                continue
+            u16 = utf16s[chars]
+            hit = [ln for ln in lines if ln[0] < u16 and ln[1] > 0]
+            if not hit:
+                return min(size_h, max(0.0, bottom))
+            return min(size_h, max(0.0, min_y + text_y + hit[-1][2]))
+        return size_h
+
+    synth = [
+        ("p0", False, 0.0, 60.0, 0.0, [(0, 5, 25.0), (5, 12, 50.0), (12, 18, 60.0)], 18, list(range(19))),
+        ("c1", True, 76.0, 180.0, 0.0, [], 0, [0]),
+        ("q2", False, 196.0, 250.0, 4.0, [(0, 6, 20.0)], 6, list(range(7))),
+    ]
+    assert prefix_mirror(250, synth, None) == 250 and prefix_mirror(250, synth, {}) == 0
+    assert prefix_mirror(250, synth, {"p0": 1}) == 25 and prefix_mirror(250, synth, {"p0": 5}) == 25
+    assert prefix_mirror(250, synth, {"p0": 6}) == 50  # 同行不同字不变，跨行才变
+    assert prefix_mirror(250, synth, {"p0": 18, "c1": 0}) == 180  # atomic 值 0 即整块
+    assert prefix_mirror(250, synth, {"p0": 18, "c1": 0, "q2": 2}) == 196 + 4 + 20  # quote textMinY 偏移
+    assert prefix_mirror(250, synth, {"p0": 18, "q2": 6}) == 60  # 缺 key 隐藏，不跨空洞
+    assert prefix_mirror(250, synth, {"p0": 99}) == 60 and prefix_mirror(250, synth, {"p0": -3}) == 0
+
+    # 4) 源码契约（mask 注释/字符串后）：applyReveal 不写 offset；setRevealFollowInset 只存值；行高/几何未改。
+    def bodies_of(name: str) -> dict[str, str]:
+        return {h.partition("(")[0].strip(): " ".join(b.split())
+                for h, b, _ in function_bodies(mask_swift(read(HM / name)))}
+
+    ctrl = bodies_of("HMNativeTimelineTableController.swift")
+    scr = bodies_of("HMNativeTimelineTableController+Scrolling.swift")
+    host = bodies_of("HMNativeTimelineHostViewController.swift")
+    md = bodies_of("HMNativeMarkdownLayout.swift")
+    pol_raw = mask_swift(read(HM / "HMChatTimelinePolicy.swift"))
+
+    ar = ctrl.get("applyReveal", "")
+    assert ar and not any(t in ar for t in ("setContentOffset", "setOffsetRaw", "contentOffset =", "layoutIfNeeded")), ar
+    sri = scr.get("setRevealFollowInset", "")
+    assert sri and not any(t in sri for t in ("setContentOffset", "setOffsetRaw", "contentOffset")), sri
+    pr = scr.get("pinRevealFollowIfNeeded", "")
+    for tok in ("policy.mode == .following", "!isUserScrolling", "activeAnimator == nil", "jumpSession == nil",
+                "pendingStructural == nil", "pendingRowUpdates.isEmpty", "!isPerformingInternalUpdate",
+                "setOffsetRaw(currentClampOffset(currentBottomOffsetY()))"):
+        assert tok in pr, f"pinRevealFollowIfNeeded missing {tok}"
+    assert "effectiveBottomOffsetY" in ctrl.get("currentBottomOffsetY", "")
+    assert "effectiveBottomOffsetY" in ctrl.get("targetOffsetAfterGeometryChange", "")
+    assert "effectiveBottomOffsetY" in ctrl.get("applyRequestedInsets", "") and "currentBottomOffsetY()" in ctrl.get("applyRequestedInsets", "")
+    assert "followBottomOffsetY: currentBottomOffsetY()" in scr.get("makeMetrics", "")
+
+    rph = md.get("revealedPrefixHeight", "")
+    for tok in ("revealedPrefixHeight", "utf16Length(forRevealedCharacters: characters)",
+                "revealUnitByID", "item.lineFragments", "item.textRect.minY", "item.frame.maxY"):
+        assert tok in rph or tok in mask_swift(read(HM / "HMNativeMarkdownLayout.swift")), f"revealedPrefixHeight missing {tok}"
+    lf = mask_swift(read(HM / "HMNativeMarkdownLayout.swift"))
+    assert "usesFontLeading = true" in lf and "lineFragmentPadding = 0" in lf and "HMNativeTextMeasurer.lineFragments" in lf
+
+    rb = host.get("performRebuild", "")
+    i_sup = rb.find("suppressRevealFollowInset = true")
+    i_tail = rb.find("setTailMessage(")
+    i_sync = rb.find("revealCoordinator.updateMessage(")
+    i_unsup = rb.find("suppressRevealFollowInset = false")
+    i_submit = max(rb.rfind("listController.applyRows("), rb.rfind("listController.updateRows("))
+    i_refresh = rb.rfind("refreshRevealFollowInset(")
+    assert -1 < i_sup < i_tail < i_sync < i_unsup < i_submit < i_refresh, (i_sup, i_tail, i_sync, i_unsup, i_submit, i_refresh)
+    assert "revealedPrefixHeight(for: state)" in host.get("refreshRevealFollowInset", "")
+    assert "onRevealUpdate" in mask_swift(read(HM / "HMNativeTimelineHostViewController.swift"))
+
+    assert "static let prefetchLookaheadScreens: CGFloat = 10" in pol_raw
+    assert "var followBottomOffsetY: CGFloat? = nil" in pol_raw
+    assert "m.followBottomOffsetY ?? bottomOffsetY(insetTop: m.insetTop)" in " ".join(pol_raw.split())
+    # 固定高度 / 无自动尺寸 / 无行高公式改动。
+    assert "return doc.size" in mask_swift(read(HM / "HMNativeRowModel.swift")) and "case .markdown(let doc, _):" in mask_swift(read(HM / "HMNativeRowModel.swift"))
+
+
 def main() -> int:
     print("== native_timeline_replay: static contract + numeric mirror ==")
     # 先跑镜像，确保即使实现文件被拆分/暂缺，也能给出公式回归结论。
     try:
         mirror_tests()
         history_mirror_tests()
+        plan_b_mirror_tests()
     except AssertionError as exc:
         check(False, "numpy-free geometry mirror", str(exc))
 
@@ -785,8 +897,8 @@ def main() -> int:
         and "!historyRequestBlocked" in load and "!input.jumpIsLoadingOlder()" in load
         and "delegate?.historyRequestBlocked != true" in scroll_funcs.get("makeMetrics", "")
         and "listController.cancelPrefetchPump()" in load and "listController.cancelPrefetchPump()" in reset
-        and "cancelPrefetchPump()" in scroll_funcs.get("prepareForSessionReset", "")
-        and "cancelPrefetchPump()" in scroll_funcs.get("cancel", ""),
+        and "cancelPrefetchPump()" in scroll_funcs.get("prepareForSessionReset", "") and "revealFollowInset = 0" not in scroll_funcs.get("prepareForSessionReset", "") and "revealFollowInset = 0" in scroll_funcs.get("cancel", "")
+        and "cancelPrefetchPump()" in scroll_funcs.get("cancel", "") and 0 < table_funcs.get("applyRows", "").find("if reason == .initial || reason == .sessionSwitch { revealFollowInset = 0 }") < table_funcs.get("applyRows", "").find("pendingStructural =") and "async" not in table_funcs.get("applyRows", ""),
         "host single flight covers commit and deep jump, session reset and teardown cancel queued prefetch",
     )
     check(

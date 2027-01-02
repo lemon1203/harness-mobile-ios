@@ -105,6 +105,7 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
     private var localActivitySteps: [String: Bool] = [:]
     private var revealSettledByID: [UUID: Bool] = [:]
     private var detailRequestedKeys: Set<String> = []
+    private var suppressRevealFollowInset = false
 
     private var imageCache: [String: UIImage] = [:]
     private var inFlightImageIDs = Set<String>()
@@ -171,10 +172,12 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
         revealCoordinator.onRevealUpdate = { [weak self] messageID, state in
             guard let self else { return }
             self.listController.applyReveal(messageID: messageID, reveal: state, sectionID: nil)
+            if !self.suppressRevealFollowInset, messageID == self.input?.streamTailMessageID { self.refreshRevealFollowInset(state: state) }
         }
         revealCoordinator.onSettled = { [weak self] messageID in
             guard let self else { return }
             self.revealSettledByID[messageID] = true
+            if !self.suppressRevealFollowInset, messageID == self.input?.streamTailMessageID { self.refreshRevealFollowInset(state: nil) }
             self.scheduleRebuild()
         }
     }
@@ -384,6 +387,7 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
         // 同步流式揭示队列（只喂顶层正文 markdown）。若某条 settled 状态在本次 sync 后翻转，
         // 只对这几行调 makeSingleRow 原地补丁，保证提交的 footer.revealed 不滞后一拍，又不二次全量映射。
         let now = CACurrentMediaTime()
+        suppressRevealFollowInset = true
         revealCoordinator.setTailMessage(input.streamTailMessageID, now: now)
         var settledDeltaIDs: [UUID] = []
         for row in models {
@@ -406,6 +410,7 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
                 }
             }
         }
+        suppressRevealFollowInset = false
 
         if !settledDeltaIDs.isEmpty {
             var patchedByID: [HMNativeRowID: (HMNativeRowModel, HMNativeRowLayout)] = [:]
@@ -474,6 +479,7 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
             listController.updateRows(changedRows, precomputedLayouts: changedLayouts,
                                       changedRowIDs: changedIDs)
         }
+        refreshRevealFollowInset(state: input.streamTailMessageID.flatMap { revealCoordinator.revealState(for: $0) })
 
         if let pending = pendingHistoryOutcome, pending.targetOldest == nil,
            let target = currentHistoryTarget(oldestBefore: pending.oldestBefore, messageIDsBefore: pending.messageIDsBefore) {
@@ -495,6 +501,14 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
 
         runAutoDetailLoads(models: bundle.models, rowCache: bundle.cache)
         updateRunningTimerState()
+    }
+
+    private func refreshRevealFollowInset(state: [String: Int]?) {
+        var inset: CGFloat = 0
+        for section in input?.streamTailMessageID.flatMap({ id in currentModels.first(where: { $0.messageUUID == id }) })?.sections ?? [] {
+            if case .markdown(let doc, _) = section.payload, let state { inset = max(0, doc.size.height - doc.revealedPrefixHeight(for: state)); break }
+        }
+        listController.setRevealFollowInset(inset)
     }
 
     /// P1-B：对 expanded && needsDetailLoad 自动去重上行加载（无需 cell 参与，绝不每 tick 重发）。

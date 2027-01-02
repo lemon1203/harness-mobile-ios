@@ -93,14 +93,87 @@ final class ConversationStore: ObservableObject {
 
     internal var client: ChatTransport?
     internal var mux: WebEngineStreamMux?
-    internal var sessionId: String?
+    internal var sessionId: String? {
+        didSet {
+            // 删除/归档也能脱离会话，并不都经过 switchSession。
+            if oldValue != sessionId { detachLocalSession() }
+        }
+    }
     internal var eventsTask: Task<Void, Never>?
     internal var followTask: Task<Void, Never>?
     internal var workspaceTask: Task<Void, Never>?
     internal var reconnectTask: Task<Void, Never>?
     internal var statsRefreshTask: Task<Void, Never>?
     internal var isReconnecting = false
+    internal var connectionGeneration = 0
+    internal var reconnectTicket: UUID?
+    internal var followTargetSessionID: String?
+    internal var followSubscription: FollowSubscription?
+    internal var openingFollow: (subscription: FollowSubscription, task: Task<Void, Error>)?
     internal var eventsClientId: String?
+    internal var localApprovals: [LocalApproval] = []
+    /// 服务端已接受的审批事实：只在导航/会话 detach 时清理，绝不因连接代次变化或 clearLocalApprovals 抹掉。
+    internal var acceptedApprovals: Set<ApprovalKey> = []
+    internal var approvalResponseID: UUID?
+
+    // 请求归属由发送时确定。HTTP attempt 与服务端每一步的 LLM attempt 是不同的身份。
+    struct PromptScope: Equatable {
+        let sessionID: String
+        let navigationGeneration: Int
+        let requestID = UUID().uuidString.lowercased()
+        let attemptID = UUID()
+    }
+
+    struct LocalPrompt {
+        enum Receipt { case waiting, accepted, failed }
+        let scope: PromptScope
+        let localMessageID: UUID
+        let busyMode: BusyEnterMode?
+        let startedAt: Date
+        let afterSeq: Int
+        let afterTurn: Int
+        let hadBaseline: Bool
+        var message: ChatMessage
+        var draft: ChatDraft
+        var draftTextRevision: Int
+        var textBeforeRollback: String?
+        var draftRolledBack = false
+        var receipt: Receipt = .waiting
+        var inboxSeq: Int?
+        var echoed = false
+        /// 仅由匹配 rpcId 的 user/message 显式 turn 或 turn/start..turn/end 区间证明；不作暂定猜测写入。
+        var turn: Int?
+        var streamAttemptID: String?
+        var ended = false
+        var hasEvidence: Bool { inboxSeq != nil || echoed || turn != nil }
+    }
+
+    /// 一次草稿文字编辑记录：区分尾部追加与清空重打/整段替换/回滚写入，不能只靠 hasPrefix 判断。
+    struct DraftTextStep {
+        let revision: Int
+        let previous: String
+        let next: String
+        let isTailAppend: Bool
+    }
+
+    internal var promptLedger: [String: LocalPrompt] = [:]
+    internal var ordinaryRequestID: String?
+    internal var busyRequest: PromptScope?
+    internal var promptErrorID: String?
+    internal var draftTextRevisions: [String: Int] = [:]
+    internal var draftTextSteps: [String: [DraftTextStep]] = [:]
+    internal var localRun = LocalRun()
+    internal var stateCheckTask: Task<Void, Never>?
+    internal var stateCheckID: UUID?
+    internal var idleStateSamples = 0
+    internal var lastIdleStateCursor: Int?
+    internal var promptLookupTask: Task<Void, Never>?
+    internal var assistantRevision = 0
+    internal var streamAttempt: StreamAttempt?
+    internal var settlementTimeout: Task<Void, Never>?
+    internal var settlementReconnectCount = 0
+    internal var streamBaselineFailures = 0
+    internal var turnEndDates: [Int: Date] = [:]
     internal var liveAssistantId: UUID? {
         didSet { liveFlowRevision &+= 1 }
     }
@@ -226,11 +299,33 @@ final class ConversationStore: ObservableObject {
     @discardableResult
     internal func nextLocalNavigationGeneration() -> Int {
         localNavigationGeneration += 1
+        detachLocalSession()
         return localNavigationGeneration
+    }
+
+    private func detachLocalSession() {
+        invalidateFollow()
+        followTargetSessionID = nil
+        clearLocalApprovals()
+        acceptedApprovals.removeAll()
+        resetStreamAttempt()
+        localRun = LocalRun()
+        ordinaryRequestID = nil
+        busyRequest = nil
+        busySendInFlight = false
+        pendingBusySends.removeAll()
+        promptLedger.removeAll()
+        promptErrorID = nil
+        idleStateSamples = 0
+        lastIdleStateCursor = nil
+        settlementReconnectCount = 0
+        streamBaselineFailures = 0
+        turnEndDates.removeAll()
+        isSending = false
     }
     /// 本地导航完整成功提交：递增提交版本，供视图层与 activeChat/last-chat 对齐。
     internal func markLocalNavigationCommitted(sessionID: String) {
-        activeFollowSessionID = sessionID
+        guard sessionId == sessionID, activeFollowSessionID == sessionID else { return }
         localNavigationCommitVersion += 1
     }
     /// 被取代或失败的半初始化导航回滚：清 sessionId 墓碑，递增代次以允许同 id 重试。

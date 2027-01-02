@@ -797,7 +797,10 @@ extension RemoteConversationStore {
     internal func finalMessageID(seq: Int?, rawID: String?, preferDraft: Bool) -> UUID {
         if let seq, let existing = seqMessageIDs[seq] { return existing }
         var chosen: UUID?
-        if preferDraft, let draft = streamingDraftMessageID {
+        if preferDraft, seq == nil, let rawID, !rawID.isEmpty {
+            // 无 seq 的 assistant/message 不能用事件 seq 被历史接管；直接用 rawID 稳定身份供历史去重。
+            chosen = stableMessageID(for: rawID)
+        } else if preferDraft, let draft = streamingDraftMessageID {
             chosen = draft
         } else if let rawID, !rawID.isEmpty {
             chosen = stableMessageID(for: rawID)
@@ -857,11 +860,9 @@ extension RemoteConversationStore {
         optimisticSends.removeAll { confirmed.contains($0.clientMessageId) }
         guard optimisticSends.count != before else { return }
         if let active = activeSendClientMessageID,
+           confirmed.contains(active),
            !optimisticSends.contains(where: { $0.clientMessageId == active }) {
-            activeSendClientMessageID = nil
-            didHandOffActiveSend = false
-            activeRestoreSnapshot = nil
-            sendTask = nil
+            settleActiveSend(clientMessageId: active, accepted: true)
         }
         if let retry = pendingRetry, confirmed.contains(retry.clientMessageId) {
             pendingRetry = nil
