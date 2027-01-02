@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """build 141 flipped UITableView 回退路径时间线稳定性回放（只读源码不变量 + 纯函数数值镜像，无需 Xcode）。
 
-build 142 起默认路径为 HMNative 原生固定高度时间线（由 native_timeline_replay.py 覆盖），本脚本检查的旧 UIKit 路径仍保留为 fallback；覆盖冻结后的 build 140/141 架构不变量与 build 143 全库测试计数：
+build 142 起默认路径为 HMNative 原生固定高度时间线（由 native_timeline_replay.py 覆盖），本脚本检查的旧 UIKit 路径仍保留为 fallback；覆盖冻结后的 build 140/141 架构不变量与 build 144 全库测试计数：
 A. 翻转架构：HMChatHostingCell: UITableViewCell，只反翻转 contentView；HMChatFlippedTableView scaleY:-1 +
    automaticDimension + estimatedRowHeight + contentInsetAdjustmentBehavior=.never + frame/center 布局；无
    UICollectionView/compositional/preferredLayoutAttributesFitting/measurement/reusesMeasurement/rowHeightCache/
@@ -1114,7 +1114,7 @@ def main() -> None:
     require(38 <= CHECK_COUNT + 1 <= 55, f"最终 checks 数应落在 [38, 55] 区间，实际 {CHECK_COUNT + 1}")
     pass_check(f"10 Swift files + replay itself ({self_lines} lines) all < 1200: " + ", ".join(line_report))
 
-    print(f"Timeline stability replay summary: {CHECK_COUNT} checks passed (build 141 flipped UIKit fallback path retained in build 143), "
+    print(f"Timeline stability replay summary: {CHECK_COUNT} checks passed (build 141 flipped UIKit fallback path retained in build 144), "
           f"HMChatTimelinePolicyTests={policy_test_count}, HarnessMobileTests={total_tests}, "
           f"all 10 Swift files and script < {MAX_SWIFT_LINES} lines")
     print("ALL TIMELINE STABILITY REPLAY CHECKS PASSED")

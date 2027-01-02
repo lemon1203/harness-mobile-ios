@@ -114,13 +114,15 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
     private var historyLoadSerial = 0
     private var pendingHistoryOutcome: PendingHistoryOutcome?
     private var historyOutcomeFallbackTask: Task<Void, Never>?
-    private var lastBuiltRowIDs: Set<HMNativeRowID> = []
+    private var historyCommitWaitTask: Task<Void, Never>?
+    private var lastBuiltOldestMessageID: HMNativeRowID?
 
     private struct PendingHistoryOutcome {
         let serial: Int
         let sessionKey: String
         let loaded: Bool
-        let idsBefore: Set<HMNativeRowID>
+        let oldestBefore: HMNativeRowID?
+        var targetOldest: HMNativeRowID?
     }
 
     // 跳转泵状态
@@ -192,6 +194,8 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
         historyLoadTask = nil
         historyOutcomeFallbackTask?.cancel()
         historyOutcomeFallbackTask = nil
+        historyCommitWaitTask?.cancel()
+        historyCommitWaitTask = nil
         pendingHistoryOutcome = nil
         cancelJumpPump(notifyBinding: false)
         revealCoordinator.reset()
@@ -224,8 +228,10 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
             historyLoadTask = nil
             historyOutcomeFallbackTask?.cancel()
             historyOutcomeFallbackTask = nil
+            historyCommitWaitTask?.cancel()
+            historyCommitWaitTask = nil
             pendingHistoryOutcome = nil
-            lastBuiltRowIDs.removeAll()
+            lastBuiltOldestMessageID = nil
             lastBuiltRowCount = 0
             revealCoordinator.reset()
             clearEmptyStateHosting()
@@ -437,9 +443,9 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
         let scaleChanged = (abs(appliedFontScale - input.fontScale) > 0.001 || forceReloadAll) && !firstBuild
         let previousIDs = listController.rows.map { $0.id }
         let newIDs = bundle.models.map { $0.id }
-        let newIDSet = Set(newIDs)
+        let oldestMessageID = bundle.models.last(where: { $0.messageUUID != nil })?.id
         lastBuiltRowCount = newIDs.count
-        lastBuiltRowIDs = newIDSet
+        lastBuiltOldestMessageID = oldestMessageID
 
         appliedSessionKey = input.sessionKey
         appliedFontScale = input.fontScale
@@ -464,9 +470,13 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
                                       changedRowIDs: changedIDs)
         }
 
-        if let pending = pendingHistoryOutcome,
-           newIDSet.contains(where: { !pending.idsBefore.contains($0) }) {
-            finishHistoryLoadOutcome(addedRows: true)
+        if var pending = pendingHistoryOutcome, pending.targetOldest == nil,
+           oldestMessageID != pending.oldestBefore, let target = oldestMessageID {
+            pending.targetOldest = target
+            pendingHistoryOutcome = pending
+            historyOutcomeFallbackTask?.cancel()
+            historyOutcomeFallbackTask = nil
+            beginHistoryCommitWait()
         }
 
         runAutoDetailLoads(models: bundle.models, rowCache: bundle.cache)
@@ -736,7 +746,7 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
             guard input.hasMoreHistory else { return }
         }
         let sessionAtStart = input.sessionKey
-        let idsBefore = lastBuiltRowIDs
+        let oldestBefore = lastBuiltOldestMessageID
         historyLoadSerial &+= 1
         let serial = historyLoadSerial
         historyLoadTask = Task { @MainActor [weak self] in
@@ -747,24 +757,52 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
                 return
             }
             self.pendingHistoryOutcome = PendingHistoryOutcome(
-                serial: serial, sessionKey: sessionAtStart, loaded: loaded, idsBefore: idsBefore)
-            // SwiftUI 可能已在 await 期间把新页送进 rebuild：以“已构建的新行 ID”判定，而不是已提交行数。
-            if self.lastBuiltRowIDs.contains(where: { !idsBefore.contains($0) }) {
-                self.finishHistoryLoadOutcome(addedRows: true)
+                serial: serial, sessionKey: sessionAtStart, loaded: loaded,
+                oldestBefore: oldestBefore, targetOldest: nil)
+            // 以“最旧可见消息 ID 变老”判定历史页到达；流式新增/状态行变化只动最新端，不会误判。
+            if self.lastBuiltOldestMessageID != oldestBefore, let target = self.lastBuiltOldestMessageID {
+                self.pendingHistoryOutcome?.targetOldest = target
+                self.beginHistoryCommitWait()
             } else {
                 self.scheduleHistoryOutcomeFallback()
             }
         }
     }
 
-    /// 页面到达的握手：成功/失败在 rebuild 消费新行或兜底超时后才记账，避免把“被滚动守卫延后提交”
-    /// 误判为空页而继续泵。addedRows 表示本页确实给 plan 新增了行（由新行 ID 判定，不看已提交行数）。
+    /// 页面到达的握手：最旧可见消息变老 = 本页新增了历史行；随后等控制器真正把该页提交进表，
+    /// 才释放加载锁（否则守卫延后提交期间，空闲预取还能再拉一页，停手后成批出现）。
+    /// 只有最旧消息未变化（空页/无可见新行）才在兜底超时后按空页续拉。
+    private func beginHistoryCommitWait() {
+        historyCommitWaitTask?.cancel()
+        let serial = historyLoadSerial
+        if let pending = pendingHistoryOutcome, let target = pending.targetOldest,
+           listController.rows.contains(where: { $0.id == target }) {
+            finishHistoryLoadOutcome(addedRows: true)
+            return
+        }
+        historyCommitWaitTask = Task { @MainActor [weak self] in
+            for _ in 0..<60 {
+                guard let self, !Task.isCancelled, self.historyLoadSerial == serial,
+                      let pending = self.pendingHistoryOutcome else { return }
+                if let target = pending.targetOldest,
+                   self.listController.rows.contains(where: { $0.id == target }) {
+                    self.finishHistoryLoadOutcome(addedRows: true)
+                    return
+                }
+                do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
+            }
+            guard let self, self.historyLoadSerial == serial, self.pendingHistoryOutcome != nil else { return }
+            self.finishHistoryLoadOutcome(addedRows: true)
+        }
+    }
+
     private func scheduleHistoryOutcomeFallback() {
         historyOutcomeFallbackTask?.cancel()
         let serial = historyLoadSerial
         historyOutcomeFallbackTask = Task { @MainActor [weak self] in
             do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
-            guard let self, self.historyLoadSerial == serial, self.pendingHistoryOutcome != nil else { return }
+            guard let self, self.historyLoadSerial == serial,
+                  let pending = self.pendingHistoryOutcome, pending.targetOldest == nil else { return }
             // 新 plan 已到（行数变化）或 rebuild 正在排队：先不判定为空页，避免把晚到的可见新页误判成空页
             // 后清锁，导致该页被滚动门禁延后、pump 反而多拉一页。
             if self.rebuildScheduled || self.input?.visibleRowCount != self.lastBuiltRowCount {
@@ -780,6 +818,8 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
         pendingHistoryOutcome = nil
         historyOutcomeFallbackTask?.cancel()
         historyOutcomeFallbackTask = nil
+        historyCommitWaitTask?.cancel()
+        historyCommitWaitTask = nil
         historyLoadTask = nil
         guard historyLoadSerial == pending.serial, let input, input.sessionKey == pending.sessionKey else { return }
         // 错误/是否还有更早历史以记账时的实时 store 为准；错误只由 olderHistoryError 非空判定。

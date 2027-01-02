@@ -674,13 +674,18 @@ def main() -> int:
         and "func reportHistoryLoadOutcome(addedRows:" in scrolling_raw
         and "if allowPump, !addedRows { schedulePrefetchPumpIfNeeded() }" in scrolling_raw
         and "private func finishHistoryLoadOutcome(addedRows: Bool)" in host_code
-        and "newIDSet.contains(where: { !pending.idsBefore.contains($0) })" in host_code
-        and "self.lastBuiltRowIDs.contains(where: { !idsBefore.contains($0) })" in host_code
+        and "let oldestBefore = lastBuiltOldestMessageID" in host_code
+        and "let oldestMessageID = bundle.models.last(where: { $0.messageUUID != nil })?.id" in host_code
+        and "oldestMessageID != pending.oldestBefore, let target = oldestMessageID" in host_code
+        and "self.lastBuiltOldestMessageID != oldestBefore, let target = self.lastBuiltOldestMessageID" in host_code
+        and "private func beginHistoryCommitWait()" in host_code
+        and "self.listController.rows.contains(where: { $0.id == target })" in host_code
+        and "let pending = self.pendingHistoryOutcome, pending.targetOldest == nil else { return }" in host_code
         and "if self.rebuildScheduled || self.input?.visibleRowCount != self.lastBuiltRowCount {" in host_code
         and "Task.sleep(for: .milliseconds(120))" not in host_code
         and "listController.reportHistoryLoadOutcome(addedRows: addedRows, hasError: !reason.isEmpty," in host_code
         and "func schedulePrefetchPumpIfNeeded" in scrolling_raw,
-        "history pagination completes via rebuild built-ID handshake (no 120ms sleep/committed-count guess), only pumps on empty pages, and allows manual retry after error/busy",
+        "history pagination completes only when the oldest visible message turns older AND the page is committed to the table; only empty pages pump; no fixed sleep or streaming-row misclassification",
     )
     check(
         "func clearCachedReveal(messageID: UUID)" in controller_raw
