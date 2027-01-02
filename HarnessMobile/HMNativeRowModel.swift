@@ -171,7 +171,7 @@ struct HMNativeImageGridLayout {
         let gridRows = stride(from: 0, to: items.count, by: 3).map { Array($0..<min($0 + 3, items.count)) }
         var frames: [CGRect] = []
         for (rowIdx, row) in gridRows.enumerated() {
-            for col in row {
+            for (col, _) in row.enumerated() {
                 frames.append(CGRect(x: CGFloat(col) * (thumb + spacing),
                                      y: CGFloat(rowIdx) * (thumb + spacing),
                                      width: thumb, height: thumb))

@@ -497,6 +497,18 @@ final class HMNativeRowLayoutTests: XCTestCase {
                                  withImages.bubbleSize.height + 0.5)
     }
 
+    func testExpandedUserImageGridWrapsEveryThreeItemsInsideBubbleWidth() {
+        let items = (0..<6).map { imageItem("user-expanded-\($0)", width: 400, height: 300) }
+        let grid = HMNativeImageGridLayout.make(items: items, isUser: true, expanded: true, maxGridWidth: 252)
+        XCTAssertEqual(grid.itemFrames.count, 6)
+        for (idx, frame) in grid.itemFrames.enumerated() {
+            XCTAssertEqual(frame.minX, CGFloat(idx % 3) * 86, accuracy: 0.01)
+            XCTAssertEqual(frame.minY, CGFloat(idx / 3) * 86, accuracy: 0.01)
+            XCTAssertLessThanOrEqual(frame.maxX, grid.size.width + 0.01)
+        }
+        XCTAssertEqual(grid.size.width, 252, accuracy: 0.01)
+    }
+
     func testContentColumnIncludesGutterAndCentersReadableWidth() {
         // 旧 uikitColumn：padding(.horizontal, 16) + frame(maxWidth: 760) 居中。原生行把内容容器按绝对
         // frame 摆在 cell 内，因此 leading 必须同时含居中偏移与 16pt gutter；否则消息整体左移、右侧留空。

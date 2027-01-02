@@ -31,6 +31,8 @@ protocol HMNativeTimelineTableControllerDelegate: AnyObject {
     func didChangeFollowing(_ following: Bool)
     /// 手指拖动/惯性/程序化动画/跳转等待（用于隐藏回底按钮、暂停其它 UI 动效）。异步派发。
     func didChangeScrolling(_ scrolling: Bool)
+    /// 结构事务已提交，rows、表格与 offset 均已更新。同步通知宿主确认历史页。
+    func didCommitStructuralUpdate()
     /// 跳转结束（成功/被拖动取消/超时/被回底或切会话取消）。异步派发。
     func didCompleteJump(id: UUID, atBottom: Bool)
     /// 自动预取（manual=false）或下拉/重试（manual=true）请求加载更早历史。
@@ -45,6 +47,7 @@ extension HMNativeTimelineTableControllerDelegate {
     func didTrigger(_ action: HMNativeRowAction) {}
     func didChangeFollowing(_ following: Bool) {}
     func didChangeScrolling(_ scrolling: Bool) {}
+    func didCommitStructuralUpdate() {}
     func didCompleteJump(id: UUID, atBottom: Bool) {}
     func requestOlderHistory(manual: Bool) {}
     func didChangePullArmed(_ armed: Bool) {}
@@ -333,7 +336,7 @@ final class HMNativeTimelineTableController: UIViewController, UITableViewDataSo
     // MARK: 公开数据 API
 
     /// 全量 rows 提交（结构变化）。`following` 非 nil 时覆盖当前 follow 模式（initial/sessionSwitch 默认 following）。
-    /// 契约：除 `.reloadAll` 外，已存在 rowID 的模型与高度视为未变（变化请先/另用 updateRow(s)，或列入 refreshRowIDs）；新 rowID 在此量高。
+    /// 结构快照覆盖已排队的同 ID 补丁。存活行变化请列入 refreshRowIDs 或提供预计算布局，后到的 updateRow(s) 仍可覆盖。
     /// `refreshRowIDs`：同一次结构提交里内容可能变化、需要重算高度的已有行（如 historyBar 的 loading/end/armed、底部 runningStatus）。
     /// 布局计算在本控制器内主线程同步完成（HMNativeRowHeightCalculator.layout）；`precomputedLayouts` 可注入后台预计算结果（viewportWidth 匹配才采用）。
     func applyRows(_ rows: [HMNativeRowModel],
@@ -343,6 +346,11 @@ final class HMNativeTimelineTableController: UIViewController, UITableViewDataSo
                    refreshRowIDs: Set<HMNativeRowID> = []) {
         loadViewIfNeeded()
         let clean = deduplicatedRows(rows)
+        let incomingIDs = Set(clean.map(\.id))
+        // Host 增量缓存可能已计入这些补丁，改由最新快照刷新对应行，避免沿用提交前的旧布局。
+        let supersededIDs = incomingIDs.intersection(pendingRowUpdates.keys)
+        let mergedRefreshRowIDs = refreshRowIDs.union(supersededIDs)
+        pendingRowUpdates = pendingRowUpdates.filter { !incomingIDs.contains($0.key) }
         if let existing = pendingStructural {
             // 尚未 flush 的多次结构提交合并：更强语义优先（reset > 全量重算 > 结构替换）；行列表取最新；following 取已有非 nil。
             func rank(_ r: HMNativeRowsUpdateReason) -> Int {
@@ -353,18 +361,19 @@ final class HMNativeTimelineTableController: UIViewController, UITableViewDataSo
                 }
             }
             var mergedPrecomputed = existing.precomputed
+            for id in supersededIDs { mergedPrecomputed.removeValue(forKey: id) }
             for (id, layout) in precomputedLayouts { mergedPrecomputed[id] = layout }
             pendingStructural = PendingStructuralUpdate(
                 rows: clean,
                 reason: rank(existing.reason) >= rank(reason) ? existing.reason : reason,
                 following: existing.following ?? following,
                 precomputed: mergedPrecomputed,
-                refresh: existing.refresh.union(refreshRowIDs).union(Set(precomputedLayouts.keys))
+                refresh: existing.refresh.union(mergedRefreshRowIDs).union(Set(precomputedLayouts.keys))
             )
         } else {
             pendingStructural = PendingStructuralUpdate(rows: clean, reason: reason, following: following,
                                                         precomputed: precomputedLayouts,
-                                                        refresh: refreshRowIDs.union(Set(precomputedLayouts.keys)))
+                                                        refresh: mergedRefreshRowIDs.union(Set(precomputedLayouts.keys)))
         }
         scheduleFlush()
     }
@@ -797,6 +806,7 @@ final class HMNativeTimelineTableController: UIViewController, UITableViewDataSo
         if appliedViewportWidth > 0.5, abs(tableView.bounds.width - appliedViewportWidth) > 0.5 { return false }
         let insertOnly = pending.reason != .reloadAll && canRepresentAsPureInsert(newRows: pending.rows)
         if tableView.isDecelerating {
+            guard policy.mode == .browsing else { return false }
             guard allowsHistoryInsertWhileDecelerating, insertOnly else { return false }
             // 高度变化（旋转/分屏）意味着 offset 需要 H 项补偿，不能在惯性中写 offset。
             guard abs(tableView.bounds.height - appliedBoundsHeight) <= 0.5 else { return false }
@@ -807,6 +817,7 @@ final class HMNativeTimelineTableController: UIViewController, UITableViewDataSo
                 && scrollInsertKeepsSurvivorHeights(pending)
         }
         if tableView.isTracking || tableView.isDragging {
+            guard policy.mode == .browsing else { return false }
             // 拖动中即时续接纯旧历史页：插入行都在当前阅读锚之后（prefix 不变），不移动当前可见内容，
             // 用户持续上滑时新页自然出现在上方，而不是停手后一次性弹出多页。
             guard insertOnly, abs(tableView.bounds.height - appliedBoundsHeight) <= 0.5 else { return false }
@@ -1061,6 +1072,7 @@ final class HMNativeTimelineTableController: UIViewController, UITableViewDataSo
             if initialPinPending { scheduleInitialPinVerificationIfNeeded() }
         }
         reportScrollingStateIfNeeded()
+        delegate?.didCommitStructuralUpdate()
     }
 
     // MARK: 单行/批量行更新事务

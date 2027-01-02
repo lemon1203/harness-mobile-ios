@@ -348,11 +348,16 @@ struct HMNativeTimelineRepresentable<Store: ConversationStoreProtocol>: UIViewCo
         let imageData: (String) -> Data? = { attachmentByImageID[$0]?.data }
 
         let isRemoteStore = currentStore is RemoteConversationStore
+        var oldestVisibleMessageID: HMNativeRowID? = nil
+        for case .message(let id) in plan.items.reversed() {
+            oldestVisibleMessageID = HMNativeRowID.message(id)
+            break
+        }
 
         return HMNativeTimelineHostInput(
             sessionKey: currentSessionKey,
             streamTailMessageID: plan.snapshot.lastMessageID,
-            visibleRowCount: plan.items.count,
+            oldestVisibleMessageID: oldestVisibleMessageID,
             fontScale: currentSettings.chatFontScale,
             linkOpenMode: linkOpenMode,
             topContentInset: topContentInset,

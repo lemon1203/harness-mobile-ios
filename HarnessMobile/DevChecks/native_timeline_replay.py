@@ -668,30 +668,114 @@ def main() -> int:
         and "case .loading, .ready:" in chrome_raw,
         "sent-image first frame derives real pixel size; pending/failed image shows placeholder instead of blank",
     )
+
+    # 分别核对请求、重建、提交和兜底，避免另一条路径里出现同名 token 掩盖回归。
+    def flat_bodies(masked: str) -> dict[str, str]:
+        return {header.partition("(")[0].strip(): " ".join(body.split())
+                for header, body, _ in function_bodies(masked)}
+
+    host_masked = mask_swift(host_code)
+    host_funcs = flat_bodies(host_masked)
+    table_funcs = flat_bodies(controller)
+    load = host_funcs.get("runHistoryLoad", "")
+    rebuild = host_funcs.get("performRebuild", "")
+    target = host_funcs.get("currentHistoryTarget", "")
+    wait = host_funcs.get("beginHistoryCommitWait", "")
+    committed = host_funcs.get("didCommitStructuralUpdate", "")
+    fallback = host_funcs.get("scheduleHistoryOutcomeFallback", "")
+    reset = host_funcs.get("resetHistoryLoad", "")
+    finish = host_funcs.get("finishHistoryLoadOutcome", "")
     check(
         "canManualLoadOlder" in policy_raw
         and "canManualLoadOlder: hasMoreHistory" in scrolling_raw
         and "func reportHistoryLoadOutcome(addedRows:" in scrolling_raw
         and "if allowPump, !addedRows { schedulePrefetchPumpIfNeeded() }" in scrolling_raw
         and "private func finishHistoryLoadOutcome(addedRows: Bool)" in host_code
-        and "let oldestBefore = lastBuiltOldestMessageID" in host_code
-        and "let oldestMessageID = bundle.models.last(where: { $0.messageUUID != nil })?.id" in host_code
-        and "oldestMessageID != pending.oldestBefore, let target = oldestMessageID" in host_code
-        and "self.lastBuiltOldestMessageID != oldestBefore, let target = self.lastBuiltOldestMessageID" in host_code
-        and "private func beginHistoryCommitWait()" in host_code
-        and "self.listController.rows.contains(where: { $0.id == target })" in host_code
-        and "let pending = self.pendingHistoryOutcome, pending.targetOldest == nil else { return }" in host_code
-        and "if self.rebuildScheduled || self.input?.visibleRowCount != self.lastBuiltRowCount {" in host_code
         and "Task.sleep(for: .milliseconds(120))" not in host_code
-        and "listController.reportHistoryLoadOutcome(addedRows: addedRows, hasError: !reason.isEmpty," in host_code
+        and "listController.reportHistoryLoadOutcome(addedRows: addedRows, hasError: !reason.isEmpty," in finish
+        and "allowPump: pending.loaded" in finish
         and "func schedulePrefetchPumpIfNeeded" in scrolling_raw,
-        "history pagination completes only when the oldest visible message turns older AND the page is committed to the table; only empty pages pump; no fixed sleep or streaming-row misclassification",
+        "manual history retry remains available and only successful empty pages may pump",
+    )
+    check(
+        "let messageIDsBefore: Set<HMNativeRowID>" in host_masked
+        and "let visibleMessageIDs = Set(bundle.models.compactMap { $0.messageUUID != nil ? $0.id : nil })" in rebuild
+        and "let oldestMessageID = bundle.models.last(where: { $0.messageUUID != nil })?.id" in rebuild
+        and "lastBuiltMessageIDs = visibleMessageIDs" in rebuild
+        and "lastBuiltOldestMessageID = oldestMessageID" in rebuild
+        and 0 <= load.find("let oldestBefore = lastBuiltOldestMessageID")
+        < load.find("let messageIDsBefore = lastBuiltMessageIDs") < load.find("await input.loadOlderPageAsync")
+        < load.find("self.currentHistoryTarget(oldestBefore: oldestBefore, messageIDsBefore: messageIDsBefore)")
+        and "oldestBefore: oldestBefore, messageIDsBefore: messageIDsBefore, targetOldest: target" in load,
+        "history requests snapshot visible message IDs before awaiting the page and retain both baselines",
+    )
+    check(
+        "guard let oldestBefore, let target = lastBuiltOldestMessageID," in target
+        and "target != oldestBefore, !messageIDsBefore.contains(target) else { return nil } return target" in target
+        and "if target != nil { self.beginHistoryCommitWait() } else { self.scheduleHistoryOutcomeFallback() }" in load
+        and "pending.targetOldest == nil, let target = currentHistoryTarget(" in rebuild
+        and "oldestBefore: pending.oldestBefore, messageIDsBefore: pending.messageIDsBefore" in rebuild
+        and "pendingHistoryOutcome?.targetOldest = target beginHistoryCommitWait()" in rebuild,
+        "both page arrival orders reject unchanged, missing and previously visible oldest messages",
+    )
+    check(
+        "func didCommitStructuralUpdate()" in controller.partition("extension HMNativeTimelineTableControllerDelegate")[0]
+        and "func didCommitStructuralUpdate() {}" in controller
+        and table_funcs.get("applyStructural", "").endswith(
+            "reportScrollingStateIfNeeded() delegate?.didCommitStructuralUpdate() }")
+        and "guard let target = pendingHistoryOutcome?.targetOldest," in committed
+        and "listController.rows.contains(where: { $0.id == target }) else { return }" in committed
+        and committed.endswith("finishHistoryLoadOutcome(addedRows: true) }"),
+        "structural commit notifies the host last and releases the history lock only for the committed target",
+    )
+    check(
+        "private func beginHistoryCommitWait()" in host_masked
+        and "historyOutcomeFallbackTask?.cancel()" in wait
+        and wait.endswith("didCommitStructuralUpdate() }")
+        and "historyCommitWaitTask" not in host_masked
+        and "Task.sleep(for: .milliseconds(50))" not in host_masked
+        and not any(token in wait + committed for token in ("Task {", "Task.sleep", "asyncAfter", "0..<60")),
+        "already committed pages finish immediately and deferred commits have no polling or three-second unlock",
+    )
+    check(
+        "newIDs != previousIDs || listController.pendingStructural != nil" in rebuild
+        and "else if let pending = pendingHistoryOutcome, let target = pending.targetOldest," in rebuild
+        and "!visibleMessageIDs.contains(target)," in rebuild
+        and "!listController.rows.contains(where: { $0.id == target })" in rebuild
+        and "if let replacement = currentHistoryTarget(oldestBefore: pending.oldestBefore," in rebuild
+        and "pendingHistoryOutcome?.targetOldest = replacement" in rebuild
+        and "finishHistoryLoadOutcome(addedRows: true)" in rebuild,
+        "a newer structure retargets to another uncommitted older page row before releasing the lock; only when none remains does it finish without pumping",
+    )
+    check(
+        "Task.sleep(for: .milliseconds(250))" in fallback
+        and "let pending = self.pendingHistoryOutcome, pending.targetOldest == nil else { return }" in fallback
+        and "if self.rebuildScheduled || self.input?.oldestVisibleMessageID != self.lastBuiltOldestMessageID "
+            "{ self.scheduleHistoryOutcomeFallback() return } self.finishHistoryLoadOutcome(addedRows: false)" in fallback,
+        "empty-page fallback waits for pending rebuilds and oldest-message changes, even with equal row counts",
+    )
+    check(
+        "resetHistoryLoad()" in host_funcs.get("tearDown", "")
+        and "resetHistoryLoad()" in host_funcs.get("applyInput", "").partition("if sessionChanged {")[2]
+        and "lastBuiltOldestMessageID = nil" in reset and "lastBuiltMessageIDs.removeAll()" in reset
+        and "historyLoadSerial &+= 1" in reset and "historyLoadTask?.cancel()" in reset
+        and all(token in reset and token in finish for token in (
+            "historyLoadTask = nil", "pendingHistoryOutcome = nil",
+            "historyOutcomeFallbackTask?.cancel()", "historyOutcomeFallbackTask = nil")),
+        "teardown and session switches invalidate history snapshots and completion clears all pending state",
     )
     check(
         "func clearCachedReveal(messageID: UUID)" in controller_raw
         and "listController.clearCachedReveal(messageID: messageID)" in host_code
         and "revealCoordinator.revealState(for: messageID) == nil" in host_code,
         "settled/untracked messages clear stale partial reveal caches (no permanently hidden old content)",
+    )
+    check(
+        "revealSettledByID[messageID] = afterSettled" in rebuild
+        and "if beforeSettled != nil && beforeSettled != afterSettled { settledDeltaIDs.append(messageID) }" in rebuild
+        and rebuild.count("settledDeltaIDs.append(") == 1
+        and "for id in settledDeltaIDs" in rebuild and "input.makeSingleRow(" in rebuild,
+        "new historical messages skip redundant settle patches while existing transitions still rebuild one row",
     )
     system_raw = read(HM / "HMNativeRowSystemViews.swift")
     check(
@@ -708,20 +792,35 @@ def main() -> int:
         "content column includes the 16pt gutter in contentLeadingX (matches legacy uikitColumn; no left shift)",
     )
     check(
-        "let visibleRowCount: Int" in host_code
-        and "visibleRowCount: plan.items.count" in bridge_raw
-        and "let historyRowsArrived = input.visibleRowCount != lastBuiltRowCount" in host_code
-        and "let historyLoadInFlight = historyLoadTask != nil" in host_code
-        and "!(historyRowsArrived && historyLoadInFlight)" in host_code,
-        "scroll-time rebuild stays deferred for header/chrome updates; only an in-flight history page rebuilds during drag",
+        "for (col, _) in row.enumerated()" in rowmodel_raw
+        and "testExpandedUserImageGridWrapsEveryThreeItemsInsideBubbleWidth" in rowlayout_test_raw,
+        "expanded user image grid uses local column indices so the 4th+ images wrap inside the bubble",
     )
+    make_input = flat_bodies(mask_swift(bridge_raw)).get("makeInput", "")
     check(
-        "if tableView.isTracking || tableView.isDragging {" in controller_raw
-        and "guard insertOnly, abs(tableView.bounds.height - appliedBoundsHeight) <= 0.5 else { return false }" in controller_raw
-        and "return decelerationInsertIsLayoutNeutral(newRows: pending.rows)" in controller_raw
-        and "guard distanceFromTop() >= -0.5 else { return false }" in controller_raw
+        "let oldestVisibleMessageID: HMNativeRowID?" in host_masked
+        and "for case .message(let id) in plan.items.reversed() { oldestVisibleMessageID = HMNativeRowID.message(id) break }" in make_input
+        and "oldestVisibleMessageID: oldestVisibleMessageID" in make_input
+        and "visibleRowCount" not in host_masked + make_input and "lastBuiltRowCount" not in host_masked
+        and "let historyRowsArrived = input.oldestVisibleMessageID != lastBuiltOldestMessageID" in rebuild
+        and "let historyLoadInFlight = historyLoadTask != nil" in rebuild
+        and "!(historyRowsArrived && historyLoadInFlight)" in rebuild,
+        "scroll-time rebuild requires a history load and an oldest-message change, ignoring streaming and chrome rows",
+    )
+    gate = table_funcs.get("canApplyStructural", "")
+    deceleration, _, drag = gate.partition("if tableView.isTracking || tableView.isDragging {")
+    deceleration = deceleration.partition("if tableView.isDecelerating {")[2]
+    drag = drag.partition("if jumpSession != nil")[0]
+    check(
+        "guard insertOnly, abs(tableView.bounds.height - appliedBoundsHeight) <= 0.5 else { return false }" in drag
+        and "guard allowsHistoryInsertWhileDecelerating, insertOnly else { return false }" in deceleration
+        and "guard abs(tableView.bounds.height - appliedBoundsHeight) <= 0.5 else { return false }" in deceleration
+        and "guard distanceFromTop() >= -0.5 else { return false }" in deceleration
+        and all("guard policy.mode == .browsing else { return false }" in branch
+                and "return decelerationInsertIsLayoutNeutral(newRows: pending.rows)" in branch
+                and "&& scrollInsertKeepsSurvivorHeights(pending)" in branch for branch in (deceleration, drag))
         and "if tableView.isTracking || tableView.isDragging { return false }" not in controller_raw,
-        "pure older-page inserts are allowed during drag/deceleration only when anchor-preserving (only true top overscroll defers; no blanket drag rejection)",
+        "drag and deceleration both require browsing, stable bounds and anchor-neutral inserts; top overscroll still defers",
     )
     adapter_raw = read(HM / "HMNativeStoreRowAdapter.swift")
     check(
@@ -740,9 +839,23 @@ def main() -> int:
     check(
         "let frozenTopGap = rowCache[.message(id)]?.model.topGap" in host_code
         and "let topGap = frozenTopGap ?? plan.topGaps[.message(messageID)] ?? 0" in bridge_raw
-        and "refresh: existing.refresh.union(refreshRowIDs).union(Set(precomputedLayouts.keys))" in controller_raw
-        and "refresh: refreshRowIDs.union(Set(precomputedLayouts.keys))" in controller_raw,
+        and "refresh: existing.refresh.union(mergedRefreshRowIDs).union(Set(precomputedLayouts.keys))" in controller_raw
+        and "refresh: mergedRefreshRowIDs.union(Set(precomputedLayouts.keys))" in controller_raw,
         "settle single-row patches keep frozen topGap and applyRows treats precomputed rows as refreshed (guard/execute stay consistent)",
+    )
+    apply_rows = table_funcs.get("applyRows", "")
+    check(
+        0 <= apply_rows.find("let clean = deduplicatedRows(rows)")
+        < apply_rows.find(r"let incomingIDs = Set(clean.map(\.id))")
+        < apply_rows.find("pendingRowUpdates = pendingRowUpdates.filter { !incomingIDs.contains($0.key) }")
+        < apply_rows.find("if let existing = pendingStructural")
+        < apply_rows.find("pendingStructural = PendingStructuralUpdate(")
+        and "let supersededIDs = incomingIDs.intersection(pendingRowUpdates.keys)" in apply_rows
+        and "refreshRowIDs.union(supersededIDs)" in apply_rows
+        and 0 <= apply_rows.find("for id in supersededIDs { mergedPrecomputed.removeValue(forKey: id) }")
+        < apply_rows.find("for (id, layout) in precomputedLayouts")
+        and "pendingRowUpdates = pendingRowUpdates.filter { newGeo.index(of: $0.key) != nil }" in table_funcs.get("applyStructural", ""),
+        "structural enqueue evicts older covered patches and stale layouts while later patches survive until flush",
     )
 
     # 明确本脚本的边界：它不是编译器，也不是布局运行时。
