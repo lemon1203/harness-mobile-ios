@@ -496,4 +496,19 @@ final class HMNativeRowLayoutTests: XCTestCase {
         XCTAssertLessThanOrEqual(withImages.imagesOriginInBubble.y + images.size.height,
                                  withImages.bubbleSize.height + 0.5)
     }
+
+    func testContentColumnIncludesGutterAndCentersReadableWidth() {
+        // 旧 uikitColumn：padding(.horizontal, 16) + frame(maxWidth: 760) 居中。原生行把内容容器按绝对
+        // frame 摆在 cell 内，因此 leading 必须同时含居中偏移与 16pt gutter；否则消息整体左移、右侧留空。
+        let phone = HMNativeRowHeightCalculator.contentColumn(viewportWidth: 390)
+        XCTAssertEqual(phone.leading, 16, accuracy: 0.001)
+        XCTAssertEqual(phone.width, 358, accuracy: 0.001)
+        let pad = HMNativeRowHeightCalculator.contentColumn(viewportWidth: 1024)
+        XCTAssertEqual(pad.leading, (1024 - 760) / 2 + 16, accuracy: 0.001)
+        XCTAssertEqual(pad.width, 760 - 32, accuracy: 0.001)
+        // 小于 gutter 净宽的极端窄视口仍保证正宽度，且不会产生负 leading。
+        let narrow = HMNativeRowHeightCalculator.contentColumn(viewportWidth: 20)
+        XCTAssertGreaterThanOrEqual(narrow.leading, 0)
+        XCTAssertGreaterThan(narrow.width, 0)
+    }
 }

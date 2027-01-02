@@ -294,8 +294,8 @@ struct HMNativeTimelineRepresentable<Store: ConversationStoreProtocol>: UIViewCo
                 changedRowIDs: incremental.changedRowIDs, cache: incremental.cache)
         }
 
-        let makeSingleRow: (UUID, Bool?, CGFloat) -> (model: HMNativeRowModel, layout: HMNativeRowLayout)? = {
-            messageID, settledOverride, width in
+        let makeSingleRow: (UUID, Bool?, CGFloat, CGFloat?) -> (model: HMNativeRowModel, layout: HMNativeRowLayout)? = {
+            messageID, settledOverride, width, frozenTopGap in
             guard let index = plan.snapshot.index(of: messageID),
                   plan.snapshot.messages.indices.contains(index) else { return nil }
             let message = plan.snapshot.messages[index]
@@ -306,7 +306,8 @@ struct HMNativeTimelineRepresentable<Store: ConversationStoreProtocol>: UIViewCo
             let disclosureSnap = HMNativeExpansionSnapshot(
                 flags: currentDisclosure.flags, choices: currentDisclosure.choices,
                 turnChoices: currentChoices)
-            let topGap = plan.topGaps[.message(messageID)] ?? 0
+            // 与行级缓存一致：已有消息沿用冻结的 topGap，避免 settle 单行补丁破坏“历史 prepend 不改存活行高度”。
+            let topGap = frozenTopGap ?? plan.topGaps[.message(messageID)] ?? 0
             let model = adapter.messageModel(
                 for: message, context: precomputed?.context,
                 precomputed: precomputed, topGap: topGap, env: env,
@@ -351,6 +352,7 @@ struct HMNativeTimelineRepresentable<Store: ConversationStoreProtocol>: UIViewCo
         return HMNativeTimelineHostInput(
             sessionKey: currentSessionKey,
             streamTailMessageID: plan.snapshot.lastMessageID,
+            visibleRowCount: plan.items.count,
             fontScale: currentSettings.chatFontScale,
             linkOpenMode: linkOpenMode,
             topContentInset: topContentInset,

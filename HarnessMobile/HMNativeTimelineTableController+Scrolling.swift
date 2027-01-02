@@ -144,6 +144,28 @@ extension HMNativeTimelineTableController {
         delegate?.requestOlderHistory(manual: true)
     }
 
+    /// 滚动中（拖动/惯性）只允许“纯插入且存活行高度不变”的结构更新：否则 applyStructural 会走
+    /// reloadData（整体重建可见 cell），不仅掉帧，还可能让当前页在指下跳位。刷新集合里任何存活行
+    /// 的高度变化（如历史错误栏变高、展开行变化）都留到停稳/空闲后再提交。
+    func scrollInsertKeepsSurvivorHeights(_ pending: PendingStructuralUpdate) -> Bool {
+        guard isViewLoaded, pending.reason != .reloadAll else { return false }
+        let width = tableView.bounds.width
+        guard width > 0.5, appliedViewportWidth > 0.5,
+              abs(width - appliedViewportWidth) <= 0.5 else { return false }
+        let newRows = pending.rows
+        var newIndexByID: [HMNativeRowID: Int] = [:]
+        newIndexByID.reserveCapacity(newRows.count)
+        for (index, row) in newRows.enumerated() { newIndexByID[row.id] = index }
+        for id in pending.refresh {
+            guard let oldIndex = geometry.index(of: id), let newIndex = newIndexByID[id] else { continue }
+            let layout = makeRowLayout(for: newRows[newIndex], viewportWidth: width,
+                                       precomputed: pending.precomputed[id],
+                                       force: true, allowCached: false)
+            if abs(layout.rowHeight - geometry.heights[oldIndex]) > 0.5 { return false }
+        }
+        return true
+    }
+
     // MARK: - 回底
 
     func handleScrollToBottom(animated: Bool) {
@@ -476,12 +498,14 @@ extension HMNativeTimelineTableController {
     }
 
     /// 历史页加载完成后回写策略（允许空页继续泵、错误暂停、到底标记），并启动一次近顶续拉。
-    func reportHistoryLoadOutcome(hasError: Bool, hasMore: Bool, allowPump: Bool = true) {
+    func reportHistoryLoadOutcome(addedRows: Bool, hasError: Bool, hasMore: Bool, allowPump: Bool = true) {
         let now = Date().timeIntervalSinceReferenceDate
-        // addedRows: true：页面即使没有新增可见行，也继续由泵补下一页；错误/到底由 hasError/hasMore 处理。
+        // 策略记账用 addedRows: true，避免空页被误暂停；是否继续自动泵由本方法按真实可见新增决定。
         policy.notePrefetchCompleted(addedRows: true, hasError: hasError, hasMore: hasMore, now: now)
         consecutiveHistoryPages += 1
-        if allowPump { schedulePrefetchPumpIfNeeded() }
+        // 只有“成功加载但没有新增可见行”才在空闲时继续自动补页；有可见内容的页让用户继续上滑，
+        // 由滚动预取按需取下一页，避免停在顶部时一拉就自动连出好几批。
+        if allowPump, !addedRows { schedulePrefetchPumpIfNeeded() }
     }
 
     /// 每次用户手势最多连续自动补 8 页；防止极端“每页几乎无可见内容”时无限拉历史。

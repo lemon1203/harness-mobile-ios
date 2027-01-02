@@ -9,8 +9,8 @@ struct HMNativeRowCacheToken {
     let topGap: CGFloat
     let extrasHash: Int
 
-    func matches(_ other: HMNativeRowCacheToken) -> Bool {
-        guard topGap == other.topGap, extrasHash == other.extrasHash else { return false }
+    func matches(_ other: HMNativeRowCacheToken, ignoringTopGap: Bool = false) -> Bool {
+        guard ignoringTopGap || topGap == other.topGap, extrasHash == other.extrasHash else { return false }
         guard message == other.message, context == other.context else { return false }
         return historyActivity == other.historyActivity
     }
@@ -242,15 +242,17 @@ struct HMNativeStoreRowAdapter<Store: ConversationStoreProtocol> {
 
         for item in items {
             guard item != .bottomAnchor, let rowID = HMNativeRowID.fromListItem(item) else { continue }
-            let topGap = topGaps[item] ?? 0
+            let planTopGap = topGaps[item] ?? 0
 
             var rowContext: HMChatOfficialMessageContext? = nil
             var rowMessage: ChatMessage? = nil
             var rowHistoryActivity: ConversationActivityGroup? = nil
             var officialExists = false
             var precomputed: HMChatPrecomputedRowData? = nil
+            var isMessageItem = false
 
             if case .message(let id) = item {
+                isMessageItem = true
                 guard let index = builder.snapshot.index(of: id),
                       builder.snapshot.messages.indices.contains(index) else { continue }
                 let message = builder.snapshot.messages[index]
@@ -263,6 +265,10 @@ struct HMNativeStoreRowAdapter<Store: ConversationStoreProtocol> {
                     rowHistoryActivity = store.activityGroup(for: message)
                 }
             }
+            // 消息行一旦出现，冻结其首次布局的 topGap：历史页向前插入会改写“首条消息”的额外间距，
+            // 不冻结则边界旧消息高度随每页 +4/+8 变化，结构事务只能整表 reload，连续加载就会一段一段跳。
+            // 新消息（无缓存）仍按当前 plan 取 gap；翻页新增的旧消息也按新页内相对关系取 gap。
+            let topGap: CGFloat = isMessageItem ? (previousCache[rowID]?.model.topGap ?? planTopGap) : planTopGap
 
             var hasher = Hasher()
             hasher.combine(env.fontScale.bitPattern)
@@ -304,7 +310,10 @@ struct HMNativeStoreRowAdapter<Store: ConversationStoreProtocol> {
                 topGap: topGap, extrasHash: hasher.finalize())
 
             if !forceReloadAll, let cached = previousCache[rowID],
-               cached.token.matches(token),
+               // 历史页向前插入时，上一页最旧消息从“首条”变成普通消息，plan 重算的 topGap 可能多 4pt；
+               // 若因此重映射并改变存活行高度，applyStructural 只能整表 reload（翻页时一段一段跳）。
+               // 已显示的消息行冻结首次布局的 topGap，让旧页成为纯插入；新页行仍按当前 plan 取 gap。
+               cached.token.matches(token, ignoringTopGap: isMessageItem),
                abs(cached.layout.viewportWidth - viewportWidth) <= 0.5,
                abs(cached.layout.fontScale - env.fontScale) < 0.0001 {
                 outModels.append(cached.model)

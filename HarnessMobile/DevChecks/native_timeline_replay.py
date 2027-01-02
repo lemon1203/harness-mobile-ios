@@ -671,11 +671,16 @@ def main() -> int:
     check(
         "canManualLoadOlder" in policy_raw
         and "canManualLoadOlder: hasMoreHistory" in scrolling_raw
-        and "func reportHistoryLoadOutcome" in scrolling_raw
-        and "schedulePrefetchPumpIfNeeded" in scrolling_raw
-        and "reportHistoryLoadOutcome(hasError: hasError" in host_code
+        and "func reportHistoryLoadOutcome(addedRows:" in scrolling_raw
+        and "if allowPump, !addedRows { schedulePrefetchPumpIfNeeded() }" in scrolling_raw
+        and "private func finishHistoryLoadOutcome(addedRows: Bool)" in host_code
+        and "newIDSet.contains(where: { !pending.idsBefore.contains($0) })" in host_code
+        and "self.lastBuiltRowIDs.contains(where: { !idsBefore.contains($0) })" in host_code
+        and "if self.rebuildScheduled || self.input?.visibleRowCount != self.lastBuiltRowCount {" in host_code
+        and "Task.sleep(for: .milliseconds(120))" not in host_code
+        and "listController.reportHistoryLoadOutcome(addedRows: addedRows, hasError: !reason.isEmpty," in host_code
         and "func schedulePrefetchPumpIfNeeded" in scrolling_raw,
-        "history pagination reports completion, keeps pumping pages near top and allows manual retry after error/busy",
+        "history pagination completes via rebuild built-ID handshake (no 120ms sleep/committed-count guess), only pumps on empty pages, and allows manual retry after error/busy",
     )
     check(
         "func clearCachedReveal(messageID: UUID)" in controller_raw
@@ -689,6 +694,50 @@ def main() -> int:
         and "view.isHidden = true" in system_raw
         and "if let hiddenCheck" not in system_raw,
         "history-bar icons are hidden (not just zero-framed) when not in the current mode (no stray yellow half-triangle)",
+    )
+    rowlayout_test_raw = read(ROOT / "HarnessMobileTests" / "HMNativeRowLayoutTests.swift")
+    check(
+        "let centeredOuterLeading = max(0, (viewportWidth - columnOuter) / 2)" in rowmodel_raw
+        and "return (centeredOuterLeading + contentGutter, max(1, columnOuter - contentGutter * 2))" in rowmodel_raw
+        and "testContentColumnIncludesGutterAndCentersReadableWidth" in rowlayout_test_raw,
+        "content column includes the 16pt gutter in contentLeadingX (matches legacy uikitColumn; no left shift)",
+    )
+    check(
+        "let visibleRowCount: Int" in host_code
+        and "visibleRowCount: plan.items.count" in bridge_raw
+        and "let historyRowsArrived = input.visibleRowCount != lastBuiltRowCount" in host_code
+        and "let historyLoadInFlight = historyLoadTask != nil" in host_code
+        and "!(historyRowsArrived && historyLoadInFlight)" in host_code,
+        "scroll-time rebuild stays deferred for header/chrome updates; only an in-flight history page rebuilds during drag",
+    )
+    check(
+        "if tableView.isTracking || tableView.isDragging {" in controller_raw
+        and "guard insertOnly, abs(tableView.bounds.height - appliedBoundsHeight) <= 0.5 else { return false }" in controller_raw
+        and "return decelerationInsertIsLayoutNeutral(newRows: pending.rows)" in controller_raw
+        and "guard distanceFromTop() >= -0.5 else { return false }" in controller_raw
+        and "if tableView.isTracking || tableView.isDragging { return false }" not in controller_raw,
+        "pure older-page inserts are allowed during drag/deceleration only when anchor-preserving (only true top overscroll defers; no blanket drag rejection)",
+    )
+    adapter_raw = read(HM / "HMNativeStoreRowAdapter.swift")
+    check(
+        "func matches(_ other: HMNativeRowCacheToken, ignoringTopGap: Bool = false) -> Bool" in adapter_raw
+        and "cached.token.matches(token, ignoringTopGap: isMessageItem)" in adapter_raw
+        and "let topGap: CGFloat = isMessageItem ? (previousCache[rowID]?.model.topGap ?? planTopGap) : planTopGap" in adapter_raw
+        and "case .loading, .hidden, .transparentPlaceholder, .armed, .button, .end:" in rowmodel_raw
+        and "case .loading: return CGSize(width: width, height: 36)" not in rowmodel_raw,
+        "history page append freezes existing message topGaps (even across remaps) and keeps history-bar loading height stable (true pure inserts)",
+    )
+    check(
+        "func scrollInsertKeepsSurvivorHeights(_ pending: PendingStructuralUpdate) -> Bool" in scrolling_raw
+        and controller_raw.count("&& scrollInsertKeepsSurvivorHeights(pending)") >= 2,
+        "drag/deceleration history inserts are rejected if any surviving refreshed row changes height (no reloadData while scrolling)",
+    )
+    check(
+        "let frozenTopGap = rowCache[.message(id)]?.model.topGap" in host_code
+        and "let topGap = frozenTopGap ?? plan.topGaps[.message(messageID)] ?? 0" in bridge_raw
+        and "refresh: existing.refresh.union(refreshRowIDs).union(Set(precomputedLayouts.keys))" in controller_raw
+        and "refresh: refreshRowIDs.union(Set(precomputedLayouts.keys))" in controller_raw,
+        "settle single-row patches keep frozen topGap and applyRows treats precomputed rows as refreshed (guard/execute stay consistent)",
     )
 
     # 明确本脚本的边界：它不是编译器，也不是布局运行时。

@@ -21,6 +21,8 @@ struct HMNativeTimelineBundleData {
 struct HMNativeTimelineHostInput {
     let sessionKey: String
     let streamTailMessageID: UUID?
+    /// 当前 plan 的行数；历史页到达导致行数变化时，即使正在拖动也允许一次即时 rebuild。
+    let visibleRowCount: Int
     let fontScale: CGFloat
     let linkOpenMode: LinkOpenMode
     let topContentInset: CGFloat
@@ -40,7 +42,7 @@ struct HMNativeTimelineHostInput {
     let makeBundle: (CGFloat, CGFloat, [String: Bool], [String: Bool], [String: Bool], [UUID: Bool],
                      [HMNativeRowID: HMNativeCachedRow], Bool) -> HMNativeTimelineBundleData
     /// 增量补丁单行（参数：messageID, revealSettled 覆盖值, viewportWidth），用于 reveal 同步后 settled 翻转的行。
-    let makeSingleRow: (UUID, Bool?, CGFloat) -> (model: HMNativeRowModel, layout: HMNativeRowLayout)?
+    let makeSingleRow: (UUID, Bool?, CGFloat, CGFloat?) -> (model: HMNativeRowModel, layout: HMNativeRowLayout)?
 
     let makeEmptyStateViewController: () -> UIHostingController<AnyView>
     /// 欢迎页/空态内容随 store 变化重建；Host 会把它更新进已存在的 hosting.rootView（防首帧后冻结）。
@@ -93,6 +95,7 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
     private var appliedSessionKey: String?
     private var appliedFontScale: CGFloat = -1
     private var appliedViewportWidth: CGFloat = -1
+    private var lastBuiltRowCount = 0
     private var hasAppliedFirstBundle = false
     private var pendingHeaderRevealDistance: CGFloat?
     private var headerRevealScheduled = false
@@ -108,6 +111,17 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
     private var runningTimer: Timer?
     private var emptyStateHosting: UIHostingController<AnyView>?
     private var historyLoadTask: Task<Void, Never>?
+    private var historyLoadSerial = 0
+    private var pendingHistoryOutcome: PendingHistoryOutcome?
+    private var historyOutcomeFallbackTask: Task<Void, Never>?
+    private var lastBuiltRowIDs: Set<HMNativeRowID> = []
+
+    private struct PendingHistoryOutcome {
+        let serial: Int
+        let sessionKey: String
+        let loaded: Bool
+        let idsBefore: Set<HMNativeRowID>
+    }
 
     // 跳转泵状态
     private var jumpPumpTask: Task<Void, Never>?
@@ -173,8 +187,12 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
     func tearDown() {
         runningTimer?.invalidate()
         runningTimer = nil
+        historyLoadSerial &+= 1
         historyLoadTask?.cancel()
         historyLoadTask = nil
+        historyOutcomeFallbackTask?.cancel()
+        historyOutcomeFallbackTask = nil
+        pendingHistoryOutcome = nil
         cancelJumpPump(notifyBinding: false)
         revealCoordinator.reset()
         clearEmptyStateHosting()
@@ -201,6 +219,14 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
             rowCache.removeAll()
             detailRequestedKeys.removeAll()
             scrollDeferredRebuild = false
+            historyLoadSerial &+= 1
+            historyLoadTask?.cancel()
+            historyLoadTask = nil
+            historyOutcomeFallbackTask?.cancel()
+            historyOutcomeFallbackTask = nil
+            pendingHistoryOutcome = nil
+            lastBuiltRowIDs.removeAll()
+            lastBuiltRowCount = 0
             revealCoordinator.reset()
             clearEmptyStateHosting()
             cancelJumpPump(notifyBinding: false)
@@ -310,12 +336,16 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
     private func performRebuild() {
         guard let input, isViewLoaded else { return }
         let table = listController.tableView
-        // 用户拖动/惯性期间跳过全量模型量高与揭示文档同步（input 已更新、命令与跳转泵不受影响）。
+        // 滚动中默认仍跳过全量模型量高与揭示文档同步（input 已更新、命令与跳转泵不受影响），避免
+        // 上滑历史时每帧 headerReveal 等 SwiftUI 更新触发全表增量重建而卡顿。只有“历史加载在途且
+        // 行数确实变了（历史页到达）”才立即重建，并由控制器以纯旧页插入事务落盘（拖动中也可插入），
+        // 这样连续上滑是一页页无缝续上，而不是停手后成批弹出；流式期间同样只对这个历史页放行。
         // 揭示游标由协调器自带 CADisplayLink 继续推进；恢复时 HMStreamRevealQueue.sync 按 unit 身份+单元内进度
         // reanchor 到新全文，继续匀速打字，不 snap 全文也不卡在旧半截。会话切换/首帧不限流。
-        // 注意不能用 isTracking：手指仅按下未拖动时不会触发 scrollViewWillBeginDragging/结束回调，
-        // 若因此置位 scrollDeferredRebuild 将可能永久没有 didChangeScrolling(false) 来恢复重建。
-        if hasAppliedFirstBundle, input.sessionKey == appliedSessionKey, appliedViewportWidth > 0.5 {
+        let historyRowsArrived = input.visibleRowCount != lastBuiltRowCount
+        let historyLoadInFlight = historyLoadTask != nil
+        if hasAppliedFirstBundle, input.sessionKey == appliedSessionKey, appliedViewportWidth > 0.5,
+           !(historyRowsArrived && historyLoadInFlight) {
             if table.isDragging || table.isDecelerating {
                 scrollDeferredRebuild = true
                 return
@@ -371,7 +401,8 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
         if !settledDeltaIDs.isEmpty {
             var patchedByID: [HMNativeRowID: (HMNativeRowModel, HMNativeRowLayout)] = [:]
             for id in settledDeltaIDs {
-                if let pair = input.makeSingleRow(id, revealSettledByID[id], width) {
+                let frozenTopGap = rowCache[.message(id)]?.model.topGap
+                if let pair = input.makeSingleRow(id, revealSettledByID[id], width, frozenTopGap) {
                     patchedByID[HMNativeRowID.message(id)] = (pair.model, pair.layout)
                 }
             }
@@ -406,6 +437,9 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
         let scaleChanged = (abs(appliedFontScale - input.fontScale) > 0.001 || forceReloadAll) && !firstBuild
         let previousIDs = listController.rows.map { $0.id }
         let newIDs = bundle.models.map { $0.id }
+        let newIDSet = Set(newIDs)
+        lastBuiltRowCount = newIDs.count
+        lastBuiltRowIDs = newIDSet
 
         appliedSessionKey = input.sessionKey
         appliedFontScale = input.fontScale
@@ -428,6 +462,11 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
             let changedRows = bundle.models.filter { changedIDs.contains($0.id) }
             listController.updateRows(changedRows, precomputedLayouts: changedLayouts,
                                       changedRowIDs: changedIDs)
+        }
+
+        if let pending = pendingHistoryOutcome,
+           newIDSet.contains(where: { !pending.idsBefore.contains($0) }) {
+            finishHistoryLoadOutcome(addedRows: true)
         }
 
         runAutoDetailLoads(models: bundle.models, rowCache: bundle.cache)
@@ -697,18 +736,57 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
             guard input.hasMoreHistory else { return }
         }
         let sessionAtStart = input.sessionKey
+        let idsBefore = lastBuiltRowIDs
+        historyLoadSerial &+= 1
+        let serial = historyLoadSerial
         historyLoadTask = Task { @MainActor [weak self] in
             let loaded = await input.loadOlderPageAsync(manual)
-            guard let self else { return }
-            self.historyLoadTask = nil
-            guard self.input?.sessionKey == sessionAtStart else { return }
-            let hasMore = input.jumpHasMoreHistory()
-            let reason = input.jumpErrorReason() ?? ""
-            // 只有 store 明确写入错误才算失败；busy/取消/无进展的空页不要误判成错误去暂停自动续拉。
-            let hasError = !reason.isEmpty
-            self.listController.reportHistoryLoadOutcome(hasError: hasError, hasMore: hasMore,
-                                                         allowPump: loaded)
+            guard let self, !Task.isCancelled, self.historyLoadSerial == serial else { return }
+            guard self.input?.sessionKey == sessionAtStart else {
+                self.historyLoadTask = nil
+                return
+            }
+            self.pendingHistoryOutcome = PendingHistoryOutcome(
+                serial: serial, sessionKey: sessionAtStart, loaded: loaded, idsBefore: idsBefore)
+            // SwiftUI 可能已在 await 期间把新页送进 rebuild：以“已构建的新行 ID”判定，而不是已提交行数。
+            if self.lastBuiltRowIDs.contains(where: { !idsBefore.contains($0) }) {
+                self.finishHistoryLoadOutcome(addedRows: true)
+            } else {
+                self.scheduleHistoryOutcomeFallback()
+            }
         }
+    }
+
+    /// 页面到达的握手：成功/失败在 rebuild 消费新行或兜底超时后才记账，避免把“被滚动守卫延后提交”
+    /// 误判为空页而继续泵。addedRows 表示本页确实给 plan 新增了行（由新行 ID 判定，不看已提交行数）。
+    private func scheduleHistoryOutcomeFallback() {
+        historyOutcomeFallbackTask?.cancel()
+        let serial = historyLoadSerial
+        historyOutcomeFallbackTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+            guard let self, self.historyLoadSerial == serial, self.pendingHistoryOutcome != nil else { return }
+            // 新 plan 已到（行数变化）或 rebuild 正在排队：先不判定为空页，避免把晚到的可见新页误判成空页
+            // 后清锁，导致该页被滚动门禁延后、pump 反而多拉一页。
+            if self.rebuildScheduled || self.input?.visibleRowCount != self.lastBuiltRowCount {
+                self.scheduleHistoryOutcomeFallback()
+                return
+            }
+            self.finishHistoryLoadOutcome(addedRows: false)
+        }
+    }
+
+    private func finishHistoryLoadOutcome(addedRows: Bool) {
+        guard let pending = pendingHistoryOutcome else { return }
+        pendingHistoryOutcome = nil
+        historyOutcomeFallbackTask?.cancel()
+        historyOutcomeFallbackTask = nil
+        historyLoadTask = nil
+        guard historyLoadSerial == pending.serial, let input, input.sessionKey == pending.sessionKey else { return }
+        // 错误/是否还有更早历史以记账时的实时 store 为准；错误只由 olderHistoryError 非空判定。
+        let hasMore = input.jumpHasMoreHistory()
+        let reason = input.jumpErrorReason() ?? ""
+        listController.reportHistoryLoadOutcome(addedRows: addedRows, hasError: !reason.isEmpty,
+                                                hasMore: hasMore, allowPump: pending.loaded)
     }
 
     // MARK: 链接与模态 sheet

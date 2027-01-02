@@ -359,11 +359,12 @@ final class HMNativeTimelineTableController: UIViewController, UITableViewDataSo
                 reason: rank(existing.reason) >= rank(reason) ? existing.reason : reason,
                 following: existing.following ?? following,
                 precomputed: mergedPrecomputed,
-                refresh: existing.refresh.union(refreshRowIDs)
+                refresh: existing.refresh.union(refreshRowIDs).union(Set(precomputedLayouts.keys))
             )
         } else {
             pendingStructural = PendingStructuralUpdate(rows: clean, reason: reason, following: following,
-                                                        precomputed: precomputedLayouts, refresh: refreshRowIDs)
+                                                        precomputed: precomputedLayouts,
+                                                        refresh: refreshRowIDs.union(Set(precomputedLayouts.keys)))
         }
         scheduleFlush()
     }
@@ -794,14 +795,23 @@ final class HMNativeTimelineTableController: UIViewController, UITableViewDataSo
         if pending.reason == .initial || pending.reason == .sessionSwitch { return true }
         // 视口宽度变化后旧行布局全部失效：先等 flush 的 syncViewport（idle 时）重算，再谈结构/插入。
         if appliedViewportWidth > 0.5, abs(tableView.bounds.width - appliedViewportWidth) > 0.5 { return false }
-        if tableView.isTracking || tableView.isDragging { return false }
         let insertOnly = pending.reason != .reloadAll && canRepresentAsPureInsert(newRows: pending.rows)
         if tableView.isDecelerating {
             guard allowsHistoryInsertWhileDecelerating, insertOnly else { return false }
             // 高度变化（旋转/分屏）意味着 offset 需要 H 项补偿，不能在惯性中写 offset。
             guard abs(tableView.bounds.height - appliedBoundsHeight) <= 0.5 else { return false }
-            guard distanceFromTop() > 0.5 else { return false }
+            // 仅真正的顶部 overscroll 延后（此时插入会把 contentOffset 从回弹区拉回，可能与橡皮筋争抢）；
+            // 惯性刚滑到顶但未 overscroll 时允许中性纯插入，否则“甩到顶后新页等停稳才出现”。
+            guard distanceFromTop() >= -0.5 else { return false }
             return decelerationInsertIsLayoutNeutral(newRows: pending.rows)
+                && scrollInsertKeepsSurvivorHeights(pending)
+        }
+        if tableView.isTracking || tableView.isDragging {
+            // 拖动中即时续接纯旧历史页：插入行都在当前阅读锚之后（prefix 不变），不移动当前可见内容，
+            // 用户持续上滑时新页自然出现在上方，而不是停手后一次性弹出多页。
+            guard insertOnly, abs(tableView.bounds.height - appliedBoundsHeight) <= 0.5 else { return false }
+            return decelerationInsertIsLayoutNeutral(newRows: pending.rows)
+                && scrollInsertKeepsSurvivorHeights(pending)
         }
         if jumpSession != nil {
             // 跳转等待目标：只放行纯插入（历史页到达），其余等跳转结束。

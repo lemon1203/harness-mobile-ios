@@ -738,10 +738,12 @@ enum HMNativeRowHeightCalculator {
     static let spinnerHeight: CGFloat = 20
 
     /// 对齐 uikitColumn（ChatView+UIKitTimeline.swift:496-501）：
-    /// 内层宽 min(viewportWidth, 760) - 2*16；居中偏移由外层 frame(maxWidth: .infinity) 决定。
+    /// 先取 min(viewportWidth, 760) 的居中外列，再在两侧各留 16pt gutter（contentLeadingX 必须含这 16pt；
+    /// cell/内容容器按绝对 frame 摆放，没有外层 frame(maxWidth: .infinity) 再补居中）。
     static func contentColumn(viewportWidth: CGFloat) -> (leading: CGFloat, width: CGFloat) {
         let columnOuter = min(max(0, viewportWidth), readableWidth)
-        return (max(0, (viewportWidth - columnOuter) / 2), max(1, columnOuter - contentGutter * 2))
+        let centeredOuterLeading = max(0, (viewportWidth - columnOuter) / 2)
+        return (centeredOuterLeading + contentGutter, max(1, columnOuter - contentGutter * 2))
     }
 
     static func layout(model: HMNativeRowModel, viewportWidth: CGFloat,
@@ -841,8 +843,9 @@ enum HMNativeRowHeightCalculator {
 
         case .historyBar(let bar):
             switch bar.mode {
-            case .loading: return CGSize(width: width, height: 36)
-            case .hidden, .transparentPlaceholder, .armed, .button, .end:
+            // loading 与其它非错误态同高（32）：加载状态切换若改变 historyBar 行高，历史页到达时
+            // 存活行高度变化会迫使整表 reloadData，破坏拖动中纯插入/连续加载的无缝感。
+            case .loading, .hidden, .transparentPlaceholder, .armed, .button, .end:
                 return CGSize(width: width, height: 32)
             case .error:
                 let msg = bar.errorMessage ?? ""
