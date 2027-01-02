@@ -467,8 +467,8 @@ def run_source_invariants():
         check(f"line limit <=1200: {name} ({lines})", lines <= 1200)
 
     # project / docs
-    check("project.yml current build 148 + AIHubQueueRules in test sources",
-          'CURRENT_PROJECT_VERSION: "148"' in project
+    check("project.yml current build 149 + AIHubQueueRules in test sources",
+          'CURRENT_PROJECT_VERSION: "149"' in project
           and '- path: HarnessMobile/AIHubQueueRules.swift' in project)
     check("UI spec v1.15 header + build 133 queue action slot + capability table",
           '# UI 统一总审计与冻结规范 v1.15' in audit
@@ -479,11 +479,11 @@ def run_source_invariants():
           '20 个测试文件（368 个用例）' in xctest
           and 'AIHubQueueRulesTests.swift` | 14' in xctest
           and 'AIHubQueueRules.swift` | 被测（build 133）' in xctest)
-    check("docs: README build 148/147/146/145/144/143/142/141/133 sections + current 368/212/85,452/1195/130 counts",
-          all(f'build {n}（' in readme for n in range(141, 149)) and 'build 133（远程排队条动作' in readme
+    check("docs: README build 149/148/147/146/145/144/143/142/141/133 sections + current 368/212/85,453/1195/130 counts",
+          all(f'build {n}（' in readme for n in range(141, 150)) and 'build 133（远程排队条动作' in readme
           and '20 文件 / 8,147 行 / 368 用例' in readme and '212 个 Swift 文件' in readme
-          and '85,452' in readme and '1195 行 / 130 checks' in readme)
-    check("docs: source-map lists new files + build 148 current counts",
+          and '85,453' in readme and '1195 行 / 130 checks' in readme)
+    check("docs: source-map lists new files + build 149 current counts",
           '`HMBusyQueueStrip.swift` | 278' in sourcemap and '`AIHubQueueRules.swift` | 216' in sourcemap
           and '`HarnessMobileTests/AIHubQueueRulesTests.swift` | 236' in sourcemap and '`RemoteConversationStore+LiveHistoryFlow.swift` | 292' in sourcemap
           and '`HMNativeTimelineHostViewController.swift` | 1186' in sourcemap and '`HMNativeTimelineTableController.swift` | 1190' in sourcemap

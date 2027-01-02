@@ -227,6 +227,7 @@ enum HMNativeSectionViewFactory {
 
     /// revealApplier 桥接：只把揭示字典交给顶层 `.markdown` section 的 container；
     /// 过程成员内嵌的 markdown（思考详情）保持 nil 全显，绝不误吃正文字典里同名 `prose-0`。
+    @MainActor
     static func applyReveal(to view: UIView,
                             payload: HMNativeRowSection.Payload,
                             reveal: [String: Int]?) {

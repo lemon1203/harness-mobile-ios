@@ -1,7 +1,7 @@
 # XCTest 基建与第一批纯逻辑单测（task-51）
 
-状态：已落地 `HarnessMobileTests` unhosted 测试 target + **20 个测试文件（368 个用例）**（build 148 口径；UI 规范 v1.15）+
-CI 独立 `test` job。本机（Windows）无 swiftc/Xcode，未实际编译；模拟器表控制器集成测试 `HMNativeTableControllerTests.swift` **已落盘，CI 模拟器编译/运行待验**；build 145 已推 main `493eff2`（build 144 已推 `904e39e`，CI 未确认、由 145 验证替代；build 143 已推 `938120c`）；build 148 为未提交候选（工作树，未推送；build 147 已推 main `02e4b3c` + CI 稳定化 `4a749f5`，build 146 已推 main `605d130`），其 30 源闭包编译与 368 个 XCTest 运行**以 CI 结果为准（CI/Swift 真编译与真机验收待完成，不写全绿）**。
+状态：已落地 `HarnessMobileTests` unhosted 测试 target + **20 个测试文件（368 个用例）**（build 149 口径；UI 规范 v1.15）+
+CI 独立 `test` job。本机（Windows）无 swiftc/Xcode，未实际编译；模拟器表控制器集成测试 `HMNativeTableControllerTests.swift` **已落盘，CI 模拟器编译/运行待验**；build 145 已推 main `493eff2`（build 144 已推 `904e39e`，CI 未确认、由 145 验证替代；build 143 已推 `938120c`）；build 149 为未提交候选（工作树，未推送；build 148 已推 main `546e873`，build 147 已推 main `02e4b3c` + CI 稳定化 `4a749f5`，build 146 已推 main `605d130`），其 30 源闭包编译与 368 个 XCTest 运行**以 CI 结果为准（CI/Swift 真编译与真机验收待完成，不写全绿）**。
 
 ## 1. 架构决策：unhosted 逻辑测试 target（不依赖 app target）
 
@@ -242,7 +242,9 @@ xcodebuild test \
 
 25. **build 148（会话页专项优化收尾；无新增源/测试文件，测试 20 文件 8,147 行 / 368 用例；UI 规范仍 v1.15）**：历史分页 `loadOlderHistory()` 返回改“进展”语义；Host `HistoryLoadContext`（`@TaskLocal` 回执 + `policyProgress`）区分空页/busy/取消；`HistoryPageLimits` 远程 16/本机 4、`HistoryBridgeBudget` 32 请求/12s、`RemoteHistoryWindow.replacingTail` 权威覆盖替换、`LocalHistoryBatch`/`LocalHistoryRequest` 取消、冷入 `scheduleSparseOpeningFill` 最多 2 批；流式揭示 Controller `desiredRevealByMessage`/`revealByMessage` 双轨与冻结期不提前裁剪、停稳一次提交，`HMNativeRowCell` `HMNativeProjectedMarkdownView` 协议；输入栏协议新增 `draftInputGeneration`/`editDraftText`、`HMComposerImports.reserve(for:requestID:)` 预占可撤销租约（清稿/归档/首发/profile 移除撤销）；外壳删聚合滚动态误取消跳转、远程空态按原始 history 状态、空消息有历史信号时显示历史栏（Mapper）；旧注释与行数同步。`HMNativeTableControllerTests` 新增 `testStreamingRevealFreezesAtCommittedProjectionUntilIdle`（9→10）；`RemoteHistoryModelsTests` 扩展模型断言。replay：native 1195/130、timeline_stability 1126/48、queue_actions 506/90（同步 148/368/212/85,452/1195/130）。Windows 无 swiftc，CI/真机待完成。
 
-另注：本地 `check.py --root .` 当前基线为 PASS（build 148 工作树 **232** 个 Swift 文件 =
+26. **build 149（CI Release build 编译修复；无新增源/测试文件，测试仍 20 文件 8,147 行 / 368 用例；UI 规范仍 v1.15）**：`HMNativeSectionViewFactory.applyReveal(to:payload:reveal:)` 补 `@MainActor`；build 148 新增的 `@MainActor protocol HMNativeProjectedMarkdownView` 让 `HMNativeMarkdownContainerView.applyReveal` 成为主线程隔离方法，非隔离静态桥接调用报 `#ActorIsolatedCall`；Host 的 `revealApplier` 闭包在 `@MainActor` 上下文创建（现有 `sectionViewUpdater` 同构先例），`revealApplier` 签名/测试夹具不变；`SectionViewFactory` 237→238 行，App 212/85,453 行。CI test job 已成功，build 待重跑。
+
+另注：本地 `check.py --root .` 当前基线为 PASS（build 149 工作树 **232** 个 Swift 文件 =
 **212** App + **20** Test，即 232 = 212 + 20；JS/JSON/YAML 全部通过，0 FAIL）；测试目标闭包源 **30** 个 App 文件；
 20 文件 **368** 用例（`HMChatTimelinePolicyTests.swift` 47 + `HMNativeRowLayoutTests.swift` 16 + `HMNativeTimelineGeometryTests.swift` 13 + `HMNativeTableControllerTests.swift` 10 + `HMMarkdownParseTests.swift` 21 等）。
-CI 仍只跑 `check.py` + `xcodebuild test`；14 套 Python replay 为本地/门禁手跑（build 148 本地门禁通过：`check.py` 232 Swift PASS、**14/14 replay PASS**，`queue_actions_replay.py` 已同步 build 148 / 368 / 212 / 85,452 / 1195 / 130 口径；Windows 无 swiftc，CI/Swift 真编译与真机验收待完成）。
+CI 仍只跑 `check.py` + `xcodebuild test`；14 套 Python replay 为本地/门禁手跑（build 149 本地门禁通过：`check.py` 232 Swift PASS、**14/14 replay PASS**，`queue_actions_replay.py` 已同步 build 149 / 368 / 212 / 85,453 / 1195 / 130 口径；Windows 无 swiftc，CI/Swift 真编译与真机验收待完成）。
