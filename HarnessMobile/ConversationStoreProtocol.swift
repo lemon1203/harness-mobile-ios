@@ -65,6 +65,9 @@ protocol ConversationStoreProtocol: ObservableObject {
 
     var hasMoreHistory: Bool { get }
     var isLoadingOlderHistory: Bool { get }
+    /// 翻页请求当前是否会被 store 拒绝（例如远程 refresh/首次加载/轮询占用了历史状态）。
+    /// 用于把“未发起”与“真空页”分开，避免误记空页退避/暂停连续补页。
+    var isOlderHistoryStoreBusy: Bool { get }
     var olderHistoryError: String? { get }
     var pendingBusySends: [PendingBusySend] { get }
     var busySendInFlight: Bool { get }
@@ -187,6 +190,7 @@ protocol ConversationStoreProtocol: ObservableObject {
 extension ConversationStoreProtocol {
     var messagesRevision: Int { 0 }
     var processActivityRevision: Int { 0 }
+    var isOlderHistoryStoreBusy: Bool { isLoadingOlderHistory }
     var approvalErrorText: String? { nil }
     var pendingQuestion: PendingQuestionRequest? { nil }
     var isRespondingQuestion: Bool { false }
@@ -214,6 +218,10 @@ extension ConversationStoreProtocol {
 /// 本机 DSH 实现显式遵循统一聊天界面协议（零行为改动；原有 `ConversationStore` 成员全部保留）。
 extension ConversationStore: ConversationStoreProtocol {
     var usesExplicitOlderHistoryLoading: Bool { false }
+    // 本机发送中/忙发在途时 loadOlderHistory 会直接返回 false；手动下拉与重试同样视为“未发起”。
+    var isOlderHistoryStoreBusy: Bool {
+        isLoadingOlderHistory || !pendingBusySends.isEmpty || busySendInFlight
+    }
     var showsLiveActivityBlock: Bool { true }
     func conversationRow(for message: ChatMessage) -> ConversationRow? { nil }
     func fetchRemoteArtifactInfo(path: String) async throws -> AIHubRemoteArtifactInfo {

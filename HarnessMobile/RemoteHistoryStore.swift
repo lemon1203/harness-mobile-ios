@@ -272,7 +272,7 @@ final class RemoteHistoryStore: ObservableObject {
         await task.value
     }
 
-    /// 向前翻页（一次一页，limit 50）：
+    /// 普通前翻保留完整过程与工具结果。100 条摊薄过程密集页，同时限制主线程单次解析、合并和量高成本。
     /// - 首轮 beforeSeq 取当前 `items.first.seq`；之后取上一页 oldestSeq（必须严格小于本次 beforeSeq）；
     /// - 只有服务端 `hasMore == false` 才算真正到最早；即使本页没有新增可见行，只要游标前进且 hasMore=true 就保留可继续加载；
     /// - 服务端称还有更早但游标缺失/不前进时，保留未到头并给可重试错误，绝不误显示“已到最早记录”。
@@ -299,8 +299,8 @@ final class RemoteHistoryStore: ObservableObject {
             do {
                 let client = try self.makeClient()
                 let reply = try await client.sessionMessages(sessionId: self.sessionID,
-                                                             limit: 50,
-                                                             beforeSeq: before)
+                                                             limit: 100,
+                                                             beforeSeq: before, thin: false)
                 guard self.isCurrent(token) else { return }
                 let page = try RemoteHistoryPage.parse(reply)
                 let oldItems = self.items

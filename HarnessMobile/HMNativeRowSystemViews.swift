@@ -619,13 +619,20 @@ final class HMNativeHistoryBarView: UIView {
             isAccessibilityElement = true
             accessibilityLabel = "正在加载更早的消息"
             accessibilityTraits = []
-        case .hidden, .transparentPlaceholder:
+        case .hidden:
             isAccessibilityElement = false
             accessibilityLabel = nil
+            accessibilityTraits = []
+        case .transparentPlaceholder:
+            // 空闲时不显示文字，但保留 VoiceOver 的显式加载入口（远程显式分页没有常驻按钮）。
+            isAccessibilityElement = true
+            accessibilityLabel = "加载更早的消息"
+            accessibilityTraits = .button
         case .armed:
             isAccessibilityElement = true
-            accessibilityLabel = "松开加载更早的消息"
-            accessibilityTraits = []
+            // 视觉仍是“松开…”胶囊；VoiceOver 双击即加载，不要求做下拉手势。
+            accessibilityLabel = "加载更早的消息"
+            accessibilityTraits = .button
         case .button:
             isAccessibilityElement = true
             accessibilityLabel = "加载更早的消息，每次一页"
@@ -639,6 +646,21 @@ final class HMNativeHistoryBarView: UIView {
             accessibilityLabel = ["更早的消息加载失败", model.errorMessage ?? ""]
                 .filter { !$0.isEmpty }.joined(separator: "，")
             accessibilityTraits = [.button]
+        }
+    }
+
+    /// 透明占位/武装态在 VoiceOver 下不能靠“下拉松手”，直接用激活动作加载；错误态重试。
+    override func accessibilityActivate() -> Bool {
+        guard let model, let action else { return false }
+        switch model.mode {
+        case .transparentPlaceholder, .armed, .button:
+            action(.loadOlderHistory)
+            return true
+        case .error:
+            action(.retryLoadOlderHistory)
+            return true
+        default:
+            return false
         }
     }
 

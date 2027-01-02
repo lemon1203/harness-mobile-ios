@@ -297,13 +297,36 @@ enum HMNativeOfficialFlowMapper {
         ])
     }
 
+    /// 按正文实际宽度只排版一次，最后一行与 UILabel 一样截尾。
+    private static func measureToolOutput(_ body: NSAttributedString, width: CGFloat,
+                                          maxLines: Int) -> (height: CGFloat, overflow: Bool) {
+        let storage = HMNativeTextMeasurer.storageWithParagraphStyle(body, lineSpacing: 0)
+        let manager = NSLayoutManager()
+        manager.usesFontLeading = true
+        let container = NSTextContainer(size: CGSize(width: width, height: CGFloat.greatestFiniteMagnitude))
+        container.lineFragmentPadding = 0
+        container.maximumNumberOfLines = maxLines
+        container.lineBreakMode = .byTruncatingTail
+        manager.addTextContainer(container)
+        storage.addLayoutManager(manager)
+        let laidOut = manager.glyphRange(for: container)
+        guard laidOut.length > 0 else { return (0, body.length > 0) }
+        let last = NSMaxRange(laidOut) - 1
+        let bottom = manager.lineFragmentRect(forGlyphAt: last, effectiveRange: nil).maxY
+        // 后续段落可能未排入容器，同一段落被省略号替代的字形则仍可能在 laidOut 内。
+        let overflow = NSMaxRange(laidOut) < manager.numberOfGlyphs
+            || manager.truncatedGlyphRange(inLineFragmentForGlyphAt: last).length > 0
+        return (ceil(bottom), overflow)
+    }
+
     /// 构造一个 detailSection 卡（OfficialProcessViews.swift:757-768）：padding 10、标题 12 medium、间距 4、正文。
+    /// 仅输出卡传入 outputPrefixTruncated，表示预览是否已按字符上限截短。
     private static func detailCardBlock(title: String,
                                         body: NSAttributedString,
                                         maxLines: Int,
                                         bodyW: CGFloat,
                                         scale: CGFloat,
-                                        showsFullOutput: Bool = false,
+                                        outputPrefixTruncated: Bool? = nil,
                                         startY: CGFloat) -> HMNativeTextLineBlock {
         _ = scale
         let innerW = max(1, bodyW - 20)
@@ -312,8 +335,17 @@ enum HMNativeOfficialFlowMapper {
             .foregroundColor: HMNativePalette.textTertiary
         ])
         let titleH = HMNativeTextMeasurer.measure(attributed: titleAttr, width: innerW, lineSpacing: 0).height
-        let bodyH = HMNativeTextMeasurer.measure(
-            attributed: body, width: innerW, lineSpacing: 0, maxLines: maxLines).height
+        let bodyH: CGFloat
+        let showsFullOutput: Bool
+        if let outputPrefixTruncated {
+            let preview = measureToolOutput(body, width: innerW, maxLines: maxLines)
+            bodyH = preview.height
+            showsFullOutput = outputPrefixTruncated || preview.overflow
+        } else {
+            bodyH = HMNativeTextMeasurer.measure(
+                attributed: body, width: innerW, lineSpacing: 0, maxLines: maxLines).height
+            showsFullOutput = false
+        }
         let extraButton = showsFullOutput ? HMNativeRowHeightCalculator.fullOutputButtonBlockHeight : 0
         let cardH = ceil(10 + titleH + 4 + bodyH + extraButton + 10)
         return HMNativeTextLineBlock(
@@ -362,11 +394,12 @@ enum HMNativeOfficialFlowMapper {
         }
 
         if let rawOutput = step.output, !rawOutput.isEmpty {
-            let inline = rawOutput.count <= 1800 ? rawOutput : String(rawOutput.prefix(1800)) + "\n…"
-            let needsMore = rawOutput.count > 1800 || rawOutput.split(separator: "\n").count > 28
+            let prefix = rawOutput.prefix(1800)
+            let shortened = prefix.endIndex != rawOutput.endIndex
+            let inline = shortened ? String(prefix) + "\n…" : rawOutput
             appendBlock(detailCardBlock(
                 title: "输出", body: monospacedBody(inline, fontSize: codeSize, color: HMNativePalette.textPrimary),
-                maxLines: 24, bodyW: bodyW, scale: scale, showsFullOutput: needsMore, startY: y))
+                maxLines: 24, bodyW: bodyW, scale: scale, outputPrefixTruncated: shortened, startY: y))
         }
 
         if let errorText = step.errorText, !errorText.isEmpty,

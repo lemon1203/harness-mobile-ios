@@ -366,9 +366,10 @@ struct HMNativeTimelineRepresentable<Store: ConversationStoreProtocol>: UIViewCo
             revealReduceMotion: effectiveReduceMotion,
             revealRate: typewriterRate,
             hasMoreHistory: currentStore.hasMoreHistory,
-            canLoadOlderHistory: currentStore.hasMoreHistory && !currentStore.isLoadingOlderHistory
+            canLoadOlderHistory: currentStore.hasMoreHistory && !currentStore.isOlderHistoryStoreBusy
                 && (currentStore.olderHistoryError?.isEmpty ?? true) && currentStore.pendingBusySends.isEmpty
                 && !currentStore.busySendInFlight,
+            isOlderHistoryStoreBusy: { currentStore.isOlderHistoryStoreBusy },
             turnChoices: currentChoices,
             disclosureFlags: currentDisclosure.flags,
             disclosureChoices: currentDisclosure.choices,

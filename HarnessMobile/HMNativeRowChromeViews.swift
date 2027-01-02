@@ -545,15 +545,19 @@ final class HMNativeFooterView: UIView {
         }
         // 间距 12：复制(44) → 用量 pill → 时间，左对齐（AssistantTurnFooter.swift:139 HStack spacing 12）。
         var x: CGFloat = 0
+        // 视图创建时以 height=0 配置；真正 frame 到位后必须重算垂直位置，不能只改 x。
+        let buttonY = (bounds.height - 44) / 2
         if let copyButton {
-            copyButton.frame.origin.x = x
+            copyButton.frame.origin = CGPoint(x: x, y: buttonY)
             x += copyButton.frame.width + 12
         }
         if let usageButton {
-            usageButton.frame.origin.x = x
+            usageButton.frame.origin = CGPoint(x: x, y: buttonY)
             x += usageButton.frame.width + 12
         }
-        timeLabel?.frame.origin.x = x
+        if let timeLabel {
+            timeLabel.frame.origin = CGPoint(x: x, y: (bounds.height - timeLabel.bounds.height) / 2)
+        }
     }
 
     /// pill 内容宽度：hPadding 6 + 图标 16 + (文案 4 + 宽)（有文案时）；高度恒 44、y=-8。

@@ -756,7 +756,10 @@ enum HMNativeTimelineModelMapper {
         } else if env.hasMoreHistory {
             if !env.usesExplicitOlderHistoryLoading { mode = .transparentPlaceholder }
             else if env.pullArmed { mode = .armed }
-            else { mode = .button }
+            // 远程显式分页也不在空闲/连续自动补页时显示“加载更早的消息”按钮：
+            // 否则每次加载开始 loading、完成回 button，文字会在顶部反复闪现。
+            // 行仍保留（32pt 透明占位，纯插入不改变行 ID/高度）；下拉超过阈值时用 armed 提示松开加载。
+            else { mode = .transparentPlaceholder }
         } else {
             mode = .end
         }

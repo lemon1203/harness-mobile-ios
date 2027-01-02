@@ -210,8 +210,10 @@ extension ConversationStore {
                 "address": ["kind": "session", "sessionId": sid],
                 "throughSeq": cursor,
                 "beforeSeq": beforeSeq,
+                // DSH 按 append 的用户/助手消息计数，在满足双下限的 turn/start 截断。
+                // 多条助手过程可能折叠到同一行，兼顾轮数与消息数，仍由 500 封顶。
                 "maxMessages": 500,
-                "turnWindow": ["minMessages": 50, "minTurns": 2],
+                "turnWindow": ["minMessages": 80, "minTurns": 4],
             ]
             let reply = try await client.call("session/page", args: ["request": request]) as? JSONObject
             guard !Task.isCancelled, generation == historyGeneration, sessionId == sid else { return false }

@@ -32,6 +32,8 @@ struct HMNativeTimelineHostInput {
     let revealRate: Double
     let hasMoreHistory: Bool
     let canLoadOlderHistory: Bool
+    /// 实时查询：远程 refresh/轮询等占用历史状态时为 true；此时请求不会被 store 接受，不能记作空页。
+    let isOlderHistoryStoreBusy: () -> Bool
     let turnChoices: [String: Bool]
     let disclosureFlags: [String: Bool]
     let disclosureChoices: [String: Bool]
@@ -110,6 +112,7 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
     private var runningTimer: Timer?
     private var emptyStateHosting: UIHostingController<AnyView>?
     private var historyLoadTask: Task<Void, Never>?
+    private var historySpinnerDelay: Task<Void, Never>?
     private var historyLoadSerial = 0
     private var pendingHistoryOutcome: PendingHistoryOutcome?
     private var historyOutcomeFallbackTask: Task<Void, Never>?
@@ -120,6 +123,8 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
         let serial: Int
         let sessionKey: String
         let loaded: Bool
+        /// 请求返回时 store 正忙/请求被取代：false 不代表真空页，不可计入空页退避。
+        let deferredByStoreBusy: Bool
         let oldestBefore: HMNativeRowID?
         let messageIDsBefore: Set<HMNativeRowID>
         var targetOldest: HMNativeRowID?
@@ -363,6 +368,19 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
         var changedIDs = bundle.changedRowIDs
         var nextCache = bundle.cache
 
+        // 快速自动补页沿用已显示的透明栏。保留旧 token，慢请求到时重建即可命中真实 loading。
+        if historySpinnerDelay != nil, let previous = rowCache[.historyBar],
+           case .historyBar(let oldBar)? = previous.model.sections.first?.payload,
+           oldBar.mode == .transparentPlaceholder, models.last?.id == .historyBar,
+           case .historyBar(let bar)? = models.last?.sections.first?.payload, bar.mode == .loading,
+           !forceReloadAll, previous.layout.fontScale == input.fontScale {
+            let index = models.count - 1
+            models[index] = previous.model
+            layouts[index] = previous.layout
+            nextCache[.historyBar] = previous
+            changedIDs.remove(.historyBar)
+        }
+
         // 同步流式揭示队列（只喂顶层正文 markdown）。若某条 settled 状态在本次 sync 后翻转，
         // 只对这几行调 makeSingleRow 原地补丁，保证提交的 footer.revealed 不滞后一拍，又不二次全量映射。
         let now = CACurrentMediaTime()
@@ -409,11 +427,11 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
                         changedIDs.insert(rid)
                     }
                 }
-                bundle = HMNativeTimelineBundleData(
-                    models: models, layouts: layouts, changedRowIDs: changedIDs, cache: nextCache)
             }
         }
 
+        bundle = HMNativeTimelineBundleData(
+            models: models, layouts: layouts, changedRowIDs: changedIDs, cache: nextCache)
         currentModels = bundle.models
         rowCache = bundle.cache
 
@@ -448,7 +466,8 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
                                      precomputedLayouts: changedLayouts)
         } else if newIDs != previousIDs || listController.pendingStructural != nil {
             // 目标被折叠后，即使 ID 恢复到已提交列表，也要覆盖尚未提交的旧结构。
-            listController.applyRows(bundle.models, reason: .replace, following: nil,
+            let reason: HMNativeRowsUpdateReason = historyRowsArrived && historyLoadInFlight ? .historyAppend : .replace
+            listController.applyRows(bundle.models, reason: reason, following: nil,
                                      precomputedLayouts: changedLayouts, refreshRowIDs: changedIDs)
         } else if !changedIDs.isEmpty {
             let changedRows = bundle.models.filter { changedIDs.contains($0.id) }
@@ -470,7 +489,7 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
                 pendingHistoryOutcome?.targetOldest = replacement
                 beginHistoryCommitWait()
             } else {
-                finishHistoryLoadOutcome(addedRows: true)
+                finishHistoryLoadOutcome(addedRows: false)
             }
         }
 
@@ -734,6 +753,9 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
     // MARK: 预取（单飞 + canLoadOlderHistory 门禁）
 
     private func resetHistoryLoad() {
+        listController.cancelPrefetchPump()
+        historySpinnerDelay?.cancel()
+        historySpinnerDelay = nil
         historyLoadSerial &+= 1
         historyLoadTask?.cancel()
         historyLoadTask = nil
@@ -751,28 +773,50 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
         return target
     }
 
+    var historyRequestBlocked: Bool {
+        if historyLoadTask != nil || jumpOriginalTargetID != nil || input == nil || input?.sessionKey != appliedSessionKey {
+            return true
+        }
+        // 无旧消息基线时不能把流式首行认作分页成功。即使空页兜底已结束，也等新边界真正提交。
+        if let oldest = lastBuiltOldestMessageID, listController.geometry.index(of: oldest) == nil { return true }
+        return false
+    }
+
     private func runHistoryLoad(manual: Bool) {
-        guard let input, historyLoadTask == nil else { return }
+        guard let input, !historyRequestBlocked, !input.isOlderHistoryStoreBusy(), !input.jumpIsLoadingOlder(), input.jumpHasMoreHistory() else { return }
         if !manual {
             guard input.canLoadOlderHistory, input.hasMoreHistory else { return }
         } else {
             guard input.hasMoreHistory else { return }
         }
+        listController.cancelPrefetchPump()
         let sessionAtStart = input.sessionKey
         let oldestBefore = lastBuiltOldestMessageID
         let messageIDsBefore = lastBuiltMessageIDs
         historyLoadSerial &+= 1
         let serial = historyLoadSerial
+        if !manual {
+            historySpinnerDelay = Task { @MainActor [weak self] in
+                do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+                guard let self, !Task.isCancelled, self.historyLoadSerial == serial else { return }
+                self.historySpinnerDelay = nil
+                if self.input?.jumpIsLoadingOlder() == true { self.scheduleRebuild() }
+            }
+        }
         historyLoadTask = Task { @MainActor [weak self] in
+            guard !Task.isCancelled else { return }
             let loaded = await input.loadOlderPageAsync(manual)
+            let busyAtReturn = input.isOlderHistoryStoreBusy()
             guard let self, !Task.isCancelled, self.historyLoadSerial == serial else { return }
+            self.historySpinnerDelay?.cancel()
+            self.historySpinnerDelay = nil
             guard self.input?.sessionKey == sessionAtStart else {
                 self.historyLoadTask = nil
                 return
             }
             let target = self.currentHistoryTarget(oldestBefore: oldestBefore, messageIDsBefore: messageIDsBefore)
             self.pendingHistoryOutcome = PendingHistoryOutcome(
-                serial: serial, sessionKey: sessionAtStart, loaded: loaded,
+                serial: serial, sessionKey: sessionAtStart, loaded: loaded, deferredByStoreBusy: busyAtReturn,
                 oldestBefore: oldestBefore, messageIDsBefore: messageIDsBefore, targetOldest: target)
             if target != nil {
                 self.beginHistoryCommitWait()
@@ -815,8 +859,16 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
         // 错误/是否还有更早历史以记账时的实时 store 为准；错误只由 olderHistoryError 非空判定。
         let hasMore = input.jumpHasMoreHistory()
         let reason = input.jumpErrorReason() ?? ""
-        listController.reportHistoryLoadOutcome(addedRows: addedRows, hasError: !reason.isEmpty,
-                                                hasMore: hasMore, allowPump: pending.loaded)
+        // 请求前/中途 store 变忙或被 refresh/取消取代：不是真空页，不记空页退避/暂停；稍后按可用性重试。
+        if !addedRows, !pending.loaded, reason.isEmpty,
+           pending.deferredByStoreBusy || input.isOlderHistoryStoreBusy() {
+            listController.cancelPrefetchPump()
+            listController.schedulePrefetchPumpIfNeeded(after: 0.25)
+            return
+        }
+        // 远程游标前进但整页无可见项时 loaded 也可能为 false。按空页退避并限次重试。
+        listController.reportHistoryLoadOutcome(addedRows: addedRows && pending.loaded,
+                                                hasError: !reason.isEmpty, hasMore: hasMore)
     }
 
     // MARK: 链接与模态 sheet
@@ -998,10 +1050,12 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
     }
 
     func requestOlderHistory(manual: Bool) {
-        if manual { listController.resetHistoryPumpBudget() }
         runHistoryLoad(manual: manual)
     }
-    func didChangePullArmed(_ armed: Bool) { input?.onPullArmedChange(armed) }
+    func didChangePullArmed(_ armed: Bool) {
+        listController.applyPullArmedPresentation(armed)
+        input?.onPullArmedChange(armed)
+    }
     func requestLoadForJump(id: UUID) {
         if activeJumpTarget != id { startJumpFlow(targetID: id, bindingDriven: input?.isJumpBindingActive(id) ?? false) }
     }

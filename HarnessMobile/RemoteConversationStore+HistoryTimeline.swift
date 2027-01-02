@@ -562,6 +562,10 @@ extension RemoteConversationStore {
 
     var hasMoreHistory: Bool { history.hasMore }
     var isLoadingOlderHistory: Bool { history.isLoadingOlder || olderLoadInFlight }
+    // 远程 refresh/首次加载/轮询/翻页任一在途时，loadOlderHistory 会直接返回 false；不可当成空页。
+    var isOlderHistoryStoreBusy: Bool {
+        olderLoadInFlight || history.isLoadingOlder || history.isLoading || history.isRefreshing
+    }
     var olderHistoryError: String? { history.olderErrorMessage }
     var usesExplicitOlderHistoryLoading: Bool { true }
     var showsLiveActivityBlock: Bool {
@@ -569,7 +573,7 @@ extension RemoteConversationStore {
         return !group.isEmpty
     }
 
-    /// 显式翻页：一次调用只请求一页（limit 50，游标与 hasMore 语义由 RemoteHistoryStore 维护）。
+    /// 显式翻页：一次调用只请求一页，页大小、游标与 hasMore 语义由 RemoteHistoryStore 维护。
     /// 返回 true 仅表示有新的历史项进入时间线（可恢复阅读锚点）；返回 false 不表示已到最早——是否到头只看 `hasMoreHistory`。
     func loadOlderHistory() async -> Bool {
         guard !olderLoadInFlight,

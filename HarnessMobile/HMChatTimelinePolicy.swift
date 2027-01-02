@@ -104,11 +104,13 @@ struct HMChatScrollPolicy: Equatable, Sendable {
     // MARK: - 阈值常量
 
     static let bottomThreshold: CGFloat = 25
-    /// 自动预取视觉顶部预留跑道（屏高倍数；2.8 屏提前拉页，避免到 historyBar 才触发）。
-    static let prefetchLookaheadScreens: CGFloat = 2.8
+    /// 按已提交的内容高度预留视觉顶部跑道。短页提交后仍在此范围内就继续补。
+    static let prefetchLookaheadScreens: CGFloat = 6
     /// UITableView.estimatedRowHeight（仅首测估算提示，非跨 cell 测量缓存）。
     static let estimatedRowHeight: CGFloat = 120
-    static let prefetchMinInterval: TimeInterval = 0.35
+    /// 两次请求起点的最短间隔，网络与落表耗时均计入。
+    static let prefetchMinInterval: TimeInterval = 0.20
+    static let prefetchPageLimit = 8
     static let prefetchEmptyBackoff: TimeInterval = 1.2
     static let manualPullThreshold: CGFloat = 56
     static let prefetchEmptyPageLimit: Int = 2
@@ -122,6 +124,7 @@ struct HMChatScrollPolicy: Equatable, Sendable {
     private(set) var prefetchArmed = false
     private(set) var lastPrefetchAt: TimeInterval = 0
     private(set) var nextPrefetchAllowedAt: TimeInterval = 0
+    private(set) var completedHistoryPages = 0
     private(set) var emptyStreak = 0
     private(set) var prefetchPaused = false
     private(set) var reachedOldest = false
@@ -130,7 +133,7 @@ struct HMChatScrollPolicy: Equatable, Sendable {
 
     var canAutoPrefetch: Bool {
         mode == .browsing && !prefetchPaused && !reachedOldest
-            && emptyStreak < Self.prefetchEmptyPageLimit
+            && emptyStreak < Self.prefetchEmptyPageLimit && completedHistoryPages < Self.prefetchPageLimit
     }
 
     init() {}
@@ -142,6 +145,7 @@ struct HMChatScrollPolicy: Equatable, Sendable {
     mutating func handleDragBegan(_ m: Metrics) -> [Command] {
         mode = .browsing
         prefetchArmed = false
+        completedHistoryPages = 0
         emptyStreak = 0
         prefetchPaused = false
         if pullArmed {
@@ -210,7 +214,8 @@ struct HMChatScrollPolicy: Equatable, Sendable {
     mutating func handlePullReleased(now: TimeInterval) -> [Command] {
         guard pullArmed else { return [] }
         pullArmed = false
-        // 记 0.35s 节流，避免 store 尚未把 isLoading 写入 config 前同一拍又触发自动预取。
+        // 避免 store 尚未把 isLoading 写入 config 前同一拍又触发自动预取。
+        noteManualPrefetchRetry(now: now)
         notePrefetchStarted(now: now)
         return [.setPullArmed(false), .requestManualPullLoad]
     }
@@ -276,6 +281,7 @@ struct HMChatScrollPolicy: Equatable, Sendable {
         prefetchArmed = false
         lastPrefetchAt = 0
         nextPrefetchAllowedAt = 0
+        completedHistoryPages = 0
         emptyStreak = 0
         prefetchPaused = false
         reachedOldest = false
@@ -290,6 +296,8 @@ struct HMChatScrollPolicy: Equatable, Sendable {
     }
 
     mutating func notePrefetchCompleted(addedRows: Bool, hasError: Bool, hasMore: Bool, now: TimeInterval) {
+        // 所有入口共用一次手势的预算，滚动、停稳和布局回调均不能绕过续拉上限。
+        completedHistoryPages += 1
         if hasError {
             prefetchPaused = true
             prefetchArmed = false
@@ -348,6 +356,7 @@ struct HMChatScrollPolicy: Equatable, Sendable {
     }
 
     mutating func noteManualPrefetchRetry(now: TimeInterval) {
+        completedHistoryPages = 0
         prefetchPaused = false
         emptyStreak = 0
         reachedOldest = false
@@ -358,20 +367,25 @@ struct HMChatScrollPolicy: Equatable, Sendable {
     }
 
     mutating func noteHistoryReloaded() {
+        completedHistoryPages = 0
         reachedOldest = false
         prefetchPaused = false
         emptyStreak = 0
         nextPrefetchAllowedAt = 0
     }
 
-    private mutating func takePrefetchCommand(_ m: Metrics) -> Command? {
-        guard mode == .browsing else { return nil }
-        guard !prefetchPaused, !reachedOldest, emptyStreak < Self.prefetchEmptyPageLimit else { return nil }
+    /// nil 表示当前无需续拉；正数表示只需等完剩余的节流/空页退避时间。
+    func prefetchDelay(_ m: Metrics) -> TimeInterval? {
+        guard canAutoPrefetch, !pullArmed else { return nil }
         guard m.canLoadOlder, !m.isJumping, !m.isInitialLanding else { return nil }
-        guard m.boundsHeight > 0, m.now >= nextPrefetchAllowedAt else { return nil }
-        // 远离底部（非贴底 following 边缘）且距视觉顶部在 2.8 屏跑道内：纯旧页 append 后 distanceFromTop 自然增大。
+        guard m.boundsHeight > 0, Self.distanceFromTop(m) >= 0 else { return nil }
         guard Self.distanceFromBottom(m) > Self.bottomThreshold else { return nil }
         guard Self.distanceFromTop(m) <= Self.prefetchLookaheadScreens * m.boundsHeight else { return nil }
+        return max(0, nextPrefetchAllowedAt - m.now)
+    }
+
+    mutating func takePrefetchCommand(_ m: Metrics) -> Command? {
+        guard prefetchDelay(m) == 0 else { return nil }
         notePrefetchStarted(now: m.now)
         return Command.requestOlderHistory
     }

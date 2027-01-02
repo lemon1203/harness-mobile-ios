@@ -19,6 +19,8 @@ extension HMNativeTimelineTableController {
     func makeMetrics(offsetDelta: CGFloat) -> HMChatScrollPolicy.Metrics {
         let offset = isViewLoaded ? tableView.contentOffset.y : 0
         let boundsHeight = isViewLoaded ? tableView.bounds.height : 0
+        // 手势首帧在 handleScrolled 武装前就能触发。纯跳转或向新消息拖动不启动整串补页。
+        let wantsHistory = policy.prefetchArmed || offsetDelta > HMChatScrollPolicy.directionEpsilon
         return HMChatScrollPolicy.Metrics(
             offsetY: offset,
             contentHeight: geometry.totalHeight,
@@ -28,7 +30,7 @@ extension HMNativeTimelineTableController {
             offsetDelta: offsetDelta,
             isUserScrolling: isUserScrolling,
             isUserTracking: isViewLoaded && tableView.isTracking,
-            canLoadOlder: canLoadOlderHistory,
+            canLoadOlder: wantsHistory && hasMoreHistory && canLoadOlderHistory && delegate?.historyRequestBlocked != true,
             canManualLoadOlder: hasMoreHistory,
             isJumping: jumpSession != nil,
             isInitialLanding: initialPinPending,
@@ -138,10 +140,30 @@ extension HMNativeTimelineTableController {
     }
 
     func handleRetryLoadOlder() {
-        consecutiveHistoryPages = 0
         let now = Date().timeIntervalSinceReferenceDate
         policy.noteManualPrefetchRetry(now: now)
+        policy.notePrefetchStarted(now: now)
         delegate?.requestOlderHistory(manual: true)
+    }
+
+    /// 旧页和流式尾行变高、状态行增删或本机末页移除历史栏同时到达时，先只拼已提交边界之外的消息。
+    /// 复用每个存活行的原模型和布局，完整快照仍在 pendingStructural，后续新快照可继续覆盖它。
+    func isolatedHistoryInsert(_ pending: PendingStructuralUpdate) -> PendingStructuralUpdate? {
+        guard isUserScrolling, pending.reason == .historyAppend, pending.following == nil,
+              activeAnimator == nil, jumpSession == nil, distanceFromTop() >= -0.5 else { return nil }
+        let end = rows.count - (rows.last?.id == .historyBar ? 1 : 0)
+        guard end > 0, rows[end - 1].messageUUID != nil,
+              let boundary = pending.rows.lastIndex(where: { $0.id == rows[end - 1].id }) else { return nil }
+        let newEnd = pending.rows.count - (pending.rows.last?.id == .historyBar ? 1 : 0)
+        guard boundary + 1 < newEnd else { return nil }
+        let older = pending.rows[(boundary + 1)..<newEnd]
+        guard older.allSatisfy({ $0.messageUUID != nil && geometry.index(of: $0.id) == nil }) else { return nil }
+        var appended = rows
+        appended.insert(contentsOf: older, at: end)
+        var layouts: [HMNativeRowID: HMNativeRowLayout] = [:]
+        for row in older { layouts[row.id] = pending.precomputed[row.id] }
+        return PendingStructuralUpdate(rows: appended, reason: .historyAppend, following: nil,
+                                       precomputed: layouts, refresh: [])
     }
 
     /// 滚动中（拖动/惯性）只允许“纯插入且存活行高度不变”的结构更新：否则 applyStructural 会走
@@ -336,6 +358,7 @@ extension HMNativeTimelineTableController {
     // MARK: - 会话重置的前置清理（被主文件 applyStructural 调用，早于 policy.resetForSessionChange）
 
     func prepareForSessionReset() {
+        cancelPrefetchPump()
         if jumpSession != nil {
             cancelPendingJumpSession(notify: true)
         }
@@ -373,6 +396,7 @@ extension HMNativeTimelineTableController {
 
     /// 视图离场/桥接 teardown：取消进行中的跳转（回调 false）、程序化动画、排队跳转命令与初始贴底等待；保留 rows/待处理数据。
     func cancel() {
+        cancelPrefetchPump()
         if jumpSession != nil {
             cancelPendingJumpSession(notify: true)
             let commands = policy.noteJumpInterrupted()
@@ -484,44 +508,77 @@ extension HMNativeTimelineTableController {
         }
         clearInitialPinPending()
         let commands = policy.handleDragBegan(makeMetrics(offsetDelta: 0))
+        if target > current { policy.noteUserScrolledTowardTop() }
         executePolicyCommands(commands, allowPin: false)
         startProgrammaticScroll(to: target, duration: reducesMotion ? 0 : 0.25, purpose: .accessibilityPage)
         return true
     }
 
-    // MARK: - 预取评估（browsing 且距视觉顶 2.8 屏内；由 policy 节流/退避）
+    // MARK: - 预取评估（滚动、停稳、落表与定时唤醒共用同一策略）
 
     func evaluatePrefetchIfNeeded() {
-        guard isViewLoaded, !isUserScrolling, activeAnimator == nil, jumpSession == nil else { return }
-        let commands = policy.handleScrolled(makeMetrics(offsetDelta: 0), pullOverscroll: 0)
-        executePolicyCommands(commands, allowPin: false)
+        guard isViewLoaded, activeAnimator == nil, jumpSession == nil else { return }
+        let metrics = makeMetrics(offsetDelta: 0)
+        guard let delay = policy.prefetchDelay(metrics) else { return }
+        if delay > 0 {
+            schedulePrefetchPumpIfNeeded(after: delay)
+        } else if let request = policy.takePrefetchCommand(metrics) {
+            executePolicyCommands([request], allowPin: false)
+        }
     }
 
-    /// 历史页加载完成后回写策略（允许空页继续泵、错误暂停、到底标记），并启动一次近顶续拉。
-    func reportHistoryLoadOutcome(addedRows: Bool, hasError: Bool, hasMore: Bool, allowPump: Bool = true) {
+    /// Host 在目标消息已落表或确认空页时才回调。下一拍按新几何评估，避免在表格事务内嵌套加载。
+    func reportHistoryLoadOutcome(addedRows: Bool, hasError: Bool, hasMore: Bool) {
         let now = Date().timeIntervalSinceReferenceDate
-        // 策略记账用 addedRows: true，避免空页被误暂停；是否继续自动泵由本方法按真实可见新增决定。
-        policy.notePrefetchCompleted(addedRows: true, hasError: hasError, hasMore: hasMore, now: now)
-        consecutiveHistoryPages += 1
-        // 只有“成功加载但没有新增可见行”才在空闲时继续自动补页；有可见内容的页让用户继续上滑，
-        // 由滚动预取按需取下一页，避免停在顶部时一拉就自动连出好几批。
-        if allowPump, !addedRows { schedulePrefetchPumpIfNeeded() }
+        policy.notePrefetchCompleted(addedRows: addedRows, hasError: hasError, hasMore: hasMore, now: now)
+        cancelPrefetchPump()
+        guard policy.canAutoPrefetch else { return }
+        schedulePrefetchPumpIfNeeded(after: max(0, policy.nextPrefetchAllowedAt - now))
     }
 
-    /// 每次用户手势最多连续自动补 8 页；防止极端“每页几乎无可见内容”时无限拉历史。
-    func resetHistoryPumpBudget() {
-        consecutiveHistoryPages = 0
+    func cancelPrefetchPump() {
+        prefetchPumpTask?.cancel()
+        prefetchPumpTask = nil
     }
 
-    /// 历史页到达后，若用户仍停在近顶跑道内，等策略节流窗口过去再评估一次自动预取；
-    /// 这样一次上翻/下拉可以连续补齐多页，而不是每页都需要再拉一次。
-    func schedulePrefetchPumpIfNeeded() {
-        guard consecutiveHistoryPages < 8, !prefetchPumpScheduled else { return }
-        prefetchPumpScheduled = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(420)) { [weak self] in
-            guard let self else { return }
-            self.prefetchPumpScheduled = false
-            guard !self.isUserScrolling, self.activeAnimator == nil, self.jumpSession == nil else { return }
+    /// 下拉 armed 胶囊要在拖动中即时显示：全量 rebuild 会被滚动门禁延后，而松手时 policy 立刻撤销
+    /// armed，导致胶囊永远看不到。这里只做同高（32pt）历史栏原地视觉更新：不碰表、不改几何/offset、
+    /// 不触发 flush；下一次完整模型提交仍以 Store/桥接为准。
+    func applyPullArmedPresentation(_ armed: Bool) {
+        guard isViewLoaded, activeAnimator == nil, jumpSession == nil,
+              pendingStructural == nil,
+              let idx = rows.firstIndex(where: { $0.id == .historyBar }),
+              layouts.indices.contains(idx), rows[idx].sections.count == 1,
+              case .historyBar(let bar) = rows[idx].sections[0].payload,
+              bar.mode == .transparentPlaceholder || bar.mode == .armed else { return }
+        let mode: HMNativeHistoryBarModel.Mode = armed ? .armed : .transparentPlaceholder
+        guard mode != bar.mode else { return }
+        let newBar = HMNativeHistoryBarModel(mode: mode, errorMessage: bar.errorMessage,
+                                             showsManualLoad: bar.showsManualLoad)
+        let newRow = HMNativeRowModel(
+            id: rows[idx].id, role: rows[idx].role, topGap: rows[idx].topGap,
+            contentVisualOffsetY: rows[idx].contentVisualOffsetY,
+            sections: [HMNativeRowSection(id: rows[idx].sections[0].id, payload: .historyBar(newBar))],
+            emptyStateViewportHeight: rows[idx].emptyStateViewportHeight)
+        let layout = HMNativeRowHeightCalculator.layout(
+            model: newRow, viewportWidth: tableView.bounds.width, fontScale: fontScale)
+        guard abs(layout.rowHeight - layouts[idx].rowHeight) <= 0.5 else { return }
+        rows[idx] = newRow
+        layouts[idx] = layout
+        layoutsByID[.historyBar] = layout
+        if let cell = tableView.cellForRow(at: IndexPath(row: idx, section: 0)) as? HMNativeRowCell {
+            configureCell(cell, at: idx)
+        }
+    }
+
+    func schedulePrefetchPumpIfNeeded(after delay: TimeInterval) {
+        guard prefetchPumpTask == nil else { return }
+        prefetchPumpTask = Task { @MainActor [weak self] in
+            if delay > 0 {
+                do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            }
+            guard let self, !Task.isCancelled else { return }
+            self.prefetchPumpTask = nil
             self.evaluatePrefetchIfNeeded()
         }
     }
@@ -563,7 +620,6 @@ extension HMNativeTimelineTableController {
     // MARK: - UIScrollViewDelegate
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
-        consecutiveHistoryPages = 0
         clearInitialPinPending()
         // 拖动取消正在等待的跳转（目标未到）与排队中的跳转命令。
         if jumpSession != nil {
@@ -583,11 +639,15 @@ extension HMNativeTimelineTableController {
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
         guard isViewLoaded else { return }
         let offset = scrollView.contentOffset.y
-        let delta = offset - lastOffsetY
+        let previousOffset = lastOffsetY
+        let delta = offset - previousOffset
         lastOffsetY = offset
         onHeaderReveal?(distanceFromTop())
         // 内部 offset 写入 / 程序化动画 / 跳转等待期间不把滚动喂给 follow-prefetch 策略（由各自 completion/settle 收口）。
         if isPerformingInternalUpdate || activeAnimator != nil || jumpSession != nil { return }
+        if pendingStructural != nil, previousOffset > currentMaxOffsetY() + 0.5, distanceFromTop() >= -0.5 {
+            scheduleFlush()
+        }
         guard tableView.isTracking || tableView.isDragging || tableView.isDecelerating else { return }
         let pull = tableView.isTracking ? max(0, offset - currentMaxOffsetY()) : 0
         let commands = policy.handleScrolled(makeMetrics(offsetDelta: delta), pullOverscroll: pull)
@@ -630,6 +690,7 @@ extension HMNativeTimelineTableController {
             stopProgrammaticAnimation(restorePresentation: true)
         }
         let commands = policy.handleDragBegan(makeMetrics(offsetDelta: 0))
+        policy.noteUserScrolledTowardTop()
         executePolicyCommands(commands, allowPin: false)
         let target = currentMaxOffsetY()
         if abs(tableView.contentOffset.y - target) > 0.5 {

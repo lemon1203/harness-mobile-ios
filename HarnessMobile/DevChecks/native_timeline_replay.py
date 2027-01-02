@@ -263,11 +263,81 @@ def mirror_tests() -> None:
           "mirror integral topGap + content ceil formula")
 
 
+def history_mirror_tests() -> None:
+    # 同一组短页，连续每秒上滑 4 屏，网络到落表每页 300ms。负值表示提交前已撞到顶。
+    def headroom(runway: int, interval: int) -> list[int]:
+        remaining = runway
+        before_commit = []
+        for page, height in enumerate((350, 700, 1400, 5000)):
+            elapsed = 300 if page == 0 else max(300, interval)
+            remaining -= 4 * elapsed  # 1000pt/屏
+            before_commit.append(remaining)
+            if remaining <= 0:
+                break
+            remaining += height
+        return before_commit
+
+    check(headroom(2800, 350) == [1600, 550, -150]
+          and headroom(6000, 200) == [4800, 3950, 3450, 3650],
+          "mirror 4 screens/s with 300ms commits: build 145 hits top on page 3, refill keeps >=3.45 screens")
+
+    # 固定 offset，分别模拟慢落表、快落表和只有游标前进的页。单位为 ms 与 pt。
+    def refill(pages: list[tuple[int, int]]) -> list[int]:
+        starts = []
+        content, offset = 8000, 5000
+        now = empty = 0
+        for through_commit, added_height in pages:
+            distance = max_offset_y(content, 1000, 100, 80) - offset
+            if not 0 <= distance <= 6000 or len(starts) >= 8 or empty >= 2:
+                break
+            starts.append(now)
+            content += added_height
+            empty = 0 if added_height else empty + 1
+            now += max(200, through_commit) if added_height else through_commit + 1200
+        return starts
+
+    check(refill([(80, 180), (580, 250), (60, 4000), (80, 100)]) == [0, 200, 780],
+          "mirror short commits refill at the remaining deadline, stop beyond six screens")
+    check(refill([(300, 0), (350, 0), (100, 800)]) == [0, 1500]
+          and refill([(300, 0), (80, 100), (300, 0), (100, 800)]) == [0, 1500, 1700, 3200]
+          and len(refill([(80, 20)] * 30)) == 8,
+          "mirror two empty pages pause, visible progress clears streak, eight-page gesture limit")
+
+    # 旧边界消息与末尾历史栏之间只插入新消息。并发尾行变高/运行状态消失等到停稳。
+    def isolate(old: list[str], incoming: list[str]) -> list[str] | None:
+        end = len(old) - int(old[-1:] == ["bar"])
+        new_end = len(incoming) - int(incoming[-1:] == ["bar"])
+        if not end or old[end - 1] not in incoming:
+            return None
+        older = incoming[incoming.index(old[end - 1]) + 1:new_end]
+        if not older or any(row in old or not row.startswith("m") for row in older):
+            return None
+        return old[:end] + older + old[end:]
+
+    old = ["status", "m3", "m2", "bar"]
+    combined = ["m4", "m3", "m2", "m1", "m0"]
+    staged = isolate(old, combined)
+    check(staged == ["status", "m3", "m2", "m1", "m0", "bar"]
+          and isolate(staged, combined) is None
+          and isolate(old, ["m3", "m1"]) is None
+          and isolate(old, ["m2", "m3", "m1"]) is None,
+          "mirror mixed live changes and local final page insert once, missing/reordered boundary defers")
+    old_prefix = prefix_heights([40, 1300, 180, 76])
+    staged_prefix = prefix_heights([40, 1300, 180, 140, 260, 76])
+    final_prefix = prefix_heights([200, 1420, 180, 140, 260])
+    y = max_offset_y(old_prefix[-1], 800, 100, 80)
+    check(compensated_offset(old_prefix, staged_prefix, 2, 2, y) == y
+          and compensated_offset(old_prefix, staged_prefix, 3, 5, y) == y + 400
+          and compensated_offset(staged_prefix, final_prefix, 2, 2, y) == y + 280,
+          "mirror tall bar uses message anchor, zero scroll correction during insert, tail delta only on settle")
+
+
 def main() -> int:
     print("== native_timeline_replay: static contract + numeric mirror ==")
     # 先跑镜像，确保即使实现文件被拆分/暂缺，也能给出公式回归结论。
     try:
         mirror_tests()
+        history_mirror_tests()
     except AssertionError as exc:
         check(False, "numpy-free geometry mirror", str(exc))
 
@@ -677,6 +747,8 @@ def main() -> int:
     host_masked = mask_swift(host_code)
     host_funcs = flat_bodies(host_masked)
     table_funcs = flat_bodies(controller)
+    scroll_funcs = flat_bodies(scrolling)
+    policy_funcs = flat_bodies(mask_swift(policy_raw))
     load = host_funcs.get("runHistoryLoad", "")
     rebuild = host_funcs.get("performRebuild", "")
     target = host_funcs.get("currentHistoryTarget", "")
@@ -685,17 +757,75 @@ def main() -> int:
     fallback = host_funcs.get("scheduleHistoryOutcomeFallback", "")
     reset = host_funcs.get("resetHistoryLoad", "")
     finish = host_funcs.get("finishHistoryLoadOutcome", "")
+    remote = flat_bodies(mask_swift(read(HM / "RemoteHistoryStore.swift")))
+    local = read(HM / "ChatStore+History.swift").partition("func loadOlderHistory()")[2].partition("let reply =")[0]
+    check(
+        "limit: 100, beforeSeq: before, thin: false" in remote.get("loadOlder", "")
+        and "limit: 50, beforeSeq: before" in remote.get("stageOlderJumpPage", "")
+        and '"maxMessages": 500' in local and '"turnWindow": ["minMessages": 80, "minTurns": 4]' in local,
+        "older requests retain process data, keep jump batches separate and use bounded local turn windows",
+    )
+    report = scroll_funcs.get("reportHistoryLoadOutcome", "")
+    evaluate = scroll_funcs.get("evaluatePrefetchIfNeeded", "")
+    pump = scroll_funcs.get("schedulePrefetchPumpIfNeeded", "")
+    flush = table_funcs.get("flushPending", "")
     check(
         "canManualLoadOlder" in policy_raw
         and "canManualLoadOlder: hasMoreHistory" in scrolling_raw
-        and "func reportHistoryLoadOutcome(addedRows:" in scrolling_raw
-        and "if allowPump, !addedRows { schedulePrefetchPumpIfNeeded() }" in scrolling_raw
-        and "private func finishHistoryLoadOutcome(addedRows: Bool)" in host_code
-        and "Task.sleep(for: .milliseconds(120))" not in host_code
-        and "listController.reportHistoryLoadOutcome(addedRows: addedRows, hasError: !reason.isEmpty," in finish
-        and "allowPump: pending.loaded" in finish
-        and "func schedulePrefetchPumpIfNeeded" in scrolling_raw,
-        "manual history retry remains available and only successful empty pages may pump",
+        and "listController.reportHistoryLoadOutcome(addedRows: addedRows && pending.loaded," in finish
+        and "hasError: !reason.isEmpty, hasMore: hasMore" in finish
+        and "policy.notePrefetchCompleted(addedRows: addedRows, hasError: hasError, hasMore: hasMore" in report
+        and "guard policy.canAutoPrefetch else { return }" in report and "!addedRows" not in report
+        and "schedulePrefetchPumpIfNeeded(after: max(0, policy.nextPrefetchAllowedAt - now))" in report,
+        "manual retry remains available, successful short pages refill and empty pages use real backoff",
+    )
+    check(
+        "historyLoadTask != nil || jumpOriginalTargetID != nil" in host_masked
+        and "listController.geometry.index(of: oldest) == nil" in host_masked
+        and "!historyRequestBlocked" in load and "!input.jumpIsLoadingOlder()" in load
+        and "delegate?.historyRequestBlocked != true" in scroll_funcs.get("makeMetrics", "")
+        and "listController.cancelPrefetchPump()" in load and "listController.cancelPrefetchPump()" in reset
+        and "cancelPrefetchPump()" in scroll_funcs.get("prepareForSessionReset", "")
+        and "cancelPrefetchPump()" in scroll_funcs.get("cancel", ""),
+        "host single flight covers commit and deep jump, session reset and teardown cancel queued prefetch",
+    )
+    check(
+        "let wantsHistory = policy.prefetchArmed || offsetDelta > HMChatScrollPolicy.directionEpsilon"
+        in scroll_funcs.get("makeMetrics", "")
+        and "canLoadOlder: wantsHistory && hasMoreHistory" in scroll_funcs.get("makeMetrics", "")
+        and "if target > current { policy.noteUserScrolledTowardTop() }" in scroll_funcs.get("handleAccessibilityPageRequest", "")
+        and "policy.noteUserScrolledTowardTop()" in scroll_funcs.get("scrollViewShouldScrollToTop", "")
+        and "prefetchArmed = false" in policy_funcs.get("noteJumpStarted", ""),
+        "native prefetch requires browsing toward history, including VoiceOver and status bar, not jump landing",
+    )
+    check(
+        "guard prefetchPumpTask == nil" in pump and "Task.sleep(for: .seconds(delay))" in pump
+        and "!Task.isCancelled" in pump and "self.prefetchPumpTask = nil self.evaluatePrefetchIfNeeded()" in pump
+        and "!isUserScrolling" not in evaluate + pump and "policy.prefetchDelay(metrics)" in evaluate
+        and "policy.takePrefetchCommand(metrics)" in evaluate and "if isUserScrolling ||" in flush
+        and "evaluatePrefetchIfNeeded()" in flush,
+        "one cancellable deadline rechecks committed geometry and restored availability even during scrolling",
+    )
+    check(
+        "completedHistoryPages < Self.prefetchPageLimit" in policy_raw
+        and "completedHistoryPages += 1" in policy_funcs.get("notePrefetchCompleted", "")
+        and all("completedHistoryPages = 0" in policy_funcs.get(name, "") for name in
+                ("handleDragBegan", "noteManualPrefetchRetry", "resetForSessionChange", "noteHistoryReloaded"))
+        and "guard canAutoPrefetch, !pullArmed" in policy_funcs.get("prefetchDelay", "")
+        and "Self.distanceFromTop(m) >= 0" in policy_funcs.get("prefetchDelay", "")
+        and "guard prefetchDelay(m) == 0" in policy_funcs.get("takePrefetchCommand", "")
+        and all("takePrefetchCommand(m)" in policy_funcs.get(name, "") for name in ("handleScrolled", "handleSettled")),
+        "rolling, settled and synthetic requests share the budget, pull exclusion, runway and throttle",
+    )
+    bar = flat_bodies(mask_swift(mapper_code)).get("historyBarModel", "")
+    check(
+        "mode = .button" not in bar and "else { mode = .transparentPlaceholder }" in bar
+        and "mode = .armed" in bar and "mode = .error" in bar
+        and "if !manual { historySpinnerDelay = Task" in load and ".milliseconds(250)" in load
+        and "historySpinnerDelay?.cancel()" in reset and "self.historySpinnerDelay?.cancel()" in load
+        and "oldBar.mode == .transparentPlaceholder" in rebuild and "bar.mode == .loading" in rebuild
+        and "nextCache[.historyBar] = previous" in rebuild,
+        "idle history is transparent, only automatic loading debounces its spinner and retains the placeholder token",
     )
     check(
         "let messageIDsBefore: Set<HMNativeRowID>" in host_masked
@@ -744,8 +874,8 @@ def main() -> int:
         and "!listController.rows.contains(where: { $0.id == target })" in rebuild
         and "if let replacement = currentHistoryTarget(oldestBefore: pending.oldestBefore," in rebuild
         and "pendingHistoryOutcome?.targetOldest = replacement" in rebuild
-        and "finishHistoryLoadOutcome(addedRows: true)" in rebuild,
-        "a newer structure retargets to another uncommitted older page row before releasing the lock; only when none remains does it finish without pumping",
+        and "finishHistoryLoadOutcome(addedRows: false)" in rebuild,
+        "a newer structure retargets pending history, an evicted page with no replacement counts as empty",
     )
     check(
         "Task.sleep(for: .milliseconds(250))" in fallback
@@ -796,6 +926,13 @@ def main() -> int:
         and "testExpandedUserImageGridWrapsEveryThreeItemsInsideBubbleWidth" in rowlayout_test_raw,
         "expanded user image grid uses local column indices so the 4th+ images wrap inside the bubble",
     )
+    check(
+        "let buttonY = (bounds.height - 44) / 2" in chrome_raw
+        and "copyButton.frame.origin = CGPoint(x: x, y: buttonY)" in chrome_raw
+        and "usageButton.frame.origin = CGPoint(x: x, y: buttonY)" in chrome_raw
+        and "timeLabel.frame.origin = CGPoint(x: x, y: (bounds.height - timeLabel.bounds.height) / 2)" in chrome_raw,
+        "footer copy/usage/time re-center vertically on actual bounds after configure (time no longer drawn above the 28pt row)",
+    )
     make_input = flat_bodies(mask_swift(bridge_raw)).get("makeInput", "")
     check(
         "let oldestVisibleMessageID: HMNativeRowID?" in host_masked
@@ -808,19 +945,37 @@ def main() -> int:
         "scroll-time rebuild requires a history load and an oldest-message change, ignoring streaming and chrome rows",
     )
     gate = table_funcs.get("canApplyStructural", "")
-    deceleration, _, drag = gate.partition("if tableView.isTracking || tableView.isDragging {")
-    deceleration = deceleration.partition("if tableView.isDecelerating {")[2]
-    drag = drag.partition("if jumpSession != nil")[0]
+    rolling = gate.partition("if isUserScrolling {")[2].partition("if jumpSession != nil")[0]
     check(
-        "guard insertOnly, abs(tableView.bounds.height - appliedBoundsHeight) <= 0.5 else { return false }" in drag
-        and "guard allowsHistoryInsertWhileDecelerating, insertOnly else { return false }" in deceleration
-        and "guard abs(tableView.bounds.height - appliedBoundsHeight) <= 0.5 else { return false }" in deceleration
-        and "guard distanceFromTop() >= -0.5 else { return false }" in deceleration
-        and all("guard policy.mode == .browsing else { return false }" in branch
-                and "return decelerationInsertIsLayoutNeutral(newRows: pending.rows)" in branch
-                and "&& scrollInsertKeepsSurvivorHeights(pending)" in branch for branch in (deceleration, drag))
-        and "if tableView.isTracking || tableView.isDragging { return false }" not in controller_raw,
+        "tableView.isTracking || tableView.isDragging || tableView.isDecelerating" in controller
+        and "guard insertOnly, abs(tableView.bounds.height - appliedBoundsHeight) <= 0.5 else { return false }" in rolling
+        and "if tableView.isDecelerating && !allowsHistoryInsertWhileDecelerating { return false }" in rolling
+        and "guard distanceFromTop() >= -0.5 else { return false }" in rolling
+        and "guard policy.mode == .browsing else { return false }" in rolling
+        and "guard layouts.first?.fontScale == fontScale, pending.following != true" in rolling
+        and "return decelerationInsertIsLayoutNeutral(newRows: pending.rows)" in rolling
+        and "&& scrollInsertKeepsSurvivorHeights(pending)" in rolling,
         "drag and deceleration both require browsing, stable bounds and anchor-neutral inserts; top overscroll still defers",
+    )
+    isolate = scroll_funcs.get("isolatedHistoryInsert", "")
+    check(
+        "historyRowsArrived && historyLoadInFlight ? .historyAppend : .replace" in rebuild
+        and "pending.reason == .historyAppend" in isolate and "pending.following == nil" in isolate
+        and "pending.rows.lastIndex(where: { $0.id == rows[end - 1].id })" in isolate
+        and "older.allSatisfy({ $0.messageUUID != nil && geometry.index(of: $0.id) == nil })" in isolate
+        and "var appended = rows appended.insert(contentsOf: older, at: end)" in isolate
+        and "for row in older { layouts[row.id] = pending.precomputed[row.id] }" in isolate
+        and "!pending.waitsForIdle || !isUserScrolling" in flush
+        and "else if let insert = isolatedHistoryInsert(pending), canApplyStructural(insert) { "
+            "pendingStructural?.waitsForIdle = true applyStructural(insert," in flush
+        and "if pendingStructural == nil { pendingRowUpdates = pendingRowUpdates.filter" in table_funcs.get("applyStructural", ""),
+        "mixed streaming and final-page changes commit only new older messages first and retain the full pending snapshot",
+    )
+    check(
+        "geo.items[index] == .historyBar ? index - 1 : index" in table_funcs.get("readingAnchorRowIndex", "")
+        and "previousOffset > currentMaxOffsetY() + 0.5, distanceFromTop() >= -0.5 { scheduleFlush() }"
+        in scroll_funcs.get("scrollViewDidScroll", ""),
+        "tall history bar cannot become the prepend anchor, rebound schedules a flush on reentry",
     )
     adapter_raw = read(HM / "HMNativeStoreRowAdapter.swift")
     check(
@@ -833,7 +988,7 @@ def main() -> int:
     )
     check(
         "func scrollInsertKeepsSurvivorHeights(_ pending: PendingStructuralUpdate) -> Bool" in scrolling_raw
-        and controller_raw.count("&& scrollInsertKeepsSurvivorHeights(pending)") >= 2,
+        and "&& scrollInsertKeepsSurvivorHeights(pending)" in rolling,
         "drag/deceleration history inserts are rejected if any surviving refreshed row changes height (no reloadData while scrolling)",
     )
     check(
@@ -856,6 +1011,50 @@ def main() -> int:
         < apply_rows.find("for (id, layout) in precomputedLayouts")
         and "pendingRowUpdates = pendingRowUpdates.filter { newGeo.index(of: $0.key) != nil }" in table_funcs.get("applyStructural", ""),
         "structural enqueue evicts older covered patches and stale layouts while later patches survive until flush",
+    )
+    protocol_raw = read(HM / "ConversationStoreProtocol.swift")
+    remote_timeline_raw = read(HM / "RemoteConversationStore+HistoryTimeline.swift")
+    check(
+        "var isOlderHistoryStoreBusy: Bool { get }" in protocol_raw
+        and "var isOlderHistoryStoreBusy: Bool { isLoadingOlderHistory }" in protocol_raw
+        and "isLoadingOlderHistory || !pendingBusySends.isEmpty || busySendInFlight" in protocol_raw
+        and "olderLoadInFlight || history.isLoadingOlder || history.isLoading || history.isRefreshing"
+        in remote_timeline_raw
+        and "!input.isOlderHistoryStoreBusy()" in load
+        and "currentStore.hasMoreHistory && !currentStore.isOlderHistoryStoreBusy" in make_input
+        and "isOlderHistoryStoreBusy: { currentStore.isOlderHistoryStoreBusy }" in make_input,
+        "remote refresh/load busy is distinct from an empty older page (no false backoff/pause)",
+    )
+    check(
+        "deferredByStoreBusy: Bool" in host_masked
+        and "let busyAtReturn = input.isOlderHistoryStoreBusy()" in load
+        and "deferredByStoreBusy: busyAtReturn" in load
+        and "if !addedRows, !pending.loaded, reason.isEmpty," in finish
+        and "pending.deferredByStoreBusy || input.isOlderHistoryStoreBusy()" in finish
+        and "listController.cancelPrefetchPump()" in finish
+        and "listController.schedulePrefetchPumpIfNeeded(after: 0.25)" in finish,
+        "mid-flight refresh/cancel is recorded as busy, not an empty page, and retries after store clears",
+    )
+    check(
+        "case .transparentPlaceholder:" in system_raw
+        and 'accessibilityLabel = "加载更早的消息"' in system_raw
+        and "accessibilityTraits = .button" in system_raw
+        and "override func accessibilityActivate() -> Bool" in system_raw
+        and "case .transparentPlaceholder, .armed, .button:" in system_raw
+        and "action(.loadOlderHistory)" in system_raw
+        and "case .error:" in system_raw and "action(.retryLoadOlderHistory)" in system_raw,
+        "transparent history bar keeps a VoiceOver load action; error activation retries",
+    )
+    armed_fn = scroll_funcs.get("applyPullArmedPresentation", "")
+    check(
+        "listController.applyPullArmedPresentation(armed)" in host_masked
+        and "applyPullArmedPresentation(armed)" in host_funcs.get("didChangePullArmed", "")
+        and "pendingStructural == nil" in armed_fn and "bar.mode == .transparentPlaceholder || bar.mode == .armed" in armed_fn
+        and "abs(layout.rowHeight - layouts[idx].rowHeight) <= 0.5" in armed_fn
+        and "rows[idx] = newRow" in armed_fn and "layouts[idx] = layout" in armed_fn
+        and "configureCell(cell, at: idx)" in armed_fn
+        and not any(token in armed_fn for token in ("reloadData", "reloadRows", "setContentOffset", "applyRows", "flushPending")),
+        "pull-armed capsule updates the visible history bar in place during drag (same 32pt height, no table/offset writes)",
     )
 
     # 明确本脚本的边界：它不是编译器，也不是布局运行时。

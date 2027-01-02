@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """build 141 flipped UITableView 回退路径时间线稳定性回放（只读源码不变量 + 纯函数数值镜像，无需 Xcode）。
 
-build 142 起默认路径为 HMNative 原生固定高度时间线（由 native_timeline_replay.py 覆盖），本脚本检查的旧 UIKit 路径仍保留为 fallback；覆盖冻结后的 build 140/141 架构不变量与 build 145 全库测试计数：
+build 142 起默认路径为 HMNative 原生固定高度时间线（由 native_timeline_replay.py 覆盖），本脚本检查的旧 UIKit 路径仍保留为 fallback；覆盖冻结后的 build 140/141 架构不变量与 build 146 全库测试计数：
 A. 翻转架构：HMChatHostingCell: UITableViewCell，只反翻转 contentView；HMChatFlippedTableView scaleY:-1 +
    automaticDimension + estimatedRowHeight + contentInsetAdjustmentBehavior=.never + frame/center 布局；无
    UICollectionView/compositional/preferredLayoutAttributesFitting/measurement/reusesMeasurement/rowHeightCache/
@@ -512,12 +512,13 @@ def main() -> None:
     forbid_tokens(policy_code, ["import SwiftUI", "import UIKit", "import Combine"], "Policy 不 import UI")
     require_tokens(policy_src, [
         "static let bottomThreshold: CGFloat = 25",
-        "static let prefetchLookaheadScreens: CGFloat = 2.8",
+        "static let prefetchLookaheadScreens: CGFloat = 6",
         "static let estimatedRowHeight: CGFloat = 120",
         "static let manualPullThreshold: CGFloat = 56",
-        "static let prefetchMinInterval: TimeInterval = 0.35",
+        "static let prefetchMinInterval: TimeInterval = 0.20",
+        "static let prefetchPageLimit = 8",
     ], "Policy 常量")
-    pass_check("Policy Foundation-only and constants (25pt / 2.8 screens / estimatedRowHeight 120 / pull 56)")
+    pass_check("Policy Foundation-only and constants (25pt / 6 screens / 200ms / 8 pages / estimatedRowHeight 120 / pull 56)")
 
     require_tokens(policy_src, [
         "static func bottomOffsetY(insetTop: CGFloat) -> CGFloat {\n        -max(0, insetTop) - 1",
@@ -655,10 +656,10 @@ def main() -> None:
         "guard Self.distanceFromBottom(m) > Self.bottomThreshold else { return nil }",
         "guard Self.distanceFromTop(m) <= Self.prefetchLookaheadScreens * m.boundsHeight else { return nil }",
     ], "预取跑道源码")
-    require(2.8 * B == 2800.0 and distance_from_top(4281, C, B, IT, IB) <= 2800.0
-            and distance_from_top(4280, C, B, IT, IB) <= 2800.0
-            and not (distance_from_top(4279.9, C, B, IT, IB) <= 2800.0), "2.8 屏跑道边界")
-    pass_check("prefetchLookaheadScreens=2.8 top runway boundary mirror (2799 / 2800 inclusive / 2800.1 outside)")
+    require(6 * B == 6000.0 and distance_from_top(1081, C, B, IT, IB) <= 6000.0
+            and distance_from_top(1080, C, B, IT, IB) <= 6000.0
+            and not (distance_from_top(1079.9, C, B, IT, IB) <= 6000.0), "6 屏跑道边界")
+    pass_check("prefetchLookaheadScreens=6 top runway boundary mirror (5999 / 6000 inclusive / 6000.1 outside)")
 
     # ================= E. apply 钟控与阅读锚恢复 =================
 
@@ -1114,7 +1115,7 @@ def main() -> None:
     require(38 <= CHECK_COUNT + 1 <= 55, f"最终 checks 数应落在 [38, 55] 区间，实际 {CHECK_COUNT + 1}")
     pass_check(f"10 Swift files + replay itself ({self_lines} lines) all < 1200: " + ", ".join(line_report))
 
-    print(f"Timeline stability replay summary: {CHECK_COUNT} checks passed (build 141 flipped UIKit fallback path retained in build 145), "
+    print(f"Timeline stability replay summary: {CHECK_COUNT} checks passed (build 141 flipped UIKit fallback path retained in build 146), "
           f"HMChatTimelinePolicyTests={policy_test_count}, HarnessMobileTests={total_tests}, "
           f"all 10 Swift files and script < {MAX_SWIFT_LINES} lines")
     print("ALL TIMELINE STABILITY REPLAY CHECKS PASSED")

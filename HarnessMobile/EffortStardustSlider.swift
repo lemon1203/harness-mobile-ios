@@ -20,9 +20,10 @@ struct HMEffortSlider: View {
     @State private var burstStart: TimeInterval = 0
     @State private var lastBurstStep: Int?
 
-    private let thumbWidth: CGFloat = 18
+    private let thumbWidth: CGFloat = 28
     private let thumbHeight: CGFloat = 28
-    private let trackHeight: CGFloat = 6
+    // 对齐 Codex 滑块的粗胶囊轨道：6pt 细线看起来像一根线，16pt 才是明显的填充槽。
+    private let trackHeight: CGFloat = 16
     private let sliderHeight: CGFloat = 48
 
     private var maxStep: Int { max(efforts.count - 1, 0) }
@@ -63,7 +64,7 @@ struct HMEffortSlider: View {
                     .frame(width: width, height: 14)
                     .position(x: width / 2, y: midY)
 
-                thumb(fraction: fraction, activeStep: activeStep)
+                thumb(activeStep: activeStep)
                     .position(x: thumbX, y: midY)
             }
             .frame(width: width, height: height)
@@ -186,32 +187,17 @@ struct HMEffortSlider: View {
     // MARK: - 圆角矩形 thumb
 
     @ViewBuilder
-    private func thumb(fraction: CGFloat, activeStep: Int) -> some View {
-        let warm = fraction >= 0.5
-        let leading: Color = warm ? HMColor.accentDeep : HMColor.brand
-        let trailing: Color = warm ? HMColor.warning : HMColor.accentDeep
-        let tilt = isDragging ? Double(fraction - 0.5) * 14 : 0
+    private func thumb(activeStep: Int) -> some View {
         let glow: Color = activeStep >= maxStep && maxStep > 0 ? HMColor.warning : HMColor.accentDeep
-        RoundedRectangle(cornerRadius: 8, style: .continuous)
-            .fill(
-                LinearGradient(
-                    colors: [leading, trailing],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-            )
+        // 对齐 Codex：白色圆形按钮 thumb 浮在粗胶囊轨道上，不再用倾斜渐变胶囊。
+        Circle()
+            .fill(Color.white)
             .frame(width: thumbWidth, height: thumbHeight)
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(LinearGradient(colors: [HMColor.brandOn.opacity(0.22), Color.clear], startPoint: .top, endPoint: .center))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(HMColor.brandOn.opacity(0.28), lineWidth: 1)
-            )
-            .shadow(color: glow.opacity(isDragging ? 0.6 : 0.35), radius: isDragging ? 10 : 6, x: 0, y: 2)
-            .scaleEffect(isDragging ? 1.12 : 1)
-            .rotationEffect(.degrees(tilt))
+            .overlay(Circle().strokeBorder(HMColor.brandOn.opacity(0.18), lineWidth: 1))
+            .shadow(color: Color.black.opacity(isDragging ? 0.24 : 0.16),
+                    radius: isDragging ? 8 : 5, x: 0, y: 2)
+            .overlay(Circle().stroke(glow.opacity(isDragging ? 0.55 : 0), lineWidth: 2))
+            .scaleEffect(isDragging ? 1.08 : 1)
             .animation(.spring(response: 0.28, dampingFraction: 0.72), value: isDragging)
     }
 
