@@ -759,6 +759,11 @@ final class HMNativeRunningStatusView: UIView {
 
     private var model: HMNativeRunningStatusModel?
     private var action: ((HMNativeRowAction) -> Void)?
+    private var renderedChoice: HMRunningGlyphChoice = .whale
+    private var reduceMotionObserver: NSObjectProtocol?
+
+    private static let whaleBobKey = "hmWhaleBob"
+    private static let whaleSwayKey = "hmWhaleSway"
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -777,6 +782,19 @@ final class HMNativeRunningStatusView: UIView {
         addSubview(glyphView)
         addSubview(statusLabel)
         addSubview(divider)
+
+        reduceMotionObserver = NotificationCenter.default.addObserver(
+            forName: UIAccessibility.reduceMotionStatusDidChangeNotification,
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.updateWhaleAnimation() }
+        }
+    }
+
+    deinit {
+        if let reduceMotionObserver {
+            NotificationCenter.default.removeObserver(reduceMotionObserver)
+        }
     }
 
     required init?(coder: NSCoder) {
@@ -788,12 +806,12 @@ final class HMNativeRunningStatusView: UIView {
                    statusText: String,
                    rowMessageID: UUID? = nil,
                    action: @escaping (HMNativeRowAction) -> Void) {
-        let scaleChanged = self.model?.scale != model.scale
         self.model = model
         self.action = action
         _ = rowMessageID
 
-        if scaleChanged { configureGlyph(scale: model.scale) }
+        // 每次 configure 都按当前 glyph 刷新，覆盖设置切换、cell 复用与自定义图回退。
+        configureGlyph(scale: model.scale)
         statusLabel.text = statusText
         alpha = model.active ? 1 : 0
         isUserInteractionEnabled = false
@@ -804,21 +822,85 @@ final class HMNativeRunningStatusView: UIView {
         setNeedsLayout()
     }
 
+    private func resolvedGlyphChoice(for model: HMNativeRunningStatusModel) -> HMRunningGlyphChoice {
+        let parsed = HMRunningGlyphChoice(rawValue: model.glyphRawValue) ?? .whale
+        switch parsed {
+        case .whale:
+            return .whale
+        case .symbol(let name):
+            return UIImage(systemName: name) != nil ? .symbol(name) : .whale
+        case .custom:
+            return model.customImage != nil ? .custom : .whale
+        }
+    }
+
     private func configureGlyph(scale: CGFloat) {
-        // 图标映射：优先 OfficialRunningWhale 模板资源（HMRunningGlyphView whaleGlyph），
-        // 资源缺失时用 SF Symbol fish.fill 近似（运行鲸鱼的降级替身，见报告）。
+        guard let model else { return }
         let size = max(1, 16 * scale)
-        if let whale = UIImage(named: "OfficialRunningWhale")?.withRenderingMode(.alwaysTemplate) {
-            glyphView.image = whale
-        } else if let fallback = UIImage(systemName: "fish.fill")?
-            .withConfiguration(UIImage.SymbolConfiguration(pointSize: size * 0.86, weight: .medium)) {
-            glyphView.image = fallback.withRenderingMode(.alwaysTemplate)
-        } else {
-            glyphView.image = nil
+        let choice = resolvedGlyphChoice(for: model)
+        renderedChoice = choice
+        let symbolConfig = UIImage.SymbolConfiguration(pointSize: size * 0.86, weight: .medium)
+        switch choice {
+        case .whale:
+            if let whale = UIImage(named: "OfficialRunningWhale")?.withRenderingMode(.alwaysTemplate) {
+                glyphView.image = whale
+            } else {
+                glyphView.image = UIImage(systemName: "fish.fill")?
+                    .withConfiguration(symbolConfig).withRenderingMode(.alwaysTemplate)
+            }
+        case .symbol(let name):
+            if let symbol = UIImage(systemName: name)?.withConfiguration(symbolConfig) {
+                glyphView.image = symbol.withRenderingMode(.alwaysTemplate)
+            } else {
+                glyphView.image = UIImage(named: "OfficialRunningWhale")?.withRenderingMode(.alwaysTemplate)
+            }
+        case .custom:
+            if let custom = model.customImage {
+                glyphView.image = custom.withRenderingMode(.alwaysTemplate)
+            } else {
+                glyphView.image = UIImage(named: "OfficialRunningWhale")?.withRenderingMode(.alwaysTemplate)
+            }
         }
         glyphView.tintColor = HMNativeSystemPalette.runningBase
 
         statusLabel.font = UIFont.monospacedDigitSystemFont(ofSize: 12 * scale, weight: .regular)
+        updateWhaleAnimation()
+    }
+
+    private func updateWhaleAnimation() {
+        let shouldAnimate = renderedChoice == .whale && model?.active == true
+            && window != nil && !UIAccessibility.isReduceMotionEnabled
+        guard shouldAnimate else {
+            stopWhaleAnimation()
+            return
+        }
+        guard glyphView.layer.animation(forKey: Self.whaleBobKey) == nil else { return }
+
+        let bob = CABasicAnimation(keyPath: "transform.translation.y")
+        bob.fromValue = -1.2
+        bob.toValue = 1.2
+        bob.isAdditive = true
+        let sway = CABasicAnimation(keyPath: "transform.rotation.z")
+        sway.fromValue = -3.0 * CGFloat.pi / 180.0
+        sway.toValue = 3.0 * CGFloat.pi / 180.0
+        sway.isAdditive = true
+        for (anim, key) in [(bob, Self.whaleBobKey), (sway, Self.whaleSwayKey)] {
+            anim.duration = 1.4
+            anim.autoreverses = true
+            anim.repeatCount = .infinity
+            anim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            glyphView.layer.add(anim, forKey: key)
+        }
+    }
+
+    private func stopWhaleAnimation() {
+        glyphView.layer.removeAnimation(forKey: Self.whaleBobKey)
+        glyphView.layer.removeAnimation(forKey: Self.whaleSwayKey)
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        updateWhaleAnimation()
     }
 
     /// controller 共享 1s 定时器推送的静态文案（「深度求索中，用时 m:ss ···」等）。
@@ -830,9 +912,12 @@ final class HMNativeRunningStatusView: UIView {
     }
 
     func prepareForReuse() {
+        stopWhaleAnimation()
+        renderedChoice = .whale
         model = nil
         action = nil
         statusLabel.text = nil
+        glyphView.image = nil
         alpha = 0
         isAccessibilityElement = false
         accessibilityElementsHidden = true

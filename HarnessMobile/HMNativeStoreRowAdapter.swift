@@ -184,7 +184,8 @@ struct HMNativeStoreRowAdapter<Store: ConversationStoreProtocol> {
                 let started = active ? runningStatus?.startedAt : runningStatusHoldStart
                 model = HMNativeTimelineModelMapper.runningStatusModel(
                     startedAt: started ?? env.turnStartedAt, active: active,
-                    showsDivider: runningShowsDivider, environment: env, topGap: topGap)
+                    showsDivider: runningShowsDivider, environment: env, topGap: topGap,
+                    glyph: settings.runningGlyph, customImage: settings.runningGlyphImage)
             case .bottomAnchor:
                 model = nil
             }
@@ -315,6 +316,8 @@ struct HMNativeStoreRowAdapter<Store: ConversationStoreProtocol> {
                 hasher.combine(started ?? env.turnStartedAt)
                 hasher.combine(runningStatus != nil)
                 hasher.combine(runningShowsDivider)
+                hasher.combine(settings.runningGlyph)
+                if let image = settings.runningGlyphImage { hasher.combine(ObjectIdentifier(image)) }
             case .liveActivity, .bottomAnchor:
                 break
             }
@@ -365,7 +368,8 @@ struct HMNativeStoreRowAdapter<Store: ConversationStoreProtocol> {
                 let started = active ? runningStatus?.startedAt : runningStatusHoldStart
                 model = HMNativeTimelineModelMapper.runningStatusModel(
                     startedAt: started ?? env.turnStartedAt, active: active,
-                    showsDivider: runningShowsDivider, environment: env, topGap: topGap)
+                    showsDivider: runningShowsDivider, environment: env, topGap: topGap,
+                    glyph: settings.runningGlyph, customImage: settings.runningGlyphImage)
             case .bottomAnchor:
                 model = nil
             }

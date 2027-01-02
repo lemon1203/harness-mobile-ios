@@ -782,10 +782,13 @@ enum HMNativeTimelineModelMapper {
 
     static func runningStatusModel(startedAt: Date?, active: Bool, showsDivider: Bool,
                                    environment env: HMNativeRowEnvironment,
-                                   topGap: CGFloat = 0) -> HMNativeRowModel {
+                                   topGap: CGFloat = 0,
+                                   glyph: HMRunningGlyphChoice = .whale,
+                                   customImage: UIImage? = nil) -> HMNativeRowModel {
         // uikitItemContent 对 runningStatus 施加 .offset(y: -4)（ChatView+UIKitTimeline.swift:483），不改行高。
         let model = HMNativeRunningStatusModel(
-            startedAt: startedAt, active: active, showsDivider: showsDivider, scale: env.fontScale)
+            startedAt: startedAt, active: active, showsDivider: showsDivider, scale: env.fontScale,
+            glyphRawValue: glyph.rawValue, customImage: glyph == .custom ? customImage : nil)
         return HMNativeRowModel(
             id: .runningStatus, role: .chrome, topGap: topGap, contentVisualOffsetY: -4,
             sections: [HMNativeRowSection(id: "running-status", payload: .runningStatus(model))])

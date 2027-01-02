@@ -371,6 +371,8 @@ struct HMNativeTimelineRepresentable<Store: ConversationStoreProtocol>: UIViewCo
             disclosureChoices: currentDisclosure.choices,
             commandRequest: commandRequest,
             settings: currentSettings,
+            runningGlyphRawValue: currentSettings.runningGlyph.rawValue,
+            runningGlyphImageObject: currentSettings.runningGlyphImage.map { ObjectIdentifier($0) },
             makeBundle: makeBundle,
             makeSingleRow: makeSingleRow,
             makeEmptyStateViewController: makeEmptyStateViewController,
@@ -521,9 +523,38 @@ extension ChatView {
                         .font(.system(size: 17, weight: .semibold))
                         .foregroundStyle(HMColor.textPrimary)
                 }
+                .modifier(HMNativeBackToBottomBreathing(active: store.isSending && !reduceMotion))
                 .contentShape(Circle())
         }
         .buttonStyle(HMScaleButtonStyle())
         .accessibilityLabel(store.isSending ? "正在生成，回到底部并跟随最新输出" : "回到底部")
+    }
+}
+
+/// 生成中整圆呼吸 glow/scale（与 legacy / 141 参数一致；reduceMotion 或停生成时 active=false 静止）。
+private struct HMNativeBackToBottomBreathing: ViewModifier {
+    let active: Bool
+    @State private var pulsing = false
+
+    func body(content: Content) -> some View {
+        return content
+            .scaleEffect(active && pulsing ? 1.06 : 1)
+            .shadow(color: HMColor.accent.opacity(active && pulsing ? 0.48 : 0.12),
+                    radius: active && pulsing ? 14 : 4, x: 0, y: 0)
+            .onAppear {
+                guard active else { return }
+                withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) {
+                    pulsing = true
+                }
+            }
+            .onChange(of: active) { _, now in
+                if now {
+                    withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) {
+                        pulsing = true
+                    }
+                } else {
+                    withAnimation(.easeOut(duration: 0.15)) { pulsing = false }
+                }
+            }
     }
 }

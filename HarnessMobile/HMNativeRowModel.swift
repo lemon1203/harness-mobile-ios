@@ -407,6 +407,9 @@ struct HMNativeRunningStatusModel {
     let active: Bool
     let showsDivider: Bool
     let scale: CGFloat
+    /// 运行图案原始标识（"whale" / "symbol:<name>" / "custom"）；字符串保持本模型不依赖测试闭包外的类型。
+    var glyphRawValue: String = "whale"
+    var customImage: UIImage? = nil
 }
 
 // MARK: - 用户气泡确定性布局（工厂一次算死，测量与放置共用）

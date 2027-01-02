@@ -836,6 +836,36 @@ final class HMNativeRowLayoutTests: XCTestCase {
         XCTAssertGreaterThan(withImages.bubbleSize.height, images.size.height)
         XCTAssertLessThanOrEqual(withImages.imagesOriginInBubble.y + images.size.height,
                                  withImages.bubbleSize.height + 0.5)
+        // build 151 回归：用户气泡渲染端必须用与测量相同的 paragraph style/lineSpacing 构造 attributed，
+        // 否则多行正文实绘行距为 0（矮于 textRectInBubble），长消息底部累积大片空白。
+        // 本测不创建视图（HMNativeRowChromeViews 不在测试闭包），锁住的是测量/渲染共用的 style 口径。
+        let longText = String(repeating: "长消息每一行都必须按测量行距绘制。", count: 40) + "END"
+        let longBubble = HMNativeUserBubbleLayout.make(
+            text: NSAttributedString(string: longText, attributes: [.font: UIFont.systemFont(ofSize: 17)]),
+            lineSpacing: 4.5, images: nil, maxBubbleWidth: 280)
+        guard let rawText = longBubble.text else { XCTFail("长文本应产出 layout.text"); return }
+        XCTAssertEqual(longBubble.textLineSpacing, 4.5, accuracy: 0.001)
+        let rendered = HMNativeTextMeasurer.storageWithParagraphStyle(
+            rawText, lineSpacing: longBubble.textLineSpacing, wrap: true)
+        let fullRange = NSRange(location: 0, length: rendered.length)
+        var styledRuns = 0
+        rendered.enumerateAttribute(.paragraphStyle, in: fullRange) { value, range, _ in
+            guard let style = value as? NSParagraphStyle else { return }
+            styledRuns += 1
+            XCTAssertEqual(style.lineSpacing, longBubble.textLineSpacing, accuracy: 0.001)
+            XCTAssertEqual(style.lineBreakMode, .byWordWrapping)
+            XCTAssertEqual(rendered.attribute(.font, at: range.location, effectiveRange: nil) as? UIFont,
+                           UIFont.systemFont(ofSize: 17))
+        }
+        XCTAssertGreaterThan(styledRuns, 0)
+        let styledHeight = HMNativeTextMeasurer.measure(
+            attributed: rendered, width: longBubble.textRectInBubble.width,
+            lineSpacing: longBubble.textLineSpacing).height
+        XCTAssertEqual(styledHeight, longBubble.textRectInBubble.height, accuracy: 0.01)
+        XCTAssertLessThan(styledHeight, longBubble.bubbleSize.height)
+        let unstyledHeight = HMNativeTextMeasurer.measure(
+            attributed: rawText, width: longBubble.textRectInBubble.width, lineSpacing: 0).height
+        XCTAssertGreaterThan(styledHeight, unstyledHeight + 20)
     }
 
     func testExpandedUserImageGridWrapsEveryThreeItemsInsideBubbleWidth() {

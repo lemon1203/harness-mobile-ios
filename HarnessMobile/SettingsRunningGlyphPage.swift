@@ -20,7 +20,7 @@ struct SettingsRunningGlyphPage: View {
     private var builtinItems: [BuiltinItem] {
         var items = [BuiltinItem(choice: .whale,
                                  title: "官方鱼尾（默认）",
-                                 detail: "官方静态鲸鱼剪影，不逐帧裁切闪烁")]
+                                 detail: "官方鲸鱼剪影，随运行轻微浮动摆动，减弱动态效果时静止")]
         for preset in HMRunningGlyphPreset.presets {
             items.append(BuiltinItem(choice: preset.choice, title: preset.title, detail: preset.detail))
         }
@@ -88,7 +88,7 @@ struct SettingsRunningGlyphPage: View {
 
     private var builtinGroup: some View {
         let items = builtinItems
-        return HMSettingsGroup(header: "内置图案", footer: "符号图案带轻微脉冲；开启系统「减弱动态效果」时自动静止。") {
+        return HMSettingsGroup(header: "内置图案", footer: "官方鱼尾带轻微浮动摆动，符号图案带轻微脉冲；开启系统「减弱动态效果」时自动静止。") {
             ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
                 let selected = settings.runningGlyph == item.choice
                 Button {

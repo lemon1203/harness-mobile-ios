@@ -63,6 +63,15 @@ enum HMNativeChromeTextKit {
         textView.textContainer.lineBreakMode = truncation
         return textView
     }
+
+    /// 正文渲染 attributed：与 `HMNativeTextMeasurer.measure` 同口径（同一个 `storageWithParagraphStyle`
+    /// 写入 lineSpacing + `.byWordWrapping`），只复制属性、不改原字符串。测量端已按 `layout.textLineSpacing`
+    /// 留出行距，渲染端若直接赋原字符串则实际行距为 0，多行正文实绘矮于测量、长消息气泡底部留大片空白。
+    static func textWithMeasuredLineSpacing(_ text: NSAttributedString,
+                                            lineSpacing: CGFloat) -> NSAttributedString {
+        NSAttributedString(attributedString: HMNativeTextMeasurer.storageWithParagraphStyle(
+            text, lineSpacing: lineSpacing, wrap: true))
+    }
 }
 
 // MARK: - 1) 图片网格（用户/助手共用）
@@ -355,6 +364,7 @@ final class HMNativeUserBubbleView: UIView {
     private var bubbleBackground: UIView? = nil
     private var bubbleShapeLayer: CAShapeLayer? = nil
     private var textView: UITextView? = nil
+    private var renderedLineSpacing: CGFloat? = nil
     private var imageGrid: HMNativeImageGridView? = nil
 
     override init(frame: CGRect) {
@@ -395,17 +405,25 @@ final class HMNativeUserBubbleView: UIView {
                                    height: layout.textRectInBubble.height)
             let view = textView ?? HMNativeChromeTextKit.makeSelectableTextView(
                 in: textFrame, maximumLines: 0, truncation: .byWordWrapping)
-            let needsText = textView == nil || (previousText !== text && previousText?.isEqual(to: text) != true)
+            let needsText = textView == nil
+                || (previousText !== text && previousText?.isEqual(to: text) != true)
+                || renderedLineSpacing != layout.textLineSpacing
             if textView == nil {
                 addSubview(view)
                 textView = view
             }
             if view.textContainer.size != textFrame.size { view.textContainer.size = textFrame.size }
-            // 收图/展开图片不重置同一条正文的选区。
-            if needsText { view.attributedText = text }
+            // 收图/展开图片不重置同一条正文的选区（needsText 仍以 raw text 比较，不逐次比较 attributed）。
+            if needsText {
+                // 必须复用测量同参的 paragraph style，否则线距丢失（build 151 真机长消息底部空白）。
+                view.attributedText = HMNativeChromeTextKit.textWithMeasuredLineSpacing(
+                    text, lineSpacing: layout.textLineSpacing)
+                renderedLineSpacing = layout.textLineSpacing
+            }
         } else {
             textView?.removeFromSuperview()
             textView = nil
+            renderedLineSpacing = nil
         }
 
         // 图片网格：气泡内 imagesOriginInBubble 处，尺寸 = grid.size。
@@ -495,6 +513,7 @@ final class HMNativeUserBubbleView: UIView {
         bubbleBackground = nil
         bubbleShapeLayer = nil
         textView = nil
+        renderedLineSpacing = nil
         imageGrid = nil
         layout = nil
     }

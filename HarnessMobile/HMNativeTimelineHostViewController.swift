@@ -37,6 +37,8 @@ struct HMNativeTimelineHostInput {
     let disclosureChoices: [String: Bool]
     let commandRequest: HMChatListCommandRequest?
     let settings: AppSettings
+    let runningGlyphRawValue: String
+    let runningGlyphImageObject: ObjectIdentifier?
 
     /// 行级增量映射（参数：width, availableHeight, flags, choices, activitySteps, settledMap, previousCache, forceReloadAll）。
     let makeBundle: (CGFloat, CGFloat, [String: Bool], [String: Bool], [String: Bool], [UUID: Bool],
@@ -88,6 +90,8 @@ struct HMNativeTimelineHostInput {
         return planRevision != old.planRevision || loadingHistory != old.loadingHistory
             || explicitHistory != old.explicitHistory || usageDetail != old.usageDetail || fontScale != old.fontScale
             || disclosureFlags != old.disclosureFlags || disclosureChoices != old.disclosureChoices
+            || runningGlyphRawValue != old.runningGlyphRawValue
+            || runningGlyphImageObject != old.runningGlyphImageObject
     }
 }
 
