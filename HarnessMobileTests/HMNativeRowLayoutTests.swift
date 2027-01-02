@@ -840,9 +840,14 @@ final class HMNativeRowLayoutTests: XCTestCase {
         // 否则多行正文实绘行距为 0（矮于 textRectInBubble），长消息底部累积大片空白。
         // 本测不创建视图（HMNativeRowChromeViews 不在测试闭包），锁住的是测量/渲染共用的 style 口径。
         let longText = String(repeating: "长消息每一行都必须按测量行距绘制。", count: 40) + "END"
+        // 末尾 END 单独标色：storage 只改 paragraph style，font/color runs 必须原样保留。
+        let markerColor = UIColor(red: 0.2, green: 0.4, blue: 0.8, alpha: 1)
+        let markerRange = NSRange(location: (longText as NSString).length - 3, length: 3)
+        let longAttributed = NSMutableAttributedString(
+            string: longText, attributes: [.font: UIFont.systemFont(ofSize: 17)])
+        longAttributed.addAttribute(.foregroundColor, value: markerColor, range: markerRange)
         let longBubble = HMNativeUserBubbleLayout.make(
-            text: NSAttributedString(string: longText, attributes: [.font: UIFont.systemFont(ofSize: 17)]),
-            lineSpacing: 4.5, images: nil, maxBubbleWidth: 280)
+            text: longAttributed, lineSpacing: 4.5, images: nil, maxBubbleWidth: 280)
         guard let rawText = longBubble.text else { XCTFail("长文本应产出 layout.text"); return }
         XCTAssertEqual(longBubble.textLineSpacing, 4.5, accuracy: 0.001)
         let rendered = HMNativeTextMeasurer.storageWithParagraphStyle(
@@ -854,10 +859,38 @@ final class HMNativeRowLayoutTests: XCTestCase {
             styledRuns += 1
             XCTAssertEqual(style.lineSpacing, longBubble.textLineSpacing, accuracy: 0.001)
             XCTAssertEqual(style.lineBreakMode, .byWordWrapping)
-            XCTAssertEqual(rendered.attribute(.font, at: range.location, effectiveRange: nil) as? UIFont,
-                           UIFont.systemFont(ofSize: 17))
+            // TextKit 可将 CJK 文本解析为具体 fallback 字体（如 PingFang），不能比较字体对象或家族身份；
+            // 实际渲染契约是 .font run 仍存在、字号 17pt、regular 字重（非 bold）保留。
+            guard let font = rendered.attribute(.font, at: range.location, effectiveRange: nil) as? UIFont else {
+                XCTFail("渲染结果必须保留 .font")
+                return
+            }
+            XCTAssertEqual(font.pointSize, 17, accuracy: 0.001)
+            XCTAssertFalse(font.fontDescriptor.symbolicTraits.contains(.traitBold))
         }
         XCTAssertGreaterThan(styledRuns, 0)
+        // 颜色只写在末尾 marker：storage 后应仍是同一段、同一 RGB，且不能被铺到整段。
+        var colorRuns: [(range: NSRange, color: UIColor)] = []
+        rendered.enumerateAttribute(.foregroundColor, in: fullRange) { value, range, _ in
+            guard let color = value as? UIColor else { return }
+            colorRuns.append((range: range, color: color))
+        }
+        XCTAssertEqual(colorRuns.count, 1, "应只保留末尾 marker 的一段前景色 run")
+        guard let markerRun = colorRuns.first else {
+            XCTFail("渲染结果必须保留 foregroundColor run")
+            return
+        }
+        XCTAssertEqual(markerRun.range, markerRange)
+        var red: CGFloat = 0
+        var green: CGFloat = 0
+        var blue: CGFloat = 0
+        var alpha: CGFloat = 0
+        XCTAssertTrue(markerRun.color.getRed(&red, green: &green, blue: &blue, alpha: &alpha),
+                      "marker 颜色应为可比较的 RGB 颜色")
+        XCTAssertEqual(red, 0.2, accuracy: 0.001)
+        XCTAssertEqual(green, 0.4, accuracy: 0.001)
+        XCTAssertEqual(blue, 0.8, accuracy: 0.001)
+        XCTAssertEqual(alpha, 1, accuracy: 0.001)
         let styledHeight = HMNativeTextMeasurer.measure(
             attributed: rendered, width: longBubble.textRectInBubble.width,
             lineSpacing: longBubble.textLineSpacing).height

@@ -9,7 +9,7 @@ options:
 settings:
   base:
     MARKETING_VERSION: "1.0.0"
-    CURRENT_PROJECT_VERSION: "151"
+    CURRENT_PROJECT_VERSION: "152"
     SWIFT_VERSION: "5.0"
 
 targets:
@@ -97,6 +97,7 @@ targets:
       - path: HarnessMobile/AIHubDirectModels.swift
       - path: HarnessMobile/AIHubQueueRules.swift
       - path: HarnessMobile/AIHubGoalRules.swift
+      - path: HarnessMobile/SubagentConversationRules.swift
       - path: HarnessMobile/KeychainStore.swift
       - path: HarnessMobile/HMStreamReveal.swift
       - path: HarnessMobile/TypewriterSpeed.swift

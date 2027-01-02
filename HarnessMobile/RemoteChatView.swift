@@ -54,6 +54,8 @@ struct RemoteChatView: View {
     @State private var subagentDirectory: AIHubSubagentDirectory? = nil
     /// 当前会话本身是子代理（目录 `rootSessionId` 与当前会话 ID 不一致）；与目录同时写入/清空。
     @State private var subagentParentIsSubagent = false
+    /// 只读子会话页目标（父会话 ID 在打开瞬间快照，不随后续 `store.sessionID` 变化）；切父会话/离页清空。
+    @State private var selectedSubagent: SubagentConversationTarget?
     @State private var pendingJumpMessageID: UUID?
     @State private var turnJump = HMTurnJumpCoordinator()
     @State private var turnJumpError: String?
@@ -153,15 +155,27 @@ struct RemoteChatView: View {
                          if store.isReady, store.history.errorMessage != nil { return .placeholder }
                          return .ready
                      },
-                     externalPanelPresented: showModelPanel,
+                     externalPanelPresented: showModelPanel || selectedSubagent != nil,
                      headerSheetPresented: activeSheet != nil || turnJumpError != nil,
                      headerReveal: headerReveal,
                      onPermissionPanelOpened: { self.handleRemotePermissionPanelOpened() },
-                     subagentDirectoryLoader: { await fetchSubagentDirectoryForCollaboration() })
+                     subagentDirectoryLoader: { await fetchSubagentDirectoryForCollaboration() },
+                     onOpenSubagent: { entry in self.openSubagentConversation(entry) })
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             HMChatHeaderBackdrop(reveal: headerReveal)
             remoteRootHeader
             HMChatNoticeOverlay(notice: notice.notice, topInset: 58)
+        }
+        .allowsHitTesting(selectedSubagent == nil)
+        .accessibilityHidden(selectedSubagent != nil)
+        // build 152 只读子会话整页层：不用 fullScreenCover，避免盖住父页时触发本页 onDisappear 的
+        // store.cancel()/stopStreaming() 而打断父会话；父聊天页的 store、草稿、滚动位置保持不销毁。
+        // 子页不透明铺满并隐去父页无障碍树；仅在远程会话打开（本机/草稿的 ChatView 不传 onOpenSubagent）。
+        .overlay {
+            if let target = selectedSubagent, !parentNeedsPresentation,
+               target.parentSessionID == store.sessionID {
+                subagentPage(target)
+            }
         }
         .navigationTitle(store.currentTitle)
         .navigationBarTitleDisplayMode(.inline)
@@ -205,6 +219,14 @@ struct RemoteChatView: View {
                 didAttemptInitialPermissionLoad = true
                 requestRemotePermissionLoad(trigger: "initial")
             }
+        }
+        .onChange(of: store.sessionID) { _, _ in
+            // 父会话切换：子会话目标快照属于旧父会话，关闭只读子页（子页 onDisappear 取消其历史/SSE 任务）。
+            selectedSubagent = nil
+        }
+        .onChange(of: parentNeedsPresentation) { _, presented in
+            // 父会话流仍在运行。真实的审批/提问到达时先还原父页，不消费请求、不代替用户回答。
+            if presented { selectedSubagent = nil }
         }
         .onChange(of: store.isSending) { oldValue, newValue in
             onRunningChange?(newValue)
@@ -259,6 +281,7 @@ struct RemoteChatView: View {
             activeSheet = nil
             subagentDirectory = nil
             subagentParentIsSubagent = false
+            selectedSubagent = nil
             turnJump.cancel()
             pendingJumpMessageID = nil
             turnJumpError = nil
@@ -691,6 +714,49 @@ struct RemoteChatView: View {
         } catch {
             return nil
         }
+    }
+
+    private var parentNeedsPresentation: Bool {
+        store.pendingApproval != nil || store.pendingQuestion != nil
+            || activeSheet != nil || showModelPanel || turnJumpError != nil
+    }
+
+    private func subagentPage(_ target: SubagentConversationTarget) -> some View {
+        return SubagentConversationView(target: target, makeClient: {
+            guard selectedSubagent == target, store.sessionID == target.parentSessionID,
+                  !parentNeedsPresentation else { throw CancellationError() }
+            return try store.makeClient()
+        }, onClose: {
+            if selectedSubagent == target { selectedSubagent = nil }
+        })
+        .id(target.id)
+        .environmentObject(settings)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .contentShape(Rectangle())
+        .zIndex(10)
+    }
+
+    /// 协作面板回调：把当前父会话 ID 作为快照（不是稍后动态读取 store.sessionID）构造只读子会话目标。
+    /// 只有有效 parentSessionID、非空子 ID、mode 为 `.oneShot`/`.continuable` 才打开；
+    /// `.external`/`.unknown` 与无效地址只给提示，绝不打开、绝不以错误 mode 发请求。
+    @MainActor
+    private func openSubagentConversation(_ entry: AIHubSubagentEntry) {
+        guard selectedSubagent == nil, !parentNeedsPresentation, session.id == store.sessionID,
+              profileID == store.profile.id else { return }
+        guard let target = SubagentConversationRules.makeTarget(parentSessionID: session.id, entry: entry) else {
+            if !SubagentConversationRules.isOpenable(entry.mode) {
+                notice.show("该子智能体为「\(entry.mode.displayName)」，暂不支持只读查看。", tone: .warning)
+            } else if store.sessionID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                notice.show("当前父会话尚未就绪，无法打开子会话。", tone: .warning)
+            } else {
+                notice.show("该子智能体缺少有效的子会话标识，无法打开。", tone: .warning)
+            }
+            return
+        }
+        // 仅当打开瞬间父会话仍是该快照时展示；避免切换窗口内的迟到回调串到新父会话。
+        guard store.sessionID == target.parentSessionID else { return }
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        selectedSubagent = target
     }
 
     private var remoteSessionInfoModel: HMSessionInfoModel {

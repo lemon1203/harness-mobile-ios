@@ -467,23 +467,23 @@ def run_source_invariants():
         check(f"line limit <=1200: {name} ({lines})", lines <= 1200)
 
     # project / docs
-    check("project.yml current build 151 + AIHubQueueRules in test sources",
-          'CURRENT_PROJECT_VERSION: "151"' in project
+    check("project.yml current build 152 + AIHubQueueRules in test sources",
+          'CURRENT_PROJECT_VERSION: "152"' in project
           and '- path: HarnessMobile/AIHubQueueRules.swift' in project)
-    check("UI spec v1.17 header + build 133 queue action slot + capability table",
-          '# UI 统一总审计与冻结规范 v1.17' in audit
+    check("UI spec v1.18 header + build 133 queue action slot + capability table",
+          '# UI 统一总审计与冻结规范 v1.18' in audit
           and 'v1.12 修订（2027-01-01，build 133）' in audit
           and 'build 133 已接 `session/queue/update kind=remove`' in audit
           and '| `supportsBusyQueueCancel` / `supportsBusyQueueEdit` | false（已定义，本机不显示） | ✅（build 133） | false |' in audit)
-    check("docs: xctest-plan current 21 files/393 cases + AIHubQueueRules closure",
-          '21 个测试文件（393 个用例）' in xctest
-          and 'AIHubQueueRulesTests.swift` | 14' in xctest
-          and 'AIHubQueueRules.swift` | 被测（build 133）' in xctest)
-    check("docs: README build 151/150/149/148/147/146/145/144/143/142/141/133 sections + current 393/214/86,988/1195/130 counts",
-          all(f'build {n}（' in readme for n in range(141, 152)) and 'build 133（远程排队条动作' in readme
-          and '21 文件 / 8,741 行 / 393 用例' in readme and '214 个 Swift 文件' in readme
-          and '86,988' in readme and '1195 行 / 130 checks' in readme)
-    check("docs: source-map lists new files + build 151 current counts",
+    check("docs: xctest-plan current 22 files/408 cases + AIHubQueueRules closure",
+          '22 个测试文件（408 个用例）' in xctest
+          and 'AIHubQueueRulesTests.swift` | 14' in xctest and 'AIHubQueueRules.swift` | 被测（build 133）' in xctest
+          and 'SubagentConversationTests.swift' in xctest and 'SubagentConversationRules.swift' in xctest)
+    check("docs: README build 152/151/150/149/148/147/146/145/144/143/142/141/133 sections + current 408/219/89,212/1195/130 counts",
+          all(f'build {n}（' in readme for n in range(141, 153)) and 'build 133（远程排队条动作' in readme
+          and '22 文件 / 9,164 行 / 408 用例' in readme and '219 个 Swift 文件' in readme
+          and '89,212' in readme and '1195 行 / 130 checks' in readme)
+    check("docs: source-map lists new files + build 152 current counts",
           '`HMBusyQueueStrip.swift` | 278' in sourcemap and '`AIHubQueueRules.swift` | 216' in sourcemap
           and '`HarnessMobileTests/AIHubQueueRulesTests.swift` | 236' in sourcemap and '`RemoteConversationStore+LiveHistoryFlow.swift` | 292' in sourcemap
           and '`HMNativeTimelineHostViewController.swift` | 1190' in sourcemap and '`HMNativeTimelineTableController.swift` | 1190' in sourcemap

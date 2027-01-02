@@ -51,6 +51,9 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
     var onPermissionPanelOpened: (() -> Void)? = nil
     /// 协作悬浮球子智能体只读目录加载能力：仅远程会话宿主注入；nil（本机/草稿）时不显示子智能体节。
     var subagentDirectoryLoader: (@MainActor () async -> AIHubSubagentDirectory?)? = nil
+    /// 紧凑协作面板里打开只读子会话：成员为 `.oneShot/.continuable` 且宿主提供该回调时才可点；
+    /// external/unknown 不提供打开动作。宿主（远程会话页）自行 guard 后再呈现只读子会话页。
+    var onOpenSubagent: ((AIHubSubagentEntry) -> Void)? = nil
     @EnvironmentObject internal var settings: AppSettings
     @Environment(\.accessibilityReduceMotion) internal var reduceMotion
     @Environment(\.horizontalSizeClass) internal var horizontalSizeClass
@@ -112,6 +115,8 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
     @State internal var timelineBottom: CGFloat = 0
     /// 底部浮动列在全局坐标中的顶边。
     @State internal var bottomColumnTop: CGFloat = 0
+    /// 输入栏容器顶在 `hmChatRoot` 坐标中的位置：协作球停靠到输入栏右上方（随键盘/多行/统计条/只读栏自动移动）。
+    @State internal var composerTopInRoot: CGFloat = 0
     /// UIKit 底部遮挡专用几何（与 legacy bottomColumnGap 解耦）：同一命名坐标空间 `hmChatRoot` 的根高与列顶 minY，
     /// 加 bottomColumn 实测列高兜底；避免外层 onGeometryChange 与内层 ignoresSafeArea 后列表真实底边相差 34pt 安全区。
     @State internal var chatRootHeight: CGFloat = 0
@@ -257,6 +262,8 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
                     legacyMessagesArea
                 }
             }
+                // 协作紧凑面板打开时，时间线区域是“面板外部”：点按/拖动即收起（底部列与球/面板绘制在它上方，不受影响）。
+                .overlay { collaborationOutsideTapCatcher }
                 .safeAreaInset(edge: .bottom, spacing: 0) {
                     bottomColumn
                 }
@@ -264,12 +271,21 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
         // 只忽略 container 底部安全区，让输入栏/统计条贴近屏幕底部；键盘安全区仍由系统正常上推 composer。
         .coordinateSpace(name: "hmChatRoot")
         .ignoresSafeArea(.container, edges: .bottom)
-        .overlay(alignment: .topTrailing) {
+        // build 152：协作球从聊天右上角移到输入栏右上方（底部 trailing 锚点，按实测输入栏顶停靠）；
+        // 紧凑面板在同一容器里从球上方展开，不再弹全屏 sheet。挂载在根 ZStack 之上，只有球/面板自身响应手势。
+        .overlay(alignment: .bottomTrailing) {
             ChatCollaborationBallOverlay(
                 store: store,
                 sessionScope: "\(store.currentSessionID ?? "")|\(store.currentDraftKey)",
-                topContentInset: topContentInset,
                 subagentDirectoryLoader: subagentDirectoryLoader,
+                onOpenSubagent: onOpenSubagent,
+                timelineScrolling: isTimelineScrolling,
+                backToBottomVisible: showsBackToBottomButton,
+                animationsPaused: otherPresentationPresented,
+                anchor: ChatCollaborationAnchor(rootHeight: chatRootHeight,
+                                                composerTop: composerTopInRoot,
+                                                columnTop: bottomColumnMinYInRoot,
+                                                topContentInset: topContentInset),
                 isPresented: $showCollaborationPanel
             )
         }
@@ -440,6 +456,10 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
                 pendingBusyStrip
             }
             composer
+                // 实测输入栏容器顶（随键盘、多行输入、附件托盘、统计条、只读栏变化），供协作球精确停靠在其右上方。
+                .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named("hmChatRoot")).minY } action: { newMinY in
+                    composerTopInRoot = newMinY
+                }
             if showsSessionStatsBar {
                 SessionStatsBar(stats: store.sessionStats, usageDetail: effectiveUsageDetail) { section in
                     HMHaptics.tap()
@@ -459,16 +479,24 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { newHeight in
             bottomColumnHeight = newHeight
         }
+        // 协作面板打开时，点到底部列里面板/球以外的区域（输入栏、目标条、错误横幅等）也收起面板；
+        // 球与面板是根级 overlay（在其上方），它们自身的手势不会被这里截获。收起后再点即正常输入。
+        .simultaneousGesture(TapGesture().onEnded { closeCollaborationPanel() })
     }
 
-    /// 三种时间线共用。面板出现时取消等待，不消费焦点；真正关闭后由 task(id:) 恢复一次。
-    private var presentationBlocked: Bool {
+    /// 除协作紧凑面板外的其他呈现（父页/模型/相机/确认框/审批/提问等）：既阻挡草稿聚焦，
+    /// 也让协作球与面板内“运行中”环停下——被其他呈现遮住时不做无谓刷新（离屏/后台另由 TimelineView 暂停）。
+    private var otherPresentationPresented: Bool {
         externalPanelPresented || headerSheetPresented || showAttachmentMenu || showModelPanel || showModeSheet || showAddWorkspace
             || showPermissionPicker || pendingPermissionChoice != nil || pendingPermission != nil
             || showGoalSheet || showStatsDetail || showCameraPicker || showPhotoPicker
             || imagePreview.item != nil || imagePreview.galleryRequest != nil
             || interactionPresented || store.pendingApproval != nil || store.pendingQuestion != nil
-            || showCollaborationPanel
+    }
+
+    /// 三种时间线共用。面板出现时取消等待，不消费焦点；真正关闭后由 task(id:) 恢复一次。
+    private var presentationBlocked: Bool {
+        otherPresentationPresented || showCollaborationPanel
     }
 
     private var focusableDraft: PresentationScope? {
@@ -478,6 +506,32 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
     }
 
     internal var retainComposerFocus: Bool { composerFocused && focusableDraft != nil }
+
+    /// 与三条时间线路径（legacy / 141 UIKit / 原生）回底钮的显示条件一致：离底 + 有消息/发送中/本轮已开始。
+    /// 只用于协作球的避让几何（回底钮可见时球上移到它上方，不重叠）。
+    private var showsBackToBottomButton: Bool {
+        !followBottom && (!store.messages.isEmpty || store.isSending || store.turnStartedAt != nil)
+    }
+
+    /// 协作紧凑面板是输入栏上方的浮层（不是 sheet）：点面板与球以外的时间线/输入区即收起。
+    private func closeCollaborationPanel() {
+        guard showCollaborationPanel else { return }
+        withAnimation(ChatCollaborationMotion.panel(reduceMotion)) { showCollaborationPanel = false }
+    }
+
+    /// 面板打开时覆盖时间线区域（不含底部列）的外部点击/拖动捕获层：点按收起，拖动首帧即收起。
+    @ViewBuilder
+    private var collaborationOutsideTapCatcher: some View {
+        if showCollaborationPanel {
+            Color.clear
+                .contentShape(Rectangle())
+                .onTapGesture { closeCollaborationPanel() }
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 8).onChanged { _ in closeCollaborationPanel() }
+                )
+                .accessibilityHidden(true)
+        }
+    }
 
     /// 选择器本身按请求隔离，旧系统代理不能在重开时拿到新选择的 Binding。
     @ViewBuilder
