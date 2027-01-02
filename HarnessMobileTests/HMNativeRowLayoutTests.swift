@@ -452,18 +452,18 @@ final class HMNativeRowLayoutTests: XCTestCase {
         XCTAssertLessThanOrEqual(listQuote.revealedPrefixHeight(
             for: [i0.id: u0.charCount, i1.id: u1.charCount, quoteItem.id: uq.charCount]) - quoteItem.frame.maxY, 1.0)
 
-        // 4) 原子块（code/table/rule）出现即整块，值为 0 也给整块高度；结果 clamp 到 [0, size.height]。
+        // 4) 同为 0：代码块已整块显示，后续正文尚无可见字符；正文完成后才计入该项全高。
         let atomicDoc = HMNativeMarkdownDocumentLayout.make(
             blocks: [.code(language: "swift", content: "let a = 1\nlet b = 2"), .paragraph("代码后正文"),
                      .rule, .table(header: ["A"], rows: [["1"]])], width: 240, scale: 1)
         let codeItem = atomicDoc.items[0], afterCode = atomicDoc.items[1]
-        let codeID = codeItem.revealUnitID ?? codeItem.id
-        let afterID = afterCode.revealUnitID ?? afterCode.id
+        let codeID = atomicDoc.revealUnits[0].id, after = atomicDoc.revealUnits[1]
         let codeOnly = atomicDoc.revealedPrefixHeight(for: [codeID: 0])
         XCTAssertEqual(codeOnly, codeItem.frame.maxY, accuracy: 0.01)
         XCTAssertGreaterThan(codeOnly, 0)
-        XCTAssertEqual(atomicDoc.revealedPrefixHeight(for: [codeID: 0, afterID: 0]), afterCode.frame.maxY, accuracy: 0.01)
-        XCTAssertEqual(atomicDoc.revealedPrefixHeight(for: [afterID: 10]), 0, accuracy: 0.01, "缺首项 key 即隐藏")
+        XCTAssertEqual(atomicDoc.revealedPrefixHeight(for: [codeID: 0, after.id: 0]), codeItem.frame.maxY, accuracy: 0.01)
+        XCTAssertEqual(atomicDoc.revealedPrefixHeight(for: [codeID: 0, after.id: after.charCount]), afterCode.frame.maxY, accuracy: 0.01)
+        XCTAssertEqual(atomicDoc.revealedPrefixHeight(for: [after.id: 10]), 0, accuracy: 0.01, "缺首项 key 即隐藏")
         XCTAssertGreaterThanOrEqual(codeOnly, 0)
         XCTAssertLessThanOrEqual(atomicDoc.revealedPrefixHeight(for: [codeID: 9_999]), atomicDoc.size.height)
         // 文档布局本身在行高不变契约下不受 revealedPrefixHeight 查询影响。

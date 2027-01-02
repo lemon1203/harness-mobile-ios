@@ -75,13 +75,15 @@ final class HMChatTimelinePolicyTests: XCTestCase {
         XCTAssertEqual(HMChatScrollPolicy.distanceFromBottom(metrics(offsetY: 224, followBottomOffsetY: 199)), 25, accuracy: 0.0001)
         XCTAssertEqual(HMChatScrollPolicy.distanceFromBottom(metrics(offsetY: 100, followBottomOffsetY: 199)), -99, accuracy: 0.0001)
 
-        // following 阈值：相对 effective bottom 超 25pt 才转 browsing，25pt 内保持。
-        var within = HMChatScrollPolicy()
+        // 距 effective bottom 25pt 仍跟随；26pt 离开跟随，只有在 10 屏跑道内才同时预取。
+        var within = HMChatScrollPolicy(), inside = HMChatScrollPolicy(), outside = HMChatScrollPolicy()
         XCTAssertEqual(within.handleScrolled(metrics(offsetY: 224, offsetDelta: 10, isUserScrolling: true, followBottomOffsetY: 199)), [])
         XCTAssertEqual(within.mode, .following)
-        var beyond = HMChatScrollPolicy()
-        XCTAssertEqual(beyond.handleScrolled(metrics(offsetY: 225, offsetDelta: 30, isUserScrolling: true, followBottomOffsetY: 199)), [.setFollowing(false)])
-        XCTAssertEqual(beyond.mode, .browsing)
+        var crossing = metrics(offsetY: 225, offsetDelta: 30, isUserScrolling: true, followBottomOffsetY: 199)
+        XCTAssertEqual(inside.handleScrolled(crossing), [.setFollowing(false), .requestOlderHistory])
+        crossing.contentHeight = 20000
+        XCTAssertEqual(outside.handleScrolled(crossing), [.setFollowing(false)])
+        XCTAssertEqual(outside.mode, .browsing)
 
         // browsing 回到 effective bottom 25pt 内恢复 following；settled 阈值同样相对 effective bottom。
         var back = browsingArmedOutsideRunway()
@@ -96,7 +98,7 @@ final class HMChatTimelinePolicyTests: XCTestCase {
         // resumeFollowFromButton / 预取 distanceFromBottom 门控都走 followBottomOffsetY。
         var resume = browsingArmedOutsideRunway()
         XCTAssertEqual(resume.resumeFollowFromButton(metrics(offsetY: 500, followBottomOffsetY: 199)), [.setFollowing(true), .pinBottom])
-        var prefetch = browsingArmedOutsideRunway()
+        let prefetch = browsingArmedOutsideRunway()
         XCTAssertNil(prefetch.prefetchDelay(metrics(offsetY: 224, followBottomOffsetY: 199)))
         XCTAssertEqual(prefetch.prefetchDelay(metrics(offsetY: 225, followBottomOffsetY: 199)), 0)
 
@@ -240,14 +242,12 @@ final class HMChatTimelinePolicyTests: XCTestCase {
 
     func testTowardVisualTopOffsetIncreaseLeavesFollowingBeyond25() {
         var policy = HMChatScrollPolicy()
-        // offset 增大（+200）= 向视觉顶/更早移动；距底从 -100 处的 1pt 变 201 > 25 → browsing + 武装预取。
-        let commands = policy.handleScrolled(
-            metrics(offsetY: 100, offsetDelta: 200, isUserScrolling: true, isUserTracking: true, now: 1)
-        )
-        XCTAssertEqual(commands, [.setFollowing(false)])
+        // 向视觉顶移动 200pt，距底 201 > 25；距顶 19,080 - 100 = 18,980pt，跑道外只武装不请求。
+        let m = metrics(offsetY: 100, contentHeight: 20000, offsetDelta: 200, isUserScrolling: true, isUserTracking: true, now: 1)
+        XCTAssertEqual(policy.handleScrolled(m), [.setFollowing(false)])
         XCTAssertEqual(policy.mode, .browsing)
         XCTAssertTrue(policy.prefetchArmed)
-        XCTAssertFalse(policy.prefetchArmed == false && policy.canAutoPrefetch)
+        XCTAssertTrue(policy.canAutoPrefetch)
     }
 
     func testUpwardTowardTopWithin25KeepsFollowing() {

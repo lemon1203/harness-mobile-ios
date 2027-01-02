@@ -136,9 +136,9 @@ extension ConversationStore {
 
     private func commitStagedAssistant(_ attempt: StreamAttempt, event: JSONObject) {
         flushLocalStreamBuffers()
-        let replyID = attempt.replyID
-        let data = event["data"] as? JSONObject
-        let message = data?["message"] as? JSONObject
+        guard let current = streamAttempt, current.id == attempt.id else { return }
+        let replyID = current.replyID // 首次 flush 可能刚创建气泡，入参是刷新前的值副本。
+        let message = (event["data"] as? JSONObject)?["message"] as? JSONObject
         if textBlocks(message?["content"]).isEmpty, let replyID {
             messages.removeAll { $0.id == replyID && $0.sourceSeq == nil }
             officialLiveOrderByReplyID.removeValue(forKey: replyID.uuidString)
