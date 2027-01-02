@@ -8,9 +8,12 @@ struct HMNativeRowCacheToken {
     let historyActivity: ConversationActivityGroup?
     let topGap: CGFloat
     let extrasHash: Int
+    /// 与 mapper 的 footer 默认值一致。首见历史的 nil 和显式 true 不能造成两次量高。
+    var revealSettled: Bool
 
     func matches(_ other: HMNativeRowCacheToken, ignoringTopGap: Bool = false) -> Bool {
-        guard ignoringTopGap || topGap == other.topGap, extrasHash == other.extrasHash else { return false }
+        guard ignoringTopGap || topGap == other.topGap, extrasHash == other.extrasHash,
+              revealSettled == other.revealSettled else { return false }
         guard message == other.message, context == other.context else { return false }
         return historyActivity == other.historyActivity
     }
@@ -19,16 +22,15 @@ struct HMNativeRowCacheToken {
 struct HMNativeCachedRow {
     let token: HMNativeRowCacheToken
     let model: HMNativeRowModel
+    /// 内容 token 只缓存全文排版，不能以逐字游标失效。显示缓存另按该布局身份 + 前缀行高在表提交时投影。
     let layout: HMNativeRowLayout
 }
 
 struct HMNativeIncrementalBundle {
-    /// 全部行（顺序即提交顺序；未变行复用旧 model/layout 实例/值）。
-    let models: [HMNativeRowModel]
-    let layouts: [HMNativeRowLayout]
-    /// 仅新增或 token 变化的行（桥接只把这些传给 controller.updateRows / refreshRowIDs）。
-    let changedRowIDs: Set<HMNativeRowID>
-    let cache: [HMNativeRowID: HMNativeCachedRow]
+    /// layout 唯一来源是 cache；变更下标按输出顺序递增，宿主仅对这些行同步揭示和提交补丁。
+    var models: [HMNativeRowModel] = []
+    var changedIndices: [Int] = []
+    var cache: [HMNativeRowID: HMNativeCachedRow] = [:]
 }
 
 // HMNativeStoreRowAdapter.swift — 给桥接层使用的非视图、泛型 Store 行模型批量适配器（仅 import Foundation）。
@@ -69,18 +71,18 @@ struct HMNativeStoreRowAdapter<Store: ConversationStoreProtocol> {
     let store: Store
     let settings: AppSettings
     let builder: HMChatRowContextBuilder<Store>
-    let sessionKey: String
+    let planKey: HMChatTimelinePlanKey
     let dayStart: Date
 
     init(store: Store,
          settings: AppSettings,
          builder: HMChatRowContextBuilder<Store>,
-         sessionKey: String,
+         planKey: HMChatTimelinePlanKey,
          dayStart: Date) {
         self.store = store
         self.settings = settings
         self.builder = builder
-        self.sessionKey = sessionKey
+        self.planKey = planKey
         self.dayStart = dayStart
     }
 
@@ -102,17 +104,18 @@ struct HMNativeStoreRowAdapter<Store: ConversationStoreProtocol> {
                          pullArmed: Bool) -> HMNativeRowEnvironment {
         HMNativeRowEnvironment.make(
             settings: settings, backend: store.activityDisplayBackend,
-            sessionKey: sessionKey, viewportWidth: viewportWidth,
+            sessionKey: planKey.sessionKey, viewportWidth: viewportWidth,
             officialTurnChoices: officialTurnChoices, dayStart: dayStart,
             copiedMessageID: copiedMessageID, pullArmed: pullArmed,
-            isSending: store.isSending, turnStartedAt: store.turnStartedAt,
-            lastMessageID: store.messages.last?.id,
-            lastAssistantID: store.messages.last(where: { $0.role == .assistant })?.id,
+            // Host 下一 main 拍才执行闭包，不能拿实时 store 的下一版身份去判定上一版消息和 footer。
+            isSending: planKey.isSending, turnStartedAt: planKey.turnStartedAt,
+            lastMessageID: builder.snapshot.lastMessageID,
+            lastAssistantID: builder.snapshot.lastAssistantID,
             isLoadingOlderHistory: store.isLoadingOlderHistory,
             hasMoreHistory: store.hasMoreHistory,
             olderHistoryError: store.olderHistoryError, isReady: store.isReady,
             usesExplicitOlderHistoryLoading: store.usesExplicitOlderHistoryLoading,
-            hasMessages: !store.messages.isEmpty,
+            hasMessages: !builder.snapshot.messages.isEmpty,
             waitingApproval: store.pendingApproval != nil)
     }
 
@@ -229,16 +232,22 @@ struct HMNativeStoreRowAdapter<Store: ConversationStoreProtocol> {
             turnChoices: officialTurnChoices, activityStepExpanded: activityStepExpanded)
         // 展开/收起状态哈希一次算好并进入每行 extrasHash：任何 flags/choices/activityStepExpanded
         // 变化都必须使对应行 token 变化，否则增量缓存会吞掉展开/折叠动作。
-        var disclosureHasher = Hasher()
-        disclosureHasher.combine(disclosureFlags)
-        disclosureHasher.combine(disclosureChoices)
-        disclosureHasher.combine(activityStepExpanded)
-        let disclosureStateHash = disclosureHasher.finalize()
-
-        var outModels: [HMNativeRowModel] = []
-        var outLayouts: [HMNativeRowLayout] = []
-        var newCache: [HMNativeRowID: HMNativeCachedRow] = [:]
-        var changedIDs = Set<HMNativeRowID>()
+        var common = Hasher()
+        common.combine(env.fontScale.bitPattern)
+        common.combine(env.sessionKey)
+        common.combine(env.backend)
+        common.combine(env.dayStart)
+        common.combine(env.usageDetail)
+        common.combine(env.showsWorkProcess)
+        common.combine(env.activityExpansionMode)
+        common.combine(env.allowsActivityExpansion)
+        common.combine(disclosureFlags)
+        common.combine(disclosureChoices)
+        common.combine(activityStepExpanded)
+        let activityRevision = planKey.processActivityRevision
+        var bundle = HMNativeIncrementalBundle()
+        bundle.models.reserveCapacity(items.count)
+        bundle.cache.reserveCapacity(items.count)
 
         for item in items {
             guard item != .bottomAnchor, let rowID = HMNativeRowID.fromListItem(item) else { continue }
@@ -258,9 +267,14 @@ struct HMNativeStoreRowAdapter<Store: ConversationStoreProtocol> {
                 let message = builder.snapshot.messages[index]
                 rowMessage = message
                 precomputed = precomputedRows[id]
-                rowContext = precomputed?.context ?? builder.context(for: message)
-                officialExists = rowContext == nil
-                    && (precomputed?.officialExists ?? computeOfficialExists(for: message))
+                // nil context 是 plan 已判定的 legacy 行，只有 plan 缺项才需要再查 builder。
+                if let precomputed {
+                    rowContext = precomputed.context
+                    officialExists = rowContext == nil && precomputed.officialExists
+                } else {
+                    rowContext = builder.context(for: message)
+                    officialExists = rowContext == nil && computeOfficialExists(for: message)
+                }
                 if rowContext == nil {
                     rowHistoryActivity = store.activityGroup(for: message)
                 }
@@ -270,23 +284,22 @@ struct HMNativeStoreRowAdapter<Store: ConversationStoreProtocol> {
             // 新消息（无缓存）仍按当前 plan 取 gap；翻页新增的旧消息也按新页内相对关系取 gap。
             let topGap: CGFloat = isMessageItem ? (previousCache[rowID]?.model.topGap ?? planTopGap) : planTopGap
 
-            var hasher = Hasher()
-            hasher.combine(env.fontScale.bitPattern)
-            hasher.combine(env.sessionKey)
-            hasher.combine(disclosureStateHash)
-            hasher.combine(copiedMessageID == rowMessage?.id)
+            var hasher = common
+            var revealSettled = true
             if let turn = rowContext?.turn {
                 hasher.combine(officialTurnChoices["\(env.sessionKey)|\(turn)"])
             }
-            if let mid = rowMessage?.id, let settled = revealSettledByID[mid] {
-                hasher.combine(settled)
-            }
             switch item {
             case .message(let mid):
-                let isStreamingMessage = env.isSending && rowMessage?.role == .assistant
-                    && rowMessage?.id == env.lastAssistantID && mid == env.lastMessageID
+                let isStreamingMessage = rowMessage.map { env.isStreamingAssistant($0) } ?? false
+                revealSettled = revealSettledByID[mid] ?? !isStreamingMessage
+                hasher.combine(copiedMessageID == mid)
                 hasher.combine(isStreamingMessage)
-                if rowContext == nil { hasher.combine(store.processActivityRevision) }
+                if rowContext == nil {
+                    hasher.combine(officialExists)
+                    hasher.combine(activityRevision)
+                    hasher.combine(env.waitingApproval)
+                }
             case .historyBar:
                 hasher.combine(env.isLoadingOlderHistory)
                 hasher.combine(env.hasMoreHistory)
@@ -298,7 +311,8 @@ struct HMNativeStoreRowAdapter<Store: ConversationStoreProtocol> {
             case .emptyState:
                 hasher.combine(availableViewportHeight.bitPattern)
             case .runningStatus:
-                hasher.combine(runningStatus?.startedAt?.timeIntervalSince1970)
+                let started = runningStatus != nil ? runningStatus?.startedAt : runningStatusHoldStart
+                hasher.combine(started ?? env.turnStartedAt)
                 hasher.combine(runningStatus != nil)
                 hasher.combine(runningShowsDivider)
             case .liveActivity, .bottomAnchor:
@@ -307,7 +321,7 @@ struct HMNativeStoreRowAdapter<Store: ConversationStoreProtocol> {
 
             let token = HMNativeRowCacheToken(
                 message: rowMessage, context: rowContext, historyActivity: rowHistoryActivity,
-                topGap: topGap, extrasHash: hasher.finalize())
+                topGap: topGap, extrasHash: hasher.finalize(), revealSettled: revealSettled)
 
             if !forceReloadAll, let cached = previousCache[rowID],
                // 历史页向前插入时，上一页最旧消息从“首条”变成普通消息，plan 重算的 topGap 可能多 4pt；
@@ -316,9 +330,8 @@ struct HMNativeStoreRowAdapter<Store: ConversationStoreProtocol> {
                cached.token.matches(token, ignoringTopGap: isMessageItem),
                abs(cached.layout.viewportWidth - viewportWidth) <= 0.5,
                abs(cached.layout.fontScale - env.fontScale) < 0.0001 {
-                outModels.append(cached.model)
-                outLayouts.append(cached.layout)
-                newCache[rowID] = cached
+                bundle.models.append(cached.model)
+                bundle.cache[rowID] = cached
                 continue
             }
 
@@ -359,15 +372,11 @@ struct HMNativeStoreRowAdapter<Store: ConversationStoreProtocol> {
             guard let model else { continue }
             let layout = HMNativeRowHeightCalculator.layout(
                 model: model, viewportWidth: env.viewportWidth, fontScale: env.fontScale)
-            outModels.append(model)
-            outLayouts.append(layout)
-            newCache[rowID] = HMNativeCachedRow(token: token, model: model, layout: layout)
-            changedIDs.insert(rowID)
+            bundle.changedIndices.append(bundle.models.count)
+            bundle.models.append(model)
+            bundle.cache[rowID] = HMNativeCachedRow(token: token, model: model, layout: layout)
         }
-
-        return HMNativeIncrementalBundle(
-            models: outModels, layouts: outLayouts,
-            changedRowIDs: changedIDs, cache: newCache)
+        return bundle
     }
 
     private func computeOfficialExists(for message: ChatMessage) -> Bool {

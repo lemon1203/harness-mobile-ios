@@ -52,25 +52,39 @@ extension ChatView {
     }
 
     private var writableComposer: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            if store.capabilities.supportsComposerAttachments, let candidate = screenshotCoordinator.candidate {
-                recentScreenshotChip(candidate)
+        let key = draftKey
+        let inputID = HMComposerInputID(store: store, key: key)
+        let text = store.draftText(for: key)
+        let capabilities = store.capabilities
+        let images = capabilities.supportsComposerAttachments ? store.draftImages(for: key) : []
+        let files = capabilities.supportsFileAttachments ? store.draftFiles(for: key) : []
+        let active = composerActive
+        let importing = HMComposerImports.shared.current(for: key)
+        let limitError = attachmentLimitError(imageCount: images.count, files: files)
+        let sendBlock = importing == nil ? limitError : "正在处理附件"
+        // canSend / canSendBusy 都会遍历草稿去空白；只求当前发送模式一次，点击时仍实时复核。
+        let busy = store.isSending && !store.busySendInFlight && canSendBusy
+        return VStack(alignment: .leading, spacing: 0) {
+            if capabilities.supportsComposerAttachments, let candidate = screenshotCoordinator.candidate {
+                recentScreenshotChip(candidate, key: key, atLimit: images.count >= maxDraftImages)
                     .padding(.bottom, 6)
             }
-            if store.capabilities.supportsComposerAttachments, !pendingImages.isEmpty {
-                attachmentTray
+            if !images.isEmpty {
+                HMComposerImageTray(store: store, key: key, images: images, imagePreview: imagePreview,
+                                    removable: store.composerCanRemoveAttachments)
                     .padding(.bottom, 6)
             }
-            if store.capabilities.supportsFileAttachments, !pendingFiles.isEmpty {
-                fileTray
+            if !files.isEmpty {
+                HMComposerFileTray(store: store, key: key, files: files, removable: store.composerCanRemoveAttachments)
                     .padding(.bottom, 6)
             }
-            if store.capabilities.supportsComposerAttachments, let imageError {
+            if capabilities.supportsComposerAttachments || capabilities.supportsFileAttachments, let message = limitError ?? imageError {
                 HStack(spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(HMColor.warning)
-                    Text(imageError)
+                        .accessibilityHidden(true)
+                    Text(message)
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(HMColor.danger)
                 }
@@ -81,48 +95,23 @@ extension ChatView {
             // 整块输入栏只一层玻璃；外层固定三子视图（输入 / leading / trailing），
             // 控件不按 composerActive 条件增删，聚焦与光标在折叠↔展开间保持稳定。
             VStack(alignment: .leading, spacing: 0) {
-                HMComposerMorphLayout(progress: composerActive ? 1 : 0) {
-                    ZStack(alignment: .topLeading) {
-                        if draft.isEmpty {
-                            Text(composerActive
-                                 ? composerPlaceholderText
-                                 : "发消息")
-                                 .font(.system(size: 16 * settings.chatFontScale))
-                                 .foregroundStyle(HMColor.textTertiary)
-                                .lineLimit(1)
-                                .allowsHitTesting(false)
-                                .accessibilityHidden(true)
-                        }
-                        TextField("", text: draftBinding, axis: .vertical)
-                            .lineLimit(1...6)
-                            .textFieldStyle(.plain)
-                            .font(.system(size: 16 * settings.chatFontScale))
-                            .foregroundStyle(HMColor.textPrimary)
-                            .tint(HMColor.accent)
-                            .disabled(!store.isReady)
-                            .focused($composerFocused)
-                            .accessibilityLabel("消息输入")
-                    }
-                    .background(
-                        // 折叠态把输入区可点高度扩到 44pt；背景在 TextField 之下，不阻挡点击/光标。
-                        Color.clear
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
-                            .onTapGesture {
-                                guard !composerFocused, store.isReady else { return }
-                                composerFocused = true
-                            }
+                HMComposerMorphLayout(progress: active ? 1 : 0) {
+                    HMComposerDraftField(
+                        store: store, inputID: inputID, text: text,
+                        placeholder: active && text.isEmpty ? composerPlaceholderText : "发消息",
+                        fontSize: 16 * settings.chatFontScale, ready: store.isReady,
+                        focus: $composerFocused, retainFocus: retainComposerFocus
                     )
                     HStack(spacing: 2) {
-                        attachButton
+                        attachButton(key: key, importing: importing)
                         // 折叠态不渲染新 chips：44pt 单排仅 + / 占位文字 / mic / send，绝不盖住或拦截输入。
-                        if composerActive {
+                        if active {
                             agentChip
                         }
                         if !store.hidesModelChip {
-                            modelChip
+                            modelChip(active: active)
                         }
-                        if composerActive {
+                        if active {
                             if !store.hidesPermissionChip {
                                 permissionChip
                             }
@@ -130,7 +119,7 @@ extension ChatView {
                         Spacer(minLength: 0)
                     }
                     HStack(spacing: 2) {
-                        if canSendBusy {
+                        if busy {
                             // 忙发时优先保证模式胶囊 / Stop / 忙发三枚 44×44 控件不挤压；隐藏未接入的占位 mic。
                             busyModeChip
                             if store.capabilities.canStop {
@@ -139,15 +128,15 @@ extension ChatView {
                         } else {
                             micButton
                         }
-                        sendOrStopButton
+                        sendOrStopButton(busy: busy, attachmentBlock: sendBlock, key: key)
                     }
                 }
             }
             .padding(.horizontal, 6)
-            .padding(.top, composerActive ? 0 : 6)
+            .padding(.top, active ? 0 : 6)
             .padding(.bottom, 6)
             .modifier(HMGlassContainerModifier(cornerRadius: 28))
-            .animation(composerMorphAnimation, value: composerActive)
+            .animation(composerMorphAnimation, value: active)
             .padding(.horizontal, 13)
             // 根视图已忽略 container 底部安全区：有统计条时由统计条紧接并负责底部显式留白；
             // 无统计条且键盘隐藏保留 12pt；键盘可见保留 6pt，不贴死键盘。
@@ -156,27 +145,43 @@ extension ChatView {
         }
     }
 
-    private var attachButton: some View {
-        let attachEnabled = store.isReady && (!store.isSending || store.capabilities.supportsBusySend) && !store.busySendInFlight
-        return Button {
-            HMHaptics.tap()
-            if store.capabilities.supportsComposerAttachments {
-                showAttachmentMenu = true
-            } else {
-                showComposerPlaceholder("远程附件与命令入口待接入")
+    @ViewBuilder
+    private func attachButton(key: String, importing: HMComposerImports.Lease?) -> some View {
+        let attachEnabled = importing != nil || store.composerCanAddAttachments
+        Button {
+            guard draftKey == key else { return }
+            if let importing {
+                guard HMComposerImports.shared.owns(importing) else { return }
+                HMComposerImports.shared.cancel(for: key)
+                imageError = "附件导入已取消"
+                return
             }
+            guard store.composerCanAddAttachments else { return }
+            HMHaptics.tap()
+            showAttachmentMenu = true
         } label: {
-            Image(systemName: "plus")
-                .font(.system(size: 17, weight: .medium))
-                .imageScale(.large)
-                .foregroundStyle(HMColor.textPrimary)
-                .frame(width: 44, height: 44)
-                .contentShape(Rectangle())
+            Group {
+                if importing != nil {
+                    ZStack {
+                        ProgressView().tint(HMColor.textSecondary)
+                        Image(systemName: "xmark").font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(HMColor.textPrimary)
+                    }
+                } else {
+                    Image(systemName: "plus")
+                        .font(.system(size: 17, weight: .medium))
+                        .imageScale(.large)
+                        .foregroundStyle(HMColor.textPrimary)
+                }
+            }
+            .frame(width: 44, height: 44)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(!attachEnabled)
         .opacity(attachEnabled ? 1 : 0.4)
-        .accessibilityLabel(attachButtonAccessibilityLabel)
+        .accessibilityLabel(importing != nil ? "取消附件导入" : attachButtonAccessibilityLabel)
+        .accessibilityValue(importing != nil ? "正在处理附件" : "")
     }
 
     /// 展开态输入栏占位按能力区分：本机保持原长文案；仅图片能力提示图片；无附件能力保持诚实占位。
@@ -185,7 +190,7 @@ extension ChatView {
             return "发消息或创建任务，/ 调用指令，@ 文件或对话"
         }
         if store.capabilities.supportsFileAttachments {
-            return "发消息、添加图片或文件…"
+            return store.capabilities.supportsComposerAttachments ? "发消息、添加图片或文件…" : "发消息或添加文件…"
         }
         if store.capabilities.supportsComposerAttachments {
             return "发消息或添加图片…"
@@ -194,6 +199,9 @@ extension ChatView {
     }
 
     private var attachButtonAccessibilityLabel: String {
+        if store.capabilities.supportsFileAttachments && !store.capabilities.supportsComposerAttachments {
+            return "添加文件"
+        }
         if store.capabilities.supportsFileAttachments && store.capabilities.supportsLocalFileUpload {
             return "添加图片、拍照、文件或斜杠命令"
         }
@@ -285,8 +293,8 @@ extension ChatView {
         }
     }
 
-    private var modelChip: some View {
-        Button {
+    private func modelChip(active: Bool) -> some View {
+        return Button {
             HMHaptics.tap()
             if let openModelPanel = onOpenModelPanel {
                 openModelPanel()
@@ -322,12 +330,12 @@ extension ChatView {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(!composerActive || !store.isReady)
-        .opacity(composerActive ? (store.isReady ? 1 : 0.55) : 0)
-        .offset(y: composerActive ? 0 : 6)
-        .blur(radius: composerActive ? 0 : 3)
-        .allowsHitTesting(composerActive)
-        .accessibilityHidden(!composerActive)
+        .disabled(!active || !store.isReady)
+        .opacity(active ? (store.isReady ? 1 : 0.55) : 0)
+        .offset(y: active ? 0 : 6)
+        .blur(radius: active ? 0 : 3)
+        .allowsHitTesting(active)
+        .accessibilityHidden(!active)
         .layoutPriority(1)
         .accessibilityLabel("模型：\(store.selectedModel?.name ?? "未选择")，轻点切换模型")
     }
@@ -345,11 +353,17 @@ extension ChatView {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .disabled(onShowNotice == nil)
         .accessibilityLabel("语音输入暂未接入")
     }
 
     private func showComposerPlaceholder(_ text: String) {
         onShowNotice?(text, .info)
+    }
+
+    /// 本机多次导航复用一个 store，A → B → A 仅凭相同 sessionID 无法识别旧请求。
+    private var permissionNavigation: (sessionID: String?, generation: Int?) {
+        (store.currentSessionID, (store as? ConversationStore)?.localNavigationGeneration)
     }
 
     /// 权限选择 sheet 完全收起后再处理选择：危险权限继续走原有 confirmationDialog 二次确认，其余直接调用原 setPermission。
@@ -359,14 +373,22 @@ extension ChatView {
         if option.value == "danger-full-access" || option.value == "auto" {
             pendingPermission = option
         } else {
-            Task { await applyPermissionChange(option.value) }
+            let key = draftKey
+            let navigation = permissionNavigation
+            Task { @MainActor in
+                guard draftKey == key, permissionNavigation == navigation, !Task.isCancelled else { return }
+                await applyPermissionChange(option.value)
+            }
         }
     }
 
     /// 统一执行权限切换并给出可见失败提示：本机读 store.errorText，远程经 provider 读 remotePermissionErrorText。
     @MainActor
     internal func applyPermissionChange(_ value: String) async {
+        let key = draftKey
+        let navigation = permissionNavigation
         await store.setPermission(value)
+        guard draftKey == key, permissionNavigation == navigation, !Task.isCancelled else { return }
         let info = permissionInfoProvider?()
         let message = info != nil ? info?.errorMessage : store.errorText
         if let message, !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -420,7 +442,9 @@ extension ChatView {
     }
 
     private var stopButton: some View {
-        Button {
+        let key = draftKey
+        return Button {
+            guard draftKey == key, store.isSending, store.capabilities.canStop else { return }
             HMHaptics.press()
             store.cancelCurrentTurn()
         } label: {
@@ -456,7 +480,7 @@ extension ChatView {
     }
 
     @ViewBuilder
-    private var sendOrStopButton: some View {
+    private func sendOrStopButton(busy: Bool, attachmentBlock: String?, key: String) -> some View {
         // 忙时发送在途（含当前回复已结束、回执未落定的窗口）优先占用主按钮：Stop（当前回复仍在生成）或进度占位，
         // 不落到普通发送按钮，避免回执落定前重复发送同一份草稿。
         if !isRunningCommand && store.busySendInFlight {
@@ -473,16 +497,20 @@ extension ChatView {
                         .tint(HMColor.onInk)
                 }
                 .frame(width: 44, height: 44)
+                .accessibilityElement(children: .ignore)
                 .accessibilityLabel("正在发送当前草稿")
             }
-        } else if store.isSending && store.capabilities.supportsBusySend && !isRunningCommand && canSendBusy {
+        } else if busy {
             Button {
+                guard draftKey == key else { return }
                 sendBusyDraft()
             } label: {
-                sendCircle(enabled: true)
+                sendCircle(enabled: attachmentBlock == nil)
             }
             .buttonStyle(.plain)
+            .disabled(attachmentBlock != nil)
             .accessibilityLabel("以\(effectiveBusyMode.title)方式发送当前草稿")
+            .accessibilityValue(attachmentBlock ?? "")
         } else if store.isSending && store.capabilities.canStop {
             stopButton
         } else if isRunningCommand {
@@ -492,14 +520,17 @@ extension ChatView {
                 .frame(width: 44, height: 44)
                 .accessibilityLabel("正在执行命令")
         } else {
+            let enabled = attachmentBlock == nil && !store.isSending && canSend
             Button {
+                guard draftKey == key else { return }
                 sendDraft()
             } label: {
-                sendCircle(enabled: canSend)
+                sendCircle(enabled: enabled)
             }
             .buttonStyle(.plain)
-            .disabled(!canSend)
+            .disabled(!enabled)
             .accessibilityLabel("发送")
+            .accessibilityValue(attachmentBlock ?? "")
         }
     }
 
@@ -511,14 +542,23 @@ extension ChatView {
         withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) { showModelPanel = false }
     }
 
+    /// 旧发送失败可能在新附件入稿之后才回填。保留两批供用户取舍，移除到限额内即解除门禁。
+    private func attachmentLimitError(imageCount: Int, files: [PendingFileAttachment]) -> String? {
+        if imageCount > maxDraftImages { return "每条消息最多附带 \(maxDraftImages) 张图片，请先移除部分图片" }
+        return HMComposerFileLimits.violation(files.lazy.map(\.byteCount))
+    }
+
     private func sendDraft() {
-        guard canSend else { return }
+        guard !store.composerIsPreparingAttachments, canSend else { return }
         let files = pendingFiles
-        let rawDraft = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        let images = pendingImages.map(\.data)
+        let attachments = pendingImages
+        guard attachmentLimitError(imageCount: attachments.count, files: files) == nil else { return }
+        let base = draft
+        let rawDraft = base.trimmingCharacters(in: .whitespacesAndNewlines)
+        let images = attachments.map(\.data)
         let text = store.capabilities.supportsLocalFileUpload
-            ? composedPromptText(base: draft, files: files)
-            : draft
+            ? composedPromptText(base: base, files: files)
+            : base
         if let command = matchedSlashCommand(in: rawDraft) {
             guard !isRunningCommand else { return }
             if !files.isEmpty {
@@ -554,15 +594,16 @@ extension ChatView {
     }
 
     private func sendBusyDraft() {
-        guard canSendBusy else { return }
+        guard !store.composerIsPreparingAttachments, canSendBusy else { return }
+        let base = draft
         let files = pendingFiles
-        let images = pendingImages.map(\.data)
+        let attachments = pendingImages
+        guard attachmentLimitError(imageCount: attachments.count, files: files) == nil else { return }
+        let images = attachments.map(\.data)
         let text = store.capabilities.supportsLocalFileUpload
-            ? composedPromptText(base: draft, files: files)
-            : draft
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty && images.isEmpty && files.isEmpty { return }
-        if matchedSlashCommand(in: draft.trimmingCharacters(in: .whitespacesAndNewlines)) != nil {
+            ? composedPromptText(base: base, files: files)
+            : base
+        if matchedSlashCommand(in: base.trimmingCharacters(in: .whitespacesAndNewlines)) != nil {
             HMHaptics.warning()
             showCommandNotice("生成中暂不能执行斜杠命令，请先停止或等当前回复完成后再发送。", isError: true, autoDismiss: false)
             return
@@ -573,8 +614,97 @@ extension ChatView {
         scrollRequest &+= 1
         store.send(text, images: images, busyMode: effectiveBusyMode)
     }
+}
 
+/// 身份取自父视图的快照，不能在迟到的 Binding 回写时才读取最新代次。
+private struct HMComposerInputID: Hashable {
+    let storeID: ObjectIdentifier
+    let key: String
+    let navigation: Int?
+    let generation: UInt64
 
+    @MainActor init<Store: ConversationStoreProtocol>(store: Store, key: String) {
+        storeID = ObjectIdentifier(store)
+        self.key = key
+        navigation = (store as? ConversationStore)?.localNavigationGeneration
+        generation = store.draftInputGeneration(for: key)
+    }
+
+    @MainActor func matches<Store: ConversationStoreProtocol>(_ store: Store) -> Bool {
+        store.currentDraftKey == key && self == Self(store: store, key: key)
+    }
+}
+
+/// 远程页面各持有一个固定 key 的 store；离场后即使重开同一会话，旧控件也无权再写共享草稿。
+@MainActor private final class HMComposerInputMount {
+    var active = true
+}
+
+/// 同一展示代内不替换控件，保留系统多行输入框的选区和输入法组合态。
+private struct HMComposerDraftField<Store: ConversationStoreProtocol>: View {
+    let store: Store
+    let inputID: HMComposerInputID
+    let text: String
+    let placeholder: String
+    let fontSize: CGFloat
+    let ready: Bool
+    let focus: FocusState<Bool>.Binding
+    let retainFocus: Bool
+    @State private var mount = HMComposerInputMount()
+
+    private var binding: Binding<String> {
+        let owner = mount
+        return Binding(get: {
+            owner.active && inputID.matches(store) ? store.draftText(for: inputID.key) : text
+        }, set: { value in
+            guard owner.active, inputID.matches(store) else { return }
+            let old = store.draftText(for: inputID.key)
+            guard old.utf8.count != value.utf8.count || !old.utf8.elementsEqual(value.utf8) else { return }
+            store.editDraftText(value, for: inputID.key)
+        })
+    }
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            if text.isEmpty {
+                Text(placeholder)
+                    .font(.system(size: fontSize))
+                    .foregroundStyle(HMColor.textTertiary)
+                    .lineLimit(1)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+            TextField("", text: binding, axis: .vertical)
+                .lineLimit(1...6)
+                .textFieldStyle(.plain)
+                .font(.system(size: fontSize))
+                .foregroundStyle(HMColor.textPrimary)
+                .tint(HMColor.accent)
+                .disabled(!ready)
+                // 只重建原生输入控件，焦点绑定留在身份边界外。
+                .id(inputID)
+                .focused(focus)
+                .accessibilityLabel("消息输入")
+        }
+        .onAppear { if !mount.active { mount = HMComposerInputMount() } }
+        .onDisappear { mount.active = false }
+        .onChange(of: inputID) { old, new in
+            guard old.storeID == new.storeID, old.key == new.key, old.navigation == new.navigation, retainFocus,
+                  mount.active, new.matches(store), store.isReady else { return }
+            focus.wrappedValue = true
+        }
+        .background {
+            // 背景扩展到 44pt，不拦截输入区的选词/光标手势。
+            Color.clear
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    guard !focus.wrappedValue, mount.active, inputID.matches(store), store.isReady else { return }
+                    focus.wrappedValue = true
+                }
+                .accessibilityHidden(true)
+        }
+    }
 }
 
 // MARK: - 输入栏折叠 / 展开可动画布局（参考 OpenCode `ComposerLayout`）
@@ -611,31 +741,51 @@ private struct HMComposerMorphLayout: Layout, Animatable {
         max(24, subview.sizeThatFits(.init(width: width, height: nil)).height)
     }
 
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let width = proposal.width ?? 320
-        let p = min(max(progress, 0), 1)
+    struct Measurement {
+        let size: CGSize
+        let progress: CGFloat
+        let trailingWidth: CGFloat
+        let inputHeight: CGFloat
+    }
+
+    func makeCache(subviews: Subviews) -> Measurement? { nil }
+
+    private func measure(_ subviews: Subviews, width: CGFloat, progress p: CGFloat) -> Measurement {
         let trailingWidth = subviews[2].sizeThatFits(.init(width: nil, height: Self.controlsHeight)).width
         let inputHeight = measuredInputHeight(subviews[0],
                                               width: textWidth(width: width, trailingWidth: trailingWidth, progress: p))
         let collapsed = max(Self.collapsedHeight, inputHeight)
         let expanded = inputHeight + Self.expandedTopInset + Self.expandedRowGap + Self.controlsHeight
-        return CGSize(width: width, height: collapsed + (expanded - collapsed) * p)
+        return Measurement(size: CGSize(width: width, height: collapsed + (expanded - collapsed) * p),
+                           progress: p, trailingWidth: trailingWidth, inputHeight: inputHeight)
     }
 
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Measurement?) -> CGSize {
+        // 每次询问都重新实测；只把本次命中的结果交给紧随其后的 place，绝不跨输入变化复用高度。
+        let result = measure(subviews, width: proposal.width ?? 320, progress: min(max(progress, 0), 1))
+        cache = result
+        return result.size
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Measurement?) {
         let p = min(max(progress, 0), 1)
         let width = bounds.width
-        let trailingWidth = subviews[2].sizeThatFits(.init(width: nil, height: Self.controlsHeight)).width
+        let measured: Measurement
+        if let cached = cache, cached.progress == p, cached.size == bounds.size {
+            measured = cached
+        } else {
+            measured = measure(subviews, width: width, progress: p)
+        }
+        cache = nil
+        let trailingWidth = measured.trailingWidth
         let textX = Self.collapsedTextX + (Self.expandedTextX - Self.collapsedTextX) * p
         let textW = textWidth(width: width, trailingWidth: trailingWidth, progress: p)
-        let inputHeight = measuredInputHeight(subviews[0], width: textW)
+        let inputHeight = measured.inputHeight
         let collapsedHeight = max(Self.collapsedHeight, inputHeight)
-        let expandedHeight = inputHeight + Self.expandedTopInset + Self.expandedRowGap + Self.controlsHeight
-        let totalHeight = collapsedHeight + (expandedHeight - collapsedHeight) * p
         let collapsedInputTop = bounds.minY + (collapsedHeight - inputHeight) / 2
         let expandedInputTop = bounds.minY + Self.expandedTopInset
         let inputTop = collapsedInputTop + (expandedInputTop - collapsedInputTop) * p
-        let controlsTop = bounds.minY + totalHeight - Self.controlsHeight
+        let controlsTop = bounds.minY + measured.size.height - Self.controlsHeight
         subviews[0].place(
             at: CGPoint(x: bounds.minX + textX, y: inputTop),
             proposal: .init(width: textW, height: inputHeight)

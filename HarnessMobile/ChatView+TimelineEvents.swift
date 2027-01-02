@@ -14,19 +14,13 @@ extension ChatView {
         return base
             .onAppear {
                 screenshotCoordinator.refresh()
-                let key = draftKey
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.32) {
-                    guard store.consumeDraftFocus(for: key) else { return }
-                    if !store.draftText(for: key).isEmpty || !store.draftImages(for: key).isEmpty {
-                        composerFocused = true
-                    }
-                }
                 Task {
                     await store.refreshAgentPresets()
                     await store.refreshSlashCommands()
                 }
             }
             .onDisappear {
+                cancelLegacyJump()
                 isTimelineScrolling = false
                 if composerFocused || !draft.isEmpty || !pendingImages.isEmpty || !pendingFiles.isEmpty {
                     store.noteDraftFocus(for: draftKey)
@@ -39,6 +33,7 @@ extension ChatView {
                                                    snapshot: ChatTimelineRenderSnapshot<Store>) -> some View {
         return base
             .onChange(of: store.currentSessionID) { _, _ in
+                cancelLegacyJump()
                 clearRunningStatusHold()
                 isTimelineScrolling = false
                 timeline.resetOlderGate()
@@ -97,7 +92,7 @@ extension ChatView {
 
     /// 列高补滚介入条件：跟随中、非跳转、键盘不在显隐（键盘引起的统计条增减已由既有几何跟随处理）。
     private var canRescrollForBottomColumnChange: Bool {
-        followBottom && !isJumpScrolling && !isKeyboardVisible
+        followBottom && !isJumpScrolling && !isKeyboardVisible && !isTimelineScrolling
             && Date().timeIntervalSince(keyboardLastChangedAt) > 0.6
     }
 
@@ -119,11 +114,10 @@ extension ChatView {
 
     /// 同一 transaction 里用系统键盘 duration/curve 更新 isKeyboardVisible（统计条与 composer 共用过渡）。
     private func applyKeyboardVisibility(_ visible: Bool, note: Notification) {
+        guard isKeyboardVisible != visible else { return }
         let animation = reduceMotion ? nil : HMKeyboardAnimation.animation(from: note)
         withTransaction(Transaction(animation: animation)) {
-            if isKeyboardVisible != visible {
-                keyboardLastChangedAt = Date()
-            }
+            keyboardLastChangedAt = Date()
             isKeyboardVisible = visible
         }
     }
@@ -164,9 +158,14 @@ extension ChatView {
     /// 从被点击的已发送图片打开会话级画廊：按 store.messages 时间顺序与消息内顺序计算初始索引，
     /// 覆盖全部消息（含尾窗外历史加载的图片），不依赖 visibleMessages 尾窗。
     func openSessionImage(_ attachment: ChatImageAttachment) {
-        let all = store.messages.flatMap { $0.images }
-        guard let index = all.firstIndex(where: { $0.id == attachment.id }) else { return }
-        imagePreview.presentGallery(initialIndex: index)
+        var offset = 0
+        for message in store.messages where !message.images.isEmpty {
+            if let index = message.images.firstIndex(where: { $0.id == attachment.id }) {
+                imagePreview.presentGallery(initialIndex: offset + index)
+                return
+            }
+            offset += message.images.count
+        }
     }
 
     /// 用户主动上翻后浮在 composer 上方右侧的 44pt 圆形回到底部按钮；
@@ -223,6 +222,7 @@ extension ChatView {
     /// 点击回到底部：恢复跟随并滚到稳定底部哨兵；不需要多次延迟补滚。
     private func resumeFollow(_ proxy: ScrollViewProxy) {
         HMHaptics.tap()
+        cancelLegacyJump()
         followBottom = true
         scrollToBottom(proxy, animated: true)
     }

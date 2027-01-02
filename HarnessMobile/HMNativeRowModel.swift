@@ -656,6 +656,8 @@ struct HMNativeRowSection {
 
 struct HMNativeRowModel {
     let id: HMNativeRowID
+    /// 每个新模型只解析一次；历史/滚动热路径不再对每次查询复制并解析 UUID 字符串。
+    let messageUUID: UUID?
     let role: HMNativeRowRole
     let topGap: CGFloat
     /// 视觉内容相对顶部的额外偏移（如运行状态旧 `.offset(y: -4)`，不改行高）。
@@ -671,16 +673,12 @@ struct HMNativeRowModel {
          sections: [HMNativeRowSection],
          emptyStateViewportHeight: CGFloat = 0) {
         self.id = id
+        self.messageUUID = id.rawValue.hasPrefix("msg-") ? UUID(uuidString: String(id.rawValue.dropFirst(4))) : nil
         self.role = role
         self.topGap = topGap
         self.contentVisualOffsetY = contentVisualOffsetY
         self.sections = sections
         self.emptyStateViewportHeight = emptyStateViewportHeight
-    }
-
-    var messageUUID: UUID? {
-        guard id.rawValue.hasPrefix("msg-") else { return nil }
-        return UUID(uuidString: String(id.rawValue.dropFirst(4)))
     }
 }
 
@@ -704,6 +702,9 @@ final class HMNativeRowLayout {
     let contentLeadingX: CGFloat
     /// 本次测量使用的 chatFontScale（与 factory configure 的 view.fontScale 必须一致）。
     let fontScale: CGFloat
+    /// 只在显示布局缩短时持有原始布局。投影永远从原件取 frame，不串联旧投影、不累积取整误差。
+    private let fullLayout: HMNativeRowLayout?
+    var isRevealProjection: Bool { fullLayout != nil }
 
     /// 唯一摆放约定：cell 在自身 contentView（已反翻转）中放内容容器，容器 frame = contentFrameInCell；
     /// 容器内各 section 子视图按 `sectionFrames[i].frame`（x=0，相对 y）直接赋 frame，不再另加 gutter/leading。
@@ -716,7 +717,8 @@ final class HMNativeRowLayout {
 
     init(model: HMNativeRowModel, contentWidth: CGFloat, sectionFrames: [HMNativeSectionFrame],
          contentHeight: CGFloat, rowHeight: CGFloat,
-         viewportWidth: CGFloat = 0, contentLeadingX: CGFloat = 0, fontScale: CGFloat = 1) {
+         viewportWidth: CGFloat = 0, contentLeadingX: CGFloat = 0, fontScale: CGFloat = 1,
+         fullLayout: HMNativeRowLayout? = nil) {
         self.model = model
         self.contentWidth = contentWidth
         self.sectionFrames = sectionFrames
@@ -725,6 +727,54 @@ final class HMNativeRowLayout {
         self.viewportWidth = viewportWidth
         self.contentLeadingX = contentLeadingX
         self.fontScale = fontScale
+        self.fullLayout = fullLayout
+    }
+
+    /// 新 chunk 的单元或字符尚不在旧文档时，旧文档的 clamp 会伪装成“同高”，不能据此提前回放。
+    func containsRevealUnits(_ state: [String: Int]?) -> Bool {
+        guard let state, !state.isEmpty else { return true }
+        for section in sectionFrames {
+            guard case .markdown(let doc, _) = section.payload else { continue }
+            return state.allSatisfy { id, count in
+                guard let unit = doc.revealUnitByID[id] else { return false }
+                return count <= unit.charCount
+            }
+        }
+        return false
+    }
+
+    /// 同显示高度不新建 layout、返回 nil；跨行才从 fullLayout 原件投影，不串联旧投影，不按高度键缓存显示布局。
+    /// 每行只有一个顶层正文，过程组内的 markdown 不参与。nil（落定/历史）恢复原件。
+    func revealHeightChange(for state: [String: Int]?) -> (index: Int, height: CGFloat)? {
+        guard state != nil || fullLayout != nil else { return nil }
+        for (index, section) in sectionFrames.enumerated() {
+            guard case .markdown(let doc, _) = section.payload else { continue }
+            let height = ceil(doc.revealedPrefixHeight(for: state))
+            if height == section.frame.height { return nil }
+            return (index, height)
+        }
+        return nil
+    }
+
+    /// 文档内部始终用全文排版；只改变正文容器的可见高度和后续各节的 y，保留 gap/过程组/页脚。
+    func projectingReveal(_ state: [String: Int]?) -> HMNativeRowLayout {
+        guard let change = revealHeightChange(for: state) else { return self }
+        let full = fullLayout ?? self
+        let body = full.sectionFrames[change.index]
+        let hidden = body.frame.height - change.height
+        guard hidden > 0 else { return full }
+        var frames = full.sectionFrames
+        for index in change.index..<frames.count {
+            let section = frames[index]
+            var rect = section.frame
+            if index == change.index { rect.size.height = change.height }
+            else { rect.origin.y -= hidden }
+            frames[index] = HMNativeSectionFrame(sectionID: section.sectionID, payload: section.payload, frame: rect)
+        }
+        return HMNativeRowLayout(model: model, contentWidth: contentWidth, sectionFrames: frames,
+                                 contentHeight: full.contentHeight - hidden, rowHeight: full.rowHeight - hidden,
+                                 viewportWidth: viewportWidth, contentLeadingX: contentLeadingX,
+                                 fontScale: fontScale, fullLayout: full)
     }
 }
 

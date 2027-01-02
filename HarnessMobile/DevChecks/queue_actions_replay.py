@@ -467,28 +467,28 @@ def run_source_invariants():
         check(f"line limit <=1200: {name} ({lines})", lines <= 1200)
 
     # project / docs
-    check("project.yml current build 147 + AIHubQueueRules in test sources",
-          'CURRENT_PROJECT_VERSION: "147"' in project
+    check("project.yml current build 148 + AIHubQueueRules in test sources",
+          'CURRENT_PROJECT_VERSION: "148"' in project
           and '- path: HarnessMobile/AIHubQueueRules.swift' in project)
     check("UI spec v1.15 header + build 133 queue action slot + capability table",
           '# UI 统一总审计与冻结规范 v1.15' in audit
           and 'v1.12 修订（2027-01-01，build 133）' in audit
           and 'build 133 已接 `session/queue/update kind=remove`' in audit
           and '| `supportsBusyQueueCancel` / `supportsBusyQueueEdit` | false（已定义，本机不显示） | ✅（build 133） | false |' in audit)
-    check("docs: xctest-plan current 20 files/367 cases + AIHubQueueRules closure",
-          '20 个测试文件（367 个用例）' in xctest
+    check("docs: xctest-plan current 20 files/368 cases + AIHubQueueRules closure",
+          '20 个测试文件（368 个用例）' in xctest
           and 'AIHubQueueRulesTests.swift` | 14' in xctest
           and 'AIHubQueueRules.swift` | 被测（build 133）' in xctest)
-    check("docs: README build 147/146/145/144/143/142/141/133 sections + current 367/212/83,111/1186/130 counts",
-          all(f'build {n}（' in readme for n in range(141, 148)) and 'build 133（远程排队条动作' in readme
-          and '20 文件 / 7,265 行 / 367 用例' in readme and '212 个 Swift 文件' in readme
-          and '83,111' in readme and '1186 行 / 130 checks' in readme)
-    check("docs: source-map lists new files + build 147 current counts",
+    check("docs: README build 148/147/146/145/144/143/142/141/133 sections + current 368/212/85,452/1195/130 counts",
+          all(f'build {n}（' in readme for n in range(141, 149)) and 'build 133（远程排队条动作' in readme
+          and '20 文件 / 8,147 行 / 368 用例' in readme and '212 个 Swift 文件' in readme
+          and '85,452' in readme and '1195 行 / 130 checks' in readme)
+    check("docs: source-map lists new files + build 148 current counts",
           '`HMBusyQueueStrip.swift` | 278' in sourcemap and '`AIHubQueueRules.swift` | 216' in sourcemap
           and '`HarnessMobileTests/AIHubQueueRulesTests.swift` | 236' in sourcemap and '`RemoteConversationStore+LiveHistoryFlow.swift` | 292' in sourcemap
-          and '`HMNativeTimelineHostViewController.swift` | 1199' in sourcemap and '`HMNativeTimelineTableController.swift` | 1199' in sourcemap
-          and '`HMNativeOfficialFlowMapper.swift` | 608' in sourcemap and '`HMNativeRowChromeViews.swift` | 749' in sourcemap
-          and '`HarnessMobile/DevChecks/native_timeline_replay.py` | **build 142 新增、build 143–146 扩充**原生时间线回放（1186 行，当前 **130 checks**）' in sourcemap)
+          and '`HMNativeTimelineHostViewController.swift` | 1186' in sourcemap and '`HMNativeTimelineTableController.swift` | 1190' in sourcemap
+          and '`HMNativeOfficialFlowMapper.swift` | 652' in sourcemap and '`HMNativeRowChromeViews.swift` | 823' in sourcemap
+          and '`HarnessMobile/DevChecks/native_timeline_replay.py` | **build 142 新增、build 143–148 扩充**原生时间线回放（1195 行，当前 **130 checks**）' in sourcemap)
 
 
 def main():

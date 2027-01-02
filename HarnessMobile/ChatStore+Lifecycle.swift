@@ -471,7 +471,7 @@ extension ConversationStore {
             do {
                 for try await frame in stream {
                     guard let self, !Task.isCancelled, self.ownsFollow(subscription) else { return }
-                    self.handleFollowFrame(frame, followSessionID: subscription.sessionID)
+                    try await self.handleFollowFrame(frame, subscription: subscription)
                 }
             } catch { failure = error }
             guard let self, !Task.isCancelled, self.ownsFollow(subscription) else { return }
@@ -559,22 +559,24 @@ extension ConversationStore {
         }
     }
 
-    private func handleFollowFrame(_ frame: JSONObject, followSessionID: String) {
+    private func handleFollowFrame(_ frame: JSONObject, subscription: FollowSubscription) async throws {
+        let followSessionID = subscription.sessionID
         guard followSessionID == sessionId, followSessionID == activeFollowSessionID else { return }
         let type = frame["type"] as? String ?? ""
         switch type {
         case "snapshot":
-            let snapshotEvents = (frame["records"] as? [JSONObject] ?? []).compactMap { $0["event"] as? JSONObject }
+            let cold = historyEvents.isEmpty
+            let window = try await prepareFollowWindow(frame, subscription: subscription)
+            guard !Task.isCancelled, ownsFollow(subscription), activeFollowSessionID == followSessionID else { return }
             historyGeneration &+= 1
             historyLoadToken = nil
             isLoadingOlderHistory = false
-            olderHistoryError = nil
-            historyEvents = snapshotEvents
-            // 权威快照：全量重建按 turn 分桶/retry 小表并整表失效 flow 缓存（切会话/重连不回显旧缓存）。
+            olderHistoryError = window.olderError
+            historyEvents = window.events
+            // 完整前缀和权威尾窗作为一次事务重放，原有 seq 对应的 UUID 不换。
             rebuildHistoryEventIndexes()
-            let snapshotCursor = (frame["cursor"] as? NSNumber)?.intValue
-            historyCursor = snapshotCursor ?? snapshotEvents.compactMap(Self.eventSeq).max()
-            hasMoreHistory = (frame["hasMore"] as? Bool) ?? false
+            historyCursor = window.cursor
+            hasMoreHistory = window.more
             historySnapshotVersion &+= 1
             if promptErrorID == nil { errorText = nil }
             todos = []; goal = nil; turnOutline = []
@@ -598,6 +600,7 @@ extension ConversationStore {
             replayFollowSnapshot(frame["assistantStream"] as? JSONObject)
             loadMissingAttachments(sessionID: followSessionID)
             lastSnapshotAppliedSessionID = followSessionID
+            if cold { scheduleSparseOpeningFill(subscription: subscription) }
             scheduleStatsRefresh()
         case "event":
             if let event = frame["event"] as? JSONObject { receiveDurableEvent(event) }

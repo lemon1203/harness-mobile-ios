@@ -930,7 +930,7 @@ extension RemoteConversationStore {
 
     var hasMoreHistory: Bool { history.hasMore }
     var isLoadingOlderHistory: Bool { history.isLoadingOlder || olderLoadInFlight }
-    // 远程 refresh/首次加载/轮询/翻页任一在途时，loadOlderHistory 会直接返回 false；不可当成空页。
+    // 远程 refresh/首次加载/翻页任一在途时，loadOlderHistory 会直接返回 false；不可当成空页。
     var isOlderHistoryStoreBusy: Bool {
         olderLoadInFlight || history.isLoadingOlder || history.isLoading || history.isRefreshing
     }
@@ -941,29 +941,22 @@ extension RemoteConversationStore {
         return !group.isEmpty
     }
 
-    /// 显式翻页：一次调用只请求一页，页大小、游标与 hasMore 语义由 RemoteHistoryStore 维护。
-    /// 返回 true 仅表示有新的历史项进入时间线（可恢复阅读锚点）；返回 false 不表示已到最早——是否到头只看 `hasMoreHistory`。
+    private func releaseOlderHistoryLoad() {
+        olderLoadInFlight = false
+        drainPendingHistoryRefresh()
+    }
+
+    /// 一次调用提交一批：稀疏页在 RemoteHistoryStore 内按游标有界补齐，外层锁与阅读锚点只结算一次。
+    /// true 表示取得有效页（包括只推进游标、只更新工具或确认到头），不是新增可见行；到头只看 hasMoreHistory。
     func loadOlderHistory() async -> Bool {
-        guard !olderLoadInFlight,
-              history.hasMore,
-              !history.isLoadingOlder,
-              !history.isLoading,
-              !history.isRefreshing else { return false }
-        let beforeFirstID = history.items.first?.id
+        guard !Task.isCancelled, !isOlderHistoryStoreBusy else { return HistoryLoadContext.deferRequest() }
+        guard history.hasMore else { return false }
+        let epoch = history.authoritativeGeneration
         let versionBefore = history.itemsVersion
         olderLoadInFlight = true
-        defer {
-            olderLoadInFlight = false
-            if pendingAuthoritativeRefreshAfterOlderLoad {
-                pendingAuthoritativeRefreshAfterOlderLoad = false
-                diagnosticFlag("refreshAfterOlderLoad")
-                Task { @MainActor [weak self] in
-                    await self?.refreshRemote()
-                }
-            }
-        }
-        await history.loadOlder()
-        guard !Task.isCancelled else { return false }
+        defer { releaseOlderHistoryLoad() }
+        let progressed = await history.loadOlder()
+        guard !Task.isCancelled, history.authoritativeGeneration == epoch else { return HistoryLoadContext.deferRequest() }
         let publishedDelta = history.itemsVersion != versionBefore
         if publishedDelta {
             // 只预取本页新增/更新的历史项，不再每页全量扫描 history.items。
@@ -971,10 +964,7 @@ extension RemoteConversationStore {
         }
         if history.olderErrorMessage == nil { clearRemoteAttachmentFailuresAndRemap() }
         reconcileRuntimeStateWithAuthoritativeHistory("olderLoad")
-        // reset 回退（同 seq 跨页边界）时不能只看增量列表，mergeOlder 只增不减，按有新增行处理。
-        let addedRows = publishedDelta
-            && (history.lastItemsDelta.isReset || history.lastItemsDelta.hasInsertions)
-        return addedRows || history.items.first?.id != beforeFirstID
+        return progressed || publishedDelta
     }
 
 
@@ -1051,14 +1041,7 @@ extension RemoteConversationStore {
             history.cancelOlderJumpBatch()
             jumpBatchActive = false
         }
-        olderLoadInFlight = false
-        if pendingAuthoritativeRefreshAfterOlderLoad {
-            pendingAuthoritativeRefreshAfterOlderLoad = false
-            diagnosticFlag("refreshAfterOlderLoad")
-            Task { @MainActor [weak self] in
-                await self?.refreshRemote()
-            }
-        }
+        releaseOlderHistoryLoad()
     }
 
     /// 轮次导航跳转（远程）：不用 beforeSeq=entry.seq+1 拿孤页、不拼窗口、不动 streamCursor；

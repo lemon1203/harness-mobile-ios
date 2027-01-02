@@ -131,7 +131,6 @@ enum HMNativeSectionViewFactory {
                                   rowMessageID: UUID?,
                                   size: CGSize,
                                   action: @escaping (HMNativeRowAction) -> Void) -> Bool {
-        _ = size
         switch payload {
         case .turnHeader(let model):
             guard let typed = view as? HMNativeTurnHeaderView else { return false }
@@ -189,7 +188,8 @@ enum HMNativeSectionViewFactory {
 
         case .unsupported(let items):
             guard let typed = view as? HMNativeUnsupportedView else { return false }
-            typed.configure(items: items)
+            // Cell 在复用配置返回后才写新 frame，换宽时不能沿用旧 bounds 做卡片测量。
+            typed.configure(items: items, width: size.width)
             return true
 
         case .activityGroup(let model):

@@ -49,6 +49,7 @@ final class RemoteDraftConversationStore: ObservableObject, ConversationStorePro
     private var client: AIHubDirectClient?
     private var loadTask: Task<Void, Never>?
     private var sendTask: Task<Void, Never>?
+    private var draftChanges: AnyCancellable?
     private var activeSendToken = UUID()
     private var sessionCreateRequestID: String?
     private var lockedWorkspaceID: String?
@@ -83,6 +84,9 @@ final class RemoteDraftConversationStore: ObservableObject, ConversationStorePro
             self.selectedWorkspaceID = initialWorkspaceID
         } else {
             self.selectedWorkspaceID = state.workspaceItems.first?.id
+        }
+        draftChanges = drafts.settled.filter { $0 == key }.sink { [weak self] _ in
+            self?.objectWillChange.send()
         }
     }
 
@@ -248,12 +252,17 @@ final class RemoteDraftConversationStore: ObservableObject, ConversationStorePro
     // MARK: - 草稿命令（委托 App 根级 RemoteChatDraftStore）
 
     func draftText(for key: String) -> String { drafts.text(for: key) }
+    func draftInputGeneration(for key: String) -> UInt64 { drafts.inputGeneration(for: key) }
     func draftImages(for key: String) -> [PendingImageAttachment] { drafts.images(for: key) }
     func draftFiles(for key: String) -> [PendingFileAttachment] { drafts.files(for: key) }
 
     func setDraftText(_ text: String, for key: String?) {
-        objectWillChange.send()
         drafts.setText(text, for: key ?? currentDraftKey)
+    }
+
+    func editDraftText(_ text: String, for key: String) {
+        objectWillChange.send()
+        drafts.setText(text, for: key, userEdit: true)
     }
 
     func appendDraftImages(_ images: [PendingImageAttachment], for key: String?) {
@@ -284,7 +293,6 @@ final class RemoteDraftConversationStore: ObservableObject, ConversationStorePro
     }
 
     func clearDraft(for key: String?) {
-        objectWillChange.send()
         drafts.clear(for: key ?? currentDraftKey)
     }
 

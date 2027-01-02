@@ -559,7 +559,13 @@ struct RemoteHistoryPage: Equatable {
     let resyncRequired: Bool
     let toolResults: [RemoteToolResultPatch]
 
-    static func parse(_ reply: JSONObject) throws -> RemoteHistoryPage {
+    /// 真正空的投影也可以覆盖旧行，但必须有来自原始事件的完整区间；不能拿无水位的空响应清窗。
+    var hasCoverage: Bool {
+        if let oldestSeq, let lastSeq { return oldestSeq >= 0 && oldestSeq <= lastSeq }
+        return !items.isEmpty
+    }
+
+    static func parse(_ reply: JSONObject, requireCompleteItems: Bool = false) throws -> RemoteHistoryPage {
         guard let rawItems = reply["items"] as? [Any] else {
             throw AIHubDirectError.invalidResponse
         }
@@ -567,6 +573,8 @@ struct RemoteHistoryPage: Equatable {
             guard let dict = value as? JSONObject else { return nil }
             return RemoteHistoryItem.parse(dict)
         }
+        // 普通追加仍容错。权威替换不能把无法解析的行当成服务端主动删除。
+        if requireCompleteItems, items.count != rawItems.count { throw AIHubDirectError.invalidResponse }
         let patches = RemoteHistoryJSON.array(reply["toolResults"]).compactMap { value -> RemoteToolResultPatch? in
             guard let dict = value as? JSONObject else { return nil }
             return RemoteToolResultPatch.parse(dict)
@@ -579,6 +587,303 @@ struct RemoteHistoryPage: Equatable {
             resyncRequired: RemoteHistoryJSON.bool(reply["resyncRequired"]) ?? false,
             toolResults: patches
         )
+    }
+}
+
+/// 两端 loadOlderHistory() 的 Bool 只表示分页取得进展，不保证有可见新行；到头只看 hasMore。
+/// false 既可能是空页也可能是请求未执行。用本次调用独享的回执区分后者，避免依赖调用返回时
+/// 的 busy 瞬时值（例如新快照可能早已提交）。没有 Host 的调用者仍然只需读取 Bool。
+enum HistoryLoadContext {
+    @MainActor final class Receipt {
+        var deferred = false
+    }
+    @TaskLocal static var receipt: Receipt?
+
+    @MainActor static func deferRequest() -> Bool {
+        receipt?.deferred = true
+        return false
+    }
+
+    /// nil：本次未执行/被取代，不扣手势预算；true：即使没有新增可见行也不能记作空页。
+    static func policyProgress(progressed: Bool, addedRows: Bool, deferred: Bool) -> Bool? {
+        if !progressed && deferred { return nil }
+        return progressed || addedRows
+    }
+}
+
+enum HistoryPageLimits {
+    // 约 1600 个远程原始事件或 2000 条本机消息，够跨过一次超长工具轮；不扩大单页或普通问答请求。
+    static let remote = 16
+    static let local = 4
+    static let sparseInterval: Duration = .milliseconds(1500)
+    // following 下短内容不会触发滚动预取。冷入首批提交后最多再补两批，不递归启动下一次冷读。
+    static let openingFollowUps = 2
+    static let openingRetry = "已读取多批历史，尚未找到足够的对话。可重试以继续加载更早的消息。"
+}
+
+/// 原子追缺口：限制串行请求成本与可提交的最晚时刻。最后一个在途请求仍由 transport 的超时兜底。
+struct HistoryBridgeBudget {
+    static let maxRequests = 32 // 每次最多桥接约 3200 个远程原始事件；失败重试也扣额度。
+    private let deadline: ContinuousClock.Instant
+    private(set) var requests = 0
+
+    init(start: ContinuousClock.Instant) { deadline = start.advanced(by: .seconds(12)) }
+
+    mutating func beginRequest(at now: ContinuousClock.Instant) throws {
+        try checkTime(at: now)
+        guard requests < Self.maxRequests else {
+            throw WebEngineError(message: "历史缺口超过单次补页上限，已保留原历史，请稍后刷新重试。")
+        }
+        requests += 1
+    }
+
+    func checkTime(at now: ContinuousClock.Instant) throws {
+        guard now < deadline else {
+            throw WebEngineError(message: "历史补页超时，已保留原历史，请稍后刷新重试。")
+        }
+    }
+}
+
+/// 分页取数的保守估计，不改变展示规则：纯过程不占预算，折叠后同轮助手正文只算一次。
+/// 四行约为两轮普通问答；实际是否新增可见行仍由时间线提交后确认。
+struct HistoryPageReadability {
+    private var assistantTurns = Set<Int>()
+    private(set) var rows = 0
+    var isSparse: Bool { rows < 4 }
+
+    init(excludingAssistantTurn turn: Int? = nil) {
+        if let turn { assistantTurns.insert(turn) }
+    }
+
+    mutating func observeUser() { rows += 1 }
+
+    mutating func observeAssistant(turn: Int?) {
+        if let turn, !assistantTurns.insert(turn).inserted { return }
+        rows += 1
+    }
+}
+
+/// 本机与远程共用可读性口径，但 session/page 只返回 records 和 hasMore，没有独立空页游标。
+/// 按页从新到旧暂存；页内按 seq 升序保留包括工具和生命周期在内的全部有效事件。
+struct LocalHistoryBatch {
+    private(set) var before: Int
+    private(set) var more: Bool
+    private(set) var pages: [[JSONObject]] = []
+    private(set) var readability: HistoryPageReadability
+
+    init(before: Int, more: Bool = true, excludingAssistantTurn: Int? = nil) {
+        self.before = before
+        self.more = more
+        readability = HistoryPageReadability(excludingAssistantTurn: excludingAssistantTurn)
+    }
+
+    var progressed: Bool { !pages.isEmpty || !more }
+    var wantsMoreContent: Bool { more && pages.count < HistoryPageLimits.local && readability.isSparse }
+
+    mutating func countContent(_ events: [JSONObject]) {
+        for event in events {
+            guard readability.isSparse else { break }
+            guard let data = event["data"] as? JSONObject else { continue }
+            switch event["type"] as? String {
+            case "user/message":
+                guard let source = data["source"] as? JSONObject, source["kind"] as? String == "user",
+                      Self.hasBody(data["content"], allowImages: true) else { continue }
+                readability.observeUser()
+            case "assistant/message":
+                guard let message = data["message"] as? JSONObject,
+                      Self.hasBody(message["content"], allowImages: false) else { continue }
+                readability.observeAssistant(turn: (data["turn"] as? NSNumber)?.intValue)
+            default: break
+            }
+        }
+    }
+
+    private static func hasBody(_ content: Any?, allowImages: Bool) -> Bool {
+        if let text = content as? String { return !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        return (content as? [JSONObject] ?? []).contains { block in
+            if allowImages && block["type"] as? String == "image" { return true }
+            guard block["type"] as? String == "text", let text = block["text"] as? String else { return false }
+            return !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
+
+    mutating func append(_ reply: JSONObject?) throws {
+        guard let records = reply?["records"] as? [JSONObject], let hasMore = reply?["hasMore"] as? Bool else {
+            throw WebEngineError(message: "本机分页响应缺少 records 或 hasMore。")
+        }
+        var seen = Set<Int>()
+        var added: [(seq: Int, event: JSONObject)] = []
+        for record in records {
+            guard let event = record["event"] as? JSONObject, let seq = (event["seq"] as? NSNumber)?.intValue,
+                  seq >= 0, seq < before, seen.insert(seq).inserted else { continue }
+            added.append((seq, event))
+        }
+        added.sort { $0.seq < $1.seq }
+        if let first = added.first {
+            let events = added.map { $0.event }
+            before = first.seq
+            pages.append(events)
+            countContent(events)
+        } else if hasMore {
+            throw WebEngineError(message: "本机历史页没有更早的记录，无法确定下一页位置。已保留已有消息，请重试。")
+        }
+        more = hasMore
+    }
+}
+
+/// 只认本次请求的 token、快照代次、会话和初始首行；取消后旧响应不能占用下一次重试的锁。
+struct LocalHistoryRequest: Sendable {
+    let id = UUID()
+    let sessionID: String
+    let generation: Int
+    let before: Int
+    let subscription: UUID?
+
+    func accepts(token: UUID?, session: String?, generation: Int, first: Int?, subscription: UUID?,
+                 cancelled: Bool, busy: Bool) -> Bool {
+        !cancelled && !busy && token == id && sessionID == session && self.generation == generation
+            && before == first && self.subscription == subscription
+    }
+
+    func releaseIfCurrent(_ active: inout UUID?) -> Bool {
+        guard active == id else { return false }
+        active = nil
+        return true
+    }
+}
+
+/// 从新到旧暂存原始页；在整个批次结束前不发布半页，不用过滤后的消息 seq 猜下一页。
+struct RemoteHistoryBatch {
+    let start: Int
+    private(set) var before: Int
+    private(set) var hasMore = true
+    private(set) var stalled = false
+    private(set) var pages: [RemoteHistoryPage] = []
+    private(set) var readability: HistoryPageReadability
+    private var countedIDs = Set<String>()
+
+    init(before: Int, excludingAssistantTurn: Int? = nil, seed: [RemoteHistoryItem] = []) {
+        self.start = before
+        self.before = before
+        readability = HistoryPageReadability(excludingAssistantTurn: excludingAssistantTurn)
+        count(seed)
+    }
+
+    var nextCursor: Int? { before < start ? before : nil }
+    var progressed: Bool { !pages.isEmpty }
+    var wantsMoreContent: Bool { hasMore && !stalled && pages.count < HistoryPageLimits.remote && readability.isSparse }
+    func hasGap(after seq: Int) -> Bool { before > 0 && before - 1 > seq }
+
+    mutating func append(_ page: RemoteHistoryPage) {
+        guard hasMore, !stalled else { return }
+        let previous = before
+        if let oldest = page.oldestSeq, oldest >= 0, oldest < previous {
+            before = oldest
+        } else if page.hasMore {
+            // 不提交坏页的任何数据，否则 nextBefore 还未建立时会被本页的可见首行悄悄推进。
+            stalled = true
+            return
+        }
+        pages.append(page)
+        hasMore = page.hasMore
+        if readability.isSparse { count(page.items.filter { $0.seq < previous }) }
+    }
+
+    private mutating func count(_ items: [RemoteHistoryItem]) {
+        for item in items {
+            guard readability.isSparse else { return }
+            guard countedIDs.insert(item.id).inserted else { continue }
+            if item.isUserMessage {
+                readability.observeUser()
+            } else if item.role == "assistant",
+                      !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        || !item.images.isEmpty || !item.blockImages.isEmpty {
+                readability.observeAssistant(turn: item.turn)
+            }
+        }
+    }
+
+    /// 最新页优先，跨页结果在所有调用行到齐后再打；同一 callId 以更新页为准。
+    func merged(into existing: [RemoteHistoryItem]) -> [RemoteHistoryItem] {
+        guard !pages.isEmpty else { return existing }
+        let incoming = pages.flatMap(\.items)
+        var result: [RemoteHistoryItem]
+        if let first = existing.first, incoming.allSatisfy({ $0.seq < first.seq }) {
+            // 常见纯前缀：只排序短页，不把整段既有历史装进字典再排序。
+            let known = Set(existing.map(\.id))
+            let front = RemoteHistoryMerge.mergeOlder(existing: [], incoming: incoming.filter { !known.contains($0.id) })
+            result = front + existing
+        } else {
+            result = RemoteHistoryMerge.mergeOlder(existing: existing, incoming: incoming)
+        }
+        RemoteHistoryMerge.applyToolPatches(pages.reversed().flatMap(\.toolResults), to: &result)
+        return result
+    }
+
+    /// 覆盖范围按原始 seq 划定，不能从折叠后的首行倒推。范围内不存在的旧 id 必须删除；
+    /// 跨页重复 id 依次以尾页、较新的桥接页为准。所有调用行到齐后再应用补丁（最新结果优先）。
+    func snapshot(_ tail: RemoteHistoryPage, preserving existing: [RemoteHistoryItem]) -> [RemoteHistoryItem] {
+        let lower = nextCursor ?? tail.oldestSeq ?? tail.items.map(\.seq).min()
+        let upper = tail.lastSeq ?? tail.items.map(\.seq).max()
+        let outside: [RemoteHistoryItem]
+        if let lower, let upper {
+            outside = existing.filter { $0.seq < lower || $0.seq > upper }
+        } else {
+            outside = existing
+        }
+        let fresh = RemoteHistoryMerge.mergeOlder(existing: tail.items, incoming: pages.flatMap(\.items))
+        var result = RemoteHistoryMerge.merge(existing: outside, incoming: fresh, preferIncoming: true)
+        RemoteHistoryMerge.applyToolPatches(pages.reversed().flatMap(\.toolResults) + tail.toolResults, to: &result)
+        return result
+    }
+}
+
+/// 前翻边界与实时水位无关。快照覆盖较新尾部时，保留旧页的游标（包括无可见项的页）和已到头事实。
+struct RemoteHistoryBoundary: Equatable {
+    let oldestSeq: Int?
+    let nextBefore: Int?
+    let hasMore: Bool
+
+    func before(firstSeq: Int?) -> Int? { nextBefore ?? firstSeq ?? oldestSeq }
+
+    func extending(with tail: RemoteHistoryBoundary, firstSeq: Int?, tailFirstSeq: Int?) -> RemoteHistoryBoundary {
+        guard let old = before(firstSeq: firstSeq) else { return tail }
+        guard let new = tail.before(firstSeq: tailFirstSeq) else { return self }
+        guard hasMore else { return self }
+        if new < old || (!tail.hasMore && new == old) { return tail }
+        return self
+    }
+}
+
+/// 先构造完整替换值，缺口未闭合、坏页或旧水位绝不能只覆盖其中一部分。
+struct RemoteHistoryWindow: Equatable {
+    let items: [RemoteHistoryItem]
+    let lastSeq: Int
+    let boundary: RemoteHistoryBoundary
+    let olderError: String?
+
+    func replacingTail(_ tail: RemoteHistoryPage, batch: RemoteHistoryBatch, cold: Bool,
+                       fillError: String?) throws -> Self {
+        let high = tail.lastSeq ?? tail.items.map(\.seq).max() ?? 0
+        let first = tail.items.map(\.seq).min()
+        guard !tail.resyncRequired, high >= lastSeq,
+              cold || (!batch.stalled && !batch.hasGap(after: lastSeq) && tail.hasCoverage) else {
+            throw WebEngineError(message: "远程历史尚未接上原窗口，已保留原历史，请刷新重试。")
+        }
+        let lower = batch.nextCursor ?? tail.oldestSeq ?? first
+        let fresh = RemoteHistoryBoundary(oldestSeq: lower, nextBefore: cold ? batch.nextCursor : lower,
+                                          hasMore: tail.hasMore && batch.hasMore)
+        let oldFirst = items.first?.seq
+        var selected = cold ? fresh : boundary.extending(with: fresh, firstSeq: oldFirst, tailFirstSeq: first)
+        let replaceError = cold || !selected.hasMore || selected != boundary
+        let merged = batch.snapshot(tail, preserving: items)
+        // 旧游标隐含在首行时，删除/折叠该行不能导致下次 beforeSeq 退回到更新的位置。
+        if !cold, selected.nextBefore == nil, let old = boundary.before(firstSeq: oldFirst),
+           merged.first?.seq != old {
+            selected = RemoteHistoryBoundary(oldestSeq: selected.oldestSeq, nextBefore: old, hasMore: selected.hasMore)
+        }
+        return Self(items: merged, lastSeq: high, boundary: selected,
+                    olderError: fillError ?? (replaceError ? nil : olderError))
     }
 }
 

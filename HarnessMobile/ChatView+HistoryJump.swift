@@ -9,6 +9,7 @@ extension ChatView {
 
     private func canExplicitlyLoadOlder(in ids: [String]) -> Bool {
         store.usesExplicitOlderHistoryLoading
+            && !isJumpScrolling
             && store.isReady
             && store.hasMoreHistory
             && !store.isLoadingOlderHistory
@@ -50,12 +51,14 @@ extension ChatView {
     /// （下拉松手 / 顶部小按钮 / 错误重试）清闸门，避免同一次等待里紧接着再自动多翻一页。
     internal func beginRemoteOlderLoad(automatic: Bool = false) {
         guard store.usesExplicitOlderHistoryLoading,
+              !isJumpScrolling,
               store.isReady,
               store.hasMoreHistory,
               !store.isLoadingOlderHistory,
               // 只有窗口已顶到已加载头部才允许显式翻页；中途展开窗口时不能有第二页插队。
               timeline.window.isAtHead(in: store.messages.map(\.id.uuidString), session: sessionKey) else { return }
         let session = sessionKey
+        let jump = jumpScrollToken
         let anchorID = timeline.window.first
         let anchorY = anchorID.flatMap { timeline.anchorScreenY(ofRow: $0) }
         let expectedHeight = timeline.scrollView?.contentSize.height ?? 0
@@ -63,20 +66,39 @@ extension ChatView {
         // 这里不能 reset，否则会解除武装、把一次持续上滑截断成每页都要重新起手势。
         if !automatic { timeline.resetOlderGate() }
         Task { @MainActor in
+            guard sessionKey == session, jump == jumpScrollToken, !isJumpScrolling,
+                  !store.isLoadingOlderHistory else { return }
+            // `loadOlderHistory()` 的 true 只表示分页有进展（抓到页/游标前进/历史变化），不保证新增可见行；
+            // 记录加载前 id 序列，加载后据此区分“真实更早可见行插入”与仅工具更新/游标推进/纯更新。
+            let previousIDs = store.messages.map(\.id.uuidString)
             let changed = await store.loadOlderHistory()
             guard !Task.isCancelled, changed else { return }
             // 加载期间切了会话 / 窗口已换：不再对旧锚/新会话做任何展开或补偿。
-            guard timeline.window.session == session else { return }
+            guard sessionKey == session, timeline.window.session == session,
+                  jump == jumpScrollToken, !isJumpScrolling, timeline.window.first == anchorID else { return }
+            let freshIDs = store.messages.map(\.id.uuidString)
+            // 只有锚点前确实新增了更早可见行（或窗口锚缺失时旧序列确为新序列尾部、前面纯新增）才继续；
+            // 没有新可见行时直接返回：不展开、不恢复锚点、不补偿增长。
+            let insertedEarlier: Bool = {
+                if let anchorID,
+                   let previousAnchorIndex = previousIDs.firstIndex(of: anchorID),
+                   let freshAnchorIndex = freshIDs.firstIndex(of: anchorID) {
+                    return freshAnchorIndex > previousAnchorIndex
+                }
+                return freshIDs.count > previousIDs.count
+                    && Array(freshIDs.suffix(previousIDs.count)) == previousIDs
+            }()
+            guard insertedEarlier else { return }
             // 新页已 prepend（store.messages 已含更早页）：立即自动展开紧邻锚行的 16 行
             // （锚定硬保 + 隔帧裁尾，窗口仍有界）。不等额外一拍：窗口仍停在已加载头部时，
             // 自动续页触发器可能被重启并在 40ms 后抢跑第二页；先展开让 start > 0、触发器卸载。
-            let freshIDs = store.messages.map(\.id.uuidString)
             if let anchorID, timeline.window.first == anchorID,
                let anchorIndex = freshIDs.firstIndex(of: anchorID), anchorIndex > 0 {
                 expandOlderWindow(to: ChatTimelineWindow.back(from: anchorIndex), in: freshIDs, anchorID: anchorID)
             }
             await Task.yield()
-            guard timeline.window.session == session else { return }
+            guard sessionKey == session, timeline.window.session == session,
+                  jump == jumpScrollToken, !isJumpScrolling else { return }
             if let anchorID, let anchorY {
                 // 以加载前窗口首行为锚，按实际布局把它的屏幕坐标收敛回捕获值（用户接管滚动即停）。
                 timeline.restoreAnchor(id: anchorID, screenY: anchorY)
@@ -88,16 +110,9 @@ extension ChatView {
     }
 
     @MainActor
-    private func applyRemoteAnchorScroll(_ anchorID: UUID, proxy: ScrollViewProxy, token: Int) {
+    private func applyRemoteAnchorScroll(_ anchorID: UUID, proxy: ScrollViewProxy,
+                                         target: UUID, session: String, token: Int) async {
         let inset = topContentInset
-        guard topContentInset > 0 else {
-            var transaction = Transaction(animation: nil)
-            transaction.disablesAnimations = true
-            withTransaction(transaction) {
-                proxy.scrollTo(anchorID, anchor: .top)
-            }
-            return
-        }
         var transaction = Transaction(animation: nil)
         transaction.disablesAnimations = true
         withTransaction(transaction) {
@@ -106,48 +121,53 @@ extension ChatView {
         // scrollTo(anchor: .top) 会把目标行贴到 ScrollView 顶部（叠层 header 后面）；
         // 底层 contentOffset 由 SwiftUI 在 transaction 提交阶段写入，因此下一拍再上移 topContentInset + 10，
         // 让目标行顶部落在 header 下方约 10pt，且每次 scrollTo 只扣减一次，避免累计偏移。
-        let viewport = timeline
-        viewport.jumpAnchorToken = token
-        Task { @MainActor [weak viewport] in
-            guard let viewport, viewport.jumpAnchorToken == token, let scroll = viewport.scrollView else { return }
-            let minY = -scroll.adjustedContentInset.top
-            // 目标行已贴到内容顶部、无法再上移时，直接滚到内容最顶（offset = minY），
-            // 让顶部 12 + topContentInset 的 padding 把第一条用户消息完整露在 header 下方约 12pt；
-            // 原 max(minY, offset - inset) 会把第一行死死钉在 header 后面。
-            let target = scroll.contentOffset.y - (inset + 10)
-            if target < minY {
-                scroll.contentOffset.y = minY
-            } else {
-                scroll.contentOffset.y = target
-            }
-        }
+        guard inset > 0 else { return }
+        let scroll = timeline.scrollView
+        await Task.yield()
+        guard isCurrentJump(target, session: session, token: token), timeline.window.session == session,
+              let scroll, scroll === timeline.scrollView else { return }
+        scroll.contentOffset.y = max(-scroll.adjustedContentInset.top, scroll.contentOffset.y - (inset + 10))
+    }
+
+    private func isCurrentJump(_ target: UUID, session: String, token: Int) -> Bool {
+        guard !Task.isCancelled, sessionKey == session, token == jumpScrollToken,
+              jumpMessageID?.wrappedValue == target else { return false }
+        if let scroll = timeline.scrollView, scroll.isTracking || scroll.isDragging || scroll.isDecelerating { return false }
+        return true
+    }
+
+    func cancelLegacyJump() {
+        jumpScrollToken &+= 1
+        isJumpScrolling = false
+        if jumpMessageID?.wrappedValue != nil { jumpMessageID?.wrappedValue = nil }
     }
 
     // MARK: - 轮次导航目标滚动（稳定消息 UUID → 本地窗口展开/远程窗口聚焦后滚动）
 
     internal func timelineJumpEvents<Base: View>(_ base: Base,
-                                                proxy: ScrollViewProxy,
-                                                snapshot: ChatTimelineRenderSnapshot<Store>) -> some View {
-        return base.task(id: jumpMessageID?.wrappedValue) {
-            guard let target = jumpMessageID?.wrappedValue else { return }
-            await performJumpScroll(to: target, proxy: proxy, snapshot: snapshot)
+                                                proxy: ScrollViewProxy) -> some View {
+        let target = jumpMessageID?.wrappedValue
+        let session = sessionKey
+        return base.task(id: target) {
+            guard !Task.isCancelled, let target, target == jumpMessageID?.wrappedValue, session == sessionKey else { return }
+            await performJumpScroll(to: target, proxy: proxy, session: session)
         }
     }
 
     /// 只在主线程执行：本机与远程统一聚焦到目标附近的有界窗口，不把全部已加载历史铺出来。
-    /// 等 SwiftUI 提交目标窗口并强制 UIKit 布局后无动画锚定；若目标未布局导致 scrollTo 落空，
+    /// 等 SwiftUI 提交目标窗口后无动画锚定；若目标未布局导致 scrollTo 落空，
     /// 在 isJumpScrolling 保护下有限重试，直到目标离开底部或重试用尽。
     @MainActor
     private func performJumpScroll(to target: UUID,
                                    proxy: ScrollViewProxy,
-                                   snapshot: ChatTimelineRenderSnapshot<Store>) async {
+                                   session: String) async {
         jumpScrollToken &+= 1
         let token = jumpScrollToken
         isJumpScrolling = true
         // 跳转期间禁止上行自动加载：开始即清闸门，结束后再清一次（不自动武装，等用户新的上滑手势）。
         timeline.resetOlderGate()
         defer {
-            if token == jumpScrollToken {
+            if token == jumpScrollToken, session == sessionKey {
                 isJumpScrolling = false
                 timeline.resetOlderGate()
                 // 跳转期间（isJumping 短路）用户若把列表拖回真底并停稳，那一次 `.idle` 被丢弃；
@@ -162,25 +182,26 @@ extension ChatView {
             }
         }
 
-        followBottom = false
         await Task.yield()
-        guard !Task.isCancelled, jumpScrollToken == token else { return }
+        guard isCurrentJump(target, session: session, token: token) else { return }
 
-        // 重试循环内每次重新读 store.messages 重建快照：store 批量发布后目标才出现，
-        // 用 task 求值时的旧 snapshot 会找不到目标、focus 用旧 ids，导致跳第一轮失败或锚错。
-        var latest = snapshot
+        // 使用当前 store 的版本化索引，避免在 6 次等待内反复为未改变的历史重建索引。
+        var latest = snapshotCache.snapshot(store: store, sessionKey: session)
         var targetIndex = latest.index(of: target)
         if targetIndex == nil {
             // store 的 @Published 提交与 SwiftUI 体更新可能差一个 runloop，短暂等待稳定 UUID 出现。
             for _ in 0..<6 {
                 do { try await Task.sleep(for: .milliseconds(40)) } catch { return }
-                guard !Task.isCancelled, jumpScrollToken == token else { return }
-                latest = ChatTimelineRenderSnapshot(store: store)
+                guard isCurrentJump(target, session: session, token: token) else { return }
+                latest = snapshotCache.snapshot(store: store, sessionKey: session)
                 targetIndex = latest.index(of: target)
                 if targetIndex != nil { break }
             }
         }
-        guard let targetIndex, latest.ids.indices.contains(targetIndex) else { return }
+        guard let targetIndex, latest.ids.indices.contains(targetIndex) else {
+            onShowNotice?("目标消息当前不可见（可能已被折叠）。", .warning)
+            return
+        }
 
         // 本机若用 hold(targetIndex) 会把 target..<ids.count 全部铺开（followsTail=true），
         // 长会话跳第 1 轮时一次性物化整段已加载历史，32ms 内布局未稳导致 scrollTo 落空或被拉回底部。
@@ -192,18 +213,16 @@ extension ChatView {
         // 用户气泡可能排在传入 target 之前（同轮 assistant 被优先选中时），窗口上沿要退到它那里。
         let focusIndex = min(targetIndex, latest.index(of: anchor) ?? targetIndex)
         let hasRowsBelow = focusIndex + ChatTimelineWindow.part < latest.ids.count
-        timeline.focus(on: focusIndex, in: latest.ids, session: sessionKey)
+        followBottom = false
+        timeline.focus(on: focusIndex, in: latest.ids, session: session)
 
-        // 等 SwiftUI 提交目标窗口的首轮布局并强制 UIKit 完成布局，再一次性锚定；
+        // 等 SwiftUI 提交目标窗口的首轮布局，再一次性锚定；
         // 目标行/图片撑高导致第一次 scrollTo 静默失败时，有限重试（仍受 isJumpScrolling 保护）。
         for attempt in 0..<3 {
-            await Task.yield()
-            timeline.scrollView?.layoutIfNeeded()
             do { try await Task.sleep(for: .milliseconds(attempt == 0 ? 32 : 60)) } catch { return }
-            guard !Task.isCancelled, jumpScrollToken == token else { return }
-            applyRemoteAnchorScroll(anchor, proxy: proxy, token: token + attempt)
-            timeline.scrollView?.layoutIfNeeded()
-            guard hasRowsBelow, timeline.stuckAtBottom else { return }
+            guard isCurrentJump(target, session: session, token: token), timeline.window.session == session else { return }
+            await applyRemoteAnchorScroll(anchor, proxy: proxy, target: target, session: session, token: token)
+            guard isCurrentJump(target, session: session, token: token), hasRowsBelow, timeline.stuckAtBottom else { return }
         }
     }
 

@@ -10,6 +10,7 @@ extension RemoteConversationStore {
 
     func load() async {
         dismissedErrorMessage = nil
+        let cold = history.isColdWindow
         await history.load()
         guard !Task.isCancelled else { return }
         if history.errorMessage == nil { clearRemoteAttachmentFailuresAndRemap() }
@@ -20,25 +21,33 @@ extension RemoteConversationStore {
         reconcileRuntimeStateWithAuthoritativeHistory("load")
         appendDiagnostic("load done \(diagnosticHistorySummary()) before[\(beforeReconcile)] after[\(diagnosticSnapshot())]")
         if !isReady { isReady = true }
+        if cold { scheduleSparseOpeningFill() }
         scheduleStatsRefresh()
         // 目录加载不阻塞 isReady / 首屏历史；失败只记录在模型状态里，不破坏会话。
         startModelCatalogLoad(fresh: false)
     }
 
     func refreshRemote() async {
+        guard !Task.isCancelled else { return }
         // 同一时间只允许一个历史请求：翻页在途时不并发刷新（避免 beginOperation 取消在途翻页）。
         guard !olderLoadInFlight else {
-            pendingAuthoritativeRefreshAfterOlderLoad = true
+            pendingHistoryRefresh = true
             diagnosticFlag("refreshDeferred(olderLoad)")
             scheduleStatsRefresh()
             reconcileRuntimeStateWithAuthoritativeHistory("refresh-deferred")
             appendDiagnostic("refreshRemote deferred olderLoad=1 \(diagnosticHistorySummary()) \(diagnosticSnapshot())")
             return
         }
+        // 新的收尾事件会取消上一条 postTurnRefreshTask，但它的底层 HTTP 可能仍在完成。
+        // 请求飞行中再来一次刷新，只安排一次追读；SSE 强制快照已接管时无需重复。
+        guard !history.isLoading else { return }
+        guard !history.isRefreshing else { pendingHistoryRefresh = true; return }
+        defer { drainPendingHistoryRefresh() }
         dismissedErrorMessage = nil
         let beforeReconcile = diagnosticSnapshot()
+        let cold = history.isColdWindow
         await history.refresh()
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, !history.isLoading else { return }
         if history.errorMessage == nil { clearRemoteAttachmentFailuresAndRemap() }
         startMissingRemoteAttachmentLoads(for: history.items)
         streamCursor = max(streamCursor, history.lastSeq)
@@ -46,8 +55,39 @@ extension RemoteConversationStore {
         reconcileRuntimeStateWithAuthoritativeHistory("refreshRemote")
         appendDiagnostic("refreshRemote done \(diagnosticHistorySummary()) before[\(beforeReconcile)] after[\(diagnosticSnapshot())]")
         if !isReady { isReady = true }
+        if cold { scheduleSparseOpeningFill() }
         scheduleStatsRefresh()
         startModelCatalogLoad(fresh: true)
+    }
+
+    /// 先交付首批，不阻塞 isReady/SSE；冷入补取也走正常单飞锁、附件补取与取消代次，不从普通前翻递归。
+    internal func scheduleSparseOpeningFill() {
+        guard history.canContinueSparseOpening else { return }
+        let epoch = history.authoritativeGeneration
+        let initialCursor = history.olderPagingCursor
+        Task { @MainActor [weak self] in
+            guard let self, self.history.olderPagingCursor == initialCursor else { return }
+            for _ in 0..<HistoryPageLimits.openingFollowUps {
+                guard !Task.isCancelled, self.history.authoritativeGeneration == epoch,
+                      !self.isOlderHistoryStoreBusy, self.history.canContinueSparseOpening,
+                      await self.loadOlderHistory() else { return }
+            }
+            guard !Task.isCancelled, self.history.authoritativeGeneration == epoch else { return }
+            self.history.markOpeningLimit()
+        }
+    }
+
+    internal func drainPendingHistoryRefresh() {
+        guard pendingHistoryRefresh, !olderLoadInFlight, !history.isRefreshing else { return }
+        pendingHistoryRefresh = false
+        guard !history.isLoading else { return }
+        diagnosticFlag("refreshAfterHistoryLoad")
+        let epoch = history.authoritativeGeneration
+        Task { @MainActor [weak self] in
+            // 离开页面、SSE 强制追平或另一次刷新已经接管，不能再由旧 defer 启动请求。
+            guard let self, self.history.authoritativeGeneration == epoch else { return }
+            await self.refreshRemote()
+        }
     }
 
 
@@ -277,7 +317,8 @@ extension RemoteConversationStore {
                 }
             }
         }
-        return "histItems=\(history.items.count) histMaxTurn=\(history.items.compactMap(\.turn).max().map(String.init) ?? "-") life=\(latestLifecycle.map { "\($0.turn):\($0.state)" } ?? "-") terminal=\(latestTerminal.map { "\($0.turn):\($0.state)" } ?? "-")"
+        let paging = "seq=\(history.oldestSeq ?? -1)...\(history.lastSeq) before=\(history.olderPagingCursor ?? -1) more=\(history.hasMore ? 1 : 0) snapshotExtra=\(history.snapshotExtraPages) olderPages=\(history.olderBatchPages)"
+        return "histItems=\(history.items.count) histMaxTurn=\(history.items.compactMap(\.turn).max().map(String.init) ?? "-") life=\(latestLifecycle.map { "\($0.turn):\($0.state)" } ?? "-") terminal=\(latestTerminal.map { "\($0.turn):\($0.state)" } ?? "-") \(paging)"
     }
 
     func diagnosticErrorSummary(_ error: Error) -> String {
@@ -363,7 +404,7 @@ extension RemoteConversationStore {
             jumpBatchActive = false
             olderLoadInFlight = false
         }
-        pendingAuthoritativeRefreshAfterOlderLoad = false
+        pendingHistoryRefresh = false
         officialLiveTimeline = nil
         officialLiveActiveReasoningID = nil
         officialLiveStreamingReasoningIDs.removeAll()

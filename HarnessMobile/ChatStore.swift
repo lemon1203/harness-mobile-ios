@@ -82,6 +82,8 @@ final class ConversationStore: ObservableObject {
     @Published internal(set) var slashCommands: [SlashCommandOption] = []
     /// 按会话 id 保存的草稿；未创建会话 id 时使用 pendingDraftKey。
     @Published internal(set) var drafts: [String: ChatDraft] = [:]
+    /// 独立于草稿内容；空稿也要留下代次，拒绝先前输入控件的迟到回写。
+    @Published internal var draftInputGenerations: [String: UInt64] = [:]
     /// 官方 `ui-conversation.busyEnter`（queue | steer，默认 queue）。
     @Published internal(set) var busyEnterMode: BusyEnterMode = .queue
     @Published internal(set) var busyEnterSaving = false
@@ -95,6 +97,12 @@ final class ConversationStore: ObservableObject {
     internal var mux: WebEngineStreamMux?
     internal var sessionId: String? {
         didSet {
+            // 待建槽不是任意新 session 的别名；只撤销旧 pending 导入，A → B 不打断 A。
+            if oldValue == nil, sessionId != nil {
+                HMComposerImports.shared.cancel(for: Self.pendingDraftKey)
+            } else if let oldValue, oldValue != sessionId {
+                HMComposerImports.shared.cancelPending(for: oldValue)
+            }
             // 删除/归档也能脱离会话，并不都经过 switchSession。
             if oldValue != sessionId { detachLocalSession() }
         }
@@ -148,20 +156,13 @@ final class ConversationStore: ObservableObject {
         var hasEvidence: Bool { inboxSeq != nil || echoed || turn != nil }
     }
 
-    /// 一次草稿文字编辑记录：区分尾部追加与清空重打/整段替换/回滚写入，不能只靠 hasPrefix 判断。
-    struct DraftTextStep {
-        let revision: Int
-        let previous: String
-        let next: String
-        let isTailAppend: Bool
-    }
-
     internal var promptLedger: [String: LocalPrompt] = [:]
     internal var ordinaryRequestID: String?
     internal var busyRequest: PromptScope?
     internal var promptErrorID: String?
     internal var draftTextRevisions: [String: Int] = [:]
-    internal var draftTextSteps: [String: [DraftTextStep]] = [:]
+    /// 单飞忙发仍拥有原前缀的请求。破坏过前缀即撤销所有权，重打同文不能重新认领。
+    internal var busyDraftClaim: PromptScope?
     internal var localRun = LocalRun()
     internal var stateCheckTask: Task<Void, Never>?
     internal var stateCheckID: UUID?
@@ -298,6 +299,7 @@ final class ConversationStore: ObservableObject {
     /// 递增本地导航代次并返回新值；保证并发的会话打开/新建按最后意图生效。
     @discardableResult
     internal func nextLocalNavigationGeneration() -> Int {
+        HMComposerImports.shared.cancelPending(for: currentDraftKey)
         localNavigationGeneration += 1
         detachLocalSession()
         return localNavigationGeneration
@@ -312,6 +314,7 @@ final class ConversationStore: ObservableObject {
         localRun = LocalRun()
         ordinaryRequestID = nil
         busyRequest = nil
+        busyDraftClaim = nil
         busySendInFlight = false
         pendingBusySends.removeAll()
         promptLedger.removeAll()

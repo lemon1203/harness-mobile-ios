@@ -536,14 +536,120 @@ extension ConversationStore {
     }
 
 
-    /// 向更早翻一页官方 `session/page`（冷读安全、消息对齐）；成功后按 seq 升序去重 prepend 并重建派生时间线。
+    /// follow 只返回最新尾窗；同会话重连若跨过了旧水位，先用同一 throughSeq 补回缺口。
+    /// 等待期间仍可提交已在途的前翻，最终拼接时读取最新前缀；切会话/换连接后不能发布旧窗口。
+    internal func prepareFollowWindow(_ frame: JSONObject, subscription: FollowSubscription) async throws
+        -> (events: [JSONObject], cursor: Int?, more: Bool, olderError: String?) {
+        guard let records = frame["records"] as? [JSONObject] else {
+            throw WebEngineError(message: "会话快照缺少历史记录。")
+        }
+        let snapshot = records.compactMap { $0["event"] as? JSONObject }
+        let cursor = (frame["cursor"] as? NSNumber)?.intValue ?? snapshot.last.flatMap(Self.eventSeq)
+        let more = frame["hasMore"] as? Bool ?? false
+        let first = snapshot.first.flatMap(Self.eventSeq)
+        let prior = localCursor
+        let cold = historyEvents.isEmpty
+        guard cold || (first != nil && (cursor ?? -1) >= prior) else {
+            throw WebEngineError(message: "会话快照的水位异常，已保留原历史。")
+        }
+        if !more && cold { return (snapshot, cursor, false, nil) }
+        guard let first, let cursor, first >= 0 else {
+            throw WebEngineError(message: "会话快照缺少可继续翻页的历史位置。")
+        }
+        var batch = LocalHistoryBatch(before: first, more: more)
+        if cold { batch.countContent(snapshot) }
+        var fillError: String?
+        let generation = historyGeneration
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: HistoryPageLimits.sparseInterval)
+        var bridge = HistoryBridgeBudget(start: clock.now)
+        while batch.more {
+            if cold {
+                // 500 条上限切断超长单轮时才需额外补页；日常 50/2 入口不增加请求。
+                guard batch.wantsMoreContent, batch.pages.isEmpty || clock.now < deadline else { break }
+            } else {
+                if batch.before - 1 <= prior { break }
+                try bridge.beginRequest(at: clock.now)
+            }
+            guard let client, followSubscription == subscription, historyGeneration == generation,
+                  !Task.isCancelled else { throw CancellationError() }
+            let request: JSONObject = [
+                "address": ["kind": "session", "sessionId": subscription.sessionID],
+                "throughSeq": cursor, "beforeSeq": batch.before, "maxMessages": 500,
+                "turnWindow": ["minMessages": 80, "minTurns": 4],
+            ]
+            do {
+                let reply = try await client.call("session/page", args: ["request": request], timeout: 5) as? JSONObject
+                guard !Task.isCancelled, followSubscription == subscription, historyGeneration == generation else {
+                    throw CancellationError()
+                }
+                try batch.append(reply)
+                if !cold { try bridge.checkTime(at: clock.now) }
+            } catch {
+                guard cold, !Task.isCancelled else { throw error }
+                fillError = "加载更早的消息失败：\(error.localizedDescription)"
+                break
+            }
+        }
+        guard !Task.isCancelled, followSubscription == subscription, historyGeneration == generation else {
+            throw CancellationError()
+        }
+        guard cold || batch.before - 1 <= prior else {
+            throw WebEngineError(message: "重连时历史记录不连续，已保留原历史。")
+        }
+        let tail = batch.pages.reversed().flatMap { $0 } + snapshot
+        if let previousFirst = historyEvents.first.flatMap(Self.eventSeq),
+           previousFirst < batch.before || (previousFirst == batch.before && batch.more) {
+            // 已经加载到更早（含真正到头和空页错误）时，尾部的 hasMore 不能重置前翻状态。
+            let prefix = historyEvents.prefix { (Self.eventSeq($0) ?? Int.max) < batch.before }
+            return (Array(prefix) + tail, cursor, hasMoreHistory, olderHistoryError)
+        }
+        return (tail, cursor, batch.more, fillError)
+    }
+
+    /// 冷入首批已发布，额外补齐不阻塞 follow 帧；普通前翻、新快照、切页或忙发均优先。
+    internal func scheduleSparseOpeningFill(subscription: FollowSubscription) {
+        guard hasMoreHistory, olderHistoryError == nil else { return }
+        let generation = historyGeneration
+        let first = historyEvents.first.flatMap(Self.eventSeq)
+        Task { @MainActor [weak self] in
+            guard let self, self.historyEvents.first.flatMap(Self.eventSeq) == first else { return }
+            for step in 0...HistoryPageLimits.openingFollowUps {
+                guard !Task.isCancelled, self.followSubscription == subscription, self.historyGeneration == generation,
+                      self.hasMoreHistory, self.olderHistoryError == nil, !self.isOlderHistoryStoreBusy else { return }
+                var window = LocalHistoryBatch(before: 0)
+                window.countContent(self.historyEvents)
+                guard window.readability.isSparse else { return }
+                guard step < HistoryPageLimits.openingFollowUps else {
+                    self.olderHistoryError = HistoryPageLimits.openingRetry
+                    return
+                }
+                guard await self.loadOlderHistory() else { return }
+            }
+        }
+    }
+
+    private func acceptsOlderHistory(_ request: LocalHistoryRequest) -> Bool {
+        request.accepts(token: historyLoadToken, session: sessionId, generation: historyGeneration,
+                        first: historyEvents.first.flatMap(Self.eventSeq), subscription: followSubscription?.id,
+                        cancelled: Task.isCancelled,
+                        busy: !pendingBusySends.isEmpty || busySendInFlight)
+    }
+
+    private func finishOlderHistory(_ request: LocalHistoryRequest) {
+        guard request.releaseIfCurrent(&historyLoadToken) else { return }
+        isLoadingOlderHistory = false
+    }
+
+    /// 向更早翻一批官方 `session/page`（冷读安全、消息对齐）；成功后按 seq 升序去重 prepend 并只重建一次。
+    /// true 表示取得有效页（包括纯过程页、确认到头），不保证有新增可见行；到头只看 hasMoreHistory。
     /// 生成长回复期间也允许翻页（read-only 分页与流式互不阻塞；重建前暂存 live 流式态、重建后接回）；
     /// 有在途繁忙发送（pendingBusySends / busySendInFlight）时不翻页；新 snapshot、切换/新建会话或清空后
     /// 旧请求结果按 generation 丢弃；请求期间首条 seq 变化则不拼接（防并发 prepend 错位）。
     @discardableResult
     func loadOlderHistory() async -> Bool {
-        guard pendingBusySends.isEmpty, !busySendInFlight else { return false }
-        guard hasMoreHistory, !isLoadingOlderHistory else { return false }
+        guard !Task.isCancelled, !isOlderHistoryStoreBusy else { return HistoryLoadContext.deferRequest() }
+        guard hasMoreHistory else { return false }
         guard let client, let sid = sessionId else {
             olderHistoryError = "当前没有可加载历史的会话。"
             return false
@@ -552,86 +658,63 @@ extension ConversationStore {
             olderHistoryError = "官方快照未提供历史游标（cursor），暂时无法加载更早的消息。"
             return false
         }
-        let seqs = historyEvents.compactMap(Self.eventSeq)
-        guard let beforeSeq = seqs.min() else {
+        guard let beforeSeq = historyEvents.first.flatMap(Self.eventSeq) else {
             olderHistoryError = "未找到可继续向前加载的历史位置（缺少事件 seq）。"
             return false
         }
 
-        let generation = historyGeneration
-        let token = UUID()
-        historyLoadToken = token
+        let owner = LocalHistoryRequest(sessionID: sid, generation: historyGeneration, before: beforeSeq,
+                                        subscription: followSubscription?.id)
+        historyLoadToken = owner.id
         isLoadingOlderHistory = true
         olderHistoryError = nil
-        defer {
-            if historyLoadToken == token {
-                historyLoadToken = nil
-                isLoadingOlderHistory = false
-            }
-        }
-
-        do {
+        defer { finishOlderHistory(owner) }
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: HistoryPageLimits.sparseInterval)
+        var batch = LocalHistoryBatch(before: beforeSeq, excludingAssistantTurn: messages.first?.turn)
+        var fillError: String?
+        while batch.wantsMoreContent, batch.pages.isEmpty || clock.now < deadline {
+            guard acceptsOlderHistory(owner) else { return HistoryLoadContext.deferRequest() }
             let request: JSONObject = [
                 "address": ["kind": "session", "sessionId": sid],
                 "throughSeq": cursor,
-                "beforeSeq": beforeSeq,
+                "beforeSeq": batch.before,
                 // DSH 按 append 的用户/助手消息计数，在满足双下限的 turn/start 截断。
                 // 多条助手过程可能折叠到同一行，兼顾轮数与消息数，仍由 500 封顶。
                 "maxMessages": 500,
                 "turnWindow": ["minMessages": 80, "minTurns": 4],
             ]
-            let reply = try await client.call("session/page", args: ["request": request]) as? JSONObject
-            guard !Task.isCancelled, generation == historyGeneration, sessionId == sid else { return false }
-            guard pendingBusySends.isEmpty, !busySendInFlight else { return false }
-            guard let reply,
-                  let records = reply["records"] as? [JSONObject],
-                  let more = reply["hasMore"] as? Bool else {
-                olderHistoryError = "加载更早的消息失败：分页响应缺少 records 或 hasMore。"
-                return false
+            do {
+                // call 在当前 Task 内执行，取消直接传给 URLSession；即使 transport 忽略取消，下一 main 拍
+                // 也释放本请求的锁，迟到响应通过 owner 及取消标志丢弃，不会提交已暂存的半批。
+                let reply = try await withTaskCancellationHandler(operation: {
+                    try Task.checkCancellation()
+                    return try await client.call("session/page", args: ["request": request], timeout: 5) as? JSONObject
+                }, onCancel: { [weak self] in
+                    Task { @MainActor [weak self] in self?.finishOlderHistory(owner) }
+                })
+                guard acceptsOlderHistory(owner) else { return HistoryLoadContext.deferRequest() }
+                try batch.append(reply)
+            } catch is CancellationError {
+                return HistoryLoadContext.deferRequest()
+            } catch {
+                guard acceptsOlderHistory(owner) else { return HistoryLoadContext.deferRequest() }
+                fillError = "加载更早的消息失败：\(error.localizedDescription)"
+                break
             }
-            // 请求期间首次加载位置不应改变（正常只由本方法 prepend；若已变则此页不能安全拼接）。
-            guard historyEvents.compactMap(Self.eventSeq).min() == beforeSeq else { return false }
-
-            var existing = Set(historyEvents.compactMap(Self.eventSeq))
-            var added: [(seq: Int, event: JSONObject)] = []
-            for record in records {
-                guard let event = record["event"] as? JSONObject, let seq = Self.eventSeq(event) else { continue }
-                guard seq < beforeSeq, !existing.contains(seq) else { continue }
-                existing.insert(seq)
-                added.append((seq, event))
-            }
-            if added.isEmpty {
-                if !more {
-                    hasMoreHistory = false
-                    olderHistoryError = nil
-                } else {
-                    // 服务端称还有但未给出任何更早的新事件：停止自动循环并允许手动重试，不能反复请求同一页。
-                    olderHistoryError = "未获取到更早的历史消息，请稍后重试。"
-                }
-                return false
-            }
-            added.sort { $0.seq < $1.seq }
-            historyEvents.insert(contentsOf: added.map { $0.event }, at: 0)
-            // 生成中翻页：rebuildMessagesFromHistory() 会清空 messages 并只重放 historyEvents，而进行中的
-            // 助手正文 / 推理 / 工具参数来自 assistant-stream 增量（不在 historyEvents 里）。先落定 75ms 缓冲、
-            // 暂存 live 流式态，重建后接回——流式气泡与过程块不中断，最终 assistant/message 落定时仍按
-            // liveAssistantId 原地替换正文，不产生重复气泡。
-            let liveSnapshot: LocalLiveStreamSnapshot? = isSending ? captureLocalLiveStreamSnapshot() : nil
-            // 更早页拼入后全量重建分桶并整表失效缓存（头部无 turn 事件的归属可能改变）。
-            rebuildHistoryEventIndexes()
-            hasMoreHistory = more
-            olderHistoryError = nil
-            rebuildMessagesFromHistory()
-            if let liveSnapshot { restoreLocalLiveStreamSnapshot(liveSnapshot) }
-            loadMissingAttachments(sessionID: sid)
-            return true
-        } catch is CancellationError {
-            return false
-        } catch {
-            guard !Task.isCancelled, generation == historyGeneration, sessionId == sid else { return false }
-            olderHistoryError = "加载更早的消息失败：\(error.localizedDescription)"
-            return false
         }
+        guard acceptsOlderHistory(owner) else { return HistoryLoadContext.deferRequest() }
+        olderHistoryError = fillError
+        hasMoreHistory = batch.more
+        guard !batch.pages.isEmpty else { return batch.progressed }
+        historyEvents.insert(contentsOf: batch.pages.reversed().flatMap { $0 }, at: 0)
+        // 未落盘的 assistant-stream 不在历史事件里。刷新 75ms 缓冲、暂存 live，重建后按原 UUID 接回。
+        let liveSnapshot: LocalLiveStreamSnapshot? = isSending ? captureLocalLiveStreamSnapshot() : nil
+        rebuildHistoryEventIndexes()
+        rebuildMessagesFromHistory()
+        if let liveSnapshot { restoreLocalLiveStreamSnapshot(liveSnapshot) }
+        loadMissingAttachments(sessionID: sid)
+        return true
     }
 
     /// 生成中翻页重建时暂存的 live 流式状态（见 `loadOlderHistory`）。

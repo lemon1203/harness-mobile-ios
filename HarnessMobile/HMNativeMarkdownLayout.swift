@@ -266,7 +266,28 @@ enum HMNativeTextMeasurer {
                         width: CGFloat,
                         lineSpacing: CGFloat,
                         wrap: Bool = true) -> CGSize {
-        guard attributed.length > 0 else { return .zero }
+        layout(attributed, width: width, lineSpacing: lineSpacing, wrap: wrap).size
+    }
+
+    /// 限行文本只遍历到 maxLines；不限行/普通量高不构造字符区间或行数组。
+    static func measure(attributed: NSAttributedString,
+                        width: CGFloat,
+                        lineSpacing: CGFloat,
+                        maxLines: Int) -> CGSize {
+        layout(attributed, width: width, lineSpacing: lineSpacing, maxLines: maxLines).size
+    }
+
+    /// 与只读 UITextView 使用相同的容器宽度。usedRect 仅用于量高，不把墨迹宽度当作折行宽度。
+    static func revealLayout(attributed: NSAttributedString, width: CGFloat, lineSpacing: CGFloat)
+        -> (height: CGFloat, fragments: [HMNativeMarkdownLineFragment]) {
+        let result = layout(attributed, width: width, lineSpacing: lineSpacing, collectFragments: true)
+        return (result.size.height, result.fragments)
+    }
+
+    private static func layout(_ attributed: NSAttributedString, width: CGFloat, lineSpacing: CGFloat,
+                               wrap: Bool = true, maxLines: Int = 0, collectFragments: Bool = false)
+        -> (size: CGSize, fragments: [HMNativeMarkdownLineFragment]) {
+        guard attributed.length > 0 else { return (.zero, []) }
         let storage = storageWithParagraphStyle(attributed, lineSpacing: lineSpacing, wrap: wrap)
         let manager = NSLayoutManager()
         manager.usesFontLeading = true
@@ -277,68 +298,30 @@ enum HMNativeTextMeasurer {
         storage.addLayoutManager(manager)
         manager.ensureLayout(for: container)
         let used = manager.usedRect(for: container)
-        return CGSize(width: ceil(used.width), height: ceil(used.height))
-    }
-
-    /// 与 SwiftUI `.lineLimit(maxLines)` 精确同口径：用真实 line fragment 数截断，取第 maxLines 条 fragment 底边。
-    /// maxLines <= 0 表示不限行，直接走 measure。返回高度已 ceil，可直接作为文本视图 frame 高度（clipsToBounds=true）。
-    /// 预计算文本 item 的 line fragments（与 `HMNativeMarkdownRevealTextView` 渲染同参：
-    /// 同一 paragraphStyle 归一 + wrap=true + usesFontLeading=true + lineFragmentPadding=0 + container 宽=textRect.width）。
-    /// 只在全文布局时构建一次；流式揭示只读该缓存，不重建 TextKit、不重排。
-    static func lineFragments(attributed: NSAttributedString,
-                              width: CGFloat,
-                              lineSpacing: CGFloat) -> [HMNativeMarkdownLineFragment] {
-        guard attributed.length > 0 else { return [] }
-        let storage = storageWithParagraphStyle(attributed, lineSpacing: lineSpacing, wrap: true)
-        let manager = NSLayoutManager()
-        manager.usesFontLeading = true
-        let container = NSTextContainer(size: CGSize(width: max(1, width), height: CGFloat.greatestFiniteMagnitude))
-        container.lineFragmentPadding = 0
-        manager.addTextContainer(container)
-        storage.addLayoutManager(manager)
-        manager.ensureLayout(for: container)
-        var result: [HMNativeMarkdownLineFragment] = []
-        var glyphIndex = 0
-        let totalGlyphs = manager.numberOfGlyphs
-        while glyphIndex < totalGlyphs {
-            var effectiveRange = NSRange(location: 0, length: 0)
-            let rect = manager.lineFragmentRect(forGlyphAt: glyphIndex, effectiveRange: &effectiveRange)
-            let charRange = manager.characterRange(forGlyphRange: effectiveRange, actualGlyphRange: nil)
-            result.append(HMNativeMarkdownLineFragment(characterRange: charRange, bottom: rect.maxY))
-            if effectiveRange.length == 0 { break }
-            glyphIndex = NSMaxRange(effectiveRange)
-        }
-        return result
-    }
-
-    static func measure(attributed: NSAttributedString,
-                        width: CGFloat,
-                        lineSpacing: CGFloat,
-                        maxLines: Int) -> CGSize {
-        let full = measure(attributed: attributed, width: width, lineSpacing: lineSpacing)
-        guard maxLines > 0, attributed.length > 0 else { return full }
-        let storage = storageWithParagraphStyle(attributed, lineSpacing: lineSpacing)
-        let manager = NSLayoutManager()
-        manager.usesFontLeading = true
-        let container = NSTextContainer(size: CGSize(width: max(1, width), height: CGFloat.greatestFiniteMagnitude))
-        container.lineFragmentPadding = 0
-        manager.addTextContainer(container)
-        storage.addLayoutManager(manager)
-        manager.ensureLayout(for: container)
+        let full = CGSize(width: ceil(used.width), height: ceil(used.height))
+        guard collectFragments || maxLines > 0 else { return (full, []) }
+        var fragments: [HMNativeMarkdownLineFragment] = []
         var lineCount = 0
         var bottom: CGFloat = 0
         var glyphIndex = 0
         let totalGlyphs = manager.numberOfGlyphs
-        while glyphIndex < totalGlyphs && lineCount < maxLines {
+        while glyphIndex < totalGlyphs && (maxLines <= 0 || lineCount < maxLines) {
             var effectiveRange = NSRange(location: 0, length: 0)
             let rect = manager.lineFragmentRect(forGlyphAt: glyphIndex, effectiveRange: &effectiveRange)
+            guard effectiveRange.length > 0, NSMaxRange(effectiveRange) > glyphIndex else { break }
             bottom = rect.maxY
+            if collectFragments {
+                let range = manager.characterRange(forGlyphRange: effectiveRange, actualGlyphRange: nil)
+                if range.length > 0 {
+                    fragments.append(HMNativeMarkdownLineFragment(characterRange: range, bottom: bottom))
+                }
+            }
             lineCount += 1
             glyphIndex = NSMaxRange(effectiveRange)
-            if effectiveRange.length == 0 { break }
         }
+        guard maxLines > 0 else { return (full, fragments) }
         let cappedHeight = ceil(min(full.height, bottom))
-        return CGSize(width: min(full.width, width), height: max(0, cappedHeight))
+        return (CGSize(width: min(full.width, width), height: max(0, cappedHeight)), fragments)
     }
 
     /// 与 MarkdownTable.swift:44-61 同口径：按 run 累加 NSString 单行固有宽，保证表格列宽一致。
@@ -521,9 +504,49 @@ final class HMNativeMarkdownItemLayout {
         isAtomicRevealBlock ? -1 : utf16Length(forRevealedCharacters: revealedCharacters)
     }
 
+    /// 单一容器按文本序存放非空行。与 [0, end) 相交 ⇔ 行首 < end；恰落在下一行行首仍取上一行。
+    func lastRevealedFragment(beforeUTF16 end: Int) -> HMNativeMarkdownLineFragment? {
+        var low = 0
+        var high = lineFragments.count
+        while low < high {
+            let mid = low + (high - low) / 2
+            if lineFragments[mid].characterRange.location < end { low = mid + 1 }
+            else { high = mid }
+        }
+        return low > 0 ? lineFragments[low - 1] : nil
+    }
+
+    /// 只用于更新同一容器时保留未变前缀。不能只看 unitID、尺寸或字符数：同一位置可重分类、
+    /// 替换等长文本/链接，或者在代码/表格尚未闭合时追加。逐种比较视图消费的输入。
+    func canReuseRendering(of old: HMNativeMarkdownItemLayout) -> Bool {
+        guard id == old.id, revealUnitID == old.revealUnitID, kind == old.kind, frame == old.frame,
+              textRect == old.textRect, lineSpacing == old.lineSpacing else { return false }
+        switch kind {
+        case .code:
+            guard codeLanguageLabel == old.codeLanguageLabel, codeTextOrigin == old.codeTextOrigin,
+                  codeScrollContentSize == old.codeScrollContentSize,
+                  rawCodeText.utf8.elementsEqual(old.rawCodeText.utf8) else { return false }
+        case .listItem:
+            guard markerText == old.markerText, markerSymbolName == old.markerSymbolName,
+                  markerFont == old.markerFont, markerColor == old.markerColor, markerRect == old.markerRect else { return false }
+        case .quote, .rule:
+            guard quoteBarRect == old.quoteBarRect else { return false }
+        case .table:
+            guard tableColumnWidths == old.tableColumnWidths, tableContentSize == old.tableContentSize,
+                  tableRows.count == old.tableRows.count else { return false }
+            for (row, previous) in zip(tableRows, old.tableRows) {
+                guard row.frame == previous.frame, row.showsRule == previous.showsRule,
+                      row.ruleRect == previous.ruleRect, row.attributedCells == previous.attributedCells else { return false }
+            }
+        case .prose: break
+        }
+        return attributed?.length == old.attributed?.length && attributed == old.attributed
+    }
+
     static func boundaries(for string: String) -> [Int] {
         var result: [Int] = [0]
-        result.reserveCapacity(string.count + 1)
+        // 避免为 reserveCapacity 先把整串 grapheme 再走一遍；也不按超长 emoji 的字节数无界预留。
+        result.reserveCapacity(min(string.utf8.count, 4096) + 1)
         var utf16 = 0
         for character in string {
             utf16 += character.utf16.count
@@ -573,11 +596,11 @@ final class HMNativeMarkdownDocumentLayout {
         self.itemIndexByRevealUnitID = indexMap
     }
 
-    /// 方案 B：已揭示前缀底部在文档坐标系中的高度（相对 document 顶部的 y）。
+    /// 已揭示前缀在文档坐标系中占用的高度（相对 document 顶部的 y）。
     /// - `nil`（已落定/未跟踪）= 全文底部 `size.height`；空字典 = 0；某 unit 缺 key（隐藏）= 前缀停在其上方。
     /// - 文本 unit 按已揭示 grapheme 数经 `utf16Length(forRevealedCharacters:)` 映射到 UTF-16，再用 `revealUnitByID`
-    ///   的 charCount 判断是否完成：完成取 item 底边 `frame.maxY`；部分完成取最后一个含已揭示字符的 line fragment
-    ///   底边（`frame.minY + textRect.minY + fragment.bottom`，自动含 quoteVertical / 段内偏移，不按字符比例估算）。
+    ///   的 charCount 判断是否完成；进入末行就计入底部内边距，避免 quote 等在最后一个字额外跳高。
+    ///   其余取 `frame.minY + textRect.minY + fragment.bottom`，不按字符比例估算。
     /// - 原子块（code/table/rule）出现即取整块底边 `frame.maxY`；同一行内逐字揭示返回值不变。结果 clamp 到 `[0, size.height]`。
     func revealedPrefixHeight(for state: [String: Int]?) -> CGFloat {
         guard let state else { return size.height }
@@ -596,15 +619,15 @@ final class HMNativeMarkdownDocumentLayout {
             }
             let charCount = revealUnitByID[unitID]?.charCount ?? max(0, item.utf16BoundaryOffsets.count - 1)
             let characters = min(max(0, value), charCount)
-            guard characters > 0 else { return clamped(bottom) }
+            // 已到达的零长度单元（如空列表项）已完成，不能挡住后续正文；非空单元的 0 仍不可见。
             if characters >= charCount {
                 bottom = item.frame.maxY
                 continue
             }
-            let revealedRange = NSRange(location: 0, length: item.utf16Length(forRevealedCharacters: characters))
-            guard let fragment = item.lineFragments.last(where: {
-                NSIntersectionRange($0.characterRange, revealedRange).length > 0
-            }) else { return clamped(bottom) }
+            guard characters > 0 else { return clamped(bottom) }
+            let end = item.utf16Length(forRevealedCharacters: characters)
+            guard let fragment = item.lastRevealedFragment(beforeUTF16: end) else { return clamped(bottom) }
+            if fragment.characterRange == item.lineFragments.last?.characterRange { return clamped(item.frame.maxY) }
             return clamped(item.frame.minY + item.textRect.minY + fragment.bottom)
         }
         return size.height
@@ -661,19 +684,17 @@ final class HMNativeMarkdownDocumentLayout {
                 }
             }
             let attr = combined.copy() as? NSAttributedString ?? NSAttributedString()
-            let measured = HMNativeTextMeasurer.measure(attributed: attr, width: safeWidth, lineSpacing: bodySpacing)
-            let charCount = attr.string.count
+            let measured = HMNativeTextMeasurer.revealLayout(attributed: attr, width: safeWidth, lineSpacing: bodySpacing)
+            let boundaries = HMNativeMarkdownItemLayout.boundaries(for: attr.string)
             let layout = HMNativeMarkdownItemLayout(
                 kind: .prose, id: id,
                 frame: CGRect(x: 0, y: 0, width: safeWidth, height: measured.height),
                 revealUnitID: id, attributed: attr,
-                textRect: CGRect(x: 0, y: 0, width: measured.width, height: measured.height),
+                textRect: CGRect(x: 0, y: 0, width: safeWidth, height: measured.height),
                 lineSpacing: bodySpacing,
-                utf16BoundaryOffsets: HMNativeMarkdownItemLayout.boundaries(for: attr.string),
-                lineFragments: HMNativeTextMeasurer.lineFragments(
-                    attributed: attr, width: measured.width, lineSpacing: bodySpacing))
+                utf16BoundaryOffsets: boundaries, lineFragments: measured.fragments)
             place(layout)
-            units.append(HMNativeMarkdownRevealUnit(id: id, isRevealable: true, charCount: charCount))
+            units.append(HMNativeMarkdownRevealUnit(id: id, isRevealable: true, charCount: boundaries.count - 1))
             pendingProse.removeAll(keepingCapacity: true)
         }
 
@@ -727,7 +748,7 @@ final class HMNativeMarkdownDocumentLayout {
                 let leadingInset = CGFloat(level) * HMNativeMarkdownStyle.listIndent
                 let textX = leadingInset + markerWidth + HMNativeMarkdownStyle.markerSpacing
                 let textWidth = max(1, safeWidth - textX)
-                let measured = HMNativeTextMeasurer.measure(attributed: content, width: textWidth, lineSpacing: bodySpacing)
+                let measured = HMNativeTextMeasurer.revealLayout(attributed: content, width: textWidth, lineSpacing: bodySpacing)
                 // 对齐 HStack(alignment: .firstTextBaseline)：marker 首基线对齐正文首基线。
                 let bodyFirstBaseline = max(markerFont.ascender, (UIFont.systemFont(ofSize: bodySize).ascender))
                 let markerBaselineShift = max(0, bodyFirstBaseline - markerFont.ascender)
@@ -744,10 +765,9 @@ final class HMNativeMarkdownDocumentLayout {
                     markerColor: markerColor,
                     markerRect: CGRect(x: leadingInset, y: markerBaselineShift,
                                        width: markerWidth, height: markerBoxH),
-                    lineFragments: HMNativeTextMeasurer.lineFragments(
-                        attributed: content, width: textWidth, lineSpacing: bodySpacing))
+                    lineFragments: measured.fragments)
                 rowLayouts.append(layout)
-                charCounts.append(content.string.count)
+                charCounts.append(layout.utf16BoundaryOffsets.count - 1)
             }
             // 同一 list 组内行与行间距是 listGap(8)（MarkdownView.swift:852），不是 paragraphGap(16)。
             for (idx, row) in rowLayouts.enumerated() {
@@ -776,7 +796,7 @@ final class HMNativeMarkdownDocumentLayout {
                 flushList()
                 let attr = HMNativeInlineCache.shared.attributed(source: content, fontSize: bodySize, role: .quote)
                 let textW = max(1, safeWidth - HMNativeMarkdownStyle.quoteLeading)
-                let measured = HMNativeTextMeasurer.measure(attributed: attr, width: textW, lineSpacing: bodySpacing)
+                let measured = HMNativeTextMeasurer.revealLayout(attributed: attr, width: textW, lineSpacing: bodySpacing)
                 let totalH = measured.height + HMNativeMarkdownStyle.quoteVertical * 2
                 let id = "quote-\(index)"
                 let layout = HMNativeMarkdownItemLayout(
@@ -789,10 +809,9 @@ final class HMNativeMarkdownDocumentLayout {
                     lineSpacing: bodySpacing,
                     utf16BoundaryOffsets: HMNativeMarkdownItemLayout.boundaries(for: attr.string),
                     quoteBarRect: CGRect(x: 0, y: 0, width: HMNativeMarkdownStyle.quoteBarWidth, height: totalH),
-                    lineFragments: HMNativeTextMeasurer.lineFragments(
-                        attributed: attr, width: textW, lineSpacing: bodySpacing))
+                    lineFragments: measured.fragments)
                 place(layout)
-                units.append(HMNativeMarkdownRevealUnit(id: id, isRevealable: true, charCount: attr.string.count))
+                units.append(HMNativeMarkdownRevealUnit(id: id, isRevealable: true, charCount: layout.utf16BoundaryOffsets.count - 1))
 
             case .code(let language, let content):
                 flushProse()

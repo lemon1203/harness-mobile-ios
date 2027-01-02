@@ -14,30 +14,118 @@ extension HMNativeTimelineTableController {
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
     }
 
-    // MARK: - 方案 B：reveal 前缀底部贴底 inset（只改 follow 目标 offset，不改行高/几何/applyReveal）
+    // MARK: - 流式正文：跟随物理表底。不能靠 offset 隐藏未揭示区（短会话会被夹紧，且移不动后续节）。
 
-    func effectiveBottomOffsetY(contentHeight: CGFloat, boundsHeight: CGFloat,
-                                insetTop: CGFloat, insetBottom: CGFloat) -> CGFloat {
-        min(bottomOffsetY(insetTop: insetTop) + revealFollowInset,
-            maxOffsetY(contentHeight: contentHeight, boundsHeight: boundsHeight,
-                       insetTop: insetTop, insetBottom: insetBottom))
+    typealias SectionFactory = (HMNativeRowSection.Payload, UUID?, @escaping (HMNativeRowAction) -> Void) -> UIView
+
+    /// 绑定到本表而非全局协调器；只在创建顶层正文容器时建立，随换行/复用一起释放。
+    var sectionViewFactory: SectionFactory? {
+        get { boundSectionFactory }
+        set {
+            guard let factory = newValue else { boundSectionFactory = nil; return }
+            boundSectionFactory = { [weak self] payload, id, action in
+                let view = factory(payload, id, action)
+                if case .markdown = payload, let id, let body = view as? HMNativeProjectedMarkdownView {
+                    body.committedReveal = { [weak self] in self?.replayReveal(for: id) }
+                }
+                return view
+            }
+        }
     }
 
-    /// 只存 inset 值（值变化时才经门控收口 offset，不直接 setContentOffset）；行高/applyReveal 均不受影响。
-    func setRevealFollowInset(_ value: CGFloat) {
-        let next = value.isFinite ? max(0, value) : 0
-        guard abs(revealFollowInset - next) > 0.0001 else { return }
-        revealFollowInset = next
-        pinRevealFollowIfNeeded()
+    /// 同行只改绘制；跨行/块连同 glyph 一起等待行高事务。只保留最后一帧（nil 也是有效期望值）。
+    func updateStreamingReveal(messageID: UUID, reveal: [String: Int]?) {
+        desiredRevealByMessage[messageID] = reveal
+        guard pendingStructural?.reason != .initial, pendingStructural?.reason != .sessionSwitch else { return }
+        let id = HMNativeRowID.message(messageID)
+        guard let index = geometry.index(of: id), rowHasMarkdownSection(rows[index]) else { return } // 首帧/折叠由行提交读取。
+        let layout = layouts[index]
+        if layout.revealHeightChange(for: reveal) != nil || !layout.containsRevealUnits(reveal) {
+            if pendingRevealRows.insert(id).inserted { scheduleFlush() }
+            return
+        }
+        // 同拍又退回已提交行时，取消旧的跨行请求；不必等停稳才显形。
+        commitReveal(for: rows[index])
+        applyReveal(messageID: messageID)
     }
 
-    /// 只在 following、非拖动/惯性/动画/跳转、无 pending、非内部更新时把 offset 写到 effective bottom。
-    /// pending 存在时由随后的几何事务 `targetOffsetAfterGeometryChange` 在同一提交里写目标 offset，避免先跳旧几何。
-    func pinRevealFollowIfNeeded() {
-        guard isViewLoaded, policy.mode == .following, !isUserScrolling,
-              activeAnimator == nil, jumpSession == nil, !isPerformingInternalUpdate,
-              pendingStructural == nil, pendingRowUpdates.isEmpty, pendingCommands.isEmpty else { return }
-        setOffsetRaw(currentClampOffset(currentBottomOffsetY()))
+    func commitReveal(for row: HMNativeRowModel) {
+        guard let id = row.messageUUID else { return }
+        revealByMessage[id] = desiredRevealByMessage[id]
+        pendingRevealRows.remove(row.id)
+    }
+
+    func pruneReveals() {
+        revealByMessage = revealByMessage.filter { geometry.index(of: .message($0.key)) != nil }
+        desiredRevealByMessage = desiredRevealByMessage.filter { geometry.index(of: .message($0.key)) != nil }
+        pendingRevealRows = pendingRevealRows.filter { geometry.index(of: $0) != nil }
+    }
+
+    func replayReveal(for id: UUID) -> [String: Int]? {
+        if let state = revealByMessage[id] { return state }
+        // teardown 清空两份快照后 UIKit 仍可能交付迟到的预取 cell。旧短投影绝不能把缺缓存当成全显。
+        if layoutsByID[.message(id)]?.isRevealProjection == true { return [:] }
+        return nil
+    }
+
+    /// 结构已刷新的行已同步消费；新 chunk 的预计算布局优先，剩余项只按 ID 取当前模型。
+    func mergePendingRevealRows() {
+        for id in pendingRevealRows where pendingRowUpdates[id] == nil {
+            guard let index = geometry.index(of: id) else { continue }
+            pendingRowUpdates[id] = PendingRowUpdate(row: rows[index], precomputed: layouts[index])
+        }
+        pendingRevealRows.removeAll(keepingCapacity: true)
+    }
+
+    /// 快照入队前的补丁已被 applyRows 清理；此后同 ID 的补丁更新，首帧也只提交最新模型一次。
+    /// 手势/跳转中放行的纯插入须保持存活行原高，不在通过高度检查后再混入内容变化。
+    func mergingRowUpdates(into pending: PendingStructuralUpdate) -> PendingStructuralUpdate {
+        guard canApplyRowUpdates() || pending.reason == .initial || pending.reason == .sessionSwitch else {
+            return preservingFrozenReveals(in: pending)
+        }
+        guard !pendingRowUpdates.isEmpty else { return pending }
+        var models = pending.rows
+        var precomputed = pending.precomputed
+        var refresh = pending.refresh
+        for (index, row) in pending.rows.enumerated() {
+            guard let patch = pendingRowUpdates.removeValue(forKey: row.id) else { continue }
+            models[index] = patch.row
+            precomputed[row.id] = patch.precomputed // 没有新预计算也必须移除旧布局。
+            refresh.insert(row.id)
+        }
+        return PendingStructuralUpdate(rows: models, reason: pending.reason, following: pending.following,
+                                       precomputed: precomputed, refresh: refresh)
+    }
+
+    /// 跳转/滚动放行的插入若夹带新 chunk，不能用旧游标配新正文。保留旧行，停稳时按最后补丁一起提交。
+    private func preservingFrozenReveals(in pending: PendingStructuralUpdate) -> PendingStructuralUpdate {
+        let frozen = pending.refresh.intersection(pendingRevealRows)
+        guard !frozen.isEmpty else { return pending }
+        var models = pending.rows
+        var precomputed = pending.precomputed
+        for (index, row) in pending.rows.enumerated() where frozen.contains(row.id) {
+            guard let old = geometry.index(of: row.id) else { continue }
+            if pendingRowUpdates[row.id] == nil {
+                pendingRowUpdates[row.id] = PendingRowUpdate(row: row, precomputed: precomputed[row.id])
+            }
+            models[index] = rows[old]
+            precomputed[row.id] = nil
+        }
+        return PendingStructuralUpdate(rows: models, reason: pending.reason, following: pending.following,
+                                       precomputed: precomputed, refresh: pending.refresh.subtracting(frozen))
+    }
+
+    /// UIKit 可提前创建 cell；离屏时错过的同一行进度（含落定的 nil）也须在实际显示前补齐。
+    func tableView(_ tableView: UITableView, willDisplay cell: UITableViewCell, forRowAt indexPath: IndexPath) {
+        guard let cell = cell as? HMNativeRowCell, rows.indices.contains(indexPath.row) else { return }
+        let row = rows[indexPath.row]
+        guard row.id == cell.representedRowID, let id = row.messageUUID else { return }
+        if cell.mountedLayout !== layouts[indexPath.row] {
+            configureCell(cell, at: indexPath.row) // 预取后离屏错过高度/正文事务：先换成已提交 frame。
+            return
+        }
+        guard rowHasMarkdownSection(row) else { return }
+        cell.applyReveal(replayReveal(for: id), sectionID: nil)
     }
 
     // MARK: - 策略 Metrics / 命令执行
@@ -61,8 +149,7 @@ extension HMNativeTimelineTableController {
             isJumping: jumpSession != nil,
             isInitialLanding: initialPinPending,
             prefetchArmed: policy.prefetchArmed,
-            now: Date().timeIntervalSinceReferenceDate,
-            followBottomOffsetY: currentBottomOffsetY()
+            now: Date().timeIntervalSinceReferenceDate
         )
     }
 
@@ -116,9 +203,26 @@ extension HMNativeTimelineTableController {
         DispatchQueue.main.async { callback?.didChangeScrolling(active) }
     }
 
-    func notifyJumpCompleted(id: UUID, atBottom: Bool) {
-        let callback = delegate
-        DispatchQueue.main.async { callback?.didCompleteJump(id: id, atBottom: atBottom) }
+    func notifyJumpCompleted(id: UUID, atBottom: Bool, aborted: Bool = false) {
+        let generation = jumpToken
+        DispatchQueue.main.async { [weak self] in
+            // 不同原始目标可能映射到同一个 user 锚；仅比 anchor 无法拒绝上一拍排队的完成事件。
+            guard let self, self.jumpToken == generation else { return }
+            if aborted { self.delegate?.didAbortJump(id: id) }
+            else { self.delegate?.didCompleteJump(id: id, atBottom: atBottom) }
+        }
+    }
+
+    /// 宿主换代：已排队的定位、目标等待以及已排队的回调一起作废，其它外部命令不丢。
+    func invalidateHostJump() {
+        jumpToken &+= 1
+        pendingCommands.removeAll { if case .jumpToMessage = $0 { return true }; return false }
+        if jumpSession != nil {
+            cancelPendingJumpSession(notify: false)
+            let commands = policy.noteJumpInterrupted()
+            executePolicyCommands(commands, allowPin: false)
+            scheduleFlush()
+        }
     }
 
     // MARK: - 对外命令（main.async 落地；不在视图更新/布局回调里做事）
@@ -162,7 +266,7 @@ extension HMNativeTimelineTableController {
         }
         pendingCommands = remaining
         for id in cancelledIDs {
-            notifyJumpCompleted(id: id, atBottom: false)
+            notifyJumpCompleted(id: id, atBottom: false, aborted: true)
         }
     }
 
@@ -193,6 +297,14 @@ extension HMNativeTimelineTableController {
                                        precomputed: layouts, refresh: [])
     }
 
+    /// 调用方已确认旧序列完整保序且行 ID 唯一。此时锚点仍在同一下标 ⇔ 所有插入都在锚点之后。
+    func decelerationInsertIsLayoutNeutral(newRows: [HMNativeRowModel]) -> Bool {
+        let anchor = readingAnchorRowIndex(in: geometry, offsetY: tableView.contentOffset.y,
+                                           boundsHeight: tableView.bounds.height, insetBottom: appliedInsetBottom)
+        guard let anchor else { return true }
+        return newRows.indices.contains(anchor) && newRows[anchor].id == geometry.items[anchor]
+    }
+
     /// 滚动中（拖动/惯性）只允许“纯插入且存活行高度不变”的结构更新：否则 applyStructural 会走
     /// reloadData（整体重建可见 cell），不仅掉帧，还可能让当前页在指下跳位。刷新集合里任何存活行
     /// 的高度变化（如历史错误栏变高、展开行变化）都留到停稳/空闲后再提交。
@@ -201,14 +313,12 @@ extension HMNativeTimelineTableController {
         let width = tableView.bounds.width
         guard width > 0.5, appliedViewportWidth > 0.5,
               abs(width - appliedViewportWidth) <= 0.5 else { return false }
-        let newRows = pending.rows
-        var newIndexByID: [HMNativeRowID: Int] = [:]
-        newIndexByID.reserveCapacity(newRows.count)
-        for (index, row) in newRows.enumerated() { newIndexByID[row.id] = index }
-        for id in pending.refresh {
-            guard let oldIndex = geometry.index(of: id), let newIndex = newIndexByID[id] else { continue }
-            let layout = makeRowLayout(for: newRows[newIndex], viewportWidth: width,
-                                       precomputed: pending.precomputed[id],
+        // 纯旧页通常只有新增行；不为此再分配整表 ID→index 字典。
+        guard pending.refresh.contains(where: { geometry.index(of: $0) != nil }) else { return true }
+        for row in pending.rows where pending.refresh.contains(row.id) {
+            guard let oldIndex = geometry.index(of: row.id) else { continue }
+            let layout = makeRowLayout(for: row, viewportWidth: width,
+                                       precomputed: pending.precomputed[row.id],
                                        force: true, allowCached: false)
             if abs(layout.rowHeight - geometry.heights[oldIndex]) > 0.5 { return false }
         }
@@ -332,7 +442,7 @@ extension HMNativeTimelineTableController {
         jumpToken &+= 1
         reportScrollingStateIfNeeded()
         if notify {
-            notifyJumpCompleted(id: session.targetID, atBottom: false)
+            notifyJumpCompleted(id: session.targetID, atBottom: false, aborted: true)
         }
     }
 
@@ -423,7 +533,9 @@ extension HMNativeTimelineTableController {
 
     /// 视图离场/桥接 teardown：取消进行中的跳转（回调 false）、程序化动画、排队跳转命令与初始贴底等待；保留 rows/待处理数据。
     func cancel() {
-        revealFollowInset = 0
+        pendingRevealRows.removeAll()
+        desiredRevealByMessage.removeAll()
+        revealByMessage.removeAll()
         cancelPrefetchPump()
         if jumpSession != nil {
             cancelPendingJumpSession(notify: true)
@@ -575,7 +687,7 @@ extension HMNativeTimelineTableController {
     func applyPullArmedPresentation(_ armed: Bool) {
         guard isViewLoaded, activeAnimator == nil, jumpSession == nil,
               pendingStructural == nil,
-              let idx = rows.firstIndex(where: { $0.id == .historyBar }),
+              let idx = geometry.index(of: .historyBar),
               layouts.indices.contains(idx), rows[idx].sections.count == 1,
               case .historyBar(let bar) = rows[idx].sections[0].payload,
               bar.mode == .transparentPlaceholder || bar.mode == .armed else { return }
@@ -648,6 +760,7 @@ extension HMNativeTimelineTableController {
     // MARK: - UIScrollViewDelegate
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        delegate?.didBeginUserDrag()
         clearInitialPinPending()
         // 拖动取消正在等待的跳转（目标未到）与排队中的跳转命令。
         if jumpSession != nil {

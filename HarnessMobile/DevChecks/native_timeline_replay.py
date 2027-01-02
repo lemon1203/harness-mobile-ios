@@ -14,6 +14,7 @@ import math
 import random
 import re
 import sys
+from bisect import bisect_left
 from pathlib import Path
 
 HERE = Path(__file__).resolve()
@@ -181,13 +182,11 @@ def compensated_offset(old_prefix: list[float], new_prefix: list[float],
 
 def mirror_tests() -> None:
     # 1) 基础数值镜像（固定向量）。
-    check(prefix_heights([10.0, 20.5, 0.0, 30.25]) == [0.0, 10.0, 30.5, 30.5, 60.75],
-          "mirror prefix sums")
+    check(prefix_heights([10.0, 20.5, 0.0, 30.25]) == [0.0, 10.0, 30.5, 30.5, 60.75], "mirror prefix sums")
     check(abs(screen_y(123.5, 852.0, 777.5) - 198.0) < 1e-12, "mirror screenY flipped vector")
     check(bottom_offset_y(0) == -1 and bottom_offset_y(98) == -99 and bottom_offset_y(100) == -101
           and bottom_offset_y(120) == -121 and bottom_offset_y(-5) == -1, "mirror bottomOffsetY vectors")
-    check(max_offset_y(200, 800, 120, 68) == -121 and max_offset_y(8000, 1000, 100, 80) == 7080,
-          "mirror maxOffsetY short/tall vectors")
+    check(max_offset_y(200, 800, 120, 68) == -121 and max_offset_y(8000, 1000, 100, 80) == 7080, "mirror maxOffsetY short/tall vectors")
     check(clamped_offset(-500, 8000, 1000, 100, 80) == -101
           and clamped_offset(9000, 8000, 1000, 100, 80) == 7080
           and clamped_offset(50, 200, 800, 120, 68) == -121, "mirror clampedOffset vectors")
@@ -209,14 +208,12 @@ def mirror_tests() -> None:
     new_screen_at_old = screen_y(before, 800.0, new_prefix[anchor_new + 1])
     old_policy = clamped_offset(before - (new_screen_at_old - old_screen), new_prefix[-1], 800.0, 98.0, 60.0)
     check(abs(after - old_policy) < 1e-9, "mirror anchor matches legacy anchorRestoredOffset")
-    check(abs(screen_y(after, 800.0, new_prefix[anchor_new + 1]) - old_screen) < 1e-9,
-          "mirror anchor keeps screen position when unclamped")
+    check(abs(screen_y(after, 800.0, new_prefix[anchor_new + 1]) - old_screen) < 1e-9, "mirror anchor keeps screen position when unclamped")
 
     # 3) 纯尾部 append：旧行前缀不变，浏览 offset 不变。
     appended_prefix = prefix_heights(old_heights + [10.0, 20.0])
     check(appended_prefix[: len(old_heights) + 1] == old_prefix, "mirror pure tail append leaves old prefixes unchanged")
-    check(compensated_offset(old_prefix, appended_prefix, 2, 2, before) == before,
-          "mirror pure tail append compensation is zero")
+    check(compensated_offset(old_prefix, appended_prefix, 2, 2, before) == before, "mirror pure tail append compensation is zero")
 
     # 4) 随机 200 组：非 clamp 锚点漂移 < 1e-9；clamp 与旧公式一致。
     rng = random.Random(0xC0FFEE)
@@ -259,8 +256,7 @@ def mirror_tests() -> None:
     check(nonclamped > 0 and clamped > 0 and nonclamped + clamped == 200,
           "mirror 200 random anchors (non-clamped drift < 1e-9)",
           f"nonclamped={nonclamped}, clamped={clamped}")
-    check(abs(math.ceil(16.0 + 10.2) - (16 + math.ceil(10.2))) < 1e-12,
-          "mirror integral topGap + content ceil formula")
+    check(abs(math.ceil(16.0 + 10.2) - (16 + math.ceil(10.2))) < 1e-12, "mirror integral topGap + content ceil formula")
 
 
 def history_mirror_tests() -> None:
@@ -332,68 +328,63 @@ def history_mirror_tests() -> None:
           "mirror tall bar uses message anchor, zero scroll correction during insert, tail delta only on settle")
 
 
-def plan_b_mirror_tests() -> None:
-    """build 147 方案 B（revealedPrefixHeight + effective bottom）与 10 屏预取的镜像与源码契约。
-    用 assert 挂在 main 的 try 块内，保持脚本 checks 计数恒为 130。"""
-    # 1) effective bottom 数值镜像：长内容钉在已揭示前缀底部（原全文底部屏幕位置），短内容被 maxOffset 夹住。
-    def effective_bottom(inset: float, content: float, bounds: float, it: float, ib: float) -> float:
-        return min(bottom_offset_y(it) + inset, max_offset_y(content, bounds, it, ib))
-
-    eff = effective_bottom(1200, 8000, 1000, 100, 80)
-    assert eff == 1099.0
-    # screenY = offset + H - P；P_revealed = P_docBottom + inset ⇒ 已揭示底部屏幕位置与钉全文底一致。
-    assert abs(screen_y(eff, 1000, 9000 + 1200) - screen_y(bottom_offset_y(100), 1000, 9000)) < 1e-9
-    assert effective_bottom(300, 200, 800, 120, 68) == -121  # 短内容 maxOffset=bottom → 不越过贴底
-
-    # 2) Policy distanceFromBottom：followBottomOffsetY 缺省 None 保持 141 旧行为，非 None 参与距底。
-    def distance_m(offset: float, inset_top: float, follow_bottom: float | None) -> float:
-        return offset - (follow_bottom if follow_bottom is not None else bottom_offset_y(inset_top))
-
-    assert distance_m(224, 100, None) == 325 and distance_m(-76, 100, None) == 25
-    assert distance_m(224, 100, 199) == 25 and distance_m(199, 100, 199) == 0
-
-    # 3) revealedPrefixHeight 规则镜像（synthetic items）：nil=全文、空=0、行粒度、缺 key 停、atomic 整块、clamp。
+def reveal_projection_tests() -> None:
+    """全文布局固定，只有已显示的行进入表。反例：旧内容 100 + 正文 600，首行 20，B 仍空 519pt。"""
+    base = bottom_offset_y(100)
+    for full, shown, gap in ((240, 0, 240), (600, 20, 519), (2600, 20, 519)):
+        target = base + full - shown
+        assert target - clamped_offset(target, 100 + full, 800, 100, 60) == gap
+    for history in (0, 100, 500, 8000):
+        for full in (60, 240, 600, 2600):
+            for trailer in (0, 36, 36 + 340):  # footer/过程，另有独立 status 40
+                for visible in (0, 20, 40, full):
+                    content = prefix_heights([40, 12 + full + trailer - (full - visible), history])
+                    assert clamped_offset(base, content[-1], 800, 100, 60) == base
+                    top = screen_y(base, 800, content[2]) + 12
+                    assert top + visible + trailer == screen_y(base, 800, content[1])
+                    assert screen_y(base, 800, content[3]) == 800 + base - history - 52 - trailer - visible
+                    if history == 8000:
+                        old = prefix_heights([40, 12 + trailer, history])
+                        offset = compensated_offset(old, content, 2, 2, 350)
+                        assert screen_y(offset, 800, content[3]) == screen_y(350, 800, old[3])
+    # 前缀镜像：nil=全文、空=0、行粒度、缺 key 停、atomic 整块、clamp。
     # item = (unitID, atomic, frameMinY, frameMaxY, textMinY, [(charStart, charEnd, bottomInText), ...], charCount, utf16s)
     def prefix_mirror(size_h: float, items: list[tuple], state: dict[str, int] | None) -> float:
-        if state is None:
-            return size_h
-        if not state:
-            return 0.0
+        if state is None: return size_h
+        if not state: return 0.0
         bottom = 0.0
         for uid, atomic, min_y, max_y, text_y, lines, char_count, utf16s in items:
-            if uid not in state:
-                return min(size_h, max(0.0, bottom))
-            val = state[uid]
-            if atomic:
+            if uid not in state: break
+            chars = min(max(0, state[uid]), char_count)
+            if atomic or chars >= char_count:
                 bottom = max_y
                 continue
-            chars = min(max(0, val), char_count)
-            if chars <= 0:
-                return min(size_h, max(0.0, bottom))
-            if chars >= char_count:
-                bottom = max_y
-                continue
-            u16 = utf16s[chars]
-            hit = [ln for ln in lines if ln[0] < u16 and ln[1] > 0]
-            if not hit:
-                return min(size_h, max(0.0, bottom))
-            return min(size_h, max(0.0, min_y + text_y + hit[-1][2]))
-        return size_h
+            if chars <= 0: break
+            n = bisect_left(lines, utf16s[chars], key=lambda line: line[0])
+            if n: bottom = max_y if n == len(lines) else min_y + text_y + lines[n - 1][2]
+            break
+        else: return size_h
+        return min(size_h, max(0.0, bottom))
 
     synth = [
         ("p0", False, 0.0, 60.0, 0.0, [(0, 5, 25.0), (5, 12, 50.0), (12, 18, 60.0)], 18, list(range(19))),
         ("c1", True, 76.0, 180.0, 0.0, [], 0, [0]),
-        ("q2", False, 196.0, 250.0, 4.0, [(0, 6, 20.0)], 6, list(range(7))),
+        ("q2", False, 196.0, 250.0, 4.0, [(0, 3, 20.0), (3, 6, 46.0)], 6, list(range(7))),
     ]
     assert prefix_mirror(250, synth, None) == 250 and prefix_mirror(250, synth, {}) == 0
     assert prefix_mirror(250, synth, {"p0": 1}) == 25 and prefix_mirror(250, synth, {"p0": 5}) == 25
     assert prefix_mirror(250, synth, {"p0": 6}) == 50  # 同行不同字不变，跨行才变
     assert prefix_mirror(250, synth, {"p0": 18, "c1": 0}) == 180  # atomic 值 0 即整块
     assert prefix_mirror(250, synth, {"p0": 18, "c1": 0, "q2": 2}) == 196 + 4 + 20  # quote textMinY 偏移
+    assert prefix_mirror(250, synth, {"p0": 18, "c1": 0, "q2": 4}) == 250  # 末行已含下内边距
     assert prefix_mirror(250, synth, {"p0": 18, "q2": 6}) == 60  # 缺 key 隐藏，不跨空洞
     assert prefix_mirror(250, synth, {"p0": 99}) == 60 and prefix_mirror(250, synth, {"p0": -3}) == 0
+    starts = [i * 7 + i // 5 for i in range(4096)]
+    for start in starts[::7]:
+        for end in (start, start + 1):
+            assert bisect_left(starts, end) == sum(s < end for s in starts), (start, end)
 
-    # 4) 源码契约（mask 注释/字符串后）：applyReveal 不写 offset；setRevealFollowInset 只存值；行高/几何未改。
+    # 源码契约：逐字只绘制；跨行只排 ID，经既有门控、行事务与锚点提交。
     def bodies_of(name: str) -> dict[str, str]:
         return {h.partition("(")[0].strip(): " ".join(b.split())
                 for h, b, _ in function_bodies(mask_swift(read(HM / name)))}
@@ -404,42 +395,59 @@ def plan_b_mirror_tests() -> None:
     md = bodies_of("HMNativeMarkdownLayout.swift")
     pol_raw = mask_swift(read(HM / "HMChatTimelinePolicy.swift"))
 
-    ar = ctrl.get("applyReveal", "")
-    assert ar and not any(t in ar for t in ("setContentOffset", "setOffsetRaw", "contentOffset =", "layoutIfNeeded")), ar
-    sri = scr.get("setRevealFollowInset", "")
-    assert sri and not any(t in sri for t in ("setContentOffset", "setOffsetRaw", "contentOffset")), sri
-    pr = scr.get("pinRevealFollowIfNeeded", "")
-    for tok in ("policy.mode == .following", "!isUserScrolling", "activeAnimator == nil", "jumpSession == nil",
-                "pendingStructural == nil", "pendingRowUpdates.isEmpty", "!isPerformingInternalUpdate",
-                "setOffsetRaw(currentClampOffset(currentBottomOffsetY()))"):
-        assert tok in pr, f"pinRevealFollowIfNeeded missing {tok}"
-    assert "effectiveBottomOffsetY" in ctrl.get("currentBottomOffsetY", "")
-    assert "effectiveBottomOffsetY" in ctrl.get("targetOffsetAfterGeometryChange", "")
-    assert "effectiveBottomOffsetY" in ctrl.get("applyRequestedInsets", "") and "currentBottomOffsetY()" in ctrl.get("applyRequestedInsets", "")
-    assert "followBottomOffsetY: currentBottomOffsetY()" in scr.get("makeMetrics", "")
+    row = bodies_of("HMNativeRowModel.swift")
+    ar, tick = ctrl["applyReveal"], scr["updateStreamingReveal"]
+    assert not any(t in ar + tick for t in ("setContentOffset", "setOffsetRaw", "layoutIfNeeded", "beginUpdates", "reloadData", "updateRows("))
+    assert "scheduleFlush()" not in ar and 0 < tick.index("revealHeightChange(") < tick.index("pendingRevealRows.insert(id)") < tick.index("scheduleFlush()")
+    assert "pendingRowUpdates[id] == nil" in scr["mergePendingRevealRows"] and "precomputed: layouts[index]" in scr["mergePendingRevealRows"]
+    flush = ctrl["flushPending"]
+    assert flush.index("applyStructural(mergingRowUpdates(into: pending)") < flush.index("if canApplyRowUpdates(), !pendingRevealRows.isEmpty") < flush.index("applyRowUpdates(updates,")
+    assert all(t in scr["mergingRowUpdates"] for t in ("canApplyRowUpdates()", "pendingRowUpdates.removeValue(forKey: row.id)",
+            "models[index] = patch.row", "precomputed[row.id] = patch.precomputed", "refresh.insert(row.id)"))
+    assert "pendingRowUpdates.removeAll" not in ctrl["applyStructural"] and "pendingRowUpdates.removeAll()" in ctrl["applyRows"]
+    assert "projectingReveal(revealByMessage[messageID])" in ctrl["makeRowLayout"]
+    assert all("makeRowLayout(for: row" in ctrl[k] for k in ("applyStructural", "applyRowUpdates"))
+    assert "ceil(doc.revealedPrefixHeight(for: state))" in row["revealHeightChange"]
+    assert all(t in row["projectingReveal"] for t in ("fullLayout ?? self", "rect.origin.y -= hidden", "rowHeight: full.rowHeight - hidden"))
+    views = mask_swift(read(HM / "HMNativeMarkdownBlockViews.swift"))
+    assert "revealManager.invalidateDisplay(forCharacterRange: changed)" in views and "clipsToBounds = true" in views
 
     rph = md.get("revealedPrefixHeight", "")
-    for tok in ("revealedPrefixHeight", "utf16Length(forRevealedCharacters: characters)",
-                "revealUnitByID", "item.lineFragments", "item.textRect.minY", "item.frame.maxY"):
-        assert tok in rph or tok in mask_swift(read(HM / "HMNativeMarkdownLayout.swift")), f"revealedPrefixHeight missing {tok}"
-    lf = mask_swift(read(HM / "HMNativeMarkdownLayout.swift"))
-    assert "usesFontLeading = true" in lf and "lineFragmentPadding = 0" in lf and "HMNativeTextMeasurer.lineFragments" in lf
+    for tok in ("utf16Length(forRevealedCharacters: characters)", "revealUnitByID", "item.lastRevealedFragment(beforeUTF16: end)",
+                "item.textRect.minY", "item.frame.maxY"):
+        assert tok in rph, f"revealedPrefixHeight missing {tok}"
+    search, measure = md["lastRevealedFragment"], md["layout"]
+    assert "while low < high" in search and "lineFragments[mid].characterRange.location < end" in search and ".last(where:" not in rph
+    assert measure.count("ensureLayout(") == 1 and "manager.usedRect" in measure and "manager.characterRange" in measure
+    assert "usesFontLeading = true" in measure and "lineFragmentPadding = 0" in measure and "collectFragments: true" in md["revealLayout"]
+    assert md["make"].count("HMNativeTextMeasurer.revealLayout(") == 3 and "width: safeWidth, height: measured.height" in md["flushProse"]
+    assert "width: measured.width" not in md["flushProse"] and "frame: item.textRect" in mask_swift(read(HM / "HMNativeMarkdownBlockViews.swift"))
 
     rb = host.get("performRebuild", "")
-    i_sup = rb.find("suppressRevealFollowInset = true")
-    i_tail = rb.find("setTailMessage(")
-    i_sync = rb.find("revealCoordinator.updateMessage(")
-    i_unsup = rb.find("suppressRevealFollowInset = false")
-    i_submit = max(rb.rfind("listController.applyRows("), rb.rfind("listController.updateRows("))
-    i_refresh = rb.rfind("refreshRevealFollowInset(")
-    assert -1 < i_sup < i_tail < i_sync < i_unsup < i_submit < i_refresh, (i_sup, i_tail, i_sync, i_unsup, i_submit, i_refresh)
-    assert "revealedPrefixHeight(for: state)" in host.get("refreshRevealFollowInset", "")
-    assert "onRevealUpdate" in mask_swift(read(HM / "HMNativeTimelineHostViewController.swift"))
+    assert 0 < rb.index("setTailMessage(") < rb.index("revealCoordinator.updateMessage(") < rb.index("listController.applyRows(")
+    assert "listController.updateStreamingReveal(" in host["viewDidLoad"] and "revealByMessage[messageID] == nil" in rb
+    env = bodies_of("HMNativeStoreRowAdapter.swift")["makeEnvironment"]
+    assert all(t in env for t in ("planKey.isSending", "builder.snapshot.lastMessageID", "builder.snapshot.lastAssistantID"))
+    mapper = bodies_of("HMNativeTimelineModelMapper.swift")
+    assert all(t in mapper["isStreamingAssistant"] for t in ("isSending", "message.sourceSeq == nil", "message.id == lastAssistantID", "message.id == lastMessageID"))
+    assert "richMessage.isStreaming" not in mapper["richAssistantSections"] and "env.isStreamingAssistant(message)" in mapper["legacyCoreSections"]
+    assert all(".markdown(doc, isStreaming: isStreamingMessage)" in mapper[k] and "revealSettled ?? !isStreamingMessage" in mapper[k] for k in ("legacyCoreSections", "richAssistantSections"))
+    plan = mask_swift(read(HM / "ChatView+NativeTimeline.swift"))
+    assert "chronologicalItems.append(.runningStatus)" in plan and ".liveActivity" not in plan
+    resume = bodies_of("HMNativeRevealCoordinator.swift")
+    assert "parkStreamingTail()" in resume["attachSession"] and "clearEntries()" in resume["attachSession"]
+    assert all(t in resume["takeParkedTail"] for t in ("$0.scope == scope", "parked.messageID == messageID", "oldTurn != turn"))
+    assert "initialReveals: revealCoordinator.activeStates" in rb and "revealByMessage.removeAll" not in ctrl["applyStructural"]
+    assert "geometryChanged ? HMNativeTimelineGeometry" in ctrl["applyRowUpdates"] and " : oldGeo" in ctrl["applyRowUpdates"]
+    jump = host["startJumpFlow"]
+    assert 0 <= jump.find("Task {") < jump.find("self.isJumpValid(") < jump.find("startInput.onJumpBegan()") < jump.find("submittedJumpAnchor = anchor")
+    assert "self.jumpToken == generation" in scr["notifyJumpCompleted"] and "submittedJumpAnchor == id" in host["didCompleteJump"]
+    assert "delegate?.didBeginUserDrag()" in scr["scrollViewWillBeginDragging"] and "cancelJumpPump(notifyBinding: true)" in host["didBeginUserDrag"]
 
     assert "static let prefetchLookaheadScreens: CGFloat = 10" in pol_raw
-    assert "var followBottomOffsetY: CGFloat? = nil" in pol_raw
-    assert "m.followBottomOffsetY ?? bottomOffsetY(insetTop: m.insetTop)" in " ".join(pol_raw.split())
-    # 固定高度 / 无自动尺寸 / 无行高公式改动。
+    assert "followBottomOffsetY" not in pol_raw and "effectiveBottomOffsetY" not in scr
+    assert "bottomOffsetY(insetTop: appliedInsetTop)" in ctrl["currentBottomOffsetY"]
+    # 全文测量原件不变。
     assert "return doc.size" in mask_swift(read(HM / "HMNativeRowModel.swift")) and "case .markdown(let doc, _):" in mask_swift(read(HM / "HMNativeRowModel.swift"))
 
 
@@ -449,7 +457,7 @@ def main() -> int:
     try:
         mirror_tests()
         history_mirror_tests()
-        plan_b_mirror_tests()
+        reveal_projection_tests()
     except AssertionError as exc:
         check(False, "numpy-free geometry mirror", str(exc))
 
@@ -541,10 +549,8 @@ def main() -> int:
         if extra not in target_names and (HM / extra).is_file():
             target_names.append(extra)
     checked_targets = [n for n in target_names if (HM / n).is_file()]
-    check(len(checked_targets) >= 3, "view/rowcell/controller files available for audit",
-          f"checked={checked_targets}")
-    forbidden = ["import SwiftUI", "UIHostingConfiguration", "automaticDimension",
-                 "preferredLayoutAttributesFitting"]
+    check(len(checked_targets) >= 3, "view/rowcell/controller files available for audit", f"checked={checked_targets}")
+    forbidden = ["import SwiftUI", "UIHostingConfiguration", "automaticDimension", "preferredLayoutAttributesFitting"]
     for name in checked_targets:
         text = code_of(name)
         if name in SWIFTUI_ALLOWLIST:
@@ -671,8 +677,7 @@ def main() -> int:
     # sectionViewUpdater 注入：controller 暴露同名属性，configureCell 在 cell.configure 前透传，并保留 reveal 回放。
     updater_sig = ("var sectionViewUpdater: ((UIView, HMNativeRowSection.Payload, UUID?, CGSize, "
                    "@escaping (HMNativeRowAction) -> Void) -> Bool)?")
-    check(updater_sig in flat_controller,
-          "controller exposes sectionViewUpdater injection")
+    check(updater_sig in flat_controller, "controller exposes sectionViewUpdater injection")
     flat_ds = re.sub(r"\s+", " ", data_source)
     upd_idx = flat_ds.find("cell.sectionViewUpdater = sectionViewUpdater")
     cfg_idx = flat_ds.find("cell.configure(layout: layout")
@@ -691,7 +696,7 @@ def main() -> int:
           f"calls={len(layout_calls)}")
     check("abs(precomputed.fontScale - fontScale) <= 0.0001" in flat_controller
           and "abs(cached.fontScale - fontScale) <= 0.0001" in flat_controller
-          and "abs(pre.fontScale - fontScale) <= 0.0001" in flat_controller,
+          and "makeRowLayout(for: row, viewportWidth: width, precomputed: update.precomputed" in flat_controller,
           "precomputed/layoutsByID hits validate fontScale")
 
     def case_segment(body: str, label: str) -> str:
@@ -884,7 +889,9 @@ def main() -> int:
     check(
         "canManualLoadOlder" in policy_raw
         and "canManualLoadOlder: hasMoreHistory" in scrolling_raw
-        and "listController.reportHistoryLoadOutcome(addedRows: addedRows && pending.loaded," in finish
+        and "let progress = HistoryLoadContext.policyProgress(progressed: pending.progressed, addedRows: addedRows," in finish
+        and "deferred: pending.deferredByStoreBusy || input.isOlderHistoryStoreBusy())" in finish
+        and "listController.reportHistoryLoadOutcome(addedRows: progress," in finish
         and "hasError: !reason.isEmpty, hasMore: hasMore" in finish
         and "policy.notePrefetchCompleted(addedRows: addedRows, hasError: hasError, hasMore: hasMore" in report
         and "guard policy.canAutoPrefetch else { return }" in report and "!addedRows" not in report
@@ -897,8 +904,8 @@ def main() -> int:
         and "!historyRequestBlocked" in load and "!input.jumpIsLoadingOlder()" in load
         and "delegate?.historyRequestBlocked != true" in scroll_funcs.get("makeMetrics", "")
         and "listController.cancelPrefetchPump()" in load and "listController.cancelPrefetchPump()" in reset
-        and "cancelPrefetchPump()" in scroll_funcs.get("prepareForSessionReset", "") and "revealFollowInset = 0" not in scroll_funcs.get("prepareForSessionReset", "") and "revealFollowInset = 0" in scroll_funcs.get("cancel", "")
-        and "cancelPrefetchPump()" in scroll_funcs.get("cancel", "") and 0 < table_funcs.get("applyRows", "").find("if reason == .initial || reason == .sessionSwitch { revealFollowInset = 0 }") < table_funcs.get("applyRows", "").find("pendingStructural =") and "async" not in table_funcs.get("applyRows", ""),
+        and "cancelPrefetchPump()" in scroll_funcs["prepareForSessionReset"] and "pendingRevealRows.removeAll()" in scroll_funcs["cancel"]
+        and "cancelPrefetchPump()" in scroll_funcs["cancel"] and 0 < table_funcs["applyRows"].find("pendingRevealRows.removeAll() desiredRevealByMessage = initialReveals") < table_funcs["applyRows"].find("pendingStructural = PendingStructuralUpdate") and "async" not in table_funcs["applyRows"],
         "host single flight covers commit and deep jump, session reset and teardown cancel queued prefetch",
     )
     check(
@@ -936,15 +943,15 @@ def main() -> int:
         and "if !manual { historySpinnerDelay = Task" in load and ".milliseconds(250)" in load
         and "historySpinnerDelay?.cancel()" in reset and "self.historySpinnerDelay?.cancel()" in load
         and "oldBar.mode == .transparentPlaceholder" in rebuild and "bar.mode == .loading" in rebuild
-        and "nextCache[.historyBar] = previous" in rebuild,
+        and "bundle.cache[.historyBar] = previous" in rebuild and "bundle.changedIndices.removeLast()" in rebuild,
         "idle history is transparent, only automatic loading debounces its spinner and retains the placeholder token",
     )
     check(
         "let messageIDsBefore: Set<HMNativeRowID>" in host_masked
-        and "let visibleMessageIDs = Set(bundle.models.compactMap { $0.messageUUID != nil ? $0.id : nil })" in rebuild
-        and "let oldestMessageID = bundle.models.last(where: { $0.messageUUID != nil })?.id" in rebuild
-        and "lastBuiltMessageIDs = visibleMessageIDs" in rebuild
-        and "lastBuiltOldestMessageID = oldestMessageID" in rebuild
+        and "!bundle.models.elementsEqual(listController.geometry.items, by: { $0.id == $1 })" in rebuild
+        and "if structureChanged || firstBuild || sessionChanged || listController.pendingStructural != nil" in rebuild
+        and "lastBuiltMessageIDs = Set(bundle.models.lazy.compactMap { $0.messageUUID != nil ? $0.id : nil })" in rebuild
+        and "lastBuiltOldestMessageID = bundle.models.last(where: { $0.messageUUID != nil })?.id" in rebuild
         and 0 <= load.find("let oldestBefore = lastBuiltOldestMessageID")
         < load.find("let messageIDsBefore = lastBuiltMessageIDs") < load.find("await input.loadOlderPageAsync")
         < load.find("self.currentHistoryTarget(oldestBefore: oldestBefore, messageIDsBefore: messageIDsBefore)")
@@ -980,9 +987,9 @@ def main() -> int:
         "already committed pages finish immediately and deferred commits have no polling or three-second unlock",
     )
     check(
-        "newIDs != previousIDs || listController.pendingStructural != nil" in rebuild
+        "else if structureChanged || listController.pendingStructural != nil" in rebuild
         and "else if let pending = pendingHistoryOutcome, let target = pending.targetOldest," in rebuild
-        and "!visibleMessageIDs.contains(target)," in rebuild
+        and "!lastBuiltMessageIDs.contains(target)," in rebuild
         and "!listController.rows.contains(where: { $0.id == target })" in rebuild
         and "if let replacement = currentHistoryTarget(oldestBefore: pending.oldestBefore," in rebuild
         and "pendingHistoryOutcome?.targetOldest = replacement" in rebuild
@@ -1008,15 +1015,15 @@ def main() -> int:
     )
     check(
         "func clearCachedReveal(messageID: UUID)" in controller_raw
-        and "listController.clearCachedReveal(messageID: messageID)" in host_code
-        and "revealCoordinator.revealState(for: messageID) == nil" in host_code,
+        and "let state = revealCoordinator.updateMessage(" in rebuild
+        and "if state == nil { listController.clearCachedReveal(messageID: messageID) }" in rebuild,
         "settled/untracked messages clear stale partial reveal caches (no permanently hidden old content)",
     )
     check(
-        "revealSettledByID[messageID] = afterSettled" in rebuild
-        and "if beforeSettled != nil && beforeSettled != afterSettled { settledDeltaIDs.append(messageID) }" in rebuild
-        and rebuild.count("settledDeltaIDs.append(") == 1
-        and "for id in settledDeltaIDs" in rebuild and "input.makeSingleRow(" in rebuild,
+        "revealSettled = revealSettledByID[mid] ?? !isStreamingMessage" in code_of("HMNativeStoreRowAdapter.swift")
+        and "for index in bundle.changedIndices" in rebuild and "token.revealSettled = afterSettled" in rebuild
+        and 0 < rebuild.find("if token.revealSettled != afterSettled") < rebuild.find("input.makeSingleRow(")
+        and rebuild.count("input.makeSingleRow(") == 1 and "changedLayouts[row.id] = pair.layout" in rebuild,
         "new historical messages skip redundant settle patches while existing transitions still rebuild one row",
     )
     system_raw = read(HM / "HMNativeRowSystemViews.swift")
@@ -1104,7 +1111,7 @@ def main() -> int:
         "drag/deceleration history inserts are rejected if any surviving refreshed row changes height (no reloadData while scrolling)",
     )
     check(
-        "let frozenTopGap = rowCache[.message(id)]?.model.topGap" in host_code
+        "let frozenTopGap = rowCache[.message(messageID)]?.model.topGap" in rebuild
         and "let topGap = frozenTopGap ?? plan.topGaps[.message(messageID)] ?? 0" in bridge_raw
         and "refresh: existing.refresh.union(mergedRefreshRowIDs).union(Set(precomputedLayouts.keys))" in controller_raw
         and "refresh: mergedRefreshRowIDs.union(Set(precomputedLayouts.keys))" in controller_raw,
@@ -1119,7 +1126,7 @@ def main() -> int:
         < apply_rows.find("pendingStructural = PendingStructuralUpdate(")
         and "let supersededIDs = incomingIDs.intersection(pendingRowUpdates.keys)" in apply_rows
         and "refreshRowIDs.union(supersededIDs)" in apply_rows
-        and 0 <= apply_rows.find("for id in supersededIDs { mergedPrecomputed.removeValue(forKey: id) }")
+        and 0 <= apply_rows.find("existing.precomputed.filter { reason != .reloadAll && incomingIDs.contains($0.key) && !mergedRefreshRowIDs.contains($0.key) }")
         < apply_rows.find("for (id, layout) in precomputedLayouts")
         and "pendingRowUpdates = pendingRowUpdates.filter { newGeo.index(of: $0.key) != nil }" in table_funcs.get("applyStructural", ""),
         "structural enqueue evicts older covered patches and stale layouts while later patches survive until flush",
@@ -1139,9 +1146,11 @@ def main() -> int:
     )
     check(
         "deferredByStoreBusy: Bool" in host_masked
-        and "let busyAtReturn = input.isOlderHistoryStoreBusy()" in load
+        and "let receipt = HistoryLoadContext.Receipt()" in load
+        and "HistoryLoadContext.$receipt.withValue(receipt)" in load
+        and "let busyAtReturn = input.isOlderHistoryStoreBusy() || receipt.deferred" in load
         and "deferredByStoreBusy: busyAtReturn" in load
-        and "if !addedRows, !pending.loaded, reason.isEmpty," in finish
+        and "let progress = HistoryLoadContext.policyProgress(progressed: pending.progressed, addedRows: addedRows," in finish
         and "pending.deferredByStoreBusy || input.isOlderHistoryStoreBusy()" in finish
         and "listController.cancelPrefetchPump()" in finish
         and "listController.schedulePrefetchPumpIfNeeded(after: 0.25)" in finish,

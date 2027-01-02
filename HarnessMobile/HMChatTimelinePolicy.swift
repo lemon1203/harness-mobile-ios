@@ -40,8 +40,6 @@ struct HMChatScrollPolicy: Equatable, Sendable {
         var isInitialLanding: Bool
         var prefetchArmed: Bool
         var now: TimeInterval
-        /// 原生方案 B 的当前 effective bottom（已揭示前缀贴底 offset）；nil 保持 141 fallback 的 bottomOffsetY 行为。
-        var followBottomOffsetY: CGFloat? = nil
 
         init(offsetY: CGFloat = 0,
              contentHeight: CGFloat = 0,
@@ -56,8 +54,7 @@ struct HMChatScrollPolicy: Equatable, Sendable {
              isJumping: Bool = false,
              isInitialLanding: Bool = false,
              prefetchArmed: Bool = false,
-             now: TimeInterval = 0,
-             followBottomOffsetY: CGFloat? = nil) {
+             now: TimeInterval = 0) {
             self.offsetY = offsetY
             self.contentHeight = contentHeight
             self.boundsHeight = boundsHeight
@@ -72,7 +69,6 @@ struct HMChatScrollPolicy: Equatable, Sendable {
             self.isInitialLanding = isInitialLanding
             self.prefetchArmed = prefetchArmed
             self.now = now
-            self.followBottomOffsetY = followBottomOffsetY
         }
     }
 
@@ -401,7 +397,7 @@ struct HMChatScrollPolicy: Equatable, Sendable {
     }
 
     static func distanceFromBottom(_ m: Metrics) -> CGFloat {
-        m.offsetY - (m.followBottomOffsetY ?? bottomOffsetY(insetTop: m.insetTop))
+        distanceFromBottom(offsetY: m.offsetY, insetTop: m.insetTop)
     }
 
     static func isAtBottom(offsetY: CGFloat, insetTop: CGFloat, threshold: CGFloat = HMChatScrollPolicy.bottomThreshold) -> Bool {

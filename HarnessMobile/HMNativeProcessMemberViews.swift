@@ -8,12 +8,11 @@ import UIKit
 // HMNativeProcessMemberView 只把 HMNativeStepBodyView 放在 x=24 一次，内部绝不再叠加缩进。
 // 本文件只 import Foundation/UIKit。
 
-// MARK: - 3a) 重试行（复刻 OfficialRetryRowView；倒计时文字由 controller 经 updateLiveText 驱动）
+// MARK: - 3a) 重试行（复刻 OfficialRetryRowView；标题和倒计时取自 mapper 生成的行模型）
 
 final class HMNativeRetryRowView: UIView {
-    var fontScale: CGFloat = 1 {
-        didSet { if oldValue != fontScale { applyModel() } }
-    }
+    var fontScale: CGFloat = 1
+    private var appliedScale: CGFloat = 0
 
     private var model: HMNativeRetryModel?
     private var action: ((HMNativeRowAction) -> Void)?
@@ -47,22 +46,14 @@ final class HMNativeRetryRowView: UIView {
     }
 
     func configure(_ model: HMNativeRetryModel, action: @escaping (HMNativeRowAction) -> Void) {
+        // 行重新配置时，只有标题或倒计时变化不需要重建详情。
+        let detailsChanged = self.model?.expanded != model.expanded || appliedScale != fontScale
+            || self.model?.delayDetail != model.delayDetail || self.model?.failureDetail != model.failureDetail
+            || self.model?.degradationNote != model.degradationNote
         self.model = model
         self.action = action
-        applyModel()
-    }
-
-    /// controller 共享 timer 驱动：只更新标题/倒计时 suffix，不重建详情（结构高度不变）。
-    func updateLiveText(title: String, suffix: String?) {
-        guard let current = model else { return }
-        let updated = HMNativeRetryModel(retryID: current.retryID, title: title,
-                                         collapsedSuffix: suffix, iconAsset: current.iconAsset,
-                                         isRetrying: current.isRetrying, isFailed: current.isFailed,
-                                         expanded: current.expanded, needsLiveClock: current.needsLiveClock,
-                                         nextRefreshAt: current.nextRefreshAt, delayDetail: current.delayDetail,
-                                         failureDetail: current.failureDetail, degradationNote: current.degradationNote)
-        model = updated
-        applyModel()
+        appliedScale = fontScale
+        applyModel(rebuildDetails: detailsChanged)
     }
 
     func prepareForReuse() {
@@ -71,19 +62,11 @@ final class HMNativeRetryRowView: UIView {
         shimmer.prepareForReuse()
         spinner.stopAnimating()
         suffixLabel.attributedText = nil
-        for label in detailLabels { label.attributedText = nil }
+        for label in detailLabels { label.removeFromSuperview() }
         detailLabels.removeAll()
     }
 
-    private func applyModel() {
-        guard let model else { return }
-        if let named = HMNativeProcessIcon.templateImage(model.iconAsset) {
-            iconView.image = named
-            iconView.tintColor = model.isFailed ? HMNativePalette.danger : HMNativePalette.textSecondary
-            iconView.isHidden = false
-        } else {
-            iconView.isHidden = true
-        }
+    private func applyHeaderText(_ model: HMNativeRetryModel) {
         shimmer.configure(text: model.title,
                           font: .systemFont(ofSize: 14 * fontScale, weight: .medium),
                           color: HMNativePalette.textSecondary,
@@ -96,6 +79,15 @@ final class HMNativeRetryRowView: UIView {
         } else {
             suffixLabel.attributedText = nil
         }
+        headerControl.accessibilityLabel = model.title + (model.collapsedSuffix ?? "")
+    }
+
+    private func applyModel(rebuildDetails: Bool) {
+        guard let model else { return }
+        iconView.image = HMNativeProcessIcon.templateImage(model.iconAsset)
+        iconView.tintColor = model.isFailed ? HMNativePalette.danger : HMNativePalette.textSecondary
+        iconView.isHidden = iconView.image == nil
+        applyHeaderText(model)
         if model.isRetrying {
             spinner.startAnimating()
         } else {
@@ -103,12 +95,10 @@ final class HMNativeRetryRowView: UIView {
         }
         chevron.update(expanded: model.expanded, size: 12 * fontScale, motion: .vertical, animated: false)
         headerControl.isAccessibilityElement = true
-        headerControl.accessibilityLabel = model.title + (model.collapsedSuffix ?? "")
         headerControl.accessibilityValue = model.expanded ? "已展开" : "已折叠"
         headerControl.accessibilityHint = model.expanded ? "收起重试详情" : "展开重试详情"
         headerControl.accessibilityTraits = .button
-        rebuildDetailLabels(model)
-        if bounds.width > 1 { refreshDetailFrameCache(width: bounds.width) }
+        if rebuildDetails { rebuildDetailLabels(model) }
         setNeedsLayout()
     }
 
@@ -203,9 +193,8 @@ final class HMNativeRetryRowView: UIView {
 // MARK: - 3b) 轮次通知行（复刻 OfficialTurnNoticeRow）
 
 final class HMNativeNoticeRowView: UIView {
-    var fontScale: CGFloat = 1 {
-        didSet { if oldValue != fontScale { applyModel() } }
-    }
+    var fontScale: CGFloat = 1
+    private var appliedScale: CGFloat = 0
 
     private var model: HMNativeNoticeModel?
     private let dotView = UIView()
@@ -226,13 +215,16 @@ final class HMNativeNoticeRowView: UIView {
     }
 
     func configure(_ model: HMNativeNoticeModel) {
+        if let old = self.model, appliedScale == fontScale, old.kind == model.kind,
+           old.title == model.title, old.detail == model.detail, old.code == model.code { return }
         self.model = model
+        appliedScale = fontScale
         applyModel()
     }
 
     func prepareForReuse() {
         model = nil
-        for label in textLabels { label.attributedText = nil }
+        for label in textLabels { label.removeFromSuperview() }
         textLabels.removeAll()
         accessibilityLabel = nil
     }
@@ -280,7 +272,6 @@ final class HMNativeNoticeRowView: UIView {
             ]))
         }
         accessibilityLabel = combined
-        if bounds.width > 1 { refreshNoticeFrameCache(width: bounds.width) }
         setNeedsLayout()
     }
 
@@ -376,6 +367,7 @@ final class HMNativeStepBodyView: UIView {
         self.action = action
         clearBlockSubviews()
         spinner.stopAnimating()
+        if kind == .markdown && body.kind != .markdown { markdownContainer.prepareForReuse() }
         markdownContainer.isHidden = true
         kind = body.kind
         switch body.kind {
@@ -500,6 +492,8 @@ final class HMNativeStepBodyView: UIView {
         actionButtons.append(buttonLabel)
         let control = HMNativeActionControl(frame: frame)
         control.onAction = { [weak self] in self?.action?(rowAction) }
+        control.isAccessibilityElement = true
+        buttonLabel.isAccessibilityElement = false
         control.accessibilityLabel = accessibilityLabel
         control.accessibilityTraits = .button
         addSubview(control)
@@ -518,18 +512,14 @@ final class HMNativeStepBodyView: UIView {
         default:
             break
         }
-        // 层级：card 背景 → 文本/按钮 → tap 控件。
-        for card in blockCards { sendSubviewToBack(card) }
-        for control in tapControls { bringSubviewToFront(control) }
+        // 各块互不重叠；构建时已按卡片、文本、按钮、控件顺序插入，无需在布局期重排层级。
     }
 }
 
 // MARK: - 3d) 过程成员行（思考/工具/上下文）
 
 final class HMNativeProcessMemberView: UIView {
-    var fontScale: CGFloat = 1 {
-        didSet { if oldValue != fontScale { applyModel() } }
-    }
+    private var fontScale: CGFloat = 1
 
     private var model: HMNativeProcessMemberModel?
     private var rowMessageID: UUID?
@@ -539,7 +529,7 @@ final class HMNativeProcessMemberView: UIView {
     private let shimmer = HMNativeShimmerView()
     private let spinner = UIActivityIndicatorView(style: .medium)
     private let chevron = HMNativeChevronView()
-    private let bodyView = HMNativeStepBodyView(frame: .zero)
+    private var bodyView: HMNativeStepBodyView?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -551,7 +541,6 @@ final class HMNativeProcessMemberView: UIView {
         headerControl.addSubview(shimmer)
         headerControl.addSubview(spinner)
         headerControl.addSubview(chevron)
-        addSubview(bodyView)
         headerControl.onAction = { [weak self] in self?.handleTap() }
     }
 
@@ -575,12 +564,37 @@ final class HMNativeProcessMemberView: UIView {
     }
 
     func configure(_ model: HMNativeProcessMemberModel,
+                   fontScale: CGFloat,
                    rowMessageID: UUID? = nil,
                    action: @escaping (HMNativeRowAction) -> Void) {
+        let previous = self.model
+        let sameMember = previous?.id == model.id && previous?.turn == model.turn
+            && previous?.kind == model.kind && self.rowMessageID == rowMessageID
+        let sameHeader = sameMember && self.fontScale == fontScale && previous?.title == model.title
+            && previous?.iconAsset == model.iconAsset && previous?.isRunning == model.isRunning
+            && previous?.phase == model.phase && previous?.canExpand == model.canExpand
+            && previous?.expanded == model.expanded && previous?.accessibilityLabel == model.accessibilityLabel
+        self.fontScale = fontScale
         self.model = model
         self.rowMessageID = rowMessageID
         self.action = action
-        applyModel()
+        if !sameHeader { applyHeader(model) }
+        if !sameMember || previous?.expanded != model.expanded || !Self.matches(previous?.body, model.body) {
+            applyBody(model)
+        }
+    }
+
+    /// 不能只比较高度：流式同高换字、加载变错误和截断按钮变化均需刷新。
+    private static func matches(_ old: HMNativeStepBodyLayout?, _ next: HMNativeStepBodyLayout) -> Bool {
+        guard let old, old.kind == next.kind, old.size == next.size,
+              old.markdown === next.markdown, old.textBlocks.count == next.textBlocks.count else { return false }
+        return zip(old.textBlocks, next.textBlocks).allSatisfy { pair in
+            let (a, b) = pair
+            return a.frame == b.frame && a.bodyFrame == b.bodyFrame && a.titleFrame == b.titleFrame
+                && a.title == b.title && a.lineLimit == b.lineLimit && a.hasCardBackground == b.hasCardBackground
+                && a.showsFullOutputButton == b.showsFullOutputButton && a.isDetailErrorRetry == b.isDetailErrorRetry
+                && a.titleAttributed == b.titleAttributed && (a.attributed === b.attributed || a.attributed.isEqual(to: b.attributed))
+        }
     }
 
     func prepareForReuse() {
@@ -589,14 +603,14 @@ final class HMNativeProcessMemberView: UIView {
         action = nil
         shimmer.prepareForReuse()
         spinner.stopAnimating()
-        bodyView.prepareForReuse()
+        bodyView?.removeFromSuperview()
+        bodyView = nil
         headerControl.isAccessibilityElement = false
         headerControl.accessibilityLabel = nil
         headerControl.isUserInteractionEnabled = false
     }
 
-    private func applyModel() {
-        guard let model else { return }
+    private func applyHeader(_ model: HMNativeProcessMemberModel) {
         if let named = HMNativeProcessIcon.templateImage(model.iconAsset) {
             iconView.image = named
             iconView.tintColor = iconTint(for: model)
@@ -630,16 +644,22 @@ final class HMNativeProcessMemberView: UIView {
         }
         let interactive = model.canExpand && model.kind != .context
         headerControl.isUserInteractionEnabled = interactive
-        headerControl.isAccessibilityElement = interactive
-        if interactive {
-            headerControl.accessibilityLabel = model.accessibilityLabel
-            headerControl.accessibilityValue = model.expanded ? "已展开" : "已折叠"
-            headerControl.accessibilityHint = model.expanded ? "收起详情" : "展开详情"
-            headerControl.accessibilityTraits = .button
-        }
+        headerControl.isAccessibilityElement = true
+        headerControl.accessibilityLabel = model.accessibilityLabel
+        headerControl.accessibilityValue = interactive ? (model.expanded ? "已展开" : "已折叠") : nil
+        headerControl.accessibilityHint = interactive ? (model.expanded ? "收起详情" : "展开详情") : nil
+        headerControl.accessibilityTraits = interactive ? .button : .staticText
+        setNeedsLayout()
+    }
+
+    private func applyBody(_ model: HMNativeProcessMemberModel) {
         // 正文：仅 expanded 时展示（骨架契约）；member 缩进只在这一处加（body 容器 x=24）。
         if model.expanded, Self.bodyExtra(model.body) > 0 {
-            bodyView.isHidden = false
+            let bodyView = self.bodyView ?? HMNativeStepBodyView(frame: .zero)
+            if self.bodyView == nil {
+                self.bodyView = bodyView
+                addSubview(bodyView)
+            }
             // 思考正文内的链接/代码复制走宿主注入的链接策略与复制反馈（HMNativeSectionViewFactory 环境），
             // 不绕过 linkOpenMode 直接 UIApplication.open / 无反馈写粘贴板。
             bodyView.onOpenLink = { url in HMNativeSectionViewFactory.openLink(url) }
@@ -649,8 +669,8 @@ final class HMNativeProcessMemberView: UIView {
                 self?.action?(rowAction)
             }
         } else {
-            bodyView.isHidden = true
-            bodyView.prepareForReuse()
+            bodyView?.removeFromSuperview()
+            bodyView = nil
         }
         setNeedsLayout()
     }
@@ -694,9 +714,7 @@ final class HMNativeProcessMemberView: UIView {
         let titleX: CGFloat = iconView.isHidden ? 0 : iconSide + HMNativeProcessVisual.rowTitleSpacing
         shimmer.frame = CGRect(x: titleX, y: 0, width: max(1, trailingX - 8 - titleX),
                                height: HMNativeProcessVisual.rowHeight)
-        if bodyView.isHidden {
-            bodyView.frame = .zero
-        } else if let model, model.expanded {
+        if let bodyView, let model, model.expanded {
             // 正文容器：x=24（成员缩进，全链路只加这一次），y=36+4；
             // 高度 = extra - 首个 4pt 间距（loading/error/markdown 无尾部间距，toolSections 保留尾部 4pt padding）。
             let extra = Self.bodyExtra(model.body)
@@ -710,10 +728,9 @@ final class HMNativeProcessMemberView: UIView {
 
 // MARK: - 3e) 过程组卡片（复刻 OfficialProcessGroupView + OfficialGroupBody）
 
-final class HMNativeProcessGroupView: UIView {
-    var fontScale: CGFloat = 1 {
-        didSet { if oldValue != fontScale { applyModel() } }
-    }
+final class HMNativeProcessGroupView: UIView, UIScrollViewDelegate {
+    var fontScale: CGFloat = 1
+    private var appliedScale: CGFloat = 0
 
     private var model: HMNativeProcessGroupModel?
     private var rowMessageID: UUID?
@@ -725,7 +742,13 @@ final class HMNativeProcessGroupView: UIView {
     private let cardView = UIView()
     private let membersScroll = UIScrollView()
     private let membersContent = UIView()
-    private var memberViews: [HMNativeProcessMemberView] = []
+    private var memberViews: [Int: HMNativeProcessMemberView] = [:]
+    private var memberFrames: [CGRect] = []
+    private var mountedRange = 0..<0
+    private var mountedForAccessibility = false
+    private var membersNeedUpdate = false
+    private var layingOutMembers = false
+    private var resetOffset = false
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -738,6 +761,12 @@ final class HMNativeProcessGroupView: UIView {
         membersScroll.showsVerticalScrollIndicator = false
         membersScroll.isDirectionalLockEnabled = true
         membersScroll.alwaysBounceVertical = false
+        membersScroll.delegate = self
+        for name in [UIAccessibility.voiceOverStatusDidChangeNotification,
+                     UIAccessibility.switchControlStatusDidChangeNotification] {
+            NotificationCenter.default.addObserver(self, selector: #selector(accessibilityModeChanged(_:)),
+                                                   name: name, object: nil)
+        }
         addSubview(headerControl)
         headerControl.addSubview(headerIcon)
         headerControl.addSubview(headerShimmer)
@@ -750,24 +779,6 @@ final class HMNativeProcessGroupView: UIView {
 
     required init?(coder: NSCoder) {
         fatalError("HMNativeProcessGroupView 不支持 xib/storyboard")
-    }
-
-    // 与 HMNativeRowHeightCalculator.flowItemSize(.group) 同一公式。
-    static func contentHeight(for group: HMNativeProcessGroupModel) -> CGFloat {
-        var h: CGFloat = group.showsHeader ? HMNativeProcessVisual.rowHeight : 0
-        guard bodyIsVisible(group) else { return h }
-        if group.showsHeader { h += 8 }
-        let contentH = membersContentHeight(for: group)
-        return h + clampInnerHeight(for: group, contentHeight: contentH) + 16
-    }
-
-    static func membersContentHeight(for group: HMNativeProcessGroupModel) -> CGFloat {
-        var contentH: CGFloat = 0
-        for (idx, member) in group.members.enumerated() {
-            if idx > 0 { contentH += HMNativeProcessVisual.memberSpacing }
-            contentH += HMNativeProcessMemberView.contentHeight(for: member)
-        }
-        return contentH
     }
 
     private static func clampInnerHeight(for group: HMNativeProcessGroupModel, contentHeight: CGFloat) -> CGFloat {
@@ -783,10 +794,19 @@ final class HMNativeProcessGroupView: UIView {
     func configure(_ model: HMNativeProcessGroupModel,
                    rowMessageID: UUID? = nil,
                    action: @escaping (HMNativeRowAction) -> Void) {
+        if self.model?.id != model.id || self.rowMessageID != rowMessageID { resetOffset = true }
+        let old = self.model
+        let updateHeader = old?.showsHeader != model.showsHeader || old?.headerTitle != model.headerTitle
+            || old?.iconAsset != model.iconAsset || old?.running != model.running
+            || old?.expanded != model.expanded || appliedScale != fontScale
         self.model = model
         self.rowMessageID = rowMessageID
         self.action = action
-        applyModel()
+        appliedScale = fontScale
+        if updateHeader { applyHeader(model) }
+        cardView.isHidden = !Self.bodyIsVisible(model)
+        if cardView.isHidden { clearMembers() } else { prepareMemberFrames(model) }
+        setNeedsLayout()
     }
 
     func prepareForReuse() {
@@ -794,15 +814,12 @@ final class HMNativeProcessGroupView: UIView {
         rowMessageID = nil
         action = nil
         headerShimmer.prepareForReuse()
-        for member in memberViews { member.prepareForReuse() }
-        for member in memberViews { member.removeFromSuperview() }
-        memberViews.removeAll()
+        clearMembers()
         headerControl.isAccessibilityElement = false
         headerControl.accessibilityLabel = nil
     }
 
-    private func applyModel() {
-        guard let model else { return }
+    private func applyHeader(_ model: HMNativeProcessGroupModel) {
         headerControl.isHidden = !model.showsHeader
         if model.showsHeader {
             if let named = HMNativeProcessIcon.templateImage(model.iconAsset) {
@@ -824,34 +841,93 @@ final class HMNativeProcessGroupView: UIView {
             headerControl.accessibilityHint = model.expanded ? "收起步骤" : "展开步骤"
             headerControl.accessibilityTraits = .button
         } else {
+            headerShimmer.prepareForReuse()
             headerControl.isAccessibilityElement = false
             headerControl.accessibilityLabel = nil
         }
-        cardView.isHidden = !Self.bodyIsVisible(model)
-        rebuildMembers(model)
-        setNeedsLayout()
     }
 
-    private func rebuildMembers(_ model: HMNativeProcessGroupModel) {
-        for member in memberViews { member.removeFromSuperview() }
+    private func clearMembers() {
+        membersContent.accessibilityElements = nil
+        mountedForAccessibility = false
+        for member in memberViews.values { member.removeFromSuperview() }
         memberViews.removeAll()
-        guard Self.bodyIsVisible(model) else { return }
-        let memberWidth = max(1, bounds.width - HMNativeProcessVisual.cardPaddingH * 2)
+        memberFrames.removeAll()
+        mountedRange = 0..<0
+        membersNeedUpdate = false
+        resetOffset = true
+    }
+
+    // 高度由 mapper/行模型给定；只在配置时按同一公式累加一次，滚动及宽度更新不再遍历全部成员。
+    private func prepareMemberFrames(_ model: HMNativeProcessGroupModel) {
+        membersNeedUpdate = true
+        memberFrames.removeAll(keepingCapacity: true)
+        memberFrames.reserveCapacity(model.members.count)
         var y: CGFloat = 0
-        for (idx, memberModel) in model.members.enumerated() {
+        for memberModel in model.members {
             let height = HMNativeProcessMemberView.contentHeight(for: memberModel)
-            let member = HMNativeProcessMemberView(frame: CGRect(x: 0, y: y, width: memberWidth, height: height))
-            member.fontScale = fontScale
-            member.configure(memberModel, rowMessageID: rowMessageID) { [weak self] rowAction in
-                self?.action?(rowAction)
-            }
-            membersContent.addSubview(member)
-            memberViews.append(member)
-            y += height
-            if idx < model.members.count - 1 { y += HMNativeProcessVisual.memberSpacing }
+            memberFrames.append(CGRect(x: 0, y: y, width: 0, height: height))
+            y += height + HMNativeProcessVisual.memberSpacing
         }
-        membersContent.frame = CGRect(x: 0, y: 0, width: memberWidth, height: max(0, y))
-        membersScroll.contentSize = membersContent.frame.size
+    }
+
+    @objc private func accessibilityModeChanged(_ notification: Notification) { setNeedsLayout() }
+
+    private func visibleMemberRange() -> Range<Int> {
+        guard membersScroll.isScrollEnabled else { return memberFrames.indices }
+        let buffer = 2 * HMNativeProcessVisual.rowHeight
+        let viewport = membersScroll.bounds.insetBy(dx: 0, dy: -buffer)
+        var start = 0, end = memberFrames.count
+        while start < end {
+            let mid = start + (end - start) / 2
+            if memberFrames[mid].maxY <= viewport.minY { start = mid + 1 } else { end = mid }
+        }
+        while end < memberFrames.count, memberFrames[end].minY < viewport.maxY { end += 1 }
+        return start..<end
+    }
+
+    private func updateMountedMembers(_ model: HMNativeProcessGroupModel, layout: Bool) {
+        let assistive = UIAccessibility.isVoiceOverRunning || UIAccessibility.isSwitchControlRunning
+        let range = assistive ? model.members.indices : visibleMemberRange()
+        let mountsChanged = range != mountedRange || assistive != mountedForAccessibility
+        guard layout || mountsChanged else { return }
+        var recycled: [HMNativeProcessMemberView] = []
+        for index in mountedRange where !range.contains(index) {
+            if let member = memberViews.removeValue(forKey: index) {
+                member.removeFromSuperview()
+                recycled.append(member)
+            }
+        }
+        for index in range {
+            var frame = memberFrames[index]
+            frame.size.width = membersContent.bounds.width
+            let existing = memberViews[index]
+            let member = existing ?? recycled.popLast() ?? HMNativeProcessMemberView(frame: frame)
+            if existing == nil {
+                memberViews[index] = member
+                membersContent.insertSubview(member, at: index - range.lowerBound)
+            }
+            if member.frame != frame { member.frame = frame }
+            if existing == nil || membersNeedUpdate {
+                member.configure(model.members[index], fontScale: fontScale, rowMessageID: rowMessageID) { [weak self] in
+                    self?.action?($0)
+                }
+            }
+        }
+        // 成员视图是包含标题和正文的容器。按模型索引指定遍历顺序，不依赖回收后的 subviews 顺序。
+        if mountsChanged && (assistive || mountedForAccessibility) {
+            membersContent.accessibilityElements = assistive ? range.compactMap { memberViews[$0] } : nil
+        }
+        mountedForAccessibility = assistive
+        mountedRange = range
+        membersNeedUpdate = false
+    }
+
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        guard !layingOutMembers, !membersNeedUpdate, !cardView.isHidden, let model else { return }
+        layingOutMembers = true
+        defer { layingOutMembers = false }
+        updateMountedMembers(model, layout: false)
     }
 
     private func handleHeaderTap() {
@@ -881,7 +957,9 @@ final class HMNativeProcessGroupView: UIView {
         let bodyVisible = Self.bodyIsVisible(model)
         cardView.isHidden = !bodyVisible
         guard bodyVisible else { return }
-        let contentH = Self.membersContentHeight(for: model)
+        layingOutMembers = true
+        defer { layingOutMembers = false }
+        let contentH = memberFrames.last?.maxY ?? 0
         let clampedInner = Self.clampInnerHeight(for: model, contentHeight: contentH)
         let cardY = model.showsHeader ? headerHeight + 8 : 0
         cardView.frame = CGRect(x: 0, y: cardY, width: width, height: clampedInner + 16)
@@ -891,16 +969,17 @@ final class HMNativeProcessGroupView: UIView {
                                      y: HMNativeProcessVisual.cardPaddingV,
                                      width: memberWidth,
                                      height: clampedInner)
-        membersScroll.isHidden = false
-        membersScroll.isScrollEnabled = useScroll
-        membersContent.frame = CGRect(x: 0, y: 0, width: memberWidth, height: max(0, contentH))
-        membersScroll.contentSize = CGSize(width: memberWidth, height: max(0, contentH))
-        // 成员 frames 按 rebuildMembers 固定公式重排（宽度变化时保持同公式）。
-        var y: CGFloat = 0
-        for (idx, member) in memberViews.enumerated() {
-            member.frame = CGRect(x: 0, y: y, width: memberWidth, height: member.frame.height)
-            y += member.frame.height
-            if idx < memberViews.count - 1 { y += HMNativeProcessVisual.memberSpacing }
+        if membersScroll.isScrollEnabled != useScroll { membersScroll.isScrollEnabled = useScroll }
+        let contentSize = CGSize(width: memberWidth, height: contentH)
+        if membersContent.frame.size != contentSize { membersContent.frame = CGRect(origin: .zero, size: contentSize) }
+        if membersScroll.contentSize != contentSize { membersScroll.contentSize = contentSize }
+        if resetOffset || !useScroll {
+            if membersScroll.contentOffset != .zero { membersScroll.contentOffset = .zero }
+            resetOffset = false
+        } else if !membersScroll.isDragging && !membersScroll.isDecelerating,
+                  membersScroll.contentOffset.y > contentH - clampedInner {
+            membersScroll.contentOffset = CGPoint(x: 0, y: contentH - clampedInner)
         }
+        updateMountedMembers(model, layout: true)
     }
 }

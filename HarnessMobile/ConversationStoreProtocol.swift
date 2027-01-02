@@ -106,6 +106,8 @@ protocol ConversationStoreProtocol: ObservableObject {
 
     var currentDraftKey: String { get }
     func draftText(for key: String) -> String
+    /// 只在外部替换正文时换代，键盘连续编辑（含 marked text）保持同一代。
+    func draftInputGeneration(for key: String) -> UInt64
     func draftImages(for key: String) -> [PendingImageAttachment]
     func draftFiles(for key: String) -> [PendingFileAttachment]
 
@@ -137,7 +139,9 @@ protocol ConversationStoreProtocol: ObservableObject {
 
     // MARK: - 草稿命令
 
+    /// 程序填入（欢迎页、斜杠命令等）与当前原生输入控件的编辑必须分开。
     func setDraftText(_ text: String, for key: String?)
+    func editDraftText(_ text: String, for key: String)
     func appendDraftImages(_ images: [PendingImageAttachment], for key: String?)
     func removeDraftImage(id: UUID, for key: String?)
     func appendDraftFiles(_ files: [PendingFileAttachment], for key: String?)
@@ -167,6 +171,7 @@ protocol ConversationStoreProtocol: ObservableObject {
 
     // MARK: - 历史 / 预设 / 模型 / 团队命令
 
+    /// true 表示分页取得进展（抓到页、游标前进或历史项变化），不保证新增可见行；到头看 hasMoreHistory，忙、取消或无进展返回 false。
     func loadOlderHistory() async -> Bool
     func refreshAgentPresets() async
     func refreshSlashCommands() async

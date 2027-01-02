@@ -41,10 +41,11 @@ final class HMNativeTableControllerTests: XCTestCase {
 
     /// 创建 390×844 的测试窗口并把控制器挂为 rootViewController；等首轮布局落定（table bounds = 390×844）。
     private func makeAttachedController(
+        tableView: HMNativeFlippedTableView? = nil,
         file: StaticString = #filePath, line: UInt = #line
     ) -> (window: UIWindow, controller: HMNativeTimelineTableController) {
         let window = UIWindow(frame: CGRect(origin: .zero, size: viewportSize))
-        let controller = HMNativeTimelineTableController()
+        let controller = HMNativeTimelineTableController(tableView: tableView)
         window.rootViewController = controller
         window.isHidden = false
         window.makeKeyAndVisible()
@@ -288,6 +289,7 @@ final class HMNativeTableControllerTests: XCTestCase {
         }
         XCTAssertEqual(metadataText(in: controller.rows[0]), "alpha")
         let heightBefore = controller.geometry.height(at: 0)
+        let ledgerBefore = controller.geometry
 
         let updated = metadataRow("row-0", text: "omega")
         controller.updateRows([updated], changedRowIDs: Set([updated.id]))
@@ -298,6 +300,8 @@ final class HMNativeTableControllerTests: XCTestCase {
         XCTAssertEqual(controller.geometry.height(at: 0), heightBefore, accuracy: 0.5,
                        "同宽单行文案变更不应改变行高（A 类：仅内容变化）")
         XCTAssertEqual(controller.heightsOnlyInPlaceUpdateCount, 0, "等高内容更新不应进入高度事务")
+        XCTAssertEqual(controller.geometry, ledgerBefore)
+        XCTAssertTrue(controller.layoutsByID[updated.id] === controller.layouts[0])
         XCTAssertEqual(controller.heightsOnlyFallbackCount, 0)
         XCTAssertEqual(table.rectForRow(at: indexPath).height, heightBefore, accuracy: 0.5)
 
@@ -497,6 +501,400 @@ final class HMNativeTableControllerTests: XCTestCase {
             XCTAssertNil(oldView.superview, "若 cell 实例被 reloadData 复用，旧 section 视图必须已被移除")
         }
         XCTAssertEqual(table.rectForRow(at: indexPath).height, controller.geometry.height(at: 0), accuracy: 0.5)
+        verifyFirstRevealAndJumpDelivery(controller)
+    }
+
+    @MainActor
+    private final class JumpProbe: HMNativeTimelineTableControllerDelegate {
+        var drags = 0
+        var completed: [UUID] = []
+        var aborted: [UUID] = []
+        func didBeginUserDrag() { drags += 1 }
+        func didCompleteJump(id: UUID, atBottom: Bool) { completed.append(id) }
+        func didAbortJump(id: UUID) { aborted.append(id) }
+    }
+
+    private func verifyFirstRevealAndJumpDelivery(_ controller: HMNativeTimelineTableController) {
+        let message = UUID()
+        let oldMessage = UUID()
+        let doc = HMNativeMarkdownDocumentLayout.make(blocks: [.paragraph("abcdefg")], width: 358, scale: 1)
+        let row = HMNativeRowModel(id: .message(message), role: .assistant, topGap: 0,
+                                   sections: [.init(id: "markdown", payload: .markdown(doc, isStreaming: true))])
+        var received: [Int] = []
+        controller.revealApplier = { _, _, state in received.append(state?["prose-0"] ?? -1) }
+        controller.updateStreamingReveal(messageID: oldMessage, reveal: ["prose-0": 5])
+        controller.applyRows([row], reason: .sessionSwitch, following: true, initialReveals: [message: ["prose-0": 2]])
+        XCTAssertNil(controller.desiredRevealByMessage[oldMessage])
+        XCTAssertNil(controller.revealByMessage[message])
+        XCTAssertEqual(controller.desiredRevealByMessage[message]?["prose-0"], 2)
+        controller.updateStreamingReveal(messageID: message, reveal: ["prose-0": 3]) // 排队期间又进了一帧
+        settle(controller)
+        XCTAssertEqual(received.first, 3, "首个 dequeue 不得显示全文或回放入队时的旧游标")
+        XCTAssertEqual(controller.revealByMessage[message]?["prose-0"], 3)
+        let probe = JumpProbe()
+        controller.delegate = probe
+        controller.dismissKeyboardOnDrag = false
+        controller.notifyJumpCompleted(id: message, atBottom: true)
+        controller.invalidateHostJump()
+        controller.notifyJumpCompleted(id: message, atBottom: false)
+        pumpRunLoop(turns: 2)
+        XCTAssertEqual(probe.completed, [message], "新旧请求映射到同一锚点也不能收到旧的异步完成事件")
+        controller.executeExternalCommand(.jumpToMessage(oldMessage))
+        controller.scrollViewWillBeginDragging(controller.tableView)
+        pumpRunLoop(turns: 2)
+        XCTAssertEqual(probe.drags, 1)
+        XCTAssertEqual(probe.aborted, [oldMessage])
+        XCTAssertEqual(probe.completed, [message])
+        XCTAssertNil(controller.jumpSession)
+        controller.delegate = nil
+        installProjectionProbes(controller)
+        verifyStreamingProjection(controller)
+    }
+
+    /// unhosted target 不含顶层视图工厂。使用生产的前缀裁剪和 TextKit manager，记录每次真实 cell 回放。
+    private final class ProjectedBody: UIView, HMNativeProjectedMarkdownView {
+        var committedReveal: (() -> [String: Int]?)?
+        var document: HMNativeMarkdownDocumentLayout?
+        var applied: [String: Int]?
+        let manager = HMNativeRevealLayoutManager()
+        var changes = 0
+
+        func applyReveal(_ reveal: [String: Int]?) {
+            guard let document, let first = document.items.first else { return XCTFail("缺正文") }
+            XCTAssertLessThanOrEqual(ceil(document.revealedPrefixHeight(for: reveal)), bounds.height,
+                                     "显形时容器必须已能容纳整个前缀")
+            if applied != reveal { changes += 1 }
+            applied = reveal
+            var prefix = HMNativeMarkdownRevealPrefix(reveal)
+            manager.revealedUTF16Length = prefix.glyphClip(for: first) ?? 0
+        }
+    }
+
+    private func installProjectionProbes(_ controller: HMNativeTimelineTableController) {
+        controller.sectionViewFactory = { payload, _, _ in
+            guard case .markdown(let doc, _) = payload else { return UIView() }
+            let view = ProjectedBody(frame: CGRect(origin: .zero, size: doc.size))
+            view.clipsToBounds = true
+            view.document = doc
+            return view
+        }
+        controller.sectionViewUpdater = { view, payload, _, _, _ in
+            if case .markdown(let doc, _) = payload { (view as? ProjectedBody)?.document = doc }
+            return true
+        }
+        controller.revealApplier = { view, _, state in (view as? ProjectedBody)?.applyReveal(state) }
+    }
+
+    /// 实际 flipped 表：首帧只有少量旧内容，收到超过一屏的正文。旧的 offset 方案会把旧行直接推到顶部。
+    private func verifyStreamingProjection(_ controller: HMNativeTimelineTableController) {
+        let table = controller.tableView
+        let width = table.bounds.width
+        let id = UUID()
+        let status = HMNativeRowModel(id: .runningStatus, role: .chrome, topGap: 8, sections: [
+            .init(id: "running", payload: .runningStatus(.init(startedAt: nil, active: true, showsDivider: true, scale: 1)))
+        ])
+        let old = turnHeaderRow("previous")
+        let body = String(repeating: "中", count: 1000)
+        let docWidth = HMNativeRowHeightCalculator.contentColumn(viewportWidth: width).width
+        let doc = HMNativeMarkdownDocumentLayout.make(blocks: [.paragraph(body)], width: docWidth, scale: 1)
+        let row = HMNativeRowModel(id: .message(id), role: .assistant, topGap: 12, sections: [
+            .init(id: "markdown", payload: .markdown(doc, isStreaming: true)), footerSection(id: "footer")
+        ])
+        let natural = layout(row, width: width)
+        guard let item = doc.items.first, item.lineFragments.count > 3, let unit = doc.revealUnits.first else {
+            return XCTFail("缺少多行正文夹具")
+        }
+        // 夹具是 BMP 汉字，UTF-16 行首 == 零基字符下标。
+        let second = item.lineFragments[1].characterRange.location + 1
+        let third = item.lineFragments[2].characterRange.location + 1
+        XCTAssertGreaterThan(second, 2)
+        XCTAssertGreaterThan(doc.size.height, table.bounds.height)
+        let chromeHeight = natural.rowHeight - doc.size.height
+        let bodyPath = IndexPath(row: 1, section: 0)
+        let oldPath = IndexPath(row: 2, section: 0)
+        controller.updateInsets(bottomObstruction: 100, topContentInset: 48)
+        controller.applyRows([status, row, old], reason: .sessionSwitch, following: true,
+                             precomputedLayouts: [row.id: natural], initialReveals: [id: [unit.id: 0]])
+        settle(controller)
+        let beforeY = table.contentOffset.y + table.bounds.height - table.rectForRow(at: oldPath).maxY
+        XCTAssertEqual(table.rectForRow(at: bodyPath).height, chromeHeight, accuracy: 0.5)
+        XCTAssertEqual(controller.layouts[1].sectionFrames[0].frame.height, 0)
+        XCTAssertLessThan(table.contentSize.height, table.bounds.height)
+        XCTAssertEqual(controller.currentBottomOffsetY(), -101)
+        let transactions = controller.heightsOnlyInPlaceUpdateCount
+        controller.updateStreamingReveal(messageID: id, reveal: [unit.id: 1])
+        XCTAssertEqual(controller.pendingRevealRows, Set([row.id]))
+        settle(controller)
+        let firstHeight = ceil(item.lineFragments[0].bottom)
+        let afterY = table.contentOffset.y + table.bounds.height - table.rectForRow(at: oldPath).maxY
+        XCTAssertEqual(beforeY - afterY, firstHeight, accuracy: 1)
+        XCTAssertEqual(table.rectForRow(at: bodyPath).height, chromeHeight + firstHeight, accuracy: 0.5)
+        XCTAssertEqual(controller.heightsOnlyInPlaceUpdateCount, transactions + 1)
+        let firstLayout = controller.layouts[1]
+        controller.updateStreamingReveal(messageID: id, reveal: [unit.id: 2])
+        XCTAssertTrue(controller.pendingRevealRows.isEmpty)
+        XCTAssertTrue(controller.pendingRowUpdates.isEmpty)
+        XCTAssertTrue(controller.layouts[1] === firstLayout)
+        guard let cell = table.cellForRow(at: bodyPath) as? HMNativeRowCell,
+              let md = cell.mountedSections["markdown"]?.view as? ProjectedBody,
+              let footer = cell.mountedSections["footer"]?.view else { return XCTFail("首行应可见") }
+        XCTAssertEqual(md.frame.height, firstHeight)
+        XCTAssertEqual(md.manager.revealedUTF16Length, 2)
+        XCTAssertEqual(footer.frame.minY, firstHeight + HMNativeRowHeightCalculator.sectionSpacing)
+
+        // 旧布局的换行与新 chunk、历史插入同拍到达：只使用新文档和最后游标，不能把旧布局补写回去。
+        let longer = HMNativeMarkdownDocumentLayout.make(blocks: [.paragraph(body + body)], width: docWidth, scale: 1)
+        let updated = HMNativeRowModel(id: row.id, role: .assistant, topGap: 12, sections: [
+            .init(id: "markdown", payload: .markdown(longer, isStreaming: false)), footerSection(id: "footer")
+        ])
+        let full = layout(updated, width: width)
+        let older = (0..<30).map { turnHeaderRow("history-\($0)") }
+        controller.updateStreamingReveal(messageID: id, reveal: [unit.id: second])
+        controller.applyRows([status, updated, old] + older, reason: .historyAppend, precomputedLayouts: [row.id: full])
+        controller.updateStreamingReveal(messageID: id, reveal: [unit.id: second + 1])
+        settle(controller)
+        XCTAssertEqual(controller.heightsOnlyFallbackCount, 0)
+        XCTAssertEqual(controller.layouts[1].rowHeight, chromeHeight + ceil(item.lineFragments[1].bottom))
+        XCTAssertEqual(table.contentSize.height, controller.geometry.totalHeight, accuracy: 0.5)
+        XCTAssertEqual(table.contentOffset.y, -101, accuracy: 1)
+        guard case .markdown(let committed, _) = controller.layouts[1].sectionFrames[0].payload else {
+            return XCTFail("正文不应被旧补丁移除")
+        }
+        XCTAssertTrue(committed === longer)
+
+        // 浏览锚在旧消息上；尾行在排水中换行，补偿前缀和而不是拉回底部。
+        controller.applyFollowingHint(false)
+        controller.setOffsetRaw(160)
+        let oldGeo = controller.geometry
+        let offset = table.contentOffset.y
+        guard let anchor = controller.readingAnchorRowIndex(in: oldGeo, offsetY: offset, boundsHeight: table.bounds.height,
+                                                           insetBottom: controller.appliedInsetBottom), anchor > 1 else {
+            return XCTFail("阅读锚夹具不足")
+        }
+        let anchorY = offset + table.bounds.height - oldGeo.prefixHeights[anchor + 1]
+        controller.updateRows([updated], precomputedLayouts: [row.id: full], changedRowIDs: [row.id])
+        controller.updateStreamingReveal(messageID: id, reveal: [unit.id: third])
+        settle(controller)
+        XCTAssertFalse(controller.following)
+        XCTAssertEqual(controller.geometry.height(at: 1), chromeHeight + ceil(item.lineFragments[2].bottom))
+        XCTAssertEqual(table.contentOffset.y + table.bounds.height - controller.geometry.prefixHeights[anchor + 1],
+                       anchorY, accuracy: 1)
+        controller.executeExternalCommand(.scrollToBottom(animated: false))
+        settle(controller)
+        XCTAssertTrue(controller.following)
+        XCTAssertEqual(table.contentOffset.y, -101, accuracy: 1)
+        // 追平、落定不二次跳高；换会话不能沿用排队中的旧进度，即使复用 UUID。
+        controller.updateStreamingReveal(messageID: id, reveal: [unit.id: 2000])
+        settle(controller)
+        XCTAssertTrue(controller.layouts[1] === full)
+        XCTAssertEqual(table.rectForRow(at: bodyPath).height, full.rowHeight, accuracy: 0.5)
+        let finalCount = controller.heightsOnlyInPlaceUpdateCount
+        controller.updateStreamingReveal(messageID: id, reveal: nil)
+        XCTAssertTrue(controller.pendingRevealRows.isEmpty)
+        XCTAssertNil(controller.revealByMessage[id])
+        XCTAssertEqual(controller.heightsOnlyInPlaceUpdateCount, finalCount)
+        controller.updateStreamingReveal(messageID: id, reveal: [unit.id: third])
+        controller.applyRows([row], reason: .sessionSwitch, initialReveals: [id: [:]])
+        XCTAssertNil(controller.revealByMessage[id], "新会话游标不能提前污染同 UUID 的旧 cell")
+        XCTAssertEqual(controller.desiredRevealByMessage[id], [:])
+        settle(controller)
+        XCTAssertEqual(controller.geometry.totalHeight, chromeHeight)
+        XCTAssertTrue(controller.pendingRevealRows.isEmpty)
+
+        // 同一 main 拍切会话后新到的 chunk 不能被异步 reset 丢掉，也不应先提交旧正文再做高度事务。
+        let resetsBefore = controller.heightsOnlyInPlaceUpdateCount
+        controller.applyRows([row], reason: .sessionSwitch, precomputedLayouts: [row.id: natural],
+                             initialReveals: [id: [unit.id: 0]])
+        controller.updateRow(updated, precomputedLayout: full)
+        controller.updateStreamingReveal(messageID: id, reveal: [unit.id: second])
+        settle(controller)
+        XCTAssertEqual(controller.heightsOnlyInPlaceUpdateCount, resetsBefore)
+        XCTAssertTrue(controller.layouts[0].projectingReveal(nil) === full)
+        XCTAssertEqual(controller.geometry.totalHeight, chromeHeight + ceil(item.lineFragments[1].bottom))
+        // 显式 refresh 但没传新布局：不能使用更早一份结构快照里的预计算结果。
+        controller.applyRows([row], reason: .replace, precomputedLayouts: [row.id: natural])
+        controller.applyRows([updated], reason: .replace, refreshRowIDs: [row.id])
+        settle(controller)
+        guard case .markdown(let latest, _) = controller.layouts[0].sectionFrames[0].payload else {
+            return XCTFail("合并后的结构缺正文")
+        }
+        XCTAssertTrue(latest === longer)
+        XCTAssertTrue(controller.layoutsByID[row.id] === controller.layouts[0])
+
+        // 单一正文且无 topGap/页脚时，整行可以从零高开始，回滚到原行的排队进度无需刷新高度。
+        let bare = HMNativeRowModel(id: row.id, role: .assistant, topGap: 0, sections: [row.sections[0]])
+        let path = IndexPath(row: 0, section: 0)
+        controller.applyRows([bare], reason: .sessionSwitch, initialReveals: [id: [unit.id: 0]])
+        settle(controller)
+        XCTAssertEqual(controller.geometry.totalHeight, 0)
+        XCTAssertEqual(table.rectForRow(at: path).height, 0, accuracy: 0.5)
+        controller.updateStreamingReveal(messageID: id, reveal: [unit.id: 1])
+        settle(controller)
+        XCTAssertEqual(table.rectForRow(at: path).height, firstHeight, accuracy: 0.5)
+        let first = controller.layouts[0]
+        let firstCount = controller.heightsOnlyInPlaceUpdateCount
+        controller.updateStreamingReveal(messageID: id, reveal: [unit.id: second])
+        controller.updateStreamingReveal(messageID: id, reveal: [unit.id: 1])
+        XCTAssertTrue(controller.pendingRevealRows.isEmpty)
+        settle(controller)
+        XCTAssertTrue(controller.pendingRevealRows.isEmpty)
+        XCTAssertTrue(controller.layouts[0] === first)
+        XCTAssertEqual(controller.heightsOnlyInPlaceUpdateCount, firstCount)
+
+        // 跳转等待期间不动表；解除后按最后进度一次性补齐，不重放中间帧。
+        let missing = UUID()
+        controller.jumpSession = .init(targetID: missing, rowID: .message(missing),
+                                       deadline: Date(timeIntervalSinceNow: 10), token: controller.jumpToken)
+        controller.updateStreamingReveal(messageID: id, reveal: [unit.id: second])
+        controller.updateStreamingReveal(messageID: id, reveal: [unit.id: third])
+        pumpRunLoop(turns: 2)
+        XCTAssertEqual(controller.pendingRevealRows, [row.id])
+        XCTAssertTrue(controller.layouts[0] === first)
+        XCTAssertEqual(controller.revealByMessage[id], [unit.id: 1])
+        XCTAssertEqual(controller.desiredRevealByMessage[id], [unit.id: third])
+        controller.cancelPendingJumpSession(notify: false)
+        controller.scheduleFlush()
+        settle(controller)
+        XCTAssertEqual(controller.heightsOnlyInPlaceUpdateCount, firstCount + 1)
+        XCTAssertEqual(table.rectForRow(at: path).height, ceil(item.lineFragments[2].bottom), accuracy: 0.5)
+        XCTAssertTrue(controller.pendingRevealRows.isEmpty)
+    }
+
+    private final class GestureTable: HMNativeFlippedTableView {
+        var simulateDrag = false
+        var simulateCoast = false
+        override var isDragging: Bool { simulateDrag }
+        override var isDecelerating: Bool { simulateCoast }
+    }
+
+    func testStreamingRevealFreezesAtCommittedProjectionUntilIdle() {
+        let table = GestureTable(frame: .zero, style: .plain)
+        let (window, controller) = makeAttachedController(tableView: table)
+        defer { cleanup(window: window, controller: controller) }
+        installProjectionProbes(controller)
+        let id = UUID(), path = IndexPath(row: 0, section: 0)
+        let text = String(repeating: "中", count: 90)
+        let width = HMNativeRowHeightCalculator.contentColumn(viewportWidth: table.bounds.width).width
+        let doc = HMNativeMarkdownDocumentLayout.make(blocks: [.paragraph(text)], width: width, scale: 1)
+        let row = HMNativeRowModel(id: .message(id), role: .assistant, topGap: 12, sections: [
+            .init(id: "md", payload: .markdown(doc, isStreaming: true))
+        ])
+        guard let first = doc.items.first, first.lineFragments.count > 2 else { return XCTFail("多行夹具") }
+        controller.applyRows([row], reason: .initial, initialReveals: [id: [first.id: 1]])
+        settle(controller)
+        guard let cell = table.cellForRow(at: path) as? HMNativeRowCell,
+              let body = cell.mountedSections["md"]?.view as? ProjectedBody else { return XCTFail("首帧应可见") }
+        controller.setOffsetRaw(controller.currentBottomOffsetY())
+        let oldHeight = controller.geometry.height(at: 0), oldOffset = table.contentOffset.y
+        let before = controller.heightsOnlyInPlaceUpdateCount
+        XCTAssertEqual(body.manager.revealedUTF16Length, 1)
+        table.simulateDrag = true
+        XCTAssertFalse(controller.canApplyRowUpdates())
+        controller.updateStreamingReveal(messageID: id, reveal: [first.id: 2])
+        XCTAssertEqual(body.manager.revealedUTF16Length, 2, "拖动不冻结同一行的逐字推进")
+        let second = first.lineFragments[1].characterRange.location + 1
+        controller.updateStreamingReveal(messageID: id, reveal: [first.id: second])
+        controller.flushPending()
+        XCTAssertEqual(body.manager.revealedUTF16Length, 2)
+        XCTAssertEqual(table.contentOffset.y, oldOffset, "following 拖动中不抢 offset")
+        XCTAssertEqual(controller.revealByMessage[id], [first.id: 2])
+        let offline = HMNativeRowCell(style: .default, reuseIdentifier: HMNativeRowCell.reuseIdentifier)
+        controller.configureCell(offline, at: 0) // 同 cellForRowAt 的配置入口，模拟预取后暂未显示。
+        guard let preview = offline.mountedSections["md"]?.view as? ProjectedBody else { return XCTFail("离屏正文") }
+        XCTAssertEqual(preview.applied, [first.id: 2])
+
+        controller.applyFollowingHint(false)
+        let older = HMNativeRowModel(id: .message(UUID()), role: .assistant, topGap: 8, sections: [metadataSection("old")])
+        controller.applyRows([row, older], reason: .historyAppend)
+        controller.flushPending()
+        XCTAssertEqual(controller.rows.count, 2, "安全历史纯插入不被揭示挡住")
+        let expanded = HMNativeMarkdownDocumentLayout.make(blocks: [
+            .paragraph(text), .quote("引用"), .bullet(level: 0, text: "列表"), .rule,
+            .code(language: "swift", content: "let x = 1"), .table(header: ["列"], rows: [["值"]]), .paragraph(text)
+        ], width: width, scale: 1)
+        let next = HMNativeRowModel(id: row.id, role: .assistant, topGap: 20, sections: [
+            .init(id: "md", payload: .markdown(expanded, isStreaming: true))
+        ])
+        let full = layout(next, width: table.bounds.width)
+        let oldest = HMNativeRowModel(id: .message(UUID()), role: .assistant, topGap: 8, sections: [metadataSection("oldest")])
+        let latest = Dictionary(uniqueKeysWithValues: expanded.revealUnits.dropLast().map { ($0.id, $0.charCount) })
+        controller.applyRows([next, older, oldest], reason: .historyAppend, precomputedLayouts: [row.id: full])
+        controller.updateStreamingReveal(messageID: id, reveal: latest)
+        table.simulateDrag = false
+        table.simulateCoast = true
+        controller.flushPending()
+        XCTAssertEqual(controller.rows.count, 3, "混合更新先 isolatedHistoryInsert")
+        XCTAssertEqual(controller.pendingStructural?.waitsForIdle, true)
+        XCTAssertEqual(controller.geometry.height(at: 0), oldHeight)
+        XCTAssertEqual(controller.desiredRevealByMessage[id], latest)
+        XCTAssertEqual(controller.revealByMessage[id], [first.id: 2])
+        controller.tableView(table, willDisplay: offline, forRowAt: path)
+        XCTAssertEqual(preview.manager.revealedUTF16Length, 2)
+        XCTAssertEqual(body.manager.revealedUTF16Length, 2)
+        XCTAssertEqual(controller.heightsOnlyInPlaceUpdateCount, before)
+
+        table.simulateCoast = false
+        controller.settleUserScroll()
+        settle(controller)
+        XCTAssertEqual(controller.heightsOnlyInPlaceUpdateCount, before + 1)
+        XCTAssertTrue(controller.pendingRevealRows.isEmpty)
+        XCTAssertEqual(controller.revealByMessage[id], latest)
+        XCTAssertTrue(body.document === expanded)
+        XCTAssertEqual(body.applied, latest)
+        XCTAssertEqual(body.bounds.height, ceil(expanded.revealedPrefixHeight(for: latest)))
+        XCTAssertEqual(table.rectForRow(at: path).height, full.projectingReveal(latest).rowHeight, accuracy: 0.5)
+        controller.tableView(table, willDisplay: offline, forRowAt: path)
+        XCTAssertEqual(preview.applied, latest)
+        XCTAssertTrue(preview.document === expanded)
+        XCTAssertEqual(preview.bounds.height, body.bounds.height)
+
+        controller.activeAnimator = UIViewPropertyAnimator(duration: 1, curve: .linear, animations: nil)
+        let changes = body.changes
+        controller.clearCachedReveal(messageID: id)
+        controller.flushPending()
+        XCTAssertNil(controller.desiredRevealByMessage[id])
+        XCTAssertEqual(controller.revealByMessage[id], latest)
+        XCTAssertEqual(body.applied, latest, "跨行 nil 也必须等待恢复全高")
+        controller.activeAnimator = nil
+        controller.settleUserScroll()
+        settle(controller)
+        XCTAssertNil(controller.revealByMessage[id])
+        XCTAssertTrue(controller.layouts[0] === full)
+        XCTAssertEqual(body.bounds.height, expanded.size.height)
+        XCTAssertNil(body.applied)
+        XCTAssertEqual(body.changes, changes + 1)
+        XCTAssertEqual(controller.heightsOnlyInPlaceUpdateCount, before + 2)
+        XCTAssertEqual(controller.heightsOnlyFallbackCount, 0)
+        XCTAssertTrue(controller.pendingRevealRows.isEmpty)
+        controller.tableView(table, willDisplay: offline, forRowAt: path)
+        XCTAssertNil(preview.applied)
+        XCTAssertEqual(preview.bounds.height, expanded.size.height)
+
+        // 跳转可放行纯插入，但随页到达的同 ID 旧行替换仍要和缩短投影一起等待。
+        let missing = UUID()
+        controller.jumpSession = .init(targetID: missing, rowID: .message(missing),
+                                       deadline: Date(timeIntervalSinceNow: 10), token: controller.jumpToken)
+        let extra = HMNativeRowModel(id: .message(UUID()), role: .assistant, topGap: 8, sections: [metadataSection("extra")])
+        controller.updateStreamingReveal(messageID: id, reveal: [first.id: 1])
+        controller.applyRows([row, older, oldest, extra], reason: .historyAppend, refreshRowIDs: [row.id])
+        controller.flushPending()
+        XCTAssertEqual(controller.rows.count, 4)
+        XCTAssertTrue(controller.layouts[0] === full)
+        XCTAssertNotNil(controller.pendingRowUpdates[row.id])
+        XCTAssertNil(body.applied)
+        controller.cancelPendingJumpSession(notify: false)
+        controller.flushPending()
+        settle(controller)
+        XCTAssertTrue(body.document === doc)
+        XCTAssertEqual(body.manager.revealedUTF16Length, 1)
+        XCTAssertEqual(controller.heightsOnlyInPlaceUpdateCount, before + 3)
+        controller.updateStreamingReveal(messageID: id, reveal: [first.id: second])
+        controller.cancel()
+        XCTAssertTrue(controller.pendingRevealRows.isEmpty)
+        XCTAssertTrue(controller.desiredRevealByMessage.isEmpty)
+        XCTAssertTrue(controller.revealByMessage.isEmpty)
+        controller.tableView(table, willDisplay: offline, forRowAt: path)
+        XCTAssertEqual(preview.manager.revealedUTF16Length, 0, "离场后迟到的离屏回放不得向旧短容器传全显")
     }
 
     // MARK: - 3) 高度变化 .inPlace（浏览态阅读锚）
@@ -622,6 +1020,17 @@ final class HMNativeTableControllerTests: XCTestCase {
 
         let appended = turnHeaderRow("row-20", turn: 21)
         let newRows = rows + [appended]
+        XCTAssertTrue(controller.canRepresentAsPureInsert(newRows: newRows))
+        XCTAssertTrue(controller.decelerationInsertIsLayoutNeutral(newRows: newRows))
+        XCTAssertFalse(controller.decelerationInsertIsLayoutNeutral(newRows: [appended] + rows))
+        let older = HMNativeTimelineTableController.PendingStructuralUpdate(
+            rows: newRows, reason: .historyAppend, following: nil, precomputed: [:], refresh: [appended.id])
+        XCTAssertTrue(controller.scrollInsertKeepsSurvivorHeights(older))
+        var mixedRows = newRows
+        mixedRows[0] = turnHeaderRow("row-0", topGap: 50)
+        let mixed = HMNativeTimelineTableController.PendingStructuralUpdate(
+            rows: mixedRows, reason: .historyAppend, following: nil, precomputed: [:], refresh: [rows[0].id])
+        XCTAssertFalse(controller.scrollInsertKeepsSurvivorHeights(mixed))
         controller.applyRows(newRows, reason: .replace, following: true)
         settle(controller)
 

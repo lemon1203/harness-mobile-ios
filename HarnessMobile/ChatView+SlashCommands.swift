@@ -8,15 +8,17 @@ extension ChatView {
     // MARK: - 斜杠命令面板 / 命令结果反馈
 
     /// 仅当输入以 `/` 开头且还在输入命令名（尚未输入空格/参数）时返回查询串。
-    internal var slashQuery: String? {
+    internal var visibleSlashQuery: String? {
+        guard !store.isSending, !isRunningCommand, store.isReady, !showModelPanel,
+              !externalPanelPresented, !store.slashCommands.isEmpty else { return nil }
+        let draft = self.draft
         guard draft.hasPrefix("/") else { return nil }
         let remainder = draft.dropFirst()
         if remainder.contains(where: { $0 == " " || $0 == "\n" || $0 == "\t" }) { return nil }
         return String(remainder).lowercased()
     }
 
-    internal var filteredSlashCommands: [SlashCommandOption] {
-        guard let query = slashQuery else { return [] }
+    internal func filteredSlashCommands(for query: String) -> [SlashCommandOption] {
         let commands = store.slashCommands
         guard !query.isEmpty else { return commands }
         let prefixMatches = commands.filter { $0.name.lowercased().hasPrefix(query) }
@@ -26,17 +28,13 @@ extension ChatView {
         }
     }
 
-    internal var showsSlashPanel: Bool {
-        slashQuery != nil && !store.slashCommands.isEmpty && !store.isSending && !isRunningCommand && store.isReady && !showModelPanel
-    }
-
     internal func selectSlashCommand(_ command: SlashCommandOption) {
         HMHaptics.select()
         store.setDraftText("/\(command.name) ", for: draftKey)
     }
 
     internal func insertSlashCommand(_ command: SlashCommandOption) {
-        HMHaptics.select()
+        // 附件面板已触发选择反馈，输入框聚焦等面板真正关闭后再做。
         store.setDraftText("/\(command.name) ", for: draftKey)
     }
 
@@ -44,8 +42,8 @@ extension ChatView {
     internal func matchedSlashCommand(in trimmed: String) -> SlashCommandOption? {
         guard trimmed.hasPrefix("/") else { return nil }
         let body = trimmed.dropFirst()
-        let name = body.split(whereSeparator: { $0 == " " || $0 == "\n" || $0 == "\t" })
-            .first.map(String.init)?.lowercased() ?? ""
+        let name = body.split(maxSplits: 1, whereSeparator: { $0 == " " || $0 == "\n" || $0 == "\t" })
+            .first?.lowercased() ?? ""
         guard !name.isEmpty else { return nil }
         return store.slashCommands.first(where: { $0.name.lowercased() == name })
     }

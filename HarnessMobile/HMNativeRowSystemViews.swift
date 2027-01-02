@@ -74,12 +74,17 @@ final class HMNativeBadgeView: UIView {
         fatalError("init(coder:) is not supported")
     }
 
-    func configure(text: String, tint: UIColor) {
-        textLabel.text = text
+    @discardableResult
+    func configure(text: String, tint: UIColor) -> CGFloat {
+        if textLabel.text != text {
+            textLabel.text = text
+            cachedTextSize = text.isEmpty ? .zero : Self.size(for: text)
+        }
+        isHidden = text.isEmpty
         textLabel.textColor = tint
         backgroundColor = tint.withAlphaComponent(0.11)
-        cachedTextSize = Self.size(for: text)
         setNeedsLayout()
+        return cachedTextSize.width
     }
 
     /// 显式测量（与 HMBadge 的 padding 一致），供宿主布局直接使用，不依赖 intrinsicContentSize。
@@ -92,6 +97,7 @@ final class HMNativeBadgeView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        guard !isHidden else { return }
         layer.cornerRadius = bounds.height / 2
         let size = cachedTextSize
         textLabel.frame = CGRect(x: 8, y: (bounds.height - size.height + 6) / 2,
@@ -114,19 +120,16 @@ final class HMNativeSystemView: UIView {
     private let summaryLabel = UILabel()
     private let chevronView = UIImageView()
     private let spinner = UIActivityIndicatorView(style: .medium)
-    private let detailTextView = UITextView()
-    private let errorTextView = UITextView()
+    private var detailTextView: UITextView?
+    private var errorTextView: UITextView?
     private let tapControl = HMNativeTapControl()
 
     private struct Content {
         var model: HMNativeSystemModel?
         var tint: UIColor = HMNativePalette.textSecondary
         var isOpenable: Bool = false
-        /// detail/error 高度缓存（对应 measuredWidth 宽度下的 systemSize 同口径测量），
-        /// configure 时若已有 bounds 宽度直接填好；首个 layoutSubviews 补测一次，
-        /// 之后同宽滚动复用零 TextKit 测量。
+        /// 只有 detail 和 error 同时出现才需要测量分界；单段直接使用已算好的行高。
         var detailHeight: CGFloat = 0
-        var errorHeight: CGFloat = 0
         var measuredWidth: CGFloat = 0
         /// 徽标宽度只与文本有关，configure 一次测量缓存，布局期不再测量。
         var titleBadgeWidth: CGFloat = 0
@@ -158,18 +161,6 @@ final class HMNativeSystemView: UIView {
         summaryLabel.numberOfLines = 1
         summaryLabel.lineBreakMode = .byTruncatingTail
 
-        for textView in [detailTextView, errorTextView] {
-            textView.isEditable = false
-            textView.isScrollEnabled = false
-            textView.isSelectable = true
-            textView.showsHorizontalScrollIndicator = false
-            textView.showsVerticalScrollIndicator = false
-            textView.backgroundColor = .clear
-            textView.textContainerInset = .zero
-            textView.textContainer.lineFragmentPadding = 0
-            textView.contentMode = .topLeft
-        }
-
         addSubview(iconView)
         addSubview(titleLabel)
         addSubview(badgeView)
@@ -178,12 +169,9 @@ final class HMNativeSystemView: UIView {
         addSubview(summaryLabel)
         addSubview(chevronView)
         addSubview(spinner)
-        addSubview(detailTextView)
-        addSubview(errorTextView)
-
         tapControl.isHidden = true
         tapControl.dimmingTarget = self
-        insertSubview(tapControl, at: 0)
+        addSubview(tapControl)
     }
 
     required init?(coder: NSCoder) {
@@ -219,13 +207,8 @@ final class HMNativeSystemView: UIView {
         summaryLabel.textColor = model.isCompaction && isError ? HMNativePalette.danger : HMNativePalette.textTertiary
         summaryLabel.font = .systemFont(ofSize: 13)
 
-        if model.isCompaction {
-            badgeView.configure(text: "", tint: next.tint)
-            statusBadgeView.configure(text: "", tint: next.tint)
-        } else {
-            badgeView.configure(text: model.badgeText ?? "", tint: next.tint)
-            statusBadgeView.configure(text: model.badgeStatusText ?? "", tint: next.tint)
-        }
+        next.titleBadgeWidth = badgeView.configure(text: model.isCompaction ? "" : (model.badgeText ?? ""), tint: next.tint)
+        next.statusBadgeWidth = statusBadgeView.configure(text: model.isCompaction ? "" : (model.badgeStatusText ?? ""), tint: next.tint)
 
         let chevronImage = UIImage(systemName: "chevron.right")?
             .withConfiguration(UIImage.SymbolConfiguration(pointSize: 11, weight: .semibold))
@@ -233,46 +216,22 @@ final class HMNativeSystemView: UIView {
         chevronView.tintColor = HMNativePalette.textTertiary
 
         // 整行可点：仅压缩行且带完整摘要（ConversationSystemRowView:636-649）。
-        let trimmedPreview = (model.previewText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        next.isOpenable = model.isCompaction && !trimmedPreview.isEmpty
+        let whitespace = CharacterSet.whitespacesAndNewlines
+        next.isOpenable = model.isCompaction && model.previewText?.unicodeScalars.contains(where: {
+            !whitespace.contains($0)
+        }) == true
         tapControl.isHidden = !next.isOpenable
-        tapControl.onTap = next.isOpenable ? { [weak self] in
-            guard let self, let model = self.content.model, let action = self.action else { return }
-            action(.openCompactionSummary(title: model.title, text: model.previewText ?? ""))
-        } : nil
+        tapControl.onTap = { [weak self] in _ = self?.openSummary() }
 
-        // 卡片 detail / error：systemSize 同口径测量（12.5pt lineSpacing 2 / 12pt lineSpacing 0）。
-        // 宽度已知（复用中已有 bounds）时在 configure 测好缓存；否则首个 layoutSubviews 补测。
-        let cachedWidth = bounds.width
-        if let detail = model.detail, !detail.isEmpty {
-            let attr = NSAttributedString(string: detail, attributes: [
-                .font: UIFont.systemFont(ofSize: 12.5), .foregroundColor: HMNativePalette.textSecondary
-            ])
-            detailTextView.attributedText = attr
-            if cachedWidth > 0 {
-                next.detailHeight = HMNativeTextMeasurer.measure(attributed: attr,
-                                                                 width: max(1, cachedWidth - 52), lineSpacing: 2).height
-            }
-        } else {
-            detailTextView.attributedText = nil
+        // 压缩行或无详情卡片无需创建 UITextView；同文案复用原选区。
+        detailTextView = bodyView(detailTextView, previous: content.model?.detail, text: model.isCompaction ? nil : model.detail,
+                                  fontSize: 12.5, color: HMNativePalette.textSecondary)
+        errorTextView = bodyView(errorTextView, previous: content.model?.errorText, text: model.isCompaction ? nil : model.errorText,
+                                 fontSize: 12, color: HMNativePalette.danger)
+        if model.detail == content.model?.detail {
+            next.detailHeight = content.detailHeight
+            next.measuredWidth = content.measuredWidth
         }
-        if let error = model.errorText, !error.isEmpty {
-            let attr = NSAttributedString(string: error, attributes: [
-                .font: UIFont.systemFont(ofSize: 12), .foregroundColor: HMNativePalette.danger
-            ])
-            errorTextView.attributedText = attr
-            if cachedWidth > 0 {
-                next.errorHeight = HMNativeTextMeasurer.measure(attributed: attr,
-                                                                width: max(1, cachedWidth - 52), lineSpacing: 0).height
-            }
-        } else {
-            errorTextView.attributedText = nil
-        }
-        next.measuredWidth = cachedWidth
-        next.titleBadgeWidth = (model.badgeText?.isEmpty ?? true)
-            ? 0 : HMNativeBadgeView.size(for: model.badgeText ?? "").width
-        next.statusBadgeWidth = (model.badgeStatusText?.isEmpty ?? true)
-            ? 0 : HMNativeBadgeView.size(for: model.badgeStatusText ?? "").width
 
         content = next
 
@@ -285,19 +244,58 @@ final class HMNativeSystemView: UIView {
         setNeedsLayout()
     }
 
+    private func bodyView(_ existing: UITextView?, previous: String?, text: String?, fontSize: CGFloat, color: UIColor) -> UITextView? {
+        guard let text, !text.isEmpty else {
+            existing?.removeFromSuperview()
+            return nil
+        }
+        let view = existing ?? UITextView()
+        if existing == nil {
+            view.isEditable = false
+            view.isScrollEnabled = false
+            view.isSelectable = true
+            view.showsHorizontalScrollIndicator = false
+            view.showsVerticalScrollIndicator = false
+            view.backgroundColor = .clear
+            view.textContainerInset = .zero
+            view.textContainer.lineFragmentPadding = 0
+            view.contentMode = .topLeft
+            addSubview(view)
+        }
+        if existing == nil || previous != text {
+            view.attributedText = NSAttributedString(string: text, attributes: [
+                .font: UIFont.systemFont(ofSize: fontSize), .foregroundColor: color
+            ])
+        }
+        return view
+    }
+
+    private func openSummary() -> Bool {
+        guard content.isOpenable, let model = content.model, let text = model.previewText, let action else { return false }
+        action(.openCompactionSummary(title: model.title, text: text))
+        return true
+    }
+
+    override func accessibilityActivate() -> Bool { openSummary() }
+
     func prepareForReuse() {
         action = nil
         content = Content()
         iconView.image = nil
         titleLabel.text = nil
         summaryLabel.text = nil
-        detailTextView.attributedText = nil
-        errorTextView.attributedText = nil
+        detailTextView?.removeFromSuperview()
+        errorTextView?.removeFromSuperview()
+        detailTextView = nil
+        errorTextView = nil
         badgeView.configure(text: "", tint: HMNativePalette.textSecondary)
         statusBadgeView.configure(text: "", tint: HMNativePalette.textSecondary)
         spinner.stopAnimating()
         tapControl.isHidden = true
         tapControl.onTap = nil
+        isAccessibilityElement = false
+        accessibilityLabel = nil
+        accessibilityHint = nil
     }
 
     private static func tint(forKind raw: Int) -> UIColor {
@@ -352,8 +350,6 @@ final class HMNativeSystemView: UIView {
 
     private func layoutCompaction() {
         cardBackground.frame = .zero
-        detailTextView.frame = .zero
-        errorTextView.frame = .zero
         badgeView.frame = .zero
         statusBadgeView.frame = .zero
 
@@ -412,16 +408,8 @@ final class HMNativeSystemView: UIView {
         let textWidth = max(1, bounds.width - 20 - 8 - 24) // 与 systemSize textW 一致（右缘 width-12）
         let titleCenterY = top + 10
 
-        // 高度缓存失效才补测一次（宽度首次确定或变化）；同宽滚动复用零 TextKit 测量。
-        if content.measuredWidth != bounds.width {
-            if let detail = detailTextView.attributedText {
-                content.detailHeight = HMNativeTextMeasurer.measure(attributed: detail,
-                                                                    width: textWidth, lineSpacing: 2).height
-            }
-            if let error = errorTextView.attributedText {
-                content.errorHeight = HMNativeTextMeasurer.measure(attributed: error,
-                                                                   width: textWidth, lineSpacing: 0).height
-            }
+        if content.measuredWidth != bounds.width, errorTextView != nil, let detail = detailTextView?.attributedText {
+            content.detailHeight = HMNativeTextMeasurer.measure(attributed: detail, width: textWidth, lineSpacing: 2).height
             content.measuredWidth = bounds.width
         }
         let iconSide: CGFloat = 18
@@ -444,20 +432,17 @@ final class HMNativeSystemView: UIView {
         }
 
         var y = top + 20
-        if detailTextView.attributedText != nil {
+        if let detailTextView {
             y += 4
-            let height = min(content.detailHeight, max(1, bounds.height - y - 8))
+            let remaining = max(0, bounds.height - y - 8)
+            let height = errorTextView == nil ? remaining : min(content.detailHeight, remaining)
             detailTextView.frame = CGRect(x: textX, y: y, width: textWidth, height: height)
             y += height
-        } else {
-            detailTextView.frame = .zero
         }
-        if errorTextView.attributedText != nil {
+        if let errorTextView {
             y += 4
-            let height = min(content.errorHeight, max(1, bounds.height - y - 8))
+            let height = max(0, bounds.height - y - 8)
             errorTextView.frame = CGRect(x: textX, y: y, width: textWidth, height: height)
-        } else {
-            errorTextView.frame = .zero
         }
     }
 
@@ -535,12 +520,12 @@ final class HMNativeHistoryBarView: UIView {
         retryLabel.numberOfLines = 1
         retryCapsule.addSubview(retryLabel)
         retryCapsule.onTap = { [weak self] in
-            guard let self, let action = self.action else { return }
+            guard let self, self.model?.mode == .error, let action = self.action else { return }
             action(.retryLoadOlderHistory)
         }
 
         loadControl.onTap = { [weak self] in
-            guard let self, let action = self.action else { return }
+            guard let self, self.model?.mode == .button, let action = self.action else { return }
             action(.loadOlderHistory)
         }
         loadControl.dimmingTarget = loadLabel
@@ -557,17 +542,14 @@ final class HMNativeHistoryBarView: UIView {
         addSubview(errorMessageLabel)
         addSubview(retryCapsule)
         addSubview(loadControl)
+        configureStaticContent()
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) is not supported")
     }
 
-    /// cell 传 rowMessageID 仅为工厂签名对齐，历史栏与会话消息无关，本视图忽略。
-    func configure(_ model: HMNativeHistoryBarModel, rowMessageID: UUID?, action: @escaping (HMNativeRowAction) -> Void) {
-        self.model = model
-        self.action = action
-
+    private func configureStaticContent() {
         // 文案与 ChatRemoteOlderHistoryBar 逐项一致。
         armedLabel.text = "松开加载更早的消息"
         loadLabel.text = "加载更早的消息"
@@ -589,14 +571,17 @@ final class HMNativeHistoryBarView: UIView {
             .withConfiguration(UIImage.SymbolConfiguration(pointSize: 12, weight: .semibold))
         errorIconView.image = triangle?.withRenderingMode(.alwaysTemplate)
         errorIconView.tintColor = HMNativePalette.warning
+    }
 
-        // 错误消息高度在 layoutSubviews 里按当前 bounds 宽度与 calculator historyBar .error 分支
-        // 同口径测量（11.5pt lineSpacing 2，宽 width-24）；configure 时 bounds 未定，不预测量。
+    /// cell 传 rowMessageID 仅为工厂签名对齐，历史栏与会话消息无关，本视图忽略。
+    func configure(_ model: HMNativeHistoryBarModel, rowMessageID: UUID?, action: @escaping (HMNativeRowAction) -> Void) {
+        self.action = action
+        if self.model?.mode == model.mode, self.model?.errorMessage == model.errorMessage { return }
+        self.model = model
         let message = model.errorMessage ?? ""
-        let attr = NSAttributedString(string: message, attributes: [
+        errorMessageLabel.attributedText = message.isEmpty ? nil : NSAttributedString(string: message, attributes: [
             .font: UIFont.systemFont(ofSize: 11.5), .foregroundColor: HMNativePalette.textSecondary
         ])
-        errorMessageLabel.attributedText = message.isEmpty ? nil : attr
 
         applyAccessibility()
         setNeedsLayout()
@@ -607,9 +592,9 @@ final class HMNativeHistoryBarView: UIView {
         action = nil
         spinner.stopAnimating()
         errorMessageLabel.attributedText = nil
-        loadControl.onTap = nil
-        retryCapsule.onTap = nil
-        for view in subviews { view.frame = .zero }
+        isAccessibilityElement = false
+        accessibilityLabel = nil
+        hideAll(except: [])
     }
 
     private func applyAccessibility() {
@@ -738,9 +723,8 @@ final class HMNativeHistoryBarView: UIView {
             y += 16 + 6
 
             let messageWidth = max(1, bounds.width - 24)
-            let measured = HMNativeTextMeasurer.measure(attributed: errorMessageLabel.attributedText ?? NSAttributedString(),
-                                                        width: messageWidth, lineSpacing: 2).height
-            let messageHeight = min(measured, max(1, bounds.height - y - 6 - 32 - 6))
+            // 行模型已按同一宽度测过正文，此处从固定高度反推，避免滚动期间再做一次 TextKit 排版。
+            let messageHeight = max(0, bounds.height - y - 6 - 32 - 6)
             errorMessageLabel.frame = CGRect(x: 12, y: y, width: messageWidth, height: messageHeight)
             y += messageHeight + 6
 
@@ -755,11 +739,10 @@ final class HMNativeHistoryBarView: UIView {
     }
 
     private func hideAll(except visible: [UIView]) {
-        let visibleSet = Set(visible.map { ObjectIdentifier($0) })
         for view in subviews {
-            let show = visibleSet.contains(ObjectIdentifier(view))
-            view.isHidden = !show
-            if !show { view.frame = .zero }
+            let show = visible.contains { $0 === view }
+            if view.isHidden == show { view.isHidden = !show }
+            if !show, view.frame != .zero { view.frame = .zero }
         }
     }
 }
@@ -805,13 +788,26 @@ final class HMNativeRunningStatusView: UIView {
                    statusText: String,
                    rowMessageID: UUID? = nil,
                    action: @escaping (HMNativeRowAction) -> Void) {
+        let scaleChanged = self.model?.scale != model.scale
         self.model = model
         self.action = action
         _ = rowMessageID
 
+        if scaleChanged { configureGlyph(scale: model.scale) }
+        statusLabel.text = statusText
+        alpha = model.active ? 1 : 0
+        isUserInteractionEnabled = false
+        isAccessibilityElement = model.active
+        accessibilityElementsHidden = !model.active
+        accessibilityLabel = model.active ? statusText : nil
+        accessibilityTraits = .staticText
+        setNeedsLayout()
+    }
+
+    private func configureGlyph(scale: CGFloat) {
         // 图标映射：优先 OfficialRunningWhale 模板资源（HMRunningGlyphView whaleGlyph），
         // 资源缺失时用 SF Symbol fish.fill 近似（运行鲸鱼的降级替身，见报告）。
-        let size = max(1, 16 * model.scale)
+        let size = max(1, 16 * scale)
         if let whale = UIImage(named: "OfficialRunningWhale")?.withRenderingMode(.alwaysTemplate) {
             glyphView.image = whale
         } else if let fallback = UIImage(systemName: "fish.fill")?
@@ -822,18 +818,12 @@ final class HMNativeRunningStatusView: UIView {
         }
         glyphView.tintColor = HMNativeSystemPalette.runningBase
 
-        statusLabel.font = UIFont.monospacedDigitSystemFont(ofSize: 12 * model.scale, weight: .regular)
-        statusLabel.text = statusText
-
-        alpha = model.active ? 1 : 0
-        isAccessibilityElement = model.active
-        accessibilityLabel = statusText
-        accessibilityTraits = []
-        setNeedsLayout()
+        statusLabel.font = UIFont.monospacedDigitSystemFont(ofSize: 12 * scale, weight: .regular)
     }
 
     /// controller 共享 1s 定时器推送的静态文案（「深度求索中，用时 m:ss ···」等）。
     func update(statusText: String) {
+        guard model?.active == true, statusLabel.text != statusText else { return }
         statusLabel.text = statusText
         if isAccessibilityElement { accessibilityLabel = statusText }
         setNeedsLayout()
@@ -845,6 +835,8 @@ final class HMNativeRunningStatusView: UIView {
         statusLabel.text = nil
         alpha = 0
         isAccessibilityElement = false
+        accessibilityElementsHidden = true
+        accessibilityLabel = nil
     }
 
     override func layoutSubviews() {

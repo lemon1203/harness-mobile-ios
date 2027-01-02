@@ -46,8 +46,12 @@ extension RemoteConversationStore {
                     isQueueFeedReady = false
                     await recoverFromResync(token: token)
                     if Task.isCancelled || streamTaskToken != token { return }
-                    attempt = 0
-                    continue
+                    if history.errorMessage == nil {
+                        attempt = 0
+                        continue
+                    }
+                    // 保留旧水位时会再次收到相同缺口。沿用连接退避，避免失败后立即空转重试。
+                    receivedAny = false
                 }
                 // 正常 EOF：连接被服务端关闭/收尾，按退避重连。
                 if !endedCleanly, transientErrorText == nil || streamNoticeText != nil {
@@ -114,7 +118,8 @@ extension RemoteConversationStore {
         let before = diagnosticSnapshot()
         appendDiagnostic("resync begin \(diagnosticSnapshot())")
         discardReplyWindows()
-        liveMessages.removeAll()
+        // 已落定的 live 行在快照补齐前仍属于阅读窗口；新快照到达时先由 seq / UUID 基线去重。
+        let previousLiveIDs = Set(liveMessages.map(\.id))
         rawLiveActivityGroup = nil
         officialLiveTimeline = nil
         officialLiveActiveReasoningID = nil
@@ -149,8 +154,15 @@ extension RemoteConversationStore {
         streamingDraftTurn = nil
         hasFinalAssistantForCurrentTurn = false
         clearStreamNotice()
+        let cold = history.isColdWindow
         await history.load()
         guard !Task.isCancelled, streamTaskToken == token else { return }
+        guard history.errorMessage == nil else {
+            appendDiagnostic("resync history deferred \(diagnosticHistorySummary())")
+            return
+        }
+        let delivered = history.lastSeq
+        liveMessages.removeAll { previousLiveIDs.contains($0.id) && ($0.sourceSeq ?? 0) <= delivered }
         appendDiagnostic("resync history loaded \(diagnosticHistorySummary())")
         streamCursor = max(streamCursor, history.lastSeq)
         reconcileOptimisticWithHistory()
@@ -162,6 +174,7 @@ extension RemoteConversationStore {
             turnEndedAt = nil
         }
         reconcileRuntimeStateWithAuthoritativeHistory("resync")
+        if cold { scheduleSparseOpeningFill() }
         appendDiagnostic("resync done \(diagnosticHistorySummary()) before[\(before)] after[\(diagnosticSnapshot())]")
     }
 

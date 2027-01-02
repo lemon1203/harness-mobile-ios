@@ -26,7 +26,7 @@ extension ChatView {
                 timelineEarlyEvents(timelineScroll(viewport: viewport, proxy: proxy, snapshot: snapshot),
                                     proxy: proxy, snapshot: snapshot),
                 proxy: proxy, snapshot: snapshot),
-            proxy: proxy, snapshot: snapshot)
+            proxy: proxy)
             // 回底钮挂 messagesArea 层 overlay：底边与 scroll 容器一致，按 bottomColumnGap 上浮到 composer 上方。
             .overlay(alignment: .bottomTrailing) {
                 if !followBottom && (!snapshot.messages.isEmpty || store.isSending || store.turnStartedAt != nil) {
@@ -63,6 +63,7 @@ extension ChatView {
             })
             .onGeometryChange(for: CGFloat.self, of: { $0.frame(in: .global).minY }, action: { timelineTop = $0 })
             .onScrollPhaseChange { _, newPhase, _ in
+                if newPhase == .interacting, isJumpScrolling { cancelLegacyJump() }
                 let scrolling = newPhase != .idle
                 if isTimelineScrolling != scrolling {
                     isTimelineScrolling = scrolling
@@ -396,10 +397,13 @@ extension ChatView {
         guard timeline.window.session == sessionKey,
               timeline.window.first == ids[timeline.window.start(in: ids, session: sessionKey)] else { return }
         timeline.expandDown(in: ids, session: sessionKey)
+        let session = sessionKey
+        let token = jumpScrollToken
         Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(60))
-            guard !Task.isCancelled, !isJumpScrolling, timeline.window.session == sessionKey else { return }
-            let fresh = ChatTimelineRenderSnapshot(store: store)
+            guard !Task.isCancelled, !isJumpScrolling, token == jumpScrollToken,
+                  session == sessionKey, timeline.window.session == session else { return }
+            let fresh = snapshotCache.snapshot(store: store, sessionKey: session)
             guard !fresh.ids.isEmpty,
                   let first = timeline.window.first, fresh.ids.contains(first) else { return }
             timeline.trimHeadIfNeeded(in: fresh.ids, session: sessionKey)
@@ -416,10 +420,13 @@ extension ChatView {
         let current = timeline.window.start(in: ids, session: sessionKey)
         guard index < current else { return }
         timeline.expandUp(to: index, in: ids, session: sessionKey, force: true, anchorID: anchorID)
+        let session = sessionKey
+        let token = jumpScrollToken
         Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(60))
-            guard !Task.isCancelled, timeline.window.session == sessionKey else { return }
-            let fresh = ChatTimelineRenderSnapshot(store: store)
+            guard !Task.isCancelled, !isJumpScrolling, token == jumpScrollToken,
+                  session == sessionKey, timeline.window.session == session else { return }
+            let fresh = snapshotCache.snapshot(store: store, sessionKey: session)
             guard !fresh.ids.isEmpty,
                   let first = timeline.window.first, fresh.ids.contains(first) else { return }
             // 下沿裁剪前确认下方余量足够（让路门 144 行内先不裁），避免 UIKit 夹回 contentOffset 导致读历史下跳。

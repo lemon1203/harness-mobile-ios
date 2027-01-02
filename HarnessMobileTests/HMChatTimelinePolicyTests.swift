@@ -19,14 +19,13 @@ final class HMChatTimelinePolicyTests: XCTestCase {
                          isJumping: Bool = false,
                          isInitialLanding: Bool = false,
                          prefetchArmed: Bool = false,
-                         now: TimeInterval = 0,
-                         followBottomOffsetY: CGFloat? = nil) -> HMChatScrollPolicy.Metrics {
+                         now: TimeInterval = 0) -> HMChatScrollPolicy.Metrics {
         HMChatScrollPolicy.Metrics(
             offsetY: offsetY, contentHeight: contentHeight, boundsHeight: boundsHeight,
             insetTop: insetTop, insetBottom: insetBottom, offsetDelta: offsetDelta,
             isUserScrolling: isUserScrolling, isUserTracking: isUserTracking,
             canLoadOlder: canLoadOlder, isJumping: isJumping, isInitialLanding: isInitialLanding,
-            prefetchArmed: prefetchArmed, now: now, followBottomOffsetY: followBottomOffsetY
+            prefetchArmed: prefetchArmed, now: now
         )
     }
 
@@ -61,46 +60,44 @@ final class HMChatTimelinePolicyTests: XCTestCase {
         XCTAssertEqual(HMChatScrollPolicy.prefetchEmptyBackoff, 1.2)
         XCTAssertEqual(HMChatScrollPolicy.manualPullThreshold, 56)
         XCTAssertEqual(HMChatScrollPolicy.prefetchEmptyPageLimit, 2)
-        verifyFollowBottomOffsetYContract()
+        verifyPhysicalBottomAndRunway()
     }
 
-    /// 方案 B 的 followBottomOffsetY（effective bottom）与 10 屏跑道纯逻辑校验（挂在现有方法下保持用例总数不变）。
-    private func verifyFollowBottomOffsetYContract() {
-        // 默认 nil 保持 141 fallback 旧行为（bottomOffsetY=-101）。
-        XCTAssertNil(metrics().followBottomOffsetY)
-        XCTAssertEqual(HMChatScrollPolicy.distanceFromBottom(metrics(offsetY: -76)), 25, accuracy: 0.0001)
-        XCTAssertEqual(HMChatScrollPolicy.distanceFromBottom(metrics(offsetY: -75)), 26, accuracy: 0.0001)
-        // 非 nil 时用 followBottomOffsetY（199 = bottomOffsetY + 300）替代 legacy bottomOffsetY。
-        XCTAssertEqual(HMChatScrollPolicy.distanceFromBottom(metrics(offsetY: 199, followBottomOffsetY: 199)), 0, accuracy: 0.0001)
-        XCTAssertEqual(HMChatScrollPolicy.distanceFromBottom(metrics(offsetY: 224, followBottomOffsetY: 199)), 25, accuracy: 0.0001)
-        XCTAssertEqual(HMChatScrollPolicy.distanceFromBottom(metrics(offsetY: 100, followBottomOffsetY: 199)), -99, accuracy: 0.0001)
+    /// 随正文投影跨行增长，短会话到长会话共用同一个物理贴底点和 10 屏跑道。
+    private func verifyPhysicalBottomAndRunway() {
+        for height: CGFloat in [0, 120, 820, 840, 8000] {
+            XCTAssertEqual(HMChatScrollPolicy.distanceFromBottom(metrics(offsetY: -101, contentHeight: height)), 0)
+            XCTAssertEqual(HMChatScrollPolicy.distanceFromBottom(metrics(offsetY: -76, contentHeight: height)), 25)
+            XCTAssertEqual(HMChatScrollPolicy.distanceFromBottom(metrics(offsetY: -75, contentHeight: height)), 26)
+            XCTAssertEqual(HMChatScrollPolicy.distanceFromBottom(metrics(offsetY: -200, contentHeight: height)), -99)
+        }
 
-        // 距 effective bottom 25pt 仍跟随；26pt 离开跟随，只有在 10 屏跑道内才同时预取。
+        // 距物理底 25pt 仍跟随；26pt 离开跟随，只有在 10 屏跑道内才同时预取。
         var within = HMChatScrollPolicy(), inside = HMChatScrollPolicy(), outside = HMChatScrollPolicy()
-        XCTAssertEqual(within.handleScrolled(metrics(offsetY: 224, offsetDelta: 10, isUserScrolling: true, followBottomOffsetY: 199)), [])
+        XCTAssertEqual(within.handleScrolled(metrics(offsetY: -76, offsetDelta: 10, isUserScrolling: true)), [])
         XCTAssertEqual(within.mode, .following)
-        var crossing = metrics(offsetY: 225, offsetDelta: 30, isUserScrolling: true, followBottomOffsetY: 199)
+        var crossing = metrics(offsetY: -75, offsetDelta: 30, isUserScrolling: true)
         XCTAssertEqual(inside.handleScrolled(crossing), [.setFollowing(false), .requestOlderHistory])
         crossing.contentHeight = 20000
         XCTAssertEqual(outside.handleScrolled(crossing), [.setFollowing(false)])
         XCTAssertEqual(outside.mode, .browsing)
 
-        // browsing 回到 effective bottom 25pt 内恢复 following；settled 阈值同样相对 effective bottom。
+        // browsing 回到底部 25pt 内恢复 following；settled 不再对未显示正文做二次补偿。
         var back = browsingArmedOutsideRunway()
-        XCTAssertEqual(back.handleScrolled(metrics(offsetY: 224, offsetDelta: -50, isUserScrolling: true, followBottomOffsetY: 199)), [.setFollowing(true)])
+        XCTAssertEqual(back.handleScrolled(metrics(offsetY: -76, offsetDelta: -50, isUserScrolling: true)), [.setFollowing(true)])
         var settledBrowse = browsingArmedOutsideRunway()
-        XCTAssertEqual(settledBrowse.handleSettled(metrics(offsetY: 224, followBottomOffsetY: 199)), [.setFollowing(true), .pinBottom])
+        XCTAssertEqual(settledBrowse.handleSettled(metrics(offsetY: -76)), [.setFollowing(true), .pinBottom])
         var settledFollow = HMChatScrollPolicy()
-        XCTAssertEqual(settledFollow.handleSettled(metrics(offsetY: 199, followBottomOffsetY: 199)), [])
-        XCTAssertEqual(settledFollow.handleSettled(metrics(offsetY: 204, followBottomOffsetY: 199)), [.pinBottom])
-        XCTAssertEqual(settledFollow.handleSettled(metrics(offsetY: -101, followBottomOffsetY: 199)), [.pinBottom])
+        XCTAssertEqual(settledFollow.handleSettled(metrics(offsetY: -101)), [])
+        XCTAssertEqual(settledFollow.handleSettled(metrics(offsetY: -96)), [.pinBottom])
+        XCTAssertEqual(settledFollow.handleSettled(metrics(offsetY: -401)), [.pinBottom])
 
-        // resumeFollowFromButton / 预取 distanceFromBottom 门控都走 followBottomOffsetY。
+        // 回底按钮与预取门控使用同一边界。
         var resume = browsingArmedOutsideRunway()
-        XCTAssertEqual(resume.resumeFollowFromButton(metrics(offsetY: 500, followBottomOffsetY: 199)), [.setFollowing(true), .pinBottom])
+        XCTAssertEqual(resume.resumeFollowFromButton(metrics(offsetY: 500)), [.setFollowing(true), .pinBottom])
         let prefetch = browsingArmedOutsideRunway()
-        XCTAssertNil(prefetch.prefetchDelay(metrics(offsetY: 224, followBottomOffsetY: 199)))
-        XCTAssertEqual(prefetch.prefetchDelay(metrics(offsetY: 225, followBottomOffsetY: 199)), 0)
+        XCTAssertNil(prefetch.prefetchDelay(metrics(offsetY: -76)))
+        XCTAssertEqual(prefetch.prefetchDelay(metrics(offsetY: -75)), 0)
 
         // 10 屏跑道数值边界（contentHeight=20000 → maxOffset=19080，跑道 10000，边界 offset=9080）。
         var exact10 = browsingArmedOutsideRunway()

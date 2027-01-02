@@ -44,9 +44,11 @@ final class RemoteChatDraftStore: ObservableObject {
     private var busyClaims: [String: BusyClaim] = [:]
     /// 各 RemoteConversationStore 的 pendingRetry 外部文件引用：跨 store/跨 profile 同 URL 不提前删除。
     private var externalRetainers: [UUID: Set<URL>] = [:]
-    /// 旧页面的 HTTP 回执也要唤醒重新进入同一会话的输入框。
+    /// 外部换稿、旧页面的 HTTP 回执也要唤醒重新进入同一会话的输入框。
     let settled = PassthroughSubject<String, Never>()
     private var drafts: [String: Draft] = [:]
+    private var inputSerial: UInt64 = 0
+    private var inputGenerations: [String: UInt64] = [:]
     private var focusKey: String?
 
     static func key(profileID: UUID, sessionID: String) -> String {
@@ -57,11 +59,29 @@ final class RemoteChatDraftStore: ObservableObject {
     func images(for key: String) -> [PendingImageAttachment] { drafts[key]?.images ?? [] }
     func files(for key: String) -> [PendingFileAttachment] { drafts[key]?.files ?? [] }
 
-    func setText(_ text: String, for key: String) {
+    /// 空输入框也登记；删除 profile 后再访问同一 key 只能取得新代次，不能重用初值。
+    func inputGeneration(for key: String) -> UInt64 {
+        if let generation = inputGenerations[key] { return generation }
+        inputSerial &+= 1
+        inputGenerations[key] = inputSerial
+        return inputSerial
+    }
+
+    private func publishReplacement(for key: String) {
+        inputGenerations[key] = nil
+        settled.send(key)
+    }
+
+    func setText(_ text: String, for key: String, userEdit: Bool = false) {
         var draft = drafts[key] ?? Draft()
+        if !userEdit, text.isEmpty { HMComposerImports.shared.cancel(for: key) }
         if var claim = busyClaims[key] {
             if claim.baseText.isEmpty {
                 claim.appendedText = text
+            } else if !userEdit {
+                claim.baseIntact = false
+                claim.editKind = text.isEmpty ? .clear : .replace
+                claim.revision &+= 1
             } else if text == draft.text {
                 // 无变化重发绑定：保持原编辑类型与追加关系。
             } else if text.isEmpty {
@@ -83,6 +103,7 @@ final class RemoteChatDraftStore: ObservableObject {
         }
         draft.text = text
         store(draft, for: key)
+        if !userEdit { publishReplacement(for: key) }
     }
 
     func appendImages(_ images: [PendingImageAttachment], for key: String) {
@@ -112,6 +133,8 @@ final class RemoteChatDraftStore: ObservableObject {
     }
 
     func clear(for key: String) {
+        // 远程新建草稿首发成功也走这里，在导航到真实 session 之前撤销旧导入。
+        HMComposerImports.shared.cancel(for: key)
         if var claim = busyClaims[key] {
             claim.baseIntact = false
             claim.editKind = .clear
@@ -121,6 +144,7 @@ final class RemoteChatDraftStore: ObservableObject {
         }
         drafts.removeValue(forKey: key)
         if focusKey == key { focusKey = nil }
+        publishReplacement(for: key)
     }
 
     func begin(clientMessageId: String, key: String, text: String, images: [Data], busy: Bool) -> Submission? {
@@ -144,10 +168,12 @@ final class RemoteChatDraftStore: ObservableObject {
                                         baseText: original,
                                         baseIntact: ownsText)
         } else {
+            HMComposerImports.shared.cancel(for: key)
             if ownsText { current.text = "" }
             current.images = available
             current.files = []
             store(current, for: key)
+            publishReplacement(for: key)
         }
         return request
     }
@@ -164,6 +190,8 @@ final class RemoteChatDraftStore: ObservableObject {
         let key = request.key
         let content = request.content
         var draft = drafts[key] ?? Draft()
+        let oldText = draft.text
+        let hadDraft = !draft.isEmpty
         let busy = busyClaims[key]?.attempt == request.attempt
         let claim = busy ? busyClaims.removeValue(forKey: key) : nil
         if accepted {
@@ -208,8 +236,10 @@ final class RemoteChatDraftStore: ObservableObject {
             var fileIDs = Set(draft.files.map(\.id))
             draft.files.append(contentsOf: content.files.filter { fileIDs.insert($0.id).inserted })
         }
+        let cleared = accepted && hadDraft && draft.isEmpty
+        if cleared { HMComposerImports.shared.cancel(for: key) }
         store(draft, for: key)
-        settled.send(key)
+        if cleared || draft.text != oldText { publishReplacement(for: key) } else { settled.send(key) }
     }
 
     /// 登记/更新某个 store 在 pendingRetry 中持有的暂存文件 URL（空集合时移除该持有方）。
@@ -242,12 +272,14 @@ final class RemoteChatDraftStore: ObservableObject {
     /// 删除远程电脑档案时清掉该档案下所有会话草稿。
     func removeProfileDrafts(_ profileID: UUID) {
         let prefix = "remote|\(profileID.uuidString)|"
+        HMComposerImports.shared.cancelProfile(prefix: prefix)
         var removedFiles = drafts.filter { $0.key.hasPrefix(prefix) }.values.flatMap(\.files)
         removedFiles += submissions.values.filter { $0.key.hasPrefix(prefix) }.flatMap(\.content.files)
         drafts = drafts.filter { !$0.key.hasPrefix(prefix) }
         submissions = submissions.filter { !$0.value.key.hasPrefix(prefix) }
         busyClaims = busyClaims.filter { !$0.key.hasPrefix(prefix) }
         if let focusKey, focusKey.hasPrefix(prefix) { self.focusKey = nil }
+        for key in inputGenerations.keys.filter({ $0.hasPrefix(prefix) }) { publishReplacement(for: key) }
         // 只删除已无引用（其他 profile/会话草稿、在途 submission、外部 pendingRetry 均未引用）的暂存文件。
         let orphans = unreferenced(removedFiles)
         for file in orphans {

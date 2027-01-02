@@ -2,6 +2,95 @@ import Combine
 import Foundation
 import SwiftUI
 
+/// 只管 Sheet → store 解析 → UUID 交接；滚动与未加载消息仍由原时间线接管。
+/// 两端的 store 各只有一套历史翻页状态，取消后的旧请求必须先跑完 defer，才能开始下一次。
+@MainActor
+final class HMTurnJumpCoordinator {
+    private struct Request {
+        let isCurrent: () -> Bool
+        let resolve: () async throws -> UUID
+        let onTarget: (UUID) -> Void
+        let onError: (String) -> Void
+    }
+
+    private var pending: Request?
+    private var waitingForRelease: Request?
+    private var operation: Task<Void, Never>?
+    private var deadline: Task<Void, Never>?
+    private var serial = 0
+
+    func stage(isCurrent: @escaping () -> Bool,
+               resolve: @escaping () async throws -> UUID,
+               onTarget: @escaping (UUID) -> Void,
+               onError: @escaping (String) -> Void) {
+        cancel()
+        pending = Request(isCurrent: isCurrent, resolve: resolve, onTarget: onTarget, onError: onError)
+    }
+
+    func sheetDidDismiss() {
+        guard let request = pending else { return }
+        pending = nil
+        guard request.isCurrent() else { return }
+        // 只有已进入 store 的请求占锁。最多挂一个可替换的意图，不串联不可取消的 Task.value。
+        if operation != nil {
+            waitingForRelease = request
+            armDeadline(for: request, after: .seconds(2))
+        } else {
+            start(request)
+        }
+    }
+
+    private func start(_ request: Request) {
+        let token = serial
+        operation = Task { @MainActor [weak self] in
+            defer { self?.finish(token) }
+            guard !Task.isCancelled, self?.serial == token, request.isCurrent() else { return }
+            do {
+                let id = try await request.resolve()
+                guard !Task.isCancelled, self?.serial == token, request.isCurrent() else { return }
+                request.onTarget(id)
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled, self?.serial == token, request.isCurrent() else { return }
+                request.onError(error.localizedDescription)
+            }
+        }
+        armDeadline(for: request, after: .seconds(45))
+    }
+
+    private func armDeadline(for request: Request, after delay: Duration) {
+        deadline?.cancel()
+        let token = serial
+        deadline = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: delay) } catch { return }
+            guard !Task.isCancelled, let self, self.serial == token else { return }
+            self.cancel()
+            if request.isCurrent() { request.onError("加载历史超时，请稍后重试跳转。") }
+        }
+    }
+
+    func cancel() {
+        serial &+= 1
+        pending = nil
+        waitingForRelease = nil
+        deadline?.cancel()
+        deadline = nil
+        operation?.cancel()
+    }
+
+    private func finish(_ token: Int) {
+        // operation 只在本次 defer 释放后才可被替换；绝不触碰尚未 dismiss 的 pending。
+        operation = nil
+        guard serial == token || waitingForRelease != nil else { return }
+        deadline?.cancel()
+        deadline = nil
+        guard let next = waitingForRelease else { return }
+        waitingForRelease = nil
+        if next.isCurrent() { start(next) }
+    }
+}
+
 // MARK: - 轮次大纲（本机投影 / 远程只读接口共用）
 
 /// 一轮对话的轻量索引：`turn`/`seq` 是 wire 值，不假定从 0 开始或有连续缺口；
@@ -102,34 +191,40 @@ struct TurnOutlinePage: Equatable {
 /// 搜索口径：空→全部；纯数字→按完整大纲中的显示轮号精确匹配（第 1 张卡 = 第 1 轮）；
 /// 其余→提问/回答不区分大小写子串。显示轮号由完整大纲排序后的 1-based 序号决定，与 wire turn 起点无关。
 enum TurnOutlineQuery {
-    static func matches(_ entry: TurnOutlineEntry, displayNumber: Int, query raw: String) -> Bool {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return true }
-        if trimmed.allSatisfy({ $0.isASCII && $0.isNumber }), let number = Int(trimmed) {
-            return displayNumber == number
+    struct Request: Equatable {
+        let entries: [TurnOutlineEntry]
+        let query: String
+
+        /// 已排序去重的大纲下标就是稳定显示轮号减一；纯数字直取，文本仅扫描一次。
+        func matchingIndices() async throws -> [Int] {
+            if query.allSatisfy({ $0.isASCII && $0.isNumber }), let number = Int(query) {
+                return number > 0 && number <= entries.count ? [number - 1] : []
+            }
+            let lowered = query.lowercased()
+            return try entries.indices.filter { index in
+                try Task.checkCancellation()
+                let entry = entries[index]
+                return entry.prompt.lowercased().contains(lowered) || entry.response.lowercased().contains(lowered)
+            }
         }
-        let lowered = trimmed.lowercased()
-        return entry.prompt.lowercased().contains(lowered)
-            || entry.response.lowercased().contains(lowered)
     }
 
-    /// 按完整大纲 `allEntries`（已按 wire turn/seq 升序）计算显示轮号；
-    /// 筛选只产生子集，卡片保留其在完整大纲中的显示轮号，不按筛选结果重新编号。
-    static func filter(_ entries: [TurnOutlineEntry],
-                       in allEntries: [TurnOutlineEntry],
-                       query: String) -> [TurnOutlineEntry] {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return entries }
-        let displayNumbers = Self.displayNumbers(in: allEntries)
-        return entries.filter { matches($0,
-                                        displayNumber: displayNumbers[$0.turn] ?? 0,
-                                        query: trimmed) }
-    }
+    /// 空搜索直接借用完整数组，不复制摘要，也不在每个 LazyVStack 行里重建整张轮号字典。
+    struct Rows: RandomAccessCollection {
+        struct Element: Identifiable {
+            let entry: TurnOutlineEntry
+            let displayNumber: Int
+            var id: Int { entry.turn }
+        }
 
-    /// wire turn → 完整大纲中的 1-based 显示轮号。
-    static func displayNumbers(in allEntries: [TurnOutlineEntry]) -> [Int: Int] {
-        Dictionary(allEntries.enumerated().map { ($0.element.turn, $0.offset + 1) },
-                   uniquingKeysWith: { first, _ in first })
+        let entries: [TurnOutlineEntry]
+        let matches: [Int]?
+        var startIndex: Int { 0 }
+        var endIndex: Int { matches?.count ?? entries.count }
+        subscript(position: Int) -> Element {
+            let index = matches?[position] ?? position
+            return Element(entry: entries[index], displayNumber: index + 1)
+        }
     }
 
     static func previewText(_ raw: String) -> String {
@@ -140,7 +235,7 @@ enum TurnOutlineQuery {
 extension Array where Element == TurnOutlineEntry {
     /// 当前轮次之后最近一条大纲（按 seq）作为本轮事件区间上界；没有则到事件窗口末尾。
     func nextSeq(after entry: TurnOutlineEntry) -> Int? {
-        compactMap { $0.seq > entry.seq ? $0.seq : nil }.min()
+        lazy.map(\.seq).filter { $0 > entry.seq }.min()
     }
 }
 
@@ -153,6 +248,8 @@ final class RemoteTurnOutlineLoader: ObservableObject {
     let sessionID: String
     private var client: AIHubDirectClient?
     private var generation = UUID()
+    private var revision: Int?
+    private var reusableUntil: ContinuousClock.Instant?
 
     @Published private(set) var turns: [TurnOutlineEntry] = []
     @Published private(set) var total = 0
@@ -168,12 +265,25 @@ final class RemoteTurnOutlineLoader: ObservableObject {
         self.sessionID = sessionID
     }
 
+    /// 只复用当前会话刚刚完整加载的同版大纲。生成、刷新或历史更新后不得展示上次结果。
+    func prepareForPresentation(revision: Int?) {
+        if let revision, revision == self.revision, hasLoaded,
+           let reusableUntil, ContinuousClock().now < reusableUntil { return }
+        cancel()
+        self.revision = revision
+        reusableUntil = nil
+        hasLoaded = false
+        errorMessage = nil
+        turns = []
+    }
+
     func cancel() {
         generation = UUID()
         isLoading = false
     }
 
     func load() async {
+        guard !Task.isCancelled, !isLoading, !hasLoaded else { return }
         let token = UUID()
         generation = token
         let sid = sessionID
@@ -194,15 +304,23 @@ final class RemoteTurnOutlineLoader: ObservableObject {
             var collected: [Int: TurnOutlineEntry] = [:]
             var reportedTotal = 0
             var isAvailable = true
+            let clock = ContinuousClock()
+            let deadline = clock.now.advanced(by: .seconds(45))
 
             while true {
                 try Task.checkCancellation()
                 guard generation == token, sessionID == sid else { return }
+                guard clock.now < deadline else {
+                    throw TurnOutlineResponseError(message: "加载历史超时，请稍后重试跳转。")
+                }
                 let reply = try await client.sessionTurnOutline(sessionId: sid,
                                                                 limit: Self.pageLimit,
                                                                 cursor: cursor)
                 try Task.checkCancellation()
                 guard generation == token, sessionID == sid else { return }
+                guard clock.now < deadline else {
+                    throw TurnOutlineResponseError(message: "加载历史超时，请稍后重试跳转。")
+                }
                 let page = try TurnOutlinePage.parse(reply)
                 if !page.available {
                     isAvailable = false
@@ -229,6 +347,7 @@ final class RemoteTurnOutlineLoader: ObservableObject {
             turns = sorted
             available = isAvailable
             total = isAvailable ? max(reportedTotal, sorted.count) : 0
+            if isAvailable { reusableUntil = clock.now.advanced(by: .seconds(15)) }
             hasLoaded = true
             errorMessage = nil
         } catch is CancellationError {
@@ -319,19 +438,19 @@ struct TurnNavigationSheet: View {
     }
 
     let source: Source
-    /// 行点击：先 dismiss()，再回调 (entry, 该轮下一条大纲 seq 作为事件区间上界)。
+    /// 行点击只登记一次意图；宿主在 Sheet 真正关闭后解析 UUID。
     let onSelect: (TurnOutlineEntry, Int?) -> Void
 
     @Environment(\.dismiss) private var dismiss
-    @State private var query = ""
     @State private var appliedQuery = ""
+    @State private var didSelect = false
 
     var body: some View {
         NavigationStack {
             ZStack {
                 HMBackdrop()
                 VStack(spacing: 0) {
-                    searchArea
+                    TurnNavigationSearch(appliedQuery: $appliedQuery)
                     switch source {
                     case .local(let entries):
                         TurnNavigationResults(allEntries: entries,
@@ -341,9 +460,7 @@ struct TurnNavigationSheet: View {
                             select(entry, allEntries: entries)
                         }
                     case .remote(let loader):
-                        RemoteTurnNavigationPanel(loader: loader, appliedQuery: appliedQuery) { entry in
-                            select(entry, allEntries: loader.turns)
-                        }
+                        RemoteTurnNavigationPanel(loader: loader, appliedQuery: appliedQuery, onPick: select)
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -359,19 +476,23 @@ struct TurnNavigationSheet: View {
                 }
             }
         }
-        .task(id: query) {
-            if query == appliedQuery { return }
-            do {
-                try await Task.sleep(for: .milliseconds(250))
-            } catch {
-                return
-            }
-            guard !Task.isCancelled else { return }
-            appliedQuery = query
-        }
     }
 
-    private var searchArea: some View {
+    private func select(_ entry: TurnOutlineEntry, allEntries: [TurnOutlineEntry]) {
+        guard !didSelect else { return }
+        didSelect = true
+        HMHaptics.tap()
+        onSelect(entry, allEntries.nextSeq(after: entry))
+        dismiss()
+    }
+}
+
+/// 输入过程中只更新搜索栏，不把每个按键传给轮次列表。
+private struct TurnNavigationSearch: View {
+    @Binding var appliedQuery: String
+    @State private var query = ""
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
@@ -384,11 +505,13 @@ struct TurnNavigationSheet: View {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .submitLabel(.search)
+                    .onSubmit { appliedQuery = query }
                     .accessibilityLabel("搜索轮次")
                 if !query.isEmpty {
                     Button {
                         HMHaptics.tap()
                         query = ""
+                        appliedQuery = ""
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .font(.system(size: 14))
@@ -413,20 +536,21 @@ struct TurnNavigationSheet: View {
         .padding(.horizontal, HMMetrics.pagePadding)
         .padding(.top, 10)
         .padding(.bottom, 8)
-    }
-
-    private func select(_ entry: TurnOutlineEntry, allEntries: [TurnOutlineEntry]) {
-        HMHaptics.tap()
-        let nextSeq = allEntries.nextSeq(after: entry)
-        dismiss()
-        onSelect(entry, nextSeq)
+        .task(id: query) { [query] in
+            guard query != appliedQuery else { return }
+            if !query.isEmpty {
+                do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+            }
+            guard !Task.isCancelled, appliedQuery != query else { return }
+            appliedQuery = query
+        }
     }
 }
 
 private struct RemoteTurnNavigationPanel: View {
     @ObservedObject var loader: RemoteTurnOutlineLoader
     let appliedQuery: String
-    let onPick: (TurnOutlineEntry) -> Void
+    let onPick: (TurnOutlineEntry, [TurnOutlineEntry]) -> Void
     @State private var loadAttempt = 0
 
     var body: some View {
@@ -439,8 +563,7 @@ private struct RemoteTurnNavigationPanel: View {
                 TurnNavigationResults(allEntries: loader.turns,
                                       appliedQuery: appliedQuery,
                                       total: loader.total,
-                                      isRemote: true,
-                                      onPick: onPick)
+                                      isRemote: true) { entry in onPick(entry, loader.turns) }
             } else {
                 loadingState
             }
@@ -506,26 +629,32 @@ private struct TurnNavigationResults: View {
     let isRemote: Bool
     let onPick: (TurnOutlineEntry) -> Void
 
-    private var normalizedQuery: String {
-        appliedQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private var filtered: [TurnOutlineEntry] {
-        TurnOutlineQuery.filter(allEntries, in: allEntries, query: appliedQuery)
-    }
-
-    private var displayCount: Int {
-        if normalizedQuery.isEmpty {
-            return isRemote ? max(total, allEntries.count) : allEntries.count
-        }
-        return filtered.count
-    }
-
-    private var displayNumbers: [Int: Int] {
-        TurnOutlineQuery.displayNumbers(in: allEntries)
-    }
+    @State private var filtered: (request: TurnOutlineQuery.Request, indices: [Int])?
 
     var body: some View {
+        let normalizedQuery = appliedQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let request = TurnOutlineQuery.Request(entries: allEntries, query: normalizedQuery)
+        let needsFilter = !normalizedQuery.isEmpty && !allEntries.isEmpty
+        let matches = needsFilter && filtered?.request == request ? filtered?.indices : nil
+        let rows = TurnOutlineQuery.Rows(entries: allEntries, matches: matches)
+        Group {
+            if needsFilter && matches == nil {
+                ProgressView().tint(HMColor.accent).frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                results(rows, normalizedQuery: normalizedQuery)
+            }
+        }
+        .task(id: request) {
+            guard needsFilter else { filtered = nil; return }
+            guard matches == nil else { return }
+            guard let indices = try? await request.matchingIndices(), !Task.isCancelled else { return }
+            filtered = (request, indices)
+        }
+    }
+
+    @ViewBuilder
+    private func results(_ rows: TurnOutlineQuery.Rows, normalizedQuery: String) -> some View {
+        let displayCount = normalizedQuery.isEmpty && isRemote ? max(total, rows.count) : rows.count
         VStack(spacing: 0) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text("共 \(displayCount) 轮")
@@ -550,7 +679,7 @@ private struct TurnNavigationResults: View {
                                 tint: HMColor.textSecondary)
                         .padding(16)
                 }
-            } else if filtered.isEmpty {
+            } else if rows.isEmpty {
                 ScrollView {
                     HMStateCard(icon: "magnifyingglass",
                                 title: "没有匹配的轮次",
@@ -561,10 +690,9 @@ private struct TurnNavigationResults: View {
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 8) {
-                        ForEach(filtered) { entry in
-                            TurnNavigationRow(entry: entry,
-                                              displayNumber: displayNumbers[entry.turn] ?? 0) {
-                                onPick(entry)
+                        ForEach(rows) { row in
+                            TurnNavigationRow(entry: row.entry, displayNumber: row.displayNumber) {
+                                onPick(row.entry)
                             }
                         }
                     }
@@ -574,6 +702,8 @@ private struct TurnNavigationResults: View {
                     .frame(maxWidth: 720)
                     .frame(maxWidth: .infinity)
                 }
+                .scrollDismissesKeyboard(.interactively)
+                .id(normalizedQuery)
             }
         }
     }
@@ -595,6 +725,8 @@ private struct TurnNavigationRow: View {
     }
 
     var body: some View {
+        let prompt = promptText
+        let response = responseText
         Button {
             onTap()
         } label: {
@@ -608,8 +740,8 @@ private struct TurnNavigationRow: View {
                         .font(.system(size: 9, weight: .bold))
                         .foregroundStyle(HMColor.textTertiary)
                 }
-                summaryLine(tag: "问", text: promptText, lineLimit: 2, tint: HMColor.accent)
-                summaryLine(tag: "答", text: responseText, lineLimit: 3, tint: HMColor.textSecondary)
+                summaryLine(tag: "问", text: prompt, lineLimit: 2, tint: HMColor.accent)
+                summaryLine(tag: "答", text: response, lineLimit: 3, tint: HMColor.textSecondary)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
@@ -619,7 +751,7 @@ private struct TurnNavigationRow: View {
         }
         .buttonStyle(HMScaleButtonStyle())
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("第 \(displayNumber) 轮。提问：\(promptText)。回答：\(responseText)")
+        .accessibilityLabel("第 \(displayNumber) 轮。提问：\(prompt)。回答：\(response)")
         .accessibilityHint("收起轮次导航并跳转到这一轮")
         .accessibilityAddTraits(.isButton)
     }

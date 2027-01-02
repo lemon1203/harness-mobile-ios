@@ -8,6 +8,22 @@
 >
 > 维护：上游文档更新时，先同步本文与 DSH `CODEX_HOME` 里的 `AGENTS.md`；`HANDOFF.md` 只放当前快照、当前并发与本文链接，不重复全文。
 
+## 0.1 2027-01-02 当前内置直连路由（覆盖旧 Codex CLI 口径）
+
+- **现在 GPT 直接走 DSH 内置 `subagent`，provider `pirten`、model `gpt-6.3-astra`、`reasoning_effort: high`，不再需要调外部 Codex CLI**（`subagent_codex`/CLI 保留作历史/备用）。任务质量标准、验证要求和交接纪律不变。
+- **GPT 实际上下文上限约 250K，不是旧文档里的 400K**：85% ≈ **212K** 必须停手并写清“改了什么/验了什么/未完成/下一步”，新会话接着做；90% ≈225K 时 DSH 曾尝试自动 compact，但平台不支持上下文压缩，直接返回 400 并循环报错。已把 `pirten/gpt-6.3-astra` 的 `compaction-basic` 路由策略改为 `thresholdRatio: 1.0`、`headroomTokens: 0`、`maxOverflowRetries: 0`（配置文件 `C:\Users\Administrator\.dsh\profiles\desktop\cordis.patch.yml`，修改前备份 `cordis.patch.yml.bak-before-gpt-compaction-20270102`），其它模型策略未动。**不能依赖自动压缩，必须在 212K 前主动交接**；复杂任务质量优先，不要为了省上下文提前砍方案或写妥协实现。
+- **可用路由（以 `list_subagent_models` 实测为准）**：
+  - 复杂方案/实现：`pirten/gpt-6.3-astra`（high；内置直连，250K；并发通常最多 4 路，用户最新明确可按 4）。
+  - Kimi：`workbuddy/kimi-k3.2-flash`（优先；复核/实现），`workbuddygjb/kimi-k3.2-flash`，`trae/kimi-k3.2-flash-max`。
+  - DeepSeek：`workbuddy/deepseek-v4.1-flash`（优先）、`workbuddygjb/deepseek-v4.1-flash`。
+  - GLM：`workbuddygjb/glm-5.3-flash`（大吞吐复核/普通实现；之前出现过 AUTH 401，失败就不要连重试）。
+  - hy4.1：`workbuddy/hy4.1-flash`、`workbuddygjb/hy4.1-flash`；只做小核查/机械活，复杂 Swift 代码容易有小毛病，不主导。
+  - `trae` 另有 `deepseek-v4.1-flash-1214-max` / `kimi-k3.2-flash-max`（内部复核备选）。
+  - `hollow/gpt-6.1-sol` 曾多次 403/PI_AI_ERROR 不可靠，不作默认；**禁止 `opencode-goo`**。
+- **分工**：先让实现路（Kimi/GLM/DS 或强模型 GPT）完成真实端到端改动+验证；再由 Kimi/DS/GLM 独立只读复核挑 P0/P1/P2；lead 统一审 diff、合并、跑门禁、同步文档和版本；不重复派题、不并发改同一批文件。小核查一律内部做，不要开 GPT 短会话/ping；GPT 每个会话要完整、多轮、带工具和真实验证。
+- **上下文/并发**：DSH 总子代理容量 8，但 GPT 直连通常最多同时 4 路；内部审查可并行。不要在 lead 接近 85% 时还继续安排大改；先写 HANDOFF + `HANDOFF-patches/build148-worklog-*.md`，新会话接手。
+- 下方 §1–§6 的合格门槛、上游六条红线、85% 交接规则与密钥纪律继续有效；其中“400K / Codex CLI / `subagent_codex`”按历史上游口径理解，当前调用与上下文以本节为准。
+
 ## 1. 合格判定门槛（必须同时满足）
 
 1. **在同一会话里完成真实端到端任务**：从改代码到跑测试/验证，不能只做单轮问答或只查一行。

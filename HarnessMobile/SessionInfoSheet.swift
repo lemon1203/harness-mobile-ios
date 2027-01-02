@@ -25,6 +25,27 @@ struct HMSessionInfoLocation: Equatable {
     }
 }
 
+struct HMSessionMediaRevision: Equatable {
+    let sessionID: String?
+    let content: Int
+    var attachments: Int = 0
+}
+
+/// 在主线程只快照值类型输入；正则提取链接、文件去重和图片汇总不放在信息页 body 内。
+enum HMSessionMediaSource {
+    case local([ChatMessage])
+    case remote([RemoteHistoryItem], [String: Data])
+
+    func snapshot() async -> SessionMediaSnapshot {
+        switch self {
+        case .local(let messages):
+            return SessionMediaSnapshot(messages: messages, isRemote: false)
+        case .remote(let items, let data):
+            return SessionMediaSnapshot(remoteHistoryItems: items, attachmentData: data)
+        }
+    }
+}
+
 /// 会话信息模型：只保留参考图需要的字段（头部 / 六个图标 / 模型 / 媒体 / 任务提醒 / 删除）。
 struct HMSessionInfoModel: Equatable {
     var title: String
@@ -45,7 +66,7 @@ struct HMSessionInfoModel: Equatable {
     var notificationMasterEnabled: Bool = false
     var canTrash: Bool = false
     var trashBlockedReason: String? = nil
-    var media: SessionMediaSnapshot = .empty
+    let mediaRevision: HMSessionMediaRevision
     /// Agent 权限（权限目录为空即隐藏；本机与远程共用同一行，远端由 RemotePermissionSupport 提供真实数据）。
     var permissionValue: String = ""
     var permissionName: String = ""
@@ -60,7 +81,7 @@ enum HMSessionInfoActionOutcome: Equatable {
 }
 
 struct HMSessionInfoActions {
-    var openModel: (() -> Void)?
+    var mediaSource: () -> HMSessionMediaSource = { .local([]) }
     var togglePin: (() async -> HMSessionInfoActionOutcome)?
     var fork: (() async -> HMSessionInfoActionOutcome)?
     var setMuted: ((Bool) -> Void)?
@@ -109,11 +130,13 @@ struct HMSessionInfoSheet: View {
     let actions: HMSessionInfoActions
     var focus: HMSessionInfoFocus? = nil
     /// 模型子面板：非 nil 时点模型行在信息页之上直接弹子 sheet（关闭后回到信息页），不再先关信息页。
-    var modelPanel: AnyView? = nil
+    var modelPanel: (() -> AnyView)? = nil
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+    @Environment(\.scenePhase) private var scenePhase
     /// 信息页自身已被判定关闭、关闭动画进行中：冻结 detent 回写并暂停运行中环。
     @Environment(\.hmSheetDismissing) private var sheetDismissing
     @ScaledMetric(relativeTo: .title2) private var orbSize: CGFloat = 22
@@ -129,6 +152,9 @@ struct HMSessionInfoSheet: View {
     @State private var actionNoticeToken = 0
     @State private var showTrashConfirm = false
     @State private var showMedia = false
+    @State private var openingMedia = false
+    @State private var media = SessionMediaSnapshot.empty
+    @State private var resolvedMediaRevision: HMSessionMediaRevision?
     @State private var showPermissionPicker = false
     @State private var showModelPanel = false
     @State private var permissionChoiceBuffer: HMSessionInfoPermissionChoice?
@@ -144,7 +170,7 @@ struct HMSessionInfoSheet: View {
     // MARK: - 材质与尺寸
 
     private var canOpenModelRow: Bool {
-        model.canOpenModel && (actions.openModel != nil || modelPanel != nil)
+        model.canOpenModel && modelPanel != nil
     }
 
     private var modelAccessibilityValue: String {
@@ -223,7 +249,7 @@ struct HMSessionInfoSheet: View {
             // 内容高度实时回传：detent 贴合内容（错误/成功提示/占位提示出现或消失时跟随），不再用固定屏高比例。
             .onGeometryChange(for: CGFloat.self) { $0.size.height.rounded() } action: { height in
                 // 关闭动画期间不再改 detent：流式状态/权限数据等在关闭瞬间变化时也不会重建 detent。
-                guard !sheetDismissing else { return }
+                guard !sheetDismissing, height.isFinite, height > 0, height != contentHeight else { return }
                 contentHeight = height
             }
         }
@@ -257,14 +283,15 @@ struct HMSessionInfoSheet: View {
         } message: {
             Text("「\(model.title)」将移入本机回收站，可在会话管理中恢复。")
         }
+        .task(id: mediaRequest) { await updateMedia() }
         .sheet(isPresented: $showMedia) {
-            SessionMediaSheet(media: model.media,
+            SessionMediaSheet(media: media,
                               remoteInfoLoader: actions.remoteArtifactInfoLoader,
                               remoteDownloader: actions.remoteArtifactDownloader)
         }
         .sheet(isPresented: $showModelPanel) {
             if let modelPanel {
-                modelPanel
+                modelPanel()
                     .environment(\.hmSheetDismissing, !showModelPanel)
             }
         }
@@ -284,6 +311,7 @@ struct HMSessionInfoSheet: View {
                     .foregroundStyle(HMColor.textPrimary)
                     .multilineTextAlignment(.leading)
                     .lineLimit(3)
+                    .accessibilityAddTraits(.isHeader)
                 if let location = model.location {
                     locationLine(location)
                 }
@@ -331,7 +359,7 @@ struct HMSessionInfoSheet: View {
         case .running:
             HMSessionInfoRunningRing(reduceMotion: reduceMotion,
                                      size: orbSize,
-                                     paused: sheetDismissing)
+                                     paused: sheetDismissing || scenePhase != .active || showMedia || showModelPanel || showPermissionPicker)
                 .accessibilityLabel("状态")
                 .accessibilityValue(model.status.label)
         case .idle:
@@ -366,7 +394,7 @@ struct HMSessionInfoSheet: View {
                              dimmed: !model.canPin || busyAction != nil)
         }
         .buttonStyle(.plain)
-        .disabled(busyAction != nil)
+        .disabled(busyAction != nil || permissionBusy || openingMedia)
         .accessibilityLabel("置顶")
         .accessibilityValue(model.isPinned ? "已置顶" : "未置顶")
         .accessibilityHint(model.canPin ? (model.isPinned ? "取消置顶" : "置顶该会话") : (model.pinBlockedReason ?? "当前不可置顶"))
@@ -382,7 +410,7 @@ struct HMSessionInfoSheet: View {
                              dimmed: !model.canChangeNotification)
         }
         .buttonStyle(.plain)
-        .disabled(!model.canChangeNotification)
+        .disabled(!model.canChangeNotification || actions.setMuted == nil)
         .accessibilityLabel("静音")
         .accessibilityValue(model.isMuted ? "已静音" : "未静音")
         .accessibilityHint(model.isMuted ? "取消静音并恢复跟随全局默认" : "静音该会话的本地任务提醒")
@@ -398,7 +426,7 @@ struct HMSessionInfoSheet: View {
                              dimmed: !model.canFork || busyAction != nil)
         }
         .buttonStyle(.plain)
-        .disabled(busyAction != nil)
+        .disabled(busyAction != nil || permissionBusy || openingMedia)
         .accessibilityLabel("分叉")
         .accessibilityValue(model.canFork ? "可用" : "不可用")
         .accessibilityHint(model.canFork ? "创建分叉并打开新会话" : (model.forkBlockedReason ?? "当前不可分叉"))
@@ -448,7 +476,7 @@ struct HMSessionInfoSheet: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(!canOpenModelRow)
+        .disabled(!canOpenModelRow || openingMedia || busyAction != nil || permissionBusy)
         .background(HMSheetRowFill(), in: RoundedRectangle(cornerRadius: HMSheetMetrics.rowCornerRadius, style: .continuous))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("模型")
@@ -459,13 +487,52 @@ struct HMSessionInfoSheet: View {
 
     // MARK: - 媒体行
 
+    private enum MediaRequest: Equatable {
+        case open(String?)
+        case refresh(HMSessionMediaRevision)
+    }
+
+    private var mediaRequest: MediaRequest? {
+        guard !sheetDismissing else { return nil }
+        // 打开时只锁会话身份，不让连续 75ms 流式写入一直取消首次构建。
+        if openingMedia { return .open(model.mediaRevision.sessionID) }
+        if voiceOver || showMedia { return .refresh(model.mediaRevision) }
+        return nil
+    }
+
+    private func updateMedia() async {
+        guard let request = mediaRequest else {
+            if !showMedia, resolvedMediaRevision != nil {
+                media = .empty
+                resolvedMediaRevision = nil
+            }
+            return
+        }
+        let revision = model.mediaRevision
+        if resolvedMediaRevision != revision {
+            if case .refresh = request, resolvedMediaRevision != nil {
+                do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+            }
+            guard !Task.isCancelled else { return }
+            let snapshot = await actions.mediaSource().snapshot()
+            guard !Task.isCancelled else { return }
+            media = snapshot
+            resolvedMediaRevision = revision
+        }
+        if case .open = request, !Task.isCancelled, openingMedia {
+            openingMedia = false
+            showMedia = true
+        }
+    }
+
     private var mediaCard: some View {
         let layout = dynamicTypeSize.isAccessibilitySize
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
             : AnyLayout(HStackLayout(spacing: 10))
         return Button {
+            guard !openingMedia, !sheetDismissing, !showMedia else { return }
             HMHaptics.tap()
-            showMedia = true
+            openingMedia = true
         } label: {
             layout {
                 Text("媒体")
@@ -478,10 +545,14 @@ struct HMSessionInfoSheet: View {
                     Text("文件与链接")
                         .foregroundStyle(HMColor.textSecondary)
                         .lineLimit(1)
-                    Image(systemName: "chevron.right")
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(HMColor.textTertiary)
-                        .accessibilityHidden(true)
+                    if openingMedia {
+                        ProgressView().controlSize(.mini).accessibilityHidden(true)
+                    } else {
+                        Image(systemName: "chevron.right")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(HMColor.textTertiary)
+                            .accessibilityHidden(true)
+                    }
                 }
             }
             .font(.callout)
@@ -491,6 +562,7 @@ struct HMSessionInfoSheet: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .disabled(openingMedia || busyAction != nil || permissionBusy)
         .background(HMSheetRowFill(), in: RoundedRectangle(cornerRadius: HMSheetMetrics.rowCornerRadius, style: .continuous))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("媒体")
@@ -500,10 +572,12 @@ struct HMSessionInfoSheet: View {
     }
 
     private var mediaAccessibilityValue: String {
+        if openingMedia { return "正在加载" }
+        guard resolvedMediaRevision != nil else { return "文件与链接" }
         var parts: [String] = []
-        if !model.media.images.isEmpty { parts.append("\(model.media.images.count) 张图片") }
-        if !model.media.files.isEmpty { parts.append("\(model.media.files.count) 个文件") }
-        if !model.media.links.isEmpty { parts.append("\(model.media.links.count) 个链接") }
+        if !media.images.isEmpty { parts.append("\(media.images.count) 张图片") }
+        if !media.files.isEmpty { parts.append("\(media.files.count) 个文件") }
+        if !media.links.isEmpty { parts.append("\(media.links.count) 个链接") }
         return parts.isEmpty ? "文件与链接，暂无已加载内容" : parts.joined(separator: "，")
     }
 
@@ -530,7 +604,7 @@ struct HMSessionInfoSheet: View {
             ))
             .font(.callout)
             .tint(HMColor.accent)
-            .disabled(!model.canChangeNotification)
+            .disabled(!model.canChangeNotification || actions.setAlwaysNotify == nil)
             .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
             .padding(.horizontal, 16)
             .padding(.vertical, dynamicTypeSize.isAccessibilitySize ? 10 : 0)
@@ -551,7 +625,7 @@ struct HMSessionInfoSheet: View {
     private var permissionRow: some View {
         if !model.permissionOptions.isEmpty {
             Button {
-                guard !permissionBusy else { return }
+                guard !sheetDismissing, !permissionBusy, busyAction == nil, actions.setPermission != nil else { return }
                 HMHaptics.tap()
                 actionError = nil
                 actionNotice = nil
@@ -584,7 +658,7 @@ struct HMSessionInfoSheet: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .disabled(permissionBusy)
+            .disabled(permissionBusy || busyAction != nil || openingMedia || actions.setPermission == nil)
             .background(HMSheetRowFill(), in: RoundedRectangle(cornerRadius: HMSheetMetrics.rowCornerRadius, style: .continuous))
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("Agent 权限")
@@ -610,7 +684,8 @@ struct HMSessionInfoSheet: View {
     private func handlePermissionPickerDismiss() {
         guard let choice = permissionChoiceBuffer else { return }
         permissionChoiceBuffer = nil
-        guard choice.option.value != model.permissionValue else { return }
+        guard !sheetDismissing, choice.option.value != model.permissionValue,
+              model.permissionOptions.contains(where: { $0.value == choice.option.value }) else { return }
         if choice.option.value == "danger-full-access" || choice.option.value == "auto" {
             pendingPermissionConfirm = choice
         } else {
@@ -619,7 +694,9 @@ struct HMSessionInfoSheet: View {
     }
 
     private func applyPermissionChoice(_ choice: HMSessionInfoPermissionChoice) {
-        guard !permissionBusy else { return }
+        guard !sheetDismissing, !permissionBusy, busyAction == nil,
+              choice.option.value != model.permissionValue,
+              model.permissionOptions.contains(where: { $0.value == choice.option.value }) else { return }
         guard let setPermission = actions.setPermission else {
             HMHaptics.error()
             actionError = "当前无法切换权限"
@@ -672,7 +749,7 @@ struct HMSessionInfoSheet: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(busyAction != nil)
+        .disabled(busyAction != nil || permissionBusy || openingMedia || actions.trash == nil)
         .background(HMSheetRowFill(), in: RoundedRectangle(cornerRadius: HMSheetMetrics.rowCornerRadius, style: .continuous))
         .accessibilityLabel("移入回收站")
         .accessibilityValue(model.trashBlockedReason ?? "可用")
@@ -682,17 +759,11 @@ struct HMSessionInfoSheet: View {
     // MARK: - 动作执行
 
     private func openModel() {
-        guard canOpenModelRow else { return }
+        guard !sheetDismissing, canOpenModelRow, !openingMedia else { return }
         HMHaptics.tap()
         actionError = nil
         actionNotice = nil
-        if modelPanel != nil {
-            showModelPanel = true
-            return
-        }
-        guard let openModel = actions.openModel else { return }
-        openModel()
-        dismiss()
+        showModelPanel = true
     }
 
     private func handlePinTap() {
@@ -753,7 +824,12 @@ struct HMSessionInfoSheet: View {
     }
 
     private func performTrash() {
-        guard busyAction == nil, let trash = actions.trash else { return }
+        guard !sheetDismissing, model.canTrash, busyAction == nil, !permissionBusy,
+              let trash = actions.trash else { return }
+        if let reason = model.trashBlockedReason, !reason.isEmpty {
+            actionError = reason
+            return
+        }
         HMHaptics.warning()
         beginAction(.trash)
         Task { @MainActor in

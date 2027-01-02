@@ -11,7 +11,8 @@ enum HMNativeFollowMode: Equatable {
 }
 
 /// 行高缓存 key：内容指纹 + 字号档位 bitPattern + 内容列宽 bitPattern + 展开态指纹。
-/// 注意：打字机揭示进度（revealedCharacters）绝不进入 key —— 揭示只显形不改行高。
+/// 注意：打字机揭示进度（revealedCharacters）绝不进入全文布局/内容 key；
+/// 行显示高度由控制器按已揭示行前缀投影（跨行才提交高度，同一行只裁剪）。
 struct HMNativeHeightKey: Hashable {
     let contentFingerprint: String
     let fontScaleBits: UInt64

@@ -1,14 +1,21 @@
 import SwiftUI
 import UIKit
+import ImageIO
 
-/// 系统相机拍摄封装：只拍照（不录像/不裁剪），拍完把原图 JPEG 数据交给回调，
-/// 由 ChatView 复用 ImageAttachmentPreparer 与现有草稿/预览/发送链路。
+/// 系统相机只拍照（不录像/不裁剪）。交回可由 ImageIO 读取的数据，最终 JPEG 档位与预算
+/// 仍由 ChatView 的 ImageAttachmentPreparer 统一处理。
 /// 相机权限由 `NSCameraUsageDescription` 触发系统弹窗；用户拒绝或相机不可用时由外层给出中文提示。
 struct HMCameraPicker: UIViewControllerRepresentable {
-    let onCapture: (Data) -> Void
+    @Environment(\.dismiss) private var dismiss
+    /// 仅拍摄完成后回调，nil 表示准备失败；主动取消不触发导入。
+    let onCapture: (Data?) -> Void
+
+    init(onCapture: @escaping (Data?) -> Void) {
+        self.onCapture = onCapture
+    }
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onCapture: onCapture)
+        Coordinator(onCapture: onCapture, dismiss: dismiss)
     }
 
     func makeUIViewController(context: Context) -> HMCameraHostController {
@@ -19,45 +26,126 @@ struct HMCameraPicker: UIViewControllerRepresentable {
         picker.allowsEditing = false
         picker.mediaTypes = ["public.image"]
         picker.delegate = context.coordinator
+        context.coordinator.picker = picker
         host.embed(picker)
-        context.coordinator.host = host
         return host
     }
 
-    func updateUIViewController(_ uiViewController: HMCameraHostController, context: Context) {
-        context.coordinator.host = uiViewController
+    func updateUIViewController(_ uiViewController: HMCameraHostController, context: Context) {}
+
+    static func dismantleUIViewController(_ uiViewController: HMCameraHostController, coordinator: Coordinator) {
+        coordinator.invalidate()
     }
 
+    @MainActor
     final class Coordinator: NSObject, UINavigationControllerDelegate, UIImagePickerControllerDelegate {
-        let onCapture: (Data) -> Void
-        weak var host: HMCameraHostController?
+        weak var picker: UIImagePickerController?
+        private var onCapture: ((Data?) -> Void)?
+        private let dismiss: DismissAction
+        private var preparation: Task<Void, Never>?
 
-        init(onCapture: @escaping (Data) -> Void) {
+        init(onCapture: @escaping (Data?) -> Void, dismiss: DismissAction) {
             self.onCapture = onCapture
+            self.dismiss = dismiss
             super.init()
         }
 
         func imagePickerController(_ picker: UIImagePickerController,
                                    didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
-            if let image = info[.originalImage] as? UIImage,
-               let data = image.jpegData(compressionQuality: 1.0) {
-                onCapture(data)
+            guard self.picker === picker, onCapture != nil, preparation == nil else { return }
+            let url = info[.imageURL] as? URL
+            let image = info[.originalImage] as? UIImage
+            // 不把 picker / info 整体带进后台。保留当前 cover 到交接给草稿租约，防止
+            // 先关闭后用户重新拍摄，旧任务才回写到一次新的选择。
+            preparation = Task { @MainActor [weak self] in
+                let data = await HMCameraImageWorker.shared.prepare(url: url, image: image)
+                guard !Task.isCancelled, let self else { return }
+                self.preparation = nil
+                self.finish(data)
             }
-            dismissCamera()
         }
 
         func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
-            dismissCamera()
+            guard self.picker === picker else { return }
+            invalidate()
+            dismiss()
         }
 
-        /// 相机是 host 的子控制器：由 host 向 SwiftUI 的 fullScreenCover 发起关闭，避免直接 dismiss 子控制器无效。
-        private func dismissCamera() {
-            guard let host else { return }
-            if let presenter = host.parent ?? host.presentingViewController {
-                presenter.dismiss(animated: true)
-            } else {
-                host.dismiss(animated: true)
+        func invalidate() {
+            onCapture = nil
+            preparation?.cancel()
+            preparation = nil
+            picker?.delegate = nil
+            picker = nil
+        }
+
+        private func finish(_ data: Data?) {
+            guard let onCapture else { return }
+            invalidate()
+            onCapture(data)
+            dismiss()
+        }
+    }
+}
+
+/// 原始 HEIC / JPEG 直接交给下游 ImageIO 做带方向变换的降采样。系统只给 UIImage 时，
+/// 用 draw(in:) 应用旋转和镜像，最高只生成一个高质量档尺寸的中间 JPEG，不编码全尺寸原图。
+private actor HMCameraImageWorker {
+    static let shared = HMCameraImageWorker()
+
+    func prepare(url: URL?, image: UIImage?) -> Data? {
+        guard !Task.isCancelled else { return nil }
+        return autoreleasepool {
+            if let url, let data = originalData(at: url, orientation: image?.imageOrientation) { return data }
+            guard !Task.isCancelled, let image else { return nil }
+            let width = image.size.width * image.scale
+            let height = image.size.height * image.scale
+            guard width.isFinite, height.isFinite, width > 0, height > 0 else { return nil }
+            let limit = CGFloat(ImageSendQuality.high.maxPixelSize)
+            let scale = min(1, limit / max(width, height))
+            let size = CGSize(width: max(1, (width * scale).rounded()), height: max(1, (height * scale).rounded()))
+            let source = scale < 1 ? image.preparingThumbnail(of: size) ?? image : image
+            guard !Task.isCancelled else { return nil }
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            format.opaque = true
+            format.preferredRange = .standard
+            let renderer = UIGraphicsImageRenderer(size: size, format: format)
+            let data = renderer.jpegData(withCompressionQuality: 1) { _ in
+                source.draw(in: CGRect(origin: .zero, size: size))
             }
+            return data.isEmpty || Task.isCancelled ? nil : data
+        }
+    }
+
+    private func originalData(at url: URL, orientation: UIImage.Orientation?) -> Data? {
+        guard url.isFileURL else { return nil }
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe), !Task.isCancelled,
+              let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+              CGImageSourceGetCount(source) > 0, CGImageSourceGetStatus(source) == .statusComplete else { return nil }
+        if let orientation, orientation != .up {
+            // 若只有 UIImage 携带正确方向，直接传文件会丢掉旋转或镜像。
+            let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+            guard let exif = properties?[kCGImagePropertyOrientation] as? NSNumber,
+                  exif.uint32Value == exifOrientation(orientation)?.rawValue else { return nil }
+        }
+        return data
+    }
+
+    // UIImage.Orientation 与 CGImagePropertyOrientation 的 rawValue 顺序不同。
+    private func exifOrientation(_ orientation: UIImage.Orientation) -> CGImagePropertyOrientation? {
+        switch orientation {
+        case .up: return .up
+        case .down: return .down
+        case .left: return .left
+        case .right: return .right
+        case .upMirrored: return .upMirrored
+        case .downMirrored: return .downMirrored
+        case .leftMirrored: return .leftMirrored
+        case .rightMirrored: return .rightMirrored
+        @unknown default: return nil
         }
     }
 }

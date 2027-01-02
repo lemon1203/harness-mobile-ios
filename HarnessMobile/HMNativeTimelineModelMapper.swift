@@ -73,6 +73,13 @@ struct HMNativeRowEnvironment {
     var usesExplicitOlderHistoryLoading: Bool
     var hasMessages: Bool
 
+    /// 首个 delta flush 前，最近的助手可能仍是上一次已落盘的历史消息。只为未落盘的助手尾条建盒；
+    /// 已跟踪的消息拿到 seq 后仍由同一盒子排水。行缓存、普通正文和富行共用同一个判定。
+    func isStreamingAssistant(_ message: ChatMessage) -> Bool {
+        isSending && message.role == .assistant && message.sourceSeq == nil
+            && message.id == lastAssistantID && message.id == lastMessageID
+    }
+
     init(sessionKey: String,
          backend: ActivityDisplayBackend = .local,
          fontScale: CGFloat = 1,
@@ -348,8 +355,7 @@ enum HMNativeTimelineModelMapper {
                                            disclosure: HMNativeExpansionSnapshot,
                                            width: CGFloat,
                                            documentCache: HMNativeMarkdownDocumentCache) -> [HMNativeRowSection] {
-        let isStreamingMessage = env.isSending && message.role == .assistant
-            && message.id == env.lastAssistantID && message.id == env.lastMessageID
+        let isStreamingMessage = env.isStreamingAssistant(message)
 
         var rich = input.richRow
         if suppressLegacyActivity, let existingRich = rich, case .message(var m) = existingRich {
@@ -486,13 +492,12 @@ enum HMNativeTimelineModelMapper {
                                               disclosure: HMNativeExpansionSnapshot,
                                               width: CGFloat,
                                               documentCache: HMNativeMarkdownDocumentCache) -> [HMNativeRowSection] {
-        _ = isStreamingMessage
         let hasActivity = env.showsWorkProcess && (richMessage.activity?.isEmpty == false)
         let hasMetadata = !(richMessage.metadata?.isEmpty ?? true)
-        let richIsStreaming = richMessage.isStreaming || isStreamingMessage
+        // 富行来自单独的历史映射，不用它覆盖当前 plan 的尾条/落盘判定，否则会与行缓存和页脚不同步。
         let richShowsCopy = !richMessage.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let richHasFooterOrCopy = rawMessage.isTurnTail && (rawMessage.footer != nil || richShowsCopy)
-        let hasVisible = !richMessage.text.isEmpty || richMessage.isStreaming
+        let hasVisible = !richMessage.text.isEmpty || isStreamingMessage
             || (richMessage.showsAssistantImages && !richMessage.images.isEmpty)
             || !richMessage.unsupportedBlocks.isEmpty || richHasFooterOrCopy
             || hasMetadata || hasActivity
@@ -503,7 +508,7 @@ enum HMNativeTimelineModelMapper {
         if !richMessage.text.isEmpty {
             let doc = documentCache.layout(for: richMessage.text, width: width, scale: env.fontScale)
             sections.append(HMNativeRowSection(
-                id: "markdown", payload: .markdown(doc, isStreaming: richMessage.isStreaming)))
+                id: "markdown", payload: .markdown(doc, isStreaming: isStreamingMessage)))
         }
         if richMessage.showsAssistantImages, !richMessage.images.isEmpty {
             let items = imageItems(conversationImages: richMessage.images)
@@ -530,7 +535,7 @@ enum HMNativeTimelineModelMapper {
 
         if richHasFooterOrCopy {
             // rich 与本地同一预留/显形规则：流式期预留 28pt、revealed=false；非流式落定后 revealed=true。
-            let showCopyNow = richShowsCopy && !richIsStreaming
+            let showCopyNow = richShowsCopy && !isStreamingMessage
             let config = FooterConfigValue(
                 footer: rawMessage.footer, showsCopy: showCopyNow,
                 copied: showCopyNow && env.copiedMessageID == rawMessage.id)
@@ -741,9 +746,13 @@ enum HMNativeTimelineModelMapper {
 
     static func historyBarModel(environment env: HMNativeRowEnvironment, topGap: CGFloat = 0) -> HMNativeRowModel? {
         let hasError = !(env.olderHistoryError ?? "").isEmpty
-        let showBar = env.hasMessages && env.isReady
-            && (env.isLoadingOlderHistory || hasError || env.hasMoreHistory
-                || (env.usesExplicitOlderHistoryLoading && !env.hasMoreHistory))
+        // 真实历史信号：加载中 / 错误 / 仍有更早页。非空消息保持原口径（含显式分页空闲占位）；
+        // 消息为空时只在确有历史信号时显示历史栏，全新空会话不因 usesExplicitOlderHistoryLoading 显示栏。
+        let hasHistorySignal = env.isLoadingOlderHistory || hasError || env.hasMoreHistory
+        let showBar = env.isReady
+            && (env.hasMessages
+                ? hasHistorySignal || env.usesExplicitOlderHistoryLoading
+                : hasHistorySignal)
         guard showBar else { return nil }
 
         let mode: HMNativeHistoryBarModel.Mode
@@ -751,7 +760,7 @@ enum HMNativeTimelineModelMapper {
             mode = .loading
         } else if let error = env.olderHistoryError, !error.isEmpty {
             mode = .error
-        } else if !env.isReady || !env.hasMessages {
+        } else if !env.isReady {
             mode = .hidden
         } else if env.hasMoreHistory {
             if !env.usesExplicitOlderHistoryLoading { mode = .transparentPlaceholder }

@@ -22,6 +22,7 @@ final class HMNativeChromeButton: UIControl {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
+        accessibilityTraits = .button
         addTarget(self, action: #selector(handleTap), for: .touchUpInside)
     }
 
@@ -34,6 +35,12 @@ final class HMNativeChromeButton: UIControl {
         guard isEnabled else { return }
         HMHaptics.tap()
         onTap?()
+    }
+
+    override func accessibilityActivate() -> Bool {
+        guard isEnabled, !isHidden, isUserInteractionEnabled, onTap != nil else { return false }
+        handleTap()
+        return true
     }
 }
 
@@ -61,19 +68,27 @@ enum HMNativeChromeTextKit {
 // MARK: - 1) 图片网格（用户/助手共用）
 
 /// 图片网格：frames/items 由 `HMNativeImageGridLayout.make` 算死（items 与 itemFrames 一一对应）。
-/// 单图 aspectFit；多图与 +N tile aspectFill 裁剪；loading/unavailable 用占位；解码完成走 updateImage 换图不改 frame。
+/// 单图 aspectFit；多图与 +N tile aspectFill 裁剪；loading/unavailable 用占位。解码后按原布局重新配置行。
 final class HMNativeImageGridView: UIView {
     private var rowMessageID: UUID?
     private var isUserGrid = false
     private var singleMode = false
-    private var imageProvider: ((HMNativeImageItem) -> UIImage?)? = nil
     private var action: ((HMNativeRowAction) -> Void)? = nil
 
-    /// itemID → 图片视图 / 占位视图 / 当前状态，供 updateImage 定点换图。
-    private var imageViews: [String: UIImageView] = [:]
-    private var placeholders: [String: UIView] = [:]
-    private var states: [String: HMNativeImageState] = [:]
-    private var cornerRadius: CGFloat = 16
+    /// 位置与布局一一对应；同一图片重复出现也可各自刷新，避免按 ID 覆盖前一个格子。
+    private struct Tile {
+        let item: HMNativeImageItem
+        let cell: UIView
+        let imageView: UIImageView
+        let tap: HMNativeChromeButton
+        var placeholder: UIView?
+    }
+    private var tiles: [Tile] = []
+    private var moreTile: UIView?
+    private var moreImageView: UIImageView?
+    private var moreButton: HMNativeChromeButton?
+    private var moreCount = 0
+    private var collapseButton: HMNativeChromeButton?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -90,55 +105,89 @@ final class HMNativeImageGridView: UIView {
                    expanded: Bool,
                    imageProvider: @escaping (HMNativeImageItem) -> UIImage?,
                    action: @escaping (HMNativeRowAction) -> Void) {
-        prepareForReuse()
+        let single = layout.itemFrames.count == 1 && layout.moreTileFrame == nil
+        if isUserGrid != isUser || singleMode != single { prepareForReuse() }
         self.rowMessageID = rowMessageID
         self.isUserGrid = isUser
-        self.singleMode = layout.itemFrames.count == 1 && layout.moreTileFrame == nil
-        self.cornerRadius = isUser ? 16 : 14
-        self.imageProvider = imageProvider
+        self.singleMode = single
         self.action = action
 
+        // 解码回调会重新配置同一行。保留同位置同规格的格子，仍查询 provider 以接收异步到图。
+        while tiles.count > layout.items.count { tiles.removeLast().cell.removeFromSuperview() }
         for (index, item) in layout.items.enumerated() {
-            guard index < layout.itemFrames.count else { break }
-            buildImageCell(item: item, frame: layout.itemFrames[index])
+            let frame = layout.itemFrames[index]
+            if index == tiles.count {
+                tiles.append(buildImageCell(item: item, frame: frame))
+            } else if tiles[index].item != item || tiles[index].cell.bounds.size != frame.size {
+                tiles[index].cell.removeFromSuperview()
+                tiles[index] = buildImageCell(item: item, frame: frame)
+            } else if tiles[index].cell.frame != frame {
+                tiles[index].cell.frame = frame
+            }
+            updateTile(at: index, currentImage: imageProvider(item))
         }
-        if let moreFrame = layout.moreTileFrame {
-            buildMoreTile(frame: moreFrame, backgroundItem: layout.moreTileItem, count: layout.moreCount)
+        if moreTile?.frame != layout.moreTileFrame || moreCount != layout.moreCount {
+            moreTile?.removeFromSuperview()
+            moreTile = nil
+            moreImageView = nil
+            moreButton = nil
+            moreCount = layout.moreCount
+            if let frame = layout.moreTileFrame { buildMoreTile(frame: frame, count: layout.moreCount) }
         }
-        if let collapseFrame = layout.collapseButtonFrame {
-            buildCollapseButton(frame: collapseFrame)
+        let moreImage = layout.moreTileItem.flatMap(imageProvider)
+        if moreImageView?.image !== moreImage { moreImageView?.image = moreImage }
+        if collapseButton?.frame != layout.collapseButtonFrame {
+            collapseButton?.removeFromSuperview()
+            collapseButton = nil
+            if let frame = layout.collapseButtonFrame { buildCollapseButton(frame: frame) }
         }
+        moreButton?.isEnabled = rowMessageID != nil
+        collapseButton?.isEnabled = rowMessageID != nil
     }
 
-    /// 解码完成换图：只换 UIImage 与占位显隐，绝不改 frame。
-    func updateImage(itemID: String, image: UIImage?) {
-        guard let imageView = imageViews[itemID] else { return }
-        imageView.image = image
-        if let image {
-            imageView.contentMode = singleMode ? .scaleAspectFit : .scaleAspectFill
-            placeholders[itemID]?.isHidden = true
-        } else {
-            placeholders[itemID]?.isHidden = false
+    private func updateTile(at index: Int, currentImage: UIImage?) {
+        let tile = tiles[index]
+        if tile.imageView.image === currentImage, currentImage != nil || tile.placeholder != nil { return }
+        tile.imageView.image = currentImage
+        if currentImage == nil, tile.placeholder == nil {
+            let placeholder = buildPlaceholder(for: tile.item, in: tile.cell.bounds)
+            placeholder.accessibilityElementsHidden = true
+            tile.cell.insertSubview(placeholder, belowSubview: tile.tap)
+            tiles[index].placeholder = placeholder
         }
+        if let placeholder = tiles[index].placeholder {
+            placeholder.isHidden = currentImage != nil
+            if placeholder.isHidden {
+                placeholder.removeFromSuperview()
+                tiles[index].placeholder = nil
+            }
+        }
+        let canOpen = tile.item.state == .ready && currentImage != nil
+        tile.tap.isEnabled = canOpen
+        tile.tap.accessibilityLabel = canOpen ? "查看图片"
+            : (tile.item.state == .unavailable ? "历史图片暂不可用" : "历史图片加载中")
+        tile.tap.accessibilityTraits = canOpen ? [.image, .button] : [.image, .notEnabled]
     }
 
     func prepareForReuse() {
         subviews.forEach { $0.removeFromSuperview() }
-        imageViews.removeAll()
-        placeholders.removeAll()
-        states.removeAll()
+        tiles.removeAll()
+        moreTile = nil
+        moreImageView = nil
+        moreButton = nil
+        moreCount = 0
+        collapseButton = nil
         rowMessageID = nil
-        imageProvider = nil
         action = nil
         singleMode = false
     }
 
     // MARK: 子视图构建
 
-    private func buildImageCell(item: HMNativeImageItem, frame: CGRect) {
+    private func buildImageCell(item: HMNativeImageItem, frame: CGRect) -> Tile {
         let cell = UIView(frame: frame)
         cell.clipsToBounds = true
-        cell.layer.cornerRadius = cornerRadius
+        cell.layer.cornerRadius = isUserGrid ? 16 : 14
         cell.layer.cornerCurve = .continuous
         cell.backgroundColor = HMNativePalette.surfaceMuted
         addSubview(cell)
@@ -149,28 +198,16 @@ final class HMNativeImageGridView: UIView {
         imageView.clipsToBounds = true
         imageView.accessibilityElementsHidden = true
         cell.addSubview(imageView)
-        imageViews[item.id] = imageView
-        states[item.id] = item.state
-
-        let placeholder = buildPlaceholder(for: item, in: cell.bounds)
-        cell.addSubview(placeholder)
-        placeholders[item.id] = placeholder
-
-        let currentImage = imageProvider?(item)
-        imageView.image = currentImage
-        // 未拿到图前一律显示占位（.ready 也可能在异步解码/解码失败中）；否则空白图片框会被误认为漏渲染。
-        placeholder.isHidden = currentImage != nil
 
         let tap = HMNativeChromeButton(frame: cell.bounds)
         tap.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         tap.isAccessibilityElement = true
-        tap.accessibilityLabel = "查看图片"
-        tap.accessibilityTraits = .image
-        tap.onTap = { [weak self] in
-            guard let self, self.states[item.id] == .ready, self.imageViews[item.id]?.image != nil else { return }
-            self.action?(.openImage(imageID: item.id, messageID: self.rowMessageID))
+        tap.onTap = { [weak self, id = item.id] in
+            guard let self else { return }
+            self.action?(.openImage(imageID: id, messageID: self.rowMessageID))
         }
         cell.addSubview(tap)
+        return Tile(item: item, cell: cell, imageView: imageView, tap: tap)
     }
 
     private func buildPlaceholder(for item: HMNativeImageItem, in bounds: CGRect) -> UIView {
@@ -222,24 +259,23 @@ final class HMNativeImageGridView: UIView {
         return container
     }
 
-    private func buildMoreTile(frame: CGRect, backgroundItem: HMNativeImageItem?, count: Int) {
+    private func buildMoreTile(frame: CGRect, count: Int) {
         let tile = UIView(frame: frame)
         tile.clipsToBounds = true
         tile.layer.cornerRadius = 12
         tile.layer.cornerCurve = .continuous
         tile.backgroundColor = HMNativePalette.fillStrong
         addSubview(tile)
+        moreTile = tile
 
-        if let item = backgroundItem, let image = imageProvider?(item) {
-            let bg = UIImageView(frame: tile.bounds)
-            bg.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-            bg.image = image
-            bg.contentMode = .scaleAspectFill
-            bg.clipsToBounds = true
-            bg.alpha = 0.45
-            bg.accessibilityElementsHidden = true
-            tile.addSubview(bg)
-        }
+        let bg = UIImageView(frame: tile.bounds)
+        bg.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        bg.contentMode = .scaleAspectFill
+        bg.clipsToBounds = true
+        bg.alpha = 0.45
+        bg.accessibilityElementsHidden = true
+        tile.addSubview(bg)
+        moreImageView = bg
 
         let label = UILabel(frame: tile.bounds)
         label.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -247,6 +283,7 @@ final class HMNativeImageGridView: UIView {
         label.font = UIFont.systemFont(ofSize: 17, weight: .semibold)
         label.textColor = HMNativePalette.textPrimary
         label.textAlignment = .center
+        label.isAccessibilityElement = false
         tile.addSubview(label)
 
         let tap = HMNativeChromeButton(frame: tile.bounds)
@@ -258,6 +295,7 @@ final class HMNativeImageGridView: UIView {
             self.action?(.toggleImagesExpanded(messageID: messageID))
         }
         tile.addSubview(tap)
+        moreButton = tap
     }
 
     private func buildCollapseButton(frame: CGRect) {
@@ -265,6 +303,7 @@ final class HMNativeImageGridView: UIView {
         button.isAccessibilityElement = true
         button.accessibilityLabel = "收起图片"
         addSubview(button)
+        collapseButton = button
 
         let capsule = UIView(frame: button.bounds)
         capsule.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -317,9 +356,6 @@ final class HMNativeUserBubbleView: UIView {
     private var bubbleShapeLayer: CAShapeLayer? = nil
     private var textView: UITextView? = nil
     private var imageGrid: HMNativeImageGridView? = nil
-    private var rowMessageID: UUID?
-    private var imageProvider: ((HMNativeImageItem) -> UIImage?)? = nil
-    private var action: ((HMNativeRowAction) -> Void)? = nil
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -335,25 +371,21 @@ final class HMNativeUserBubbleView: UIView {
                    expandedImages: Bool,
                    imageProvider: @escaping (HMNativeImageItem) -> UIImage?,
                    action: @escaping (HMNativeRowAction) -> Void) {
-        prepareForReuse()
+        let previousText = self.layout?.text
         self.layout = layout
-        self.rowMessageID = rowMessageID
-        self.imageProvider = imageProvider
-        self.action = action
-
         let bubbleFrame = layout.bubbleFrame(inContentWidth: bounds.width)
 
         // 气泡背景：4 值独立圆角（topLeading 18 / bottomLeading 18 / bottomTrailing 6 / topTrailing 18，LTR）。
-        let background = UIView(frame: bubbleFrame)
-        background.isUserInteractionEnabled = false
-        let shape = CAShapeLayer()
-        shape.fillColor = HMNativePalette.surfaceMuted.cgColor
-        // path 从 background 原点(0,0)起算，避免与 background.frame 的 minX 重复偏移。
-        shape.path = bubblePath(in: CGRect(origin: .zero, size: bubbleFrame.size))
-        background.layer.addSublayer(shape)
-        addSubview(background)
-        bubbleBackground = background
-        bubbleShapeLayer = shape
+        if bubbleBackground == nil {
+            let background = UIView(frame: bubbleFrame)
+            background.isUserInteractionEnabled = false
+            let shape = CAShapeLayer()
+            background.layer.addSublayer(shape)
+            addSubview(background)
+            bubbleBackground = background
+            bubbleShapeLayer = shape
+        }
+        bubbleShapeLayer?.fillColor = HMNativePalette.surfaceMuted.cgColor
 
         // 文本：只读可选 UITextView，容器宽 = textRectInBubble.width（与测量端一致）。
         if let text = layout.text, text.length > 0, layout.textRectInBubble.height > 0 {
@@ -361,12 +393,19 @@ final class HMNativeUserBubbleView: UIView {
                                    y: bubbleFrame.minY + layout.textRectInBubble.minY,
                                    width: layout.textRectInBubble.width,
                                    height: layout.textRectInBubble.height)
-            let view = HMNativeChromeTextKit.makeSelectableTextView(in: textFrame,
-                                                                    maximumLines: 0,
-                                                                    truncation: .byWordWrapping)
-            view.attributedText = text
-            addSubview(view)
-            textView = view
+            let view = textView ?? HMNativeChromeTextKit.makeSelectableTextView(
+                in: textFrame, maximumLines: 0, truncation: .byWordWrapping)
+            let needsText = textView == nil || (previousText !== text && previousText?.isEqual(to: text) != true)
+            if textView == nil {
+                addSubview(view)
+                textView = view
+            }
+            if view.textContainer.size != textFrame.size { view.textContainer.size = textFrame.size }
+            // 收图/展开图片不重置同一条正文的选区。
+            if needsText { view.attributedText = text }
+        } else {
+            textView?.removeFromSuperview()
+            textView = nil
         }
 
         // 图片网格：气泡内 imagesOriginInBubble 处，尺寸 = grid.size。
@@ -375,15 +414,20 @@ final class HMNativeUserBubbleView: UIView {
                                    y: bubbleFrame.minY + layout.imagesOriginInBubble.y,
                                    width: grid.size.width,
                                    height: grid.size.height)
-            let gridView = HMNativeImageGridView(frame: gridFrame)
+            let gridView = imageGrid ?? HMNativeImageGridView(frame: gridFrame)
             gridView.configure(layout: grid,
                                rowMessageID: rowMessageID,
                                isUser: true,
                                expanded: expandedImages || grid.isExpanded,
                                imageProvider: imageProvider,
                                action: action)
-            addSubview(gridView)
-            imageGrid = gridView
+            if imageGrid == nil {
+                addSubview(gridView)
+                imageGrid = gridView
+            }
+        } else {
+            imageGrid?.removeFromSuperview()
+            imageGrid = nil
         }
         setNeedsLayout()
     }
@@ -395,8 +439,13 @@ final class HMNativeUserBubbleView: UIView {
         guard let layout, let background = bubbleBackground, let shape = bubbleShapeLayer else { return }
         let bubbleFrame = layout.bubbleFrame(inContentWidth: bounds.width)
         background.frame = bubbleFrame
-        shape.frame = background.bounds
-        shape.path = bubblePath(in: CGRect(origin: .zero, size: bubbleFrame.size))
+        if shape.bounds.size != bubbleFrame.size || shape.path == nil {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            shape.frame = background.bounds
+            shape.path = bubblePath(in: background.bounds)
+            CATransaction.commit()
+        }
         if let textView {
             textView.frame = CGRect(
                 x: bubbleFrame.minX + layout.textRectInBubble.minX,
@@ -448,9 +497,6 @@ final class HMNativeUserBubbleView: UIView {
         textView = nil
         imageGrid = nil
         layout = nil
-        rowMessageID = nil
-        imageProvider = nil
-        action = nil
     }
 }
 
@@ -465,7 +511,9 @@ final class HMNativeFooterView: UIView {
     private var rowMessageID: UUID?
     private var action: ((HMNativeRowAction) -> Void)? = nil
     private var copyButton: HMNativeChromeButton? = nil
+    private var copyIcon: UIImageView?
     private var usageButton: HMNativeChromeButton? = nil
+    private var usageLabel: UILabel?
     private var timeLabel: UILabel? = nil
 
     override init(frame: CGRect) {
@@ -480,101 +528,104 @@ final class HMNativeFooterView: UIView {
     func configure(model: HMNativeFooterModel,
                    rowMessageID: UUID?,
                    action: @escaping (HMNativeRowAction) -> Void) {
-        prepareForReuse()
+        let previous = self.model
         self.model = model
         self.rowMessageID = rowMessageID
         self.action = action
 
         // 复制按钮：44×44 命中区，垂直居中于 28 高行（y = -8），图标 15pt。
-        if model.showsCopy {
+        if model.showsCopy && copyButton == nil {
             let button = HMNativeChromeButton(frame: CGRect(x: 0, y: -8, width: 44, height: 44))
             button.isAccessibilityElement = true
-            button.accessibilityLabel = model.copied ? "已复制回复" : "复制回复"
-            // HMNativeChromeButton 继承 UIControl（无 setImage/imageView）：图标用子视图 UIImageView，
-            // 居中放在 44×44 命中区中央（与 buildUsagePill 同做法）。
-            let icon = UIImageView(image: HMNativeChromeIcon.image(model.copied ? "checkmark" : "doc.on.doc",
-                                                                   size: 15, weight: .medium))
-            icon.tintColor = model.copied ? HMNativePalette.success : HMNativePalette.textTertiary
+            let icon = UIImageView()
             icon.contentMode = .center
             icon.isUserInteractionEnabled = false
             icon.frame = CGRect(x: (44 - 16) / 2, y: (44 - 16) / 2, width: 16, height: 16)
             button.addSubview(icon)
             button.onTap = { [weak self] in
-                guard let self, let messageID = self.rowMessageID else { return }
+                guard let self, self.model?.revealed == true, self.model?.showsCopy == true,
+                      let messageID = self.rowMessageID else { return }
                 self.action?(.copyMessage(messageID: messageID))
             }
             addSubview(button)
             copyButton = button
+            copyIcon = icon
+        }
+        copyButton?.isHidden = !model.showsCopy
+        copyButton?.isEnabled = model.revealed && model.showsCopy && rowMessageID != nil
+        if model.showsCopy, previous?.showsCopy != true || previous?.copied != model.copied {
+            copyButton?.accessibilityLabel = model.copied ? "已复制回复" : "复制回复"
+            copyIcon?.image = HMNativeChromeIcon.image(model.copied ? "checkmark" : "doc.on.doc", size: 15, weight: .medium)
+            copyIcon?.tintColor = model.copied ? HMNativePalette.success : HMNativePalette.textTertiary
         }
 
         // 用量 pill：总用量 > 0 且 detailedUsage；文案仅行宽 > 480 时显示。
-        // 宽度可能因 configure 时 bounds.width 尚未赋值而不准：layoutSubviews 按 pillWidth 重建。
-        if model.showsUsagePill {
-            usageButton = buildUsagePill(model: model)
+        if model.showsUsagePill && usageButton == nil {
+            usageButton = buildUsagePill()
             if let usageButton { addSubview(usageButton) }
+        }
+        usageButton?.isHidden = !model.showsUsagePill
+        usageButton?.isEnabled = model.revealed && model.showsUsagePill
+        if model.showsUsagePill, let usageLabel,
+           previous?.showsUsagePill != true || previous?.usageShortText != model.usageShortText {
+            usageButton?.accessibilityLabel = "本轮用量 \(model.usageShortText)，轻点查看详情"
+            let text = "用量 \(model.usageShortText)"
+            let font: UIFont = usageLabel.font
+            let size = text.size(withAttributes: [.font: font])
+            usageLabel.text = text
+            usageLabel.frame = CGRect(x: 22 + 4, y: (44 - ceil(size.height)) / 2,
+                                      width: ceil(size.width), height: ceil(size.height))
         }
 
         // 时间文本：12pt medium monospacedDigit tertiary（与 AssistantTurnFooter.swift:167-170 对齐）。
         // copyOnly 行（hasTurnFooter == false，footer==nil）不画时间，避免伪造 Date()（模型契约）。
-        if model.hasTurnFooter {
+        if model.hasTurnFooter && timeLabel == nil {
             let time = UILabel()
-            time.text = model.clockText
             time.font = UIFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
             time.textColor = HMNativePalette.textTertiary
             time.isUserInteractionEnabled = false
-            let timeSize = model.clockText.size(withAttributes: [.font: time.font])
-            time.frame = CGRect(x: 0, y: (frame.height - ceil(timeSize.height)) / 2,
-                                width: ceil(timeSize.width), height: ceil(timeSize.height))
             addSubview(time)
             timeLabel = time
         }
+        timeLabel?.isHidden = !model.hasTurnFooter
+        if model.hasTurnFooter, let timeLabel, timeLabel.text != model.clockText {
+            timeLabel.text = model.clockText
+            let font: UIFont = timeLabel.font
+            let size = model.clockText.size(withAttributes: [.font: font])
+            timeLabel.bounds.size = CGSize(width: ceil(size.width), height: ceil(size.height))
+        }
 
         applyRevealState(model.revealed)
+        setNeedsLayout()
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        // bounds.width 就绪后按需重建 pill（文案显隐随 footerWidth > 480 变化）。
-        if let model, model.showsUsagePill {
-            let desiredWidth = pillWidth(for: model)
-            if usageButton?.frame.width != desiredWidth {
-                usageButton?.removeFromSuperview()
-                usageButton = buildUsagePill(model: model)
-                if let usageButton { addSubview(usageButton) }
-            }
-        }
+        guard let model else { return }
         // 间距 12：复制(44) → 用量 pill → 时间，左对齐（AssistantTurnFooter.swift:139 HStack spacing 12）。
         var x: CGFloat = 0
         // 视图创建时以 height=0 配置；真正 frame 到位后必须重算垂直位置，不能只改 x。
         let buttonY = (bounds.height - 44) / 2
-        if let copyButton {
+        if let copyButton, model.showsCopy {
             copyButton.frame.origin = CGPoint(x: x, y: buttonY)
             x += copyButton.frame.width + 12
         }
-        if let usageButton {
+        if let usageButton, model.showsUsagePill {
+            let showLabel = model.showsUsageLabel(footerWidth: bounds.width) && !model.usageShortText.isEmpty
+            usageLabel?.isHidden = !showLabel
+            let width: CGFloat = 6 + 16 + 6 + (showLabel ? 4 + (usageLabel?.bounds.width ?? 0) : 0)
+            if usageButton.bounds.width != width { usageButton.bounds.size.width = width }
             usageButton.frame.origin = CGPoint(x: x, y: buttonY)
             x += usageButton.frame.width + 12
         }
-        if let timeLabel {
+        if let timeLabel, model.hasTurnFooter {
             timeLabel.frame.origin = CGPoint(x: x, y: (bounds.height - timeLabel.bounds.height) / 2)
         }
     }
 
-    /// pill 内容宽度：hPadding 6 + 图标 16 + (文案 4 + 宽)（有文案时）；高度恒 44、y=-8。
-    private func pillWidth(for model: HMNativeFooterModel) -> CGFloat {
-        var width: CGFloat = 6 + 16 + 6
-        if model.showsUsageLabel(footerWidth: bounds.width), !model.usageShortText.isEmpty {
-            let font = UIFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
-            let size = "用量 \(model.usageShortText)".size(withAttributes: [.font: font])
-            width += 4 + ceil(size.width)
-        }
-        return width
-    }
-
-    private func buildUsagePill(model: HMNativeFooterModel) -> HMNativeChromeButton {
-        let button = HMNativeChromeButton(frame: CGRect(x: 0, y: -8, width: pillWidth(for: model), height: 44))
+    private func buildUsagePill() -> HMNativeChromeButton {
+        let button = HMNativeChromeButton(frame: CGRect(x: 0, y: -8, width: 28, height: 44))
         button.isAccessibilityElement = true
-        button.accessibilityLabel = "本轮用量 \(model.usageShortText)，轻点查看详情"
 
         let icon = UIImageView(image: HMNativeChromeIcon.image("cylinder.split.1x2", size: 15, weight: .regular))
         icon.tintColor = HMNativePalette.textTertiary
@@ -583,21 +634,16 @@ final class HMNativeFooterView: UIView {
         icon.frame = CGRect(x: 6, y: (44 - 16) / 2, width: 16, height: 16)
         button.addSubview(icon)
 
-        if model.showsUsageLabel(footerWidth: bounds.width), !model.usageShortText.isEmpty {
-            let font = UIFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
-            let text = "用量 \(model.usageShortText)"
-            let size = text.size(withAttributes: [.font: font])
-            let label = UILabel(frame: CGRect(x: 22 + 4, y: (44 - ceil(size.height)) / 2,
-                                              width: ceil(size.width), height: ceil(size.height)))
-            label.text = text
-            label.font = font
-            label.textColor = HMNativePalette.textTertiary
-            label.isUserInteractionEnabled = false
-            button.addSubview(label)
-        }
+        let label = UILabel()
+        label.font = UIFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        label.textColor = HMNativePalette.textTertiary
+        label.isUserInteractionEnabled = false
+        label.isAccessibilityElement = false
+        button.addSubview(label)
+        usageLabel = label
 
         button.onTap = { [weak self] in
-            guard let self, let model = self.model else { return }
+            guard let self, let model = self.model, model.revealed, model.showsUsagePill else { return }
             self.action?(.openUsageDetail(totalTokens: model.totalTokens, time: model.time))
         }
         return button
@@ -607,9 +653,10 @@ final class HMNativeFooterView: UIView {
     /// 父容器不裁剪时触摸点落在 y<0/y>28 区域：重写 point(inside:) 让按钮 frame 命中，
     /// hitTest 随后按子视图 frame 正常分发到按钮（不依赖 cell 容器行为）。
     override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        guard model?.revealed == true else { return false }
         if super.point(inside: point, with: event) { return true }
         for button in [copyButton, usageButton].compactMap({ $0 }) {
-            if button.frame.contains(point) { return true }
+            if button.isEnabled && !button.isHidden && button.frame.contains(point) { return true }
         }
         return false
     }
@@ -626,11 +673,11 @@ final class HMNativeFooterView: UIView {
         rowMessageID = nil
         action = nil
         copyButton = nil
+        copyIcon = nil
         usageButton = nil
+        usageLabel = nil
         timeLabel = nil
-        alpha = 1
-        isUserInteractionEnabled = true
-        accessibilityElementsHidden = false
+        applyRevealState(false)
     }
 }
 
@@ -639,6 +686,7 @@ final class HMNativeFooterView: UIView {
 /// metadata：11.5pt tertiary 单行拼接文本，等效 lineLimit 2 + 选择（TextKit1 UITextView，容器宽 = section 宽）。
 final class HMNativeMetadataView: UIView {
     private var textView: UITextView? = nil
+    private var lineText: String?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -650,11 +698,14 @@ final class HMNativeMetadataView: UIView {
     }
 
     func configure(model: HMNativeMetadataModel) {
-        prepareForReuse()
-        guard !model.lineText.isEmpty else { return }
-        let view = HMNativeChromeTextKit.makeSelectableTextView(in: bounds,
-                                                                maximumLines: 2,
-                                                                truncation: .byTruncatingTail)
+        guard lineText != model.lineText else { return }
+        guard !model.lineText.isEmpty else {
+            prepareForReuse()
+            return
+        }
+        lineText = model.lineText
+        let view = textView ?? HMNativeChromeTextKit.makeSelectableTextView(
+            in: bounds, maximumLines: 2, truncation: .byTruncatingTail)
         let paragraph = HMNativeTextMeasurer.makeParagraphStyle(lineSpacing: 0)
         let attributed = NSAttributedString(string: model.lineText, attributes: [
             .font: UIFont.systemFont(ofSize: 11.5),
@@ -662,13 +713,25 @@ final class HMNativeMetadataView: UIView {
             .paragraphStyle: paragraph,
         ])
         view.attributedText = attributed
-        addSubview(view)
-        textView = view
+        if textView == nil {
+            addSubview(view)
+            textView = view
+        }
+        setNeedsLayout()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        // 工厂首次构造时高度可能为 0，宽高都以最终 section frame 为准。
+        guard let textView, bounds.size != .zero else { return }
+        if textView.frame != bounds { textView.frame = bounds }
+        if textView.textContainer.size != bounds.size { textView.textContainer.size = bounds.size }
     }
 
     func prepareForReuse() {
         subviews.forEach { $0.removeFromSuperview() }
         textView = nil
+        lineText = nil
     }
 }
 
@@ -678,6 +741,8 @@ final class HMNativeMetadataView: UIView {
 /// 卡片 frame 由本视图按 HeightCalculator 同口径公式（HMNativeTextMeasurer + cappedTextHeight）摆放，
 /// 卡片高度之和精确等于 section frame 高度，不引入额外测量偏差。
 final class HMNativeUnsupportedView: UIView {
+    private var previousItems: [HMNativeUnsupportedItemModel] = []
+    private var previousWidth: CGFloat = 0
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -688,10 +753,17 @@ final class HMNativeUnsupportedView: UIView {
         super.init(coder: coder)
     }
 
-    func configure(items: [HMNativeUnsupportedItemModel]) {
+    func configure(items: [HMNativeUnsupportedItemModel], width: CGFloat? = nil) {
+        let cardWidth = width ?? bounds.width
+        if previousWidth == cardWidth, previousItems.count == items.count,
+           zip(previousItems, items).allSatisfy({ pair in
+               pair.0.typeName == pair.1.typeName && pair.0.text == pair.1.text
+           }) { return }
         prepareForReuse()
         guard !items.isEmpty else { return }
-        let innerWidth = max(1, bounds.width - 20)
+        previousItems = items
+        previousWidth = cardWidth
+        let innerWidth = max(1, cardWidth - 20)
 
         var y: CGFloat = 0
         for (index, item) in items.enumerated() {
@@ -711,7 +783,7 @@ final class HMNativeUnsupportedView: UIView {
             }
             let cardHeight = ceil(titleH) + (textH > 0 ? 4 + textH : 0) + 12
 
-            let card = UIView(frame: CGRect(x: 0, y: y, width: bounds.width, height: cardHeight))
+            let card = UIView(frame: CGRect(x: 0, y: y, width: cardWidth, height: cardHeight))
             card.backgroundColor = HMNativePalette.surface
             card.layer.cornerRadius = 10
             card.layer.cornerCurve = .continuous
@@ -745,5 +817,7 @@ final class HMNativeUnsupportedView: UIView {
 
     func prepareForReuse() {
         subviews.forEach { $0.removeFromSuperview() }
+        previousItems = []
+        previousWidth = 0
     }
 }

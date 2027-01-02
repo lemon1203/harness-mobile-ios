@@ -3,6 +3,12 @@ import UIKit
 import PhotosUI
 import Combine
 
+enum HMEmptyHistoryStatus {
+    case ready
+    case loading
+    case placeholder
+}
+
 extension ChatView {
 
     private var isChatMode: Bool { store.selectedPreset == "chat" }
@@ -14,10 +20,24 @@ extension ChatView {
     /// 空态门控：本机草稿与远程新建草稿共用 `NewSessionWelcome`；既有远程会话保持远程空态。
     @ViewBuilder
     internal var emptyState: some View {
-        if showsWelcome {
-            localWelcomeState
-        } else {
-            remoteEmptyState
+        // 原生桥在每次更新时都会取 emptyState。非空时不构造欢迎页、工作区数组和动作闭包。
+        if store.messages.isEmpty && !store.isSending {
+            switch emptyHistoryStatus?() ?? .ready {
+            case .loading:
+                ProgressView()
+                    .tint(HMColor.accent)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .accessibilityLabel("正在读取会话历史")
+            case .placeholder:
+                // 切换过渡或加载失败时只保留占位；错误由既有可关闭横幅展示。
+                Color.clear.accessibilityHidden(true)
+            case .ready:
+                if showsWelcome {
+                    localWelcomeState.id(draftKey)
+                } else {
+                    remoteEmptyState
+                }
+            }
         }
     }
 
@@ -62,10 +82,20 @@ extension ChatView {
 
     private var welcomeConfig: NewSessionWelcomeConfig {
         let local = store.capabilities.supportsLocalWorkspaceSetup
+        let key = draftKey
         let presets = store.agentPresets
         let hasStandard = presets.contains { $0.id == "standard" }
         let hasChat = presets.contains { $0.id == "chat" }
+        let choosePreset: (String) -> Void = { preset in
+            Task { @MainActor in
+                guard draftKey == key, store.messages.isEmpty, !store.isSending, !store.welcomeSelectionLocked,
+                      store.capabilities.canSend,
+                      store.agentPresets.contains(where: { $0.id == preset && $0.broken == nil }) else { return }
+                await store.switchPreset(preset)
+            }
+        }
         let addWorkspaceAction: (() -> Void)? = (local || onOpenAddWorkspace != nil) ? {
+            guard draftKey == key, !store.isSending, store.messages.isEmpty else { return }
             if let onOpenAddWorkspace {
                 HMHaptics.tap()
                 onOpenAddWorkspace()
@@ -78,22 +108,30 @@ extension ChatView {
             presetLabel: (!isChatMode && !store.selectedPreset.isEmpty) ? currentPresetLabel : nil,
             presets: presets,
             selectedPreset: store.selectedPreset,
-            onSelectPreset: { preset in Task { await store.switchPreset(preset) } },
+            onSelectPreset: choosePreset,
             workspaceLabel: workspaceTitle,
             workspaces: store.workspaces.map { WelcomeWorkspaceOption(id: $0.id, title: $0.title) },
             selectedWorkspaceID: store.workspaceForNewSession,
             onSelectWorkspace: { workspaceID in
-                guard let ws = store.workspaces.first(where: { $0.id == workspaceID }) else { return }
-                Task { _ = await store.startNewSession(in: ws) }
+                Task { @MainActor in
+                    guard draftKey == key, store.messages.isEmpty, !store.isSending,
+                          !store.welcomeSelectionLocked, !store.welcomeControlsDisabled,
+                          let ws = store.workspaces.first(where: { $0.id == workspaceID }) else { return }
+                    _ = await store.startNewSession(in: ws)
+                }
             },
             onAddWorkspace: addWorkspaceAction,
             addWorkspaceDisabled: store.isSending,
             showsAgentChatSegment: hasStandard && hasChat,
             isChatMode: isChatMode,
-            onSelectMode: { mode in Task { await store.switchPreset(mode.rawValue) } },
+            onSelectMode: { mode in choosePreset(mode.rawValue) },
             chatModeDescription: "轻量对话模式：即问即答，适合快速问答与日常交流。",
             suggestions: welcomeSuggestions.map { WelcomeSuggestion(id: $0.title, title: $0.title, prompt: $0.prompt) },
-            onSuggestion: { prompt in applyWelcomeSuggestion(prompt) },
+            onSuggestion: { prompt in
+                guard draftKey == key, store.messages.isEmpty, !store.isSending,
+                      !store.welcomeSelectionLocked, !store.welcomeControlsDisabled else { return }
+                applyWelcomeSuggestion(prompt)
+            },
             controlsDisabled: store.isSending,
             workspaceChoicesDisabled: store.isSending || store.welcomeSelectionLocked || store.welcomeControlsDisabled,
             presetChoicesDisabled: store.isSending || store.welcomeSelectionLocked || !store.capabilities.canSend,
@@ -129,7 +167,6 @@ extension ChatView {
     }
 
     private func applyWelcomeSuggestion(_ prompt: String) {
-        HMHaptics.select()
         store.setDraftText(prompt, for: draftKey)
         composerFocused = true
     }

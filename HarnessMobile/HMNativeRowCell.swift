@@ -41,6 +41,30 @@ final class HMNativeRowContentContainerView: UIView {
 
 // MARK: - 行 Cell
 
+/// 仅顶层正文绑定本表的已提交游标；过程组内嵌 markdown 仍由自己的工厂全显。
+@MainActor
+protocol HMNativeProjectedMarkdownView: AnyObject {
+    var committedReveal: (() -> [String: Int]?)? { get set }
+    func applyReveal(_ reveal: [String: Int]?)
+}
+
+/// 按文档顺序消费，和 revealedPrefixHeight 一致：nil 隐藏整个项，-1 全显，正数是 UTF-16 边界。
+struct HMNativeMarkdownRevealPrefix {
+    private let state: [String: Int]?
+    private var ended = false
+
+    init(_ state: [String: Int]?) { self.state = state }
+
+    mutating func glyphClip(for item: HMNativeMarkdownItemLayout) -> Int? {
+        guard let state else { return -1 }
+        guard !ended, let value = state[item.revealUnitID ?? item.id] else { ended = true; return nil }
+        // 到达的空列表项、原子块即使值为 0 也已完成；非空文本的 0 不能露出列表标记/引用竖条。
+        if item.isAtomicRevealBlock || max(0, value) >= item.utf16BoundaryOffsets.count - 1 { return -1 }
+        ended = true
+        return value > 0 ? item.glyphClipUTF16Length(revealedCharacters: value) : nil
+    }
+}
+
 final class HMNativeRowCell: UITableViewCell {
     static let reuseIdentifier = "HMNativeRowCell"
 
@@ -48,6 +72,7 @@ final class HMNativeRowCell: UITableViewCell {
     /// cell 内部记录的「当前已挂载行」：controller 可能在 configure 前先写 representedRowID，
     /// 因此换行判断只能用此内部标识，避免复用 cell 时把上一行视图错配给新行。
     var mountedRowID: HMNativeRowID?
+    private(set) weak var mountedLayout: HMNativeRowLayout?
     var onAction: ((HMNativeRowAction) -> Void)?
     /// 由 controller/桥接注入：根据 payload 创建并 configure 对应 section view（含 rowMessageID 与 action）。
     var sectionViewFactory: ((HMNativeRowSection.Payload, UUID?, @escaping (HMNativeRowAction) -> Void) -> UIView)?
@@ -148,6 +173,7 @@ final class HMNativeRowCell: UITableViewCell {
         super.prepareForReuse()
         representedRowID = nil
         mountedRowID = nil
+        mountedLayout = nil
         onAction = nil
         isConfiguring = false
         clearMountedViews()
@@ -180,6 +206,7 @@ final class HMNativeRowCell: UITableViewCell {
         let rowChanged = mountedRowID != model.id
         representedRowID = model.id
         mountedRowID = model.id
+        mountedLayout = layout
         accessibilityIdentifier = model.id.rawValue
 
         if rowChanged {
@@ -224,7 +251,7 @@ final class HMNativeRowCell: UITableViewCell {
                 // 同 sectionID 同类型：优先原地更新，不新建视图（保留 TextKit 栈/原子块淡入状态）。
                 let updated = sectionViewUpdater?(existing.view, payload, rowMessageID, frame.size, actionHandler) ?? false
                 if updated && !existing.isPlaceholder {
-                    existing.view.frame = frame
+                    placeSection(existing.view, in: frame)
                     if existing.view.superview !== contentContainer {
                         contentContainer.addSubview(existing.view)
                     }
@@ -253,7 +280,7 @@ final class HMNativeRowCell: UITableViewCell {
                 view = makePlaceholderView()
             }
             // sectionFrames 的 y 从 0 起；topGap / contentVisualOffsetY / leading / 宽度语义全部来自 contentContainer。
-            view.frame = frame
+            placeSection(view, in: frame)
             contentContainer.addSubview(view)
             mountedSections[sid] = MountedSection(sectionID: sid, kind: kind, payload: payload,
                                                  view: view, isPlaceholder: isPlaceholder)
@@ -273,6 +300,15 @@ final class HMNativeRowCell: UITableViewCell {
                 contentContainer.bringSubviewToFront(view)
             }
         }
+    }
+
+    /// 增高先放大容器，缩短先收回 glyph。nil 也必须传递：同文档原地配置时工厂不会重置旧裁剪。
+    private func placeSection(_ view: UIView, in frame: CGRect) {
+        if let body = view as? HMNativeProjectedMarkdownView, let committed = body.committedReveal {
+            if view.bounds.height < frame.height { view.frame = frame }
+            body.applyReveal(committed())
+        }
+        if view.frame != frame { view.frame = frame }
     }
 
     // MARK: 揭示（位置更新，不重排/不改高度/不触发表刷新）

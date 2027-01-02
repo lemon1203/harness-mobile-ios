@@ -49,6 +49,21 @@ final class RemoteHistoryStore: ObservableObject {
     /// 独立向前翻页游标：只在明确拿到服务端更早的 oldestSeq（严格小于本次 beforeSeq）后推进；
     /// 首轮 older 用当前 `items.first.seq`（不用 thin 初始页可能跳过被裁行的 oldestSeq）。
     private var nextOlderBeforeSeq: Int?
+    /// 只记页数/水位，供远程诊断确认是冷入、追缺口还是稀疏前翻；不记录消息内容。
+    private(set) var snapshotExtraPages = 0
+    private(set) var olderBatchPages = 0
+    /// 保留已无可见项、但已有有效前翻游标的窗口；不能再按首次 thin 读取从头开始。
+    var isColdWindow: Bool { items.isEmpty && nextOlderBeforeSeq == nil }
+    var canContinueSparseOpening: Bool {
+        canLoadOlder && olderErrorMessage == nil && errorMessage == nil
+            && RemoteHistoryBatch(before: 0, seed: items).readability.isSparse
+    }
+    func markOpeningLimit() {
+        if canContinueSparseOpening { olderErrorMessage = HistoryPageLimits.openingRetry }
+    }
+    private var pagingBoundary: RemoteHistoryBoundary {
+        RemoteHistoryBoundary(oldestSeq: oldestSeq, nextBefore: nextOlderBeforeSeq, hasMore: hasMore)
+    }
     /// 轮次跳转批量翻页的暂存区：期间不改 @Published items/游标/错误，只在 commit 合并发布一次。
     private var jumpBatchActive = false
     private var jumpBatchItems: [RemoteHistoryItem] = []
@@ -103,6 +118,7 @@ final class RemoteHistoryStore: ObservableObject {
     }
 
     func cancel() {
+        authoritativeGeneration &+= 1
         generation = UUID()
         activeTask?.cancel()
         activeTask = nil
@@ -111,12 +127,8 @@ final class RemoteHistoryStore: ObservableObject {
         pollTask?.cancel()
         pollTask = nil
         // 取消只停任务/换代次；保留翻页游标，切 Tab 回来后由增量 refresh 保留的老页继续翻更早，
-        // 游标只由 load() / fetchAuthoritativeSnapshot() 重置或完成的新页推进。
+        // 只有成功提交更老的边界才推进游标。
         resetFlags()
-    }
-
-    private func resetOlderPaging() {
-        nextOlderBeforeSeq = nil
     }
 
     private func publishItems(_ newItems: [RemoteHistoryItem], delta: ItemsDelta) {
@@ -125,29 +137,29 @@ final class RemoteHistoryStore: ObservableObject {
         items = newItems
     }
 
-    /// 按 id 对比新旧数组：新增记入 insertedBack，内容变化记入 updated（无删除场景下与全量替换等价）。
+    /// 只允许纯前/后缀及原位内容更新走增量。重排、删除或归属变化需要重建索引。
     private static func diffDelta(from old: [RemoteHistoryItem], to new: [RemoteHistoryItem]) -> ItemsDelta {
         guard new.count >= old.count else { return .reset }
-        var oldByID: [String: RemoteHistoryItem] = [:]
+        var oldByID: [String: Int] = [:]
         oldByID.reserveCapacity(old.count)
-        for item in old { oldByID[item.id] = item }
+        for index in old.indices { oldByID[old[index].id] = index }
         var delta = ItemsDelta()
-        var inserted: [RemoteHistoryItem] = []
         for item in new {
-            if let existing = oldByID[item.id] {
+            if let index = oldByID[item.id] {
+                let existing = old[index]
+                guard existing.seq == item.seq, existing.turn == item.turn, existing.role == item.role,
+                      existing.clientMessageId == item.clientMessageId else { return .reset }
                 if existing != item { delta.updated.append(item) }
-            } else {
-                inserted.append(item)
-            }
-        }
-        if !inserted.isEmpty {
-            if isCleanBackInsertion(inserted, after: old.last) {
-                delta.insertedBack = inserted
+            } else if let first = old.first, item.seq < first.seq {
+                delta.insertedFront.append(item)
+            } else if old.last.map({ item.seq > $0.seq }) ?? true {
+                delta.insertedBack.append(item)
             } else {
                 // 新行与旧行交错（如同 seq 不同 id）：回退全量 reset，保证顺序与全量合并完全一致。
                 return .reset
             }
         }
+        guard old.count + delta.insertedFront.count + delta.insertedBack.count == new.count else { return .reset }
         return delta
     }
 
@@ -157,12 +169,6 @@ final class RemoteHistoryStore: ObservableObject {
                                               before oldFirst: RemoteHistoryItem?) -> Bool {
         guard let oldFirst else { return true }
         return inserted.allSatisfy { lhs in lhs.seq < oldFirst.seq }
-    }
-
-    private static func isCleanBackInsertion(_ inserted: [RemoteHistoryItem],
-                                             after oldLast: RemoteHistoryItem?) -> Bool {
-        guard let oldLast else { return true }
-        return inserted.allSatisfy { rhs in oldLast.seq < rhs.seq }
     }
 
     private func discardJumpBatch() {
@@ -225,8 +231,6 @@ final class RemoteHistoryStore: ObservableObject {
                   !isLoading, !isLoadingOlder, !isRefreshing else { return }
             let page = try RemoteHistoryPage.parse(reply)
             if page.resyncRequired {
-                olderErrorMessage = nil
-                prependAnchorID = nil
                 try await fetchAuthoritativeSnapshot(client: client, token: token)
                 return
             }
@@ -234,9 +238,9 @@ final class RemoteHistoryStore: ObservableObject {
             var merged = RemoteHistoryMerge.merge(existing: oldItems, incoming: page.items, preferIncoming: true)
             RemoteHistoryMerge.applyToolPatches(page.toolResults, to: &merged)
             let delta = Self.diffDelta(from: oldItems, to: merged)
-            let changed = delta.isReset || !delta.insertedBack.isEmpty || !delta.updated.isEmpty
+            let changed = delta.isReset || delta.hasInsertions || !delta.updated.isEmpty
             if changed { publishItems(merged, delta: delta) }
-            let newLastSeq = page.lastSeq ?? lastSeq
+            let newLastSeq = max(lastSeq, page.lastSeq ?? lastSeq)
             if newLastSeq != lastSeq { lastSeq = newLastSeq }
             if changed { appendRequestID += 1 }
         } catch {
@@ -246,15 +250,20 @@ final class RemoteHistoryStore: ObservableObject {
 
     // MARK: - 权威快照 / 翻页 / 增量刷新
 
-    /// 首屏：GET /session（尽力读取元数据）+ GET /session/messages?limit=50&thin=1。
+    /// 首屏 / SSE 强制追平。让已经发出的普通旧页先提交；跳转暂存仍由 authority 换代作废。
     func load() async {
+        if isLoadingOlder, !jumpBatchActive, let olderTask = activeTask {
+            let previous = generation
+            isLoading = true
+            await olderTask.value
+            guard previous == generation else { return }
+            if Task.isCancelled { isLoading = false; return }
+        }
         authoritativeGeneration &+= 1
-        resetOlderPaging()
         discardJumpBatch()
         let token = beginOperation()
         isLoading = true
         errorMessage = nil
-        olderErrorMessage = nil
         needsRepair = false
         let task = Task<Void, Never> { @MainActor in
             defer { if self.isCurrent(token) { self.isLoading = false } }
@@ -272,107 +281,68 @@ final class RemoteHistoryStore: ObservableObject {
         await task.value
     }
 
-    /// 普通前翻保留完整过程与工具结果。100 条摊薄过程密集页，同时限制主线程单次解析、合并和量高成本。
+    /// 普通前翻保留完整过程与工具结果。插件的 beforeSeq + 100 是 100 个原始事件，不是 100 行。
     /// - 首轮 beforeSeq 取当前 `items.first.seq`；之后取上一页 oldestSeq（必须严格小于本次 beforeSeq）；
     /// - 只有服务端 `hasMore == false` 才算真正到最早；即使本页没有新增可见行，只要游标前进且 hasMore=true 就保留可继续加载；
     /// - 服务端称还有更早但游标缺失/不前进时，保留未到头并给可重试错误，绝不误显示“已到最早记录”。
-    /// - 不改 `lastSeq`（老页的 lastSeq 不是实时续传水位）。
-    func loadOlder() async {
-        guard canLoadOlder else { return }
+    /// - 不改 `lastSeq`（老页的 lastSeq 不是实时续传水位）；返回是否提交了有效页，与是否增行无关。
+    func loadOlder() async -> Bool {
+        guard canLoadOlder, !Task.isCancelled else { return HistoryLoadContext.deferRequest() }
         discardJumpBatch()
-        let before: Int
-        if let cursor = nextOlderBeforeSeq {
-            before = cursor
-        } else if let firstSeq = items.first?.seq {
-            before = firstSeq
-        } else if let oldest = oldestSeq {
-            before = oldest
-        } else {
+        guard let start = pagingBoundary.before(firstSeq: items.first?.seq) else {
             olderErrorMessage = "更早历史的分页位置不可用，请刷新后重试。"
-            return
+            return false
         }
         let token = beginOperation()
+        olderBatchPages = 0
         isLoadingOlder = true
         olderErrorMessage = nil
         let task = Task<Void, Never> { @MainActor in
-            defer { if self.isCurrent(token) { self.isLoadingOlder = false } }
+            defer { if self.generation == token { self.isLoadingOlder = false } }
+            var batch = RemoteHistoryBatch(before: start, excludingAssistantTurn: self.items.first?.turn)
             do {
                 let client = try self.makeClient()
-                let reply = try await client.sessionMessages(sessionId: self.sessionID,
-                                                             limit: 100,
-                                                             beforeSeq: before, thin: false)
-                guard self.isCurrent(token) else { return }
-                let page = try RemoteHistoryPage.parse(reply)
-                let oldItems = self.items
-                let anchor = oldItems.first?.id
-                let previousCount = oldItems.count
-                var merged = RemoteHistoryMerge.mergeOlder(existing: oldItems,
-                                                          incoming: page.items)
-                let patchedIDs = RemoteHistoryMerge.applyToolPatches(page.toolResults, to: &merged)
-                let hasNewRows = merged.count > previousCount
-                let nextCursor = page.oldestSeq
-                let cursorAdvanced = nextCursor.map { $0 < before } ?? false
-
-                if !page.hasMore {
-                    // 只有服务端明确 end 才是真正到最早。
-                    self.hasMore = false
-                    self.olderErrorMessage = nil
-                    if cursorAdvanced, let nextCursor { self.nextOlderBeforeSeq = nextCursor }
-                } else if cursorAdvanced, let nextCursor {
-                    self.nextOlderBeforeSeq = nextCursor
-                    self.hasMore = true
-                    self.olderErrorMessage = nil
-                } else {
-                    // 服务端称还有更早，但 oldestSeq 缺失或没有严格前进：停止用同一游标重复请求，保留未到头状态。
-                    self.hasMore = true
-                    self.olderErrorMessage = "更早历史的翻页位置没有向前推进，已停止继续加载；请稍后重试。"
+                try await self.collectPages(into: &batch, token: token) { before in
+                    try await client.sessionMessages(sessionId: self.sessionID, limit: 100,
+                                                     beforeSeq: before, thin: false)
                 }
-
-                guard self.isCurrent(token) else { return }
-                if merged != oldItems {
-                    var oldByID: [String: RemoteHistoryItem] = [:]
-                    oldByID.reserveCapacity(oldItems.count)
-                    for item in oldItems { oldByID[item.id] = item }
-                    let insertedFront = merged.filter { oldByID[$0.id] == nil }
-                    let patchedSet = Set(patchedIDs)
-                    let updated: [RemoteHistoryItem] = patchedSet.isEmpty ? [] : merged.filter { item in
-                        guard patchedSet.contains(item.id), let old = oldByID[item.id] else { return false }
-                        return old != item
-                    }
-                    let delta: ItemsDelta
-                    if hasNewRows,
-                       !Self.isCleanFrontInsertion(insertedFront, before: oldItems.first) {
-                        delta = .reset
-                    } else {
-                        delta = ItemsDelta(isReset: false,
-                                           insertedFront: hasNewRows ? insertedFront : [],
-                                           insertedBack: [],
-                                           updated: updated)
-                    }
-                    self.publishItems(merged, delta: delta)
-                }
-                if let nextCursor, cursorAdvanced {
-                    self.oldestSeq = min(self.oldestSeq ?? nextCursor, nextCursor)
-                } else if self.oldestSeq == nil {
-                    self.oldestSeq = merged.first?.seq
-                }
-                // hasNewRows 只决定是否可恢复阅读锚点 / 有无可见更新，不影响 hasMore 判定。
-                if hasNewRows, let anchor {
-                    self.prependAnchorID = anchor
-                    self.prependRequestID += 1
-                }
+            } catch is CancellationError {
+                _ = HistoryLoadContext.deferRequest()
+                return
             } catch {
                 guard self.isCurrent(token) else { return }
+                // 补页遇错仍原子提交此前成功的页，重试从最后一个有效游标继续。
                 let friendly = Self.friendlyError(error)
                 self.olderErrorMessage = friendly.message
                 self.needsRepair = friendly.needsRepair
             }
+            guard self.isCurrent(token) else { return }
+            self.olderBatchPages = batch.pages.count
+            guard batch.progressed else { return }
+            let anchor = self.items.first?.id
+            let merged = batch.merged(into: self.items)
+            let added = merged.count > self.items.count
+            if let cursor = batch.nextCursor {
+                self.nextOlderBeforeSeq = cursor
+                self.oldestSeq = min(self.oldestSeq ?? cursor, cursor)
+                if self.olderErrorMessage == nil { self.needsRepair = false }
+            }
+            self.hasMore = batch.hasMore
+            if merged != self.items {
+                self.publishItems(merged, delta: Self.diffDelta(from: self.items, to: merged))
+            }
+            if added, let anchor {
+                self.prependAnchorID = anchor
+                self.prependRequestID += 1
+            }
         }
         activeTask = task
-        await task.value
+        await withTaskCancellationHandler(operation: { await task.value }, onCancel: { task.cancel() })
+        guard isCurrent(token), !task.isCancelled else { return HistoryLoadContext.deferRequest() }
+        return olderBatchPages > 0
     }
 
-    /// 手动刷新：用 afterSeq=lastSeq 增量合并；resyncRequired 时丢弃旧页重拉权威快照。
+    /// 手动刷新：用 afterSeq=lastSeq 增量合并；resyncRequired 时按完整尾窗追平，不重置旧页。
     func refresh() async {
         guard !isLoading, !isLoadingOlder, !isRefreshing else { return }
         discardJumpBatch()
@@ -380,7 +350,6 @@ final class RemoteHistoryStore: ObservableObject {
         let token = beginOperation()
         isRefreshing = true
         errorMessage = nil
-        olderErrorMessage = nil
         let task = Task<Void, Never> { @MainActor in
             defer { if self.isCurrent(token) { self.isRefreshing = false } }
             do {
@@ -394,8 +363,6 @@ final class RemoteHistoryStore: ObservableObject {
                     guard self.isCurrent(token) else { return }
                     let page = try RemoteHistoryPage.parse(reply)
                     if page.resyncRequired {
-                        self.olderErrorMessage = nil
-                        self.prependAnchorID = nil
                         try await self.fetchAuthoritativeSnapshot(client: client, token: token)
                         return
                     }
@@ -405,9 +372,9 @@ final class RemoteHistoryStore: ObservableObject {
                                                           preferIncoming: true)
                     RemoteHistoryMerge.applyToolPatches(page.toolResults, to: &merged)
                     let delta = Self.diffDelta(from: oldItems, to: merged)
-                    let changed = delta.isReset || !delta.insertedBack.isEmpty || !delta.updated.isEmpty
+                    let changed = delta.isReset || delta.hasInsertions || !delta.updated.isEmpty
                     if changed { self.publishItems(merged, delta: delta) }
-                    let newLastSeq = page.lastSeq ?? self.lastSeq
+                    let newLastSeq = max(self.lastSeq, page.lastSeq ?? self.lastSeq)
                     if newLastSeq != self.lastSeq { self.lastSeq = newLastSeq }
                     if changed { self.appendRequestID += 1 }
                     self.errorMessage = nil
@@ -602,37 +569,108 @@ final class RemoteHistoryStore: ObservableObject {
         }
     }
 
+    /// 稀疏页至多 16 次，首个请求后只在 1.5s 内启动下一页；强制追平至多 32 次、12s 内提交。
+    /// mandatoryAfter 非 nil 时只要还没接上旧水位就不能提交新水位，否则旧游标再也读不到中间缺口。
+    private func collectPages(into batch: inout RemoteHistoryBatch, token: UUID, mandatoryAfter: Int? = nil,
+                              request: (Int) async throws -> JSONObject) async throws {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: HistoryPageLimits.sparseInterval)
+        var bridge = HistoryBridgeBudget(start: clock.now)
+        var retried = false
+        while batch.hasMore {
+            if let mandatoryAfter {
+                if !batch.hasGap(after: mandatoryAfter) { break }
+                try bridge.beginRequest(at: clock.now)
+            } else if !batch.wantsMoreContent || (!batch.pages.isEmpty && clock.now >= deadline) {
+                break
+            }
+            guard isCurrent(token) else { throw CancellationError() }
+            let reply: JSONObject
+            do {
+                reply = try await request(batch.before)
+            } catch let error as AIHubDirectError {
+                // 同一次追平只给网络/5xx 一次退避重试，保留已校验的页，不跨新的权威请求复用旧结果。
+                guard mandatoryAfter != nil, !retried, isCurrent(token) else { throw error }
+                switch error {
+                case .network: break
+                case .http(let status, _, _, _) where status >= 500: break
+                default: throw error
+                }
+                retried = true
+                try await Task.sleep(for: .milliseconds(250))
+                continue
+            }
+            guard isCurrent(token) else { throw CancellationError() }
+            let page = try RemoteHistoryPage.parse(reply, requireCompleteItems: mandatoryAfter != nil)
+            guard !page.resyncRequired, RemoteHistoryJSON.bool(reply["hasMore"]) != nil else {
+                throw AIHubDirectError.invalidResponse
+            }
+            batch.append(page)
+            if batch.stalled { throw WebEngineError(message: "更早历史的翻页位置没有向前推进，请稍后重试。") }
+            if mandatoryAfter != nil { try bridge.checkTime(at: clock.now) }
+        }
+        if let mandatoryAfter, batch.hasGap(after: mandatoryAfter) {
+            throw WebEngineError(message: "远程历史记录不连续，已保留原历史，请刷新重试。")
+        }
+    }
+
     private func fetchAuthoritativeSnapshot(client: AIHubDirectClient, token: UUID) async throws {
         authoritativeGeneration &+= 1
-        resetOlderPaging()
         discardJumpBatch()
-        let reply = try await client.sessionMessages(sessionId: sessionID, limit: 50, thin: true)
+        let cold = isColdWindow
+        // thin 只适合入口；重同步时使用完整尾页，避免同 id 的瘦身 blocks 覆盖已加载的工具结果。
+        let reply = try await client.sessionMessages(sessionId: sessionID, limit: 50, thin: cold)
         guard isCurrent(token) else { return }
-        var page = try RemoteHistoryPage.parse(reply)
-        // thin=1 可能把整轮过程裁掉导致空窗；仅回退一次非 thin 权威页，仍空才展示空态。
-        if page.items.isEmpty && page.hasMore {
+        guard RemoteHistoryJSON.bool(reply["hasMore"]) != nil else { throw AIHubDirectError.invalidResponse }
+        var page = try RemoteHistoryPage.parse(reply, requireCompleteItems: !cold)
+        if cold && page.items.isEmpty && page.hasMore {
             let fallbackReply = try await client.sessionMessages(sessionId: sessionID, limit: 50, thin: false)
             guard isCurrent(token) else { return }
+            guard RemoteHistoryJSON.bool(fallbackReply["hasMore"]) != nil else { throw AIHubDirectError.invalidResponse }
             page = try RemoteHistoryPage.parse(fallbackReply)
         }
-        var merged = RemoteHistoryMerge.merge(existing: [], incoming: page.items, preferIncoming: true)
-        RemoteHistoryMerge.applyToolPatches(page.toolResults, to: &merged)
-        let changed = merged != items
-        // 已有内容时绝不接受过渡/薄页空窗清空时间线（会导致整屏短暂变白）；保留旧 items 与水位。
-        guard !merged.isEmpty || items.isEmpty else {
-            errorMessage = nil
-            olderErrorMessage = nil
-            prependAnchorID = nil
-            return
+        let high = page.lastSeq ?? page.items.map(\.seq).max() ?? 0
+        guard !page.resyncRequired, high >= lastSeq, cold || page.hasCoverage,
+              page.oldestSeq.map({ $0 >= 0 && $0 <= high }) ?? true else {
+            // 无覆盖证据的空窗、迟到的短水位和协议异常都不能动已提交的窗口、游标或锚点。
+            throw AIHubDirectError.invalidResponse
         }
-        if changed { publishItems(merged, delta: .reset) }
-        hasMore = page.hasMore
-        lastSeq = max(lastSeq, page.lastSeq ?? merged.map(\.seq).max() ?? 0)
-        oldestSeq = page.oldestSeq ?? merged.first?.seq
-        if changed { appendRequestID += 1 }
+        let first = page.items.map(\.seq).min()
+        // thin 可能裁掉最老半轮，首个 before 必须取实际首行；非 thin 追缺口用原始事件边界。
+        let start = cold ? (first ?? page.oldestSeq) : (page.oldestSeq ?? first)
+        var batch = RemoteHistoryBatch(before: start ?? 0, seed: page.items)
+        if !cold, !page.hasMore, batch.hasGap(after: lastSeq) {
+            throw AIHubDirectError.invalidResponse
+        }
+        var fillError: String?
+        if page.hasMore {
+            guard let start, start > 0 else { throw AIHubDirectError.invalidResponse }
+            do {
+                try await collectPages(into: &batch, token: token, mandatoryAfter: cold ? nil : lastSeq) { before in
+                    try await client.sessionMessages(sessionId: self.sessionID, limit: 100,
+                                                     beforeSeq: before, thin: false)
+                }
+            } catch {
+                // 入口补页是增强：失败仍展示已到的页并保留可重试位置；追缺口失败不能跨洞推进 lastSeq。
+                guard cold else { throw error }
+                fillError = Self.friendlyError(error).message
+            }
+        }
+        guard isCurrent(token) else { return }
+        let old = RemoteHistoryWindow(items: items, lastSeq: lastSeq, boundary: pagingBoundary, olderError: olderErrorMessage)
+        let window = try old.replacingTail(page, batch: batch, cold: cold, fillError: fillError)
+        snapshotExtraPages = batch.pages.count
+        nextOlderBeforeSeq = window.boundary.nextBefore
+        oldestSeq = window.boundary.oldestSeq
+        hasMore = window.boundary.hasMore
+        lastSeq = window.lastSeq
+        olderErrorMessage = window.olderError
+        if window.olderError == nil { needsRepair = false }
+        if window.items != items {
+            publishItems(window.items, delta: cold ? .reset : Self.diffDelta(from: items, to: window.items))
+            appendRequestID += 1
+        }
         errorMessage = nil
-        olderErrorMessage = nil
-        prependAnchorID = nil
     }
 
     private func apply(_ error: Error) {

@@ -33,12 +33,18 @@ enum HMNativeTimelineFeature {
 // MARK: - 轻量 plan（不含 richRow / diffKeys 全量映射）
 
 struct HMNativeLightPlan<Store: ConversationStoreProtocol> {
+    /// 只在重新生成 plan 时改变；普通 SwiftUI 布局/输入框刷新沿用已命中 plan 的身份。
+    let revision = UUID()
+    let storeID: ObjectIdentifier
+    let showsHistoryBar: Bool
     let key: HMChatTimelinePlanKey
     let snapshot: ChatTimelineRenderSnapshot<Store>
     let rowIndex: HMChatRowIndex
     let items: [HMChatListItem]
     let topGaps: [HMChatListItem: CGFloat]
     let precomputedRows: [UUID: HMChatPrecomputedRowData]
+    let imageOwners: [String: Int]
+    let attachments: [String: ChatImageAttachment]
     let runningStatus: HMChatOfficialRunningStatusState?
     let runningShowsDivider: Bool
 }
@@ -75,8 +81,9 @@ final class HMNativeLightPlanCache {
             hasMoreHistory: store.hasMoreHistory,
             olderHistoryError: store.olderHistoryError,
             isReady: store.isReady,
-            showsLiveActivityBlock: store.showsLiveActivityBlock,
-            hasLiveActivityGroup: store.liveActivityGroup != nil,
+            // 共享 key 里的旧独立 ActivityBlock 只用于回退列表；原生过程已挂在消息锚上。
+            showsLiveActivityBlock: false,
+            hasLiveActivityGroup: false,
             hasLastMessageActivityGroup: last.flatMap { store.activityGroup(for: $0) } != nil,
             showsWorkProcess: settings.showsWorkProcess(for: backend),
             policy: settings.presentationPolicy(for: backend),
@@ -87,7 +94,16 @@ final class HMNativeLightPlanCache {
             pullArmed: pullArmed,
             liveFlow: store.officialLiveTurnFlow,
             hasPendingApproval: store.pendingApproval != nil)
-        if let cached = entries[sessionKey] as? HMNativeLightPlan<Store>, cached.key == key {
+        // 真实历史信号：加载中 / 错误 / 仍有更早页。消息为空时只认这些信号，
+        // 全新空会话不因 usesExplicitOlderHistoryLoading 显示一条空历史栏；非空消息保持原口径。
+        let hasHistorySignal = store.isLoadingOlderHistory
+            || !(store.olderHistoryError ?? "").isEmpty || store.hasMoreHistory
+        let showBar = store.isReady
+            && (store.messages.isEmpty
+                ? hasHistorySignal
+                : hasHistorySignal || store.usesExplicitOlderHistoryLoading)
+        if let cached = entries[sessionKey] as? HMNativeLightPlan<Store>,
+           cached.storeID == ObjectIdentifier(store), cached.showsHistoryBar == showBar, cached.key == key {
             return cached
         }
 
@@ -100,14 +116,13 @@ final class HMNativeLightPlanCache {
         let allContexts = builder.contexts(for: messages)
         let visibleIndices = ChatOfficialVisibility.visibleRowIndices(
             contextsVisible: allContexts.map { $0.map { $0.hasVisibleContent } })
-        let visibleMessages = visibleIndices.map { messages[$0] }
-        let firstVisibleID = visibleMessages.first?.id
-        let lastVisibleID = visibleMessages.last?.id
+        let firstVisibleID = visibleIndices.first.map { snapshot.ids[$0] }
+        let lastVisibleID = visibleIndices.last.map { snapshot.ids[$0] }
         let running = builder.runningStatus(in: allContexts)
         let lastVisibleContext: HMChatOfficialMessageContext? = visibleIndices.last.map { allContexts[$0] } ?? nil
         let runningShowsDivider: Bool = {
-            guard let lastMessage = visibleMessages.last else { return false }
-            if lastMessage.role != .user { return true }
+            guard let lastIndex = visibleIndices.last else { return false }
+            if !snapshot.isUserRow[lastIndex] { return true }
             if let ctx = lastVisibleContext, ctx.isUserAnchor {
                 return ctx.showPrefix || ctx.showHeader
             }
@@ -115,49 +130,26 @@ final class HMNativeLightPlanCache {
         }()
 
         var chronologicalItems: [HMChatListItem] = []
-        let hasHistoryError = !(store.olderHistoryError ?? "").isEmpty
-        let showBar = !snapshot.messages.isEmpty && store.isReady
-            && (store.isLoadingOlderHistory || hasHistoryError || store.hasMoreHistory
-                || (store.usesExplicitOlderHistoryLoading && !store.hasMoreHistory))
+        chronologicalItems.reserveCapacity(visibleIndices.count + 3)
         if showBar { chronologicalItems.append(.historyBar) }
         if snapshot.messages.isEmpty && !store.isSending { chronologicalItems.append(.emptyState) }
-        for message in visibleMessages { chronologicalItems.append(.message(message.id)) }
-        let showLiveActivity = store.showsLiveActivityBlock
-            && store.turnStartedAt != nil
-            && last?.role != .assistant
-            && last.flatMap({ store.activityGroup(for: $0) }) == nil
-            && store.liveActivityGroup != nil
-        if showLiveActivity { chronologicalItems.append(.liveActivity) }
+        for index in visibleIndices { chronologicalItems.append(.message(messages[index].id)) }
+        // 不插入无内容的旧独立过程行：即使 sections 为空，仍会在运行状态之前多占一次 topGap。
         let showRunningStatus = running != nil || runningStatusHoldStart != nil
         if showRunningStatus { chronologicalItems.append(.runningStatus) }
 
-        var items: [HMChatListItem] = []
-        if showRunningStatus { items.append(.runningStatus) }
-        if showLiveActivity { items.append(.liveActivity) }
-        items.append(contentsOf: visibleMessages.reversed().map { HMChatListItem.message($0.id) })
-        if snapshot.messages.isEmpty && !store.isSending { items.append(.emptyState) }
-        if showBar { items.append(.historyBar) }
-
-        var messageByID: [UUID: ChatMessage] = [:]
-        messageByID.reserveCapacity(visibleMessages.count)
-        for message in visibleMessages { messageByID[message.id] = message }
-
+        // 直接复用快照的 ID / role 索引，不再为间距创建全量 ChatMessage 数组和第二份 UUID→消息表。
         let gapItems: [HMChatScrollPolicy.GapItem] = chronologicalItems.map { item in
-            switch item {
-            case .message(let id):
-                let role: HMChatScrollPolicy.ItemRole = messageByID[id]?.role == .user ? .user : .assistant
-                return HMChatScrollPolicy.GapItem(id: id.uuidString, role: role)
-            case .historyBar, .emptyState, .liveActivity, .runningStatus, .bottomAnchor:
-                return HMChatScrollPolicy.GapItem(id: item.swiftIdentity, role: .chrome)
+            if case .message(let id) = item, let index = snapshot.index(of: id) {
+                return HMChatScrollPolicy.GapItem(id: snapshot.ids[index], role: snapshot.isUserRow[index] ? .user : .assistant)
             }
+            return HMChatScrollPolicy.GapItem(id: item.swiftIdentity, role: .chrome)
         }
         var topGaps: [HMChatListItem: CGFloat] = [:]
-        if !chronologicalItems.isEmpty {
-            for index in chronologicalItems.indices {
-                topGaps[chronologicalItems[index]] = HMChatScrollPolicy.topGapForItem(
-                    at: index, in: gapItems,
-                    firstUserID: firstVisibleID?.uuidString, lastUserID: lastVisibleID?.uuidString)
-            }
+        topGaps.reserveCapacity(chronologicalItems.count)
+        for index in chronologicalItems.indices {
+            topGaps[chronologicalItems[index]] = HMChatScrollPolicy.topGapForItem(
+                at: index, in: gapItems, firstUserID: firstVisibleID, lastUserID: lastVisibleID)
         }
 
         // richRow 恒 nil（交给行级增量适配器在 token 未命中时才 lazy 映射，绝不全表 eager 映射）。
@@ -175,9 +167,19 @@ final class HMNativeLightPlanCache {
                 context: context, officialExists: officialExists, richRow: nil)
         }
 
+        var imageOwners: [String: Int] = [:]
+        var attachments: [String: ChatImageAttachment] = [:]
+        for (index, message) in messages.enumerated() where !message.images.isEmpty {
+            for attachment in message.images {
+                imageOwners[attachment.id] = index
+                attachments[attachment.id] = attachment
+            }
+        }
         let result = HMNativeLightPlan<Store>(
-            key: key, snapshot: snapshot, rowIndex: rowIndex, items: items,
+            storeID: ObjectIdentifier(store), showsHistoryBar: showBar,
+            key: key, snapshot: snapshot, rowIndex: rowIndex, items: Array(chronologicalItems.reversed()),
             topGaps: topGaps, precomputedRows: precomputedRows,
+            imageOwners: imageOwners, attachments: attachments,
             runningStatus: running, runningShowsDivider: runningShowsDivider)
         entries[sessionKey] = result
         order.removeAll { $0 == sessionKey }
@@ -274,12 +276,12 @@ struct HMNativeTimelineRepresentable<Store: ConversationStoreProtocol>: UIViewCo
             settings: currentSettings, sessionKey: currentSessionKey, officialTurnChoices: turnBinding)
         let adapter = HMNativeStoreRowAdapter(
             store: currentStore, settings: currentSettings, builder: builder,
-            sessionKey: currentSessionKey, dayStart: currentDayStart)
+            planKey: plan.key, dayStart: currentDayStart)
 
         let makeBundle: (CGFloat, CGFloat, [String: Bool], [String: Bool], [String: Bool], [UUID: Bool],
-                         [HMNativeRowID: HMNativeCachedRow], Bool) -> HMNativeTimelineBundleData = {
+                         [HMNativeRowID: HMNativeCachedRow], Bool) -> HMNativeIncrementalBundle = {
             width, availableHeight, flags, choices, activitySteps, settledMap, previousCache, forceReloadAll in
-            let incremental = adapter.buildIncrementalBundle(
+            return adapter.buildIncrementalBundle(
                 items: plan.items, topGaps: plan.topGaps, precomputedRows: plan.precomputedRows,
                 runningStatus: plan.runningStatus, runningShowsDivider: plan.runningShowsDivider,
                 availableViewportHeight: availableHeight,
@@ -289,13 +291,10 @@ struct HMNativeTimelineRepresentable<Store: ConversationStoreProtocol>: UIViewCo
                 pullArmed: pullArmed, runningStatusHoldStart: runningStatusHoldStart,
                 revealSettledByID: settledMap, previousCache: previousCache,
                 forceReloadAll: forceReloadAll)
-            return HMNativeTimelineBundleData(
-                models: incremental.models, layouts: incremental.layouts,
-                changedRowIDs: incremental.changedRowIDs, cache: incremental.cache)
         }
 
-        let makeSingleRow: (UUID, Bool?, CGFloat, CGFloat?) -> (model: HMNativeRowModel, layout: HMNativeRowLayout)? = {
-            messageID, settledOverride, width, frozenTopGap in
+        let makeSingleRow: (UUID, Bool?, CGFloat, CGFloat?, [String: Bool]) -> (model: HMNativeRowModel, layout: HMNativeRowLayout)? = {
+            messageID, settledOverride, width, frozenTopGap, activitySteps in
             guard let index = plan.snapshot.index(of: messageID),
                   plan.snapshot.messages.indices.contains(index) else { return nil }
             let message = plan.snapshot.messages[index]
@@ -305,7 +304,7 @@ struct HMNativeTimelineRepresentable<Store: ConversationStoreProtocol>: UIViewCo
                 copiedMessageID: copiedMessageID, pullArmed: pullArmed)
             let disclosureSnap = HMNativeExpansionSnapshot(
                 flags: currentDisclosure.flags, choices: currentDisclosure.choices,
-                turnChoices: currentChoices)
+                turnChoices: currentChoices, activityStepExpanded: activitySteps)
             // 与行级缓存一致：已有消息沿用冻结的 topGap，避免 settle 单行补丁破坏“历史 prepend 不改存活行高度”。
             let topGap = frozenTopGap ?? plan.topGaps[.message(messageID)] ?? 0
             let model = adapter.messageModel(
@@ -328,17 +327,10 @@ struct HMNativeTimelineRepresentable<Store: ConversationStoreProtocol>: UIViewCo
             return hosting
         }
 
-        var imageOwnerMessage: [String: ChatMessage] = [:]
-        var attachmentByImageID: [String: ChatImageAttachment] = [:]
-        for message in currentStore.messages where !message.images.isEmpty {
-            for attachment in message.images {
-                attachmentByImageID[attachment.id] = attachment
-                imageOwnerMessage[attachment.id] = message
-            }
-        }
-
+        let attachmentByImageID = plan.attachments
         let preloadedImage: (String) -> UIImage? = { imageID in
-            guard let message = imageOwnerMessage[imageID] else { return nil }
+            guard let index = plan.imageOwners[imageID] else { return nil }
+            let message = plan.snapshot.messages[index]
             if let rich = currentStore.conversationRow(for: message), case .message(let m) = rich,
                let match = m.images.first(where: { $0.id == imageID }) {
                 return match.uiImage
@@ -355,7 +347,11 @@ struct HMNativeTimelineRepresentable<Store: ConversationStoreProtocol>: UIViewCo
         }
 
         return HMNativeTimelineHostInput(
-            sessionKey: currentSessionKey,
+            revealScope: .init(backend: currentStore.activityDisplayBackend.rawValue, sessionKey: currentSessionKey),
+            planRevision: plan.revision,
+            loadingHistory: currentStore.isLoadingOlderHistory,
+            explicitHistory: currentStore.usesExplicitOlderHistoryLoading,
+            usageDetail: currentSettings.usageDetail(for: currentStore.activityDisplayBackend),
             streamTailMessageID: plan.snapshot.lastMessageID,
             oldestVisibleMessageID: oldestVisibleMessageID,
             fontScale: currentSettings.chatFontScale,

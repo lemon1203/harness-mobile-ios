@@ -198,12 +198,17 @@ extension ConversationStore {
 
     func setPermission(_ value: String) async {
         guard let client, let sessionId else { return }
+        let navigation = localNavigationGeneration
         do {
             let args: JSONObject = ["request": ["sessionId": sessionId, "preset": value]]
             let result = try await client.call("permissionPresets/set", args: args) as? JSONObject
+            guard self.sessionId == sessionId, localNavigationGeneration == navigation else { return }
             currentPermission = result?["currentValue"] as? String ?? value
             errorText = nil
-        } catch { errorText = error.localizedDescription }
+        } catch {
+            guard self.sessionId == sessionId, localNavigationGeneration == navigation else { return }
+            errorText = error.localizedDescription
+        }
     }
 
     /// 持久化新会话默认权限：官方 `settings/update {ns:"permission", patch:{defaultPreset}}`。

@@ -332,6 +332,200 @@ final class HMNativeRowLayoutTests: XCTestCase {
         XCTAssertEqual(doc.items.map(\.frame), framesBefore)
         XCTAssertEqual(doc.items.map(\.id), idsBefore)
         verifyRevealedPrefixHeightContract()
+        verifyProjectedSectionFrames(doc: doc)
+        verifyLongTextAndStablePrefix()
+        verifyResumeAcrossHosts()
+    }
+
+    /// 全文布局始终可复用。排水期间即使 isStreaming=false，也只为可见行和已到达原子块留位置。
+    private func verifyProjectedSectionFrames(doc: HMNativeMarkdownDocumentLayout) {
+        let sections: [HMNativeRowSection] = [
+            .init(id: "before", payload: .flowItem(.group(processGroup()))),
+            .init(id: "markdown", payload: .markdown(doc, isStreaming: false)),
+            .init(id: "after", payload: .flowItem(.group(processGroup()))),
+            .init(id: "footer", payload: .footer(footer()))
+        ]
+        let model = row("projection", topGap: 12, sections: sections)
+        let full = HMNativeRowHeightCalculator.layout(model: model, viewportWidth: viewport)
+        let original = full.sectionFrames.map(\.frame)
+        var state: [String: Int] = [:]
+        var displayed = full.projectingReveal(state)
+        XCTAssertEqual(displayed.sectionFrames[1].frame.height, 0)
+        XCTAssertEqual(displayed.rowHeight, full.rowHeight - doc.size.height)
+        XCTAssertFalse(full.containsRevealUnits(["new-block": 0]))
+        XCTAssertTrue(full.containsRevealUnits(nil))
+        for unit in doc.revealUnits {
+            XCTAssertFalse(full.containsRevealUnits([unit.id: unit.charCount + 1]))
+            for n in 0...unit.charCount {
+                state[unit.id] = n
+                let height = ceil(doc.revealedPrefixHeight(for: state))
+                let hidden = doc.size.height - height
+                let next = displayed.projectingReveal(state)
+                XCTAssertTrue(next.containsRevealUnits(state))
+                verifyProjectedClips(doc, state: state, height: next.sectionFrames[1].frame.height)
+                if height == displayed.sectionFrames[1].frame.height { XCTAssertTrue(next === displayed) }
+                XCTAssertGreaterThanOrEqual(next.rowHeight, displayed.rowHeight)
+                XCTAssertEqual(next.rowHeight, full.rowHeight - hidden)
+                XCTAssertEqual(next.contentHeight, full.contentHeight - hidden)
+                XCTAssertEqual(next.sectionFrames[0].frame, original[0])
+                XCTAssertEqual(next.sectionFrames[1].frame.minY, original[1].minY)
+                XCTAssertEqual(next.sectionFrames[1].frame.height, height)
+                for index in 2...3 {
+                    XCTAssertEqual(next.sectionFrames[index].frame, original[index].offsetBy(dx: 0, dy: -hidden))
+                    XCTAssertEqual(next.sectionFrames[index].frame.minY - next.sectionFrames[index - 1].frame.maxY,
+                                   HMNativeRowHeightCalculator.sectionSpacing)
+                }
+                displayed = next
+            }
+        }
+        XCTAssertTrue(displayed === full)
+        XCTAssertTrue(displayed.projectingReveal(nil) === full)
+        XCTAssertTrue(full.projectingReveal([:]).projectingReveal(nil) === full)
+        XCTAssertEqual(full.sectionFrames.map(\.frame), original)
+        // 空可揭示单元在到达时即完成，不能永久遮住后续段落或原子块。
+        let emptyFirst = HMNativeMarkdownDocumentLayout.make(
+            blocks: [.bullet(level: 0, text: ""), .paragraph("正文")], width: contentWidth, scale: 1)
+        let all = Dictionary(uniqueKeysWithValues: emptyFirst.revealUnits.map { ($0.id, $0.charCount) })
+        XCTAssertEqual(emptyFirst.revealedPrefixHeight(for: all), emptyFirst.size.height)
+        verifyProjectedClips(emptyFirst, state: all, height: emptyFirst.size.height)
+        var settled = HMNativeMarkdownRevealPrefix(nil)
+        for item in doc.items { XCTAssertEqual(settled.glyphClip(for: item), -1) }
+        if let last = doc.revealUnits.last {
+            var orphan = HMNativeMarkdownRevealPrefix([last.id: last.charCount])
+            for item in doc.items { XCTAssertNil(orphan.glyphClip(for: item), "缺失首项时不提前放行后续原子块") }
+        }
+    }
+
+    /// 使用生产容器的裁剪函数逐项核对：每个已解锁的 glyph 或原子块都落在本次投影内部。
+    private func verifyProjectedClips(_ doc: HMNativeMarkdownDocumentLayout, state: [String: Int], height: CGFloat) {
+        var prefix = HMNativeMarkdownRevealPrefix(state)
+        for item in doc.items {
+            let clip = prefix.glyphClip(for: item)
+            guard let count = state[item.id], let unit = doc.revealUnitByID[item.id] else {
+                XCTAssertNil(clip)
+                continue
+            }
+            if count >= unit.charCount {
+                XCTAssertEqual(clip, -1)
+                XCTAssertLessThanOrEqual(item.frame.maxY, height)
+            } else if count == 0 {
+                XCTAssertNil(clip, "非空列表/引用未揭示首字时整项隐藏")
+            } else {
+                let end = item.glyphClipUTF16Length(revealedCharacters: count)
+                XCTAssertEqual(clip, end)
+                guard let line = item.lastRevealedFragment(beforeUTF16: end) else { return XCTFail("缺少已揭示行") }
+                let bottom = line.characterRange == item.lineFragments.last?.characterRange
+                    ? item.frame.maxY : item.frame.minY + item.textRect.minY + line.bottom
+                XCTAssertLessThanOrEqual(bottom, height)
+            }
+        }
+    }
+
+    private func verifyLongTextAndStablePrefix() {
+        let text = String(repeating: "UnbreakableLongIdentifier1234567890中👩🏽‍💻e\u{301}", count: 64)
+        let doc = HMNativeMarkdownDocumentLayout.make(blocks: [.paragraph(text)], width: 91.75, scale: 1.15)
+        guard let item = doc.items.first, let attr = item.attributed else { return XCTFail("missing long prose") }
+        let lines = independentLineFragments(for: item)
+        XCTAssertEqual(item.textRect.width, 91, accuracy: 0.001)
+        XCTAssertGreaterThan(doc.size.height, 2000)
+        XCTAssertEqual(lines.count, item.lineFragments.count)
+        XCTAssertEqual(doc.revealUnits.first?.charCount, attr.string.count)
+        XCTAssertNil(item.lastRevealedFragment(beforeUTF16: 0))
+        for (index, line) in lines.enumerated() {
+            let start = line.range.location
+            let before = item.lastRevealedFragment(beforeUTF16: start)
+            XCTAssertEqual(before?.characterRange, index == 0 ? nil : lines[index - 1].range)
+            XCTAssertEqual(item.lastRevealedFragment(beforeUTF16: start + 1)?.characterRange, line.range)
+        }
+        let full = HMNativeTextMeasurer.measure(attributed: attr, width: 91, lineSpacing: item.lineSpacing)
+        XCTAssertEqual(item.textRect.height, full.height, accuracy: 0.001)
+        for limit in [0, 1, 3, 24, lines.count + 1] {
+            let capped = HMNativeTextMeasurer.measure(attributed: attr, width: 91, lineSpacing: item.lineSpacing, maxLines: limit)
+            let bottom = lines.prefix(limit).last?.bottom ?? full.height
+            XCTAssertEqual(capped.height, min(full.height, ceil(bottom)), accuracy: 0.001)
+        }
+        func fixture(_ body: String, _ code: String, _ cell: String, width: CGFloat = 211) -> HMNativeMarkdownDocumentLayout {
+            HMNativeMarkdownDocumentLayout.make(blocks: [.paragraph(body), .code(language: "swift", content: code),
+                .table(header: ["A"], rows: [[cell]])], width: width, scale: 1)
+        }
+        let original = fixture("短", "a", "x")
+        let repeated = fixture("短", "a", "x")
+        XCTAssertEqual(original.items.first?.textRect.width, 211)
+        for (a, b) in zip(original.items, repeated.items) { XCTAssertTrue(a.canReuseRendering(of: b)) }
+        let replaced = fixture("长", "b", "y")
+        for (a, b) in zip(original.items, replaced.items) { XCTAssertFalse(a.canReuseRendering(of: b)) }
+        XCTAssertFalse(original.items[0].canReuseRendering(of: fixture("短", "a", "x", width: 180).items[0]))
+    }
+
+    private func verifyResumeAcrossHosts() {
+        typealias Coordinator = HMNativeRevealCoordinator
+        let key = UUID().uuidString
+        let scope = Coordinator.SessionScope(backend: "test", sessionKey: key)
+        let id = UUID()
+        let unit = HMNativeMarkdownRevealUnit(id: "prose-0", isRevealable: true, charCount: 80)
+        let later = HMNativeMarkdownRevealUnit(id: "prose-0", isRevealable: true, charCount: 120)
+        let first = Coordinator(drivesDisplayLink: false)
+        first.attachSession(scope)
+        first.updateMessage(messageID: id, units: [unit], isStreaming: true, isTail: true, turn: 7, now: 1)
+        for i in 0..<18 { first.tick(now: 1 + Double(i) / 30) }
+        guard let partial = first.revealState(for: id), let count = partial[unit.id] else { return XCTFail("missing cursor") }
+        XCTAssertGreaterThan(count, 0)
+        XCTAssertLessThan(count, unit.charCount)
+        first.setTailMessage(nil, now: 2) // 导航中可能先交付一个空 plan。
+        first.attachSession(nil)
+        XCTAssertFalse(first.hasActiveReveal)
+        XCTAssertTrue(first.activeStates.isEmpty)
+        let next = Coordinator(drivesDisplayLink: false)
+        next.attachSession(.init(backend: "other", sessionKey: key))
+        XCTAssertEqual(next.updateMessage(messageID: id, units: [later], isStreaming: true,
+                                          isTail: true, turn: 7, now: 3)?[unit.id], 0)
+        next.reset()
+        next.attachSession(scope)
+        var emitted: [[String: Int]] = []
+        next.onRevealUpdate = { _, state in if let state { emitted.append(state) } }
+        XCTAssertEqual(next.updateMessage(messageID: id, units: [later], isStreaming: true,
+                                          isTail: true, turn: 7, now: 5), partial)
+        XCTAssertEqual(next.activeStates[id], partial)
+        XCTAssertEqual(emitted, [partial], "新宿主必须收到一次首帧状态，即使游标没变")
+        next.tick(now: 5)
+        XCTAssertEqual(emitted, [partial], "离开时间不折算成补吐字符")
+        for i in 1...6 { next.tick(now: 5 + Double(i) / 30) }
+        XCTAssertGreaterThan(next.revealState(for: id)?[unit.id] ?? 0, count)
+        next.attachSession(nil)
+        next.attachSession(scope)
+        XCTAssertEqual(next.updateMessage(messageID: id, units: [unit], isStreaming: true,
+                                          isTail: true, turn: 8, now: 6)?[unit.id], 0, "轮次冲突不能继承")
+        next.reduceMotion = true
+        XCTAssertEqual(next.revealState(for: id)?[unit.id], unit.charCount)
+        next.attachSession(nil)
+        next.reduceMotion = false
+        next.attachSession(scope)
+        XCTAssertNil(next.updateMessage(messageID: id, units: [later], isStreaming: false, isTail: true, now: 7))
+        XCTAssertTrue(next.isSettled(id))
+        XCTAssertFalse(next.hasActiveReveal)
+        XCTAssertEqual(next.updateMessage(messageID: id, units: [unit], isStreaming: true,
+                                          isTail: true, turn: 8, now: 8)?[unit.id], 0)
+        next.snapMessage(id, now: 9)
+        next.attachSession(nil)
+        next.attachSession(scope)
+        XCTAssertEqual(next.updateMessage(messageID: UUID(), units: [unit], isStreaming: true,
+                                          isTail: true, turn: 8, now: 10)?[unit.id], 0, "同轮其它消息不能继承")
+        next.reset()
+        // 首见已落盘直接全显；相同 UUID 先见流式、后见落盘则继续排水，而不是补播或一拍跳到全文。
+        XCTAssertNil(next.updateMessage(messageID: id, units: [unit], isStreaming: false, isTail: true, now: 11))
+        XCTAssertTrue(next.activeStates.isEmpty)
+        XCTAssertEqual(next.trackedMessageCount, 0)
+        next.updateMessage(messageID: id, units: [unit], isStreaming: true, isTail: true, now: 12)
+        for i in 0...9 { next.tick(now: 12 + Double(i) / 30) }
+        let inFlight = next.revealState(for: id)
+        XCTAssertNotNil(inFlight)
+        XCTAssertEqual(next.updateMessage(messageID: id, units: [later], isStreaming: false, isTail: true, now: 13), inFlight)
+        XCTAssertFalse(next.isSettled(id))
+        for i in 0...300 { next.tick(now: 13 + Double(i) / 30) }
+        XCTAssertNil(next.revealState(for: id))
+        XCTAssertTrue(next.isSettled(id))
+        XCTAssertFalse(next.hasActiveReveal)
+        next.reset()
     }
 
     /// 独立 TextKit 1 栈（与 `HMNativeMarkdownRevealTextView` 渲染同参）取行 fragment，校验预计算与高度换算。
@@ -367,6 +561,7 @@ final class HMNativeRowLayoutTests: XCTestCase {
         let utf16 = item.utf16Length(forRevealedCharacters: cursor)
         let revealed = NSRange(location: 0, length: utf16)
         guard let frag = fragments.last(where: { NSIntersectionRange($0.range, revealed).length > 0 }) else { return 0 }
+        if frag.range == fragments.last?.range { return min(doc.size.height, item.frame.maxY) }
         return min(doc.size.height, max(0, item.frame.minY + item.textRect.minY + frag.bottom))
     }
 
@@ -445,12 +640,21 @@ final class HMNativeRowLayoutTests: XCTestCase {
         XCTAssertEqual(listQuote.revealedPrefixHeight(for: [i0.id: u0.charCount, quoteItem.id: 5]),
                        i0.frame.maxY, accuracy: 0.01)
         let qFrags = independentLineFragments(for: quoteItem)
+        guard qFrags.count > 1, let lastLine = qFrags.last,
+              let firstCursor = quoteItem.utf16BoundaryOffsets.firstIndex(where: { $0 > lastLine.range.location }) else {
+            return XCTFail("引用夹具必须有可揭示的末行")
+        }
         XCTAssertEqual(quoteItem.textRect.minY, HMNativeMarkdownStyle.quoteVertical, accuracy: 0.0001)
         let qPartial = listQuote.revealedPrefixHeight(
             for: [i0.id: u0.charCount, i1.id: u1.charCount, quoteItem.id: 1])
         XCTAssertEqual(qPartial, quoteItem.frame.minY + HMNativeMarkdownStyle.quoteVertical + qFrags[0].bottom, accuracy: 0.01)
-        XCTAssertLessThanOrEqual(listQuote.revealedPrefixHeight(
-            for: [i0.id: u0.charCount, i1.id: u1.charCount, quoteItem.id: uq.charCount]) - quoteItem.frame.maxY, 1.0)
+        // 末行可能只有一个字；用独立 TextKit 行首反查第一个越过它的 grapheme 边界。
+        func quoteHeight(_ cursor: Int) -> CGFloat {
+            listQuote.revealedPrefixHeight(for: [i0.id: u0.charCount, i1.id: u1.charCount, quoteItem.id: cursor])
+        }
+        XCTAssertLessThan(quoteHeight(firstCursor - 1), quoteItem.frame.maxY)
+        XCTAssertEqual(quoteHeight(firstCursor), quoteItem.frame.maxY, accuracy: 0.01)
+        XCTAssertEqual(quoteHeight(uq.charCount), quoteHeight(firstCursor), accuracy: 0.01, "末行已含下内边距")
 
         // 4) 同为 0：代码块已整块显示，后续正文尚无可见字符；正文完成后才计入该项全高。
         let atomicDoc = HMNativeMarkdownDocumentLayout.make(
@@ -466,7 +670,7 @@ final class HMNativeRowLayoutTests: XCTestCase {
         XCTAssertEqual(atomicDoc.revealedPrefixHeight(for: [after.id: 10]), 0, accuracy: 0.01, "缺首项 key 即隐藏")
         XCTAssertGreaterThanOrEqual(codeOnly, 0)
         XCTAssertLessThanOrEqual(atomicDoc.revealedPrefixHeight(for: [codeID: 9_999]), atomicDoc.size.height)
-        // 文档布局本身在行高不变契约下不受 revealedPrefixHeight 查询影响。
+        // 显示行高会变，但文档原件完全不动。
         XCTAssertEqual(doc.revealedPrefixHeight(for: nil), doc.size.height, accuracy: 0)
     }
 

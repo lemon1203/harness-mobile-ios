@@ -10,16 +10,14 @@ import UIKit
 // - 深历史跳转有界 pump（取消/切会话中断、hasMore=false 终止、超时/错误 alert 提示、user 锚点落视觉顶、VO focus）。
 // - 行内 4 类 sheet/链接由本 VC 层 present/open（cell 不持 sheet/store）。
 
-struct HMNativeTimelineBundleData {
-    let models: [HMNativeRowModel]
-    let layouts: [HMNativeRowLayout]
-    let changedRowIDs: Set<HMNativeRowID>
-    let cache: [HMNativeRowID: HMNativeCachedRow]
-}
-
 @MainActor
 struct HMNativeTimelineHostInput {
-    let sessionKey: String
+    let revealScope: HMNativeRevealCoordinator.SessionScope
+    var sessionKey: String { revealScope.sessionKey }
+    let planRevision: UUID
+    let loadingHistory: Bool
+    let explicitHistory: Bool
+    let usageDetail: UsageDetail
     let streamTailMessageID: UUID?
     /// 当前 plan 最旧的消息，忽略状态行和历史栏。
     let oldestVisibleMessageID: HMNativeRowID?
@@ -42,9 +40,9 @@ struct HMNativeTimelineHostInput {
 
     /// 行级增量映射（参数：width, availableHeight, flags, choices, activitySteps, settledMap, previousCache, forceReloadAll）。
     let makeBundle: (CGFloat, CGFloat, [String: Bool], [String: Bool], [String: Bool], [UUID: Bool],
-                     [HMNativeRowID: HMNativeCachedRow], Bool) -> HMNativeTimelineBundleData
+                     [HMNativeRowID: HMNativeCachedRow], Bool) -> HMNativeIncrementalBundle
     /// 增量补丁单行（参数：messageID, revealSettled 覆盖值, viewportWidth），用于 reveal 同步后 settled 翻转的行。
-    let makeSingleRow: (UUID, Bool?, CGFloat, CGFloat?) -> (model: HMNativeRowModel, layout: HMNativeRowLayout)?
+    let makeSingleRow: (UUID, Bool?, CGFloat, CGFloat?, [String: Bool]) -> (model: HMNativeRowModel, layout: HMNativeRowLayout)?
 
     let makeEmptyStateViewController: () -> UIHostingController<AnyView>
     /// 欢迎页/空态内容随 store 变化重建；Host 会把它更新进已存在的 hosting.rootView（防首帧后冻结）。
@@ -82,6 +80,15 @@ struct HMNativeTimelineHostInput {
     let onJumpCompleted: (UUID, Bool) -> Void
     let onPullArmedChange: (Bool) -> Void
     let onHeaderScrolled: (CGFloat) -> Void
+
+    /// plan 已覆盖消息/过程版本、轮次策略、复制、日期与运行态。其余影响行映射的值必须按值捕获，
+    /// 不能临时读前一拍引用的 settings/store（现在可能已经是新值）。
+    func needsRowUpdate(from old: Self?) -> Bool {
+        guard let old else { return true }
+        return planRevision != old.planRevision || loadingHistory != old.loadingHistory
+            || explicitHistory != old.explicitHistory || usageDetail != old.usageDetail || fontScale != old.fontScale
+            || disclosureFlags != old.disclosureFlags || disclosureChoices != old.disclosureChoices
+    }
 }
 
 @MainActor
@@ -94,7 +101,8 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
     private var rowCache: [HMNativeRowID: HMNativeCachedRow] = [:]
     private var rebuildScheduled = false
     private var scrollDeferredRebuild = false
-    private var appliedSessionKey: String?
+    private var appliedScope: HMNativeRevealCoordinator.SessionScope?
+    private var appliedSessionKey: String? { appliedScope?.sessionKey }
     private var appliedFontScale: CGFloat = -1
     private var appliedViewportWidth: CGFloat = -1
     private var hasAppliedFirstBundle = false
@@ -103,9 +111,8 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
     private var localFlags: [String: Bool] = [:]
     private var localChoices: [String: Bool] = [:]
     private var localActivitySteps: [String: Bool] = [:]
-    private var revealSettledByID: [UUID: Bool] = [:]
     private var detailRequestedKeys: Set<String> = []
-    private var suppressRevealFollowInset = false
+    private var detailCandidateIDs = Set<HMNativeRowID>()
 
     private var imageCache: [String: UIImage] = [:]
     private var inFlightImageIDs = Set<String>()
@@ -123,8 +130,7 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
     private struct PendingHistoryOutcome {
         let serial: Int
         let sessionKey: String
-        let loaded: Bool
-        /// 请求返回时 store 正忙/请求被取代：false 不代表真空页，不可计入空页退避。
+        let progressed: Bool // 已提交有效历史页；可见增行另由 targetOldest 落表确认。
         let deferredByStoreBusy: Bool
         let oldestBefore: HMNativeRowID?
         let messageIDsBefore: Set<HMNativeRowID>
@@ -133,7 +139,8 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
 
     // 跳转泵状态
     private var jumpPumpTask: Task<Void, Never>?
-    private var activeJumpTarget: UUID?
+    private var submittedJumpAnchor: UUID?
+    private var jumpIsBindingDriven = false
     private var jumpOriginalTargetID: UUID?
     private var jumpRunSerial = 0
     private var lastObservedBindingJumpID: UUID?
@@ -170,16 +177,9 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
         }
 
         revealCoordinator.onRevealUpdate = { [weak self] messageID, state in
-            guard let self else { return }
-            self.listController.applyReveal(messageID: messageID, reveal: state, sectionID: nil)
-            if !self.suppressRevealFollowInset, messageID == self.input?.streamTailMessageID { self.refreshRevealFollowInset(state: state) }
+            self?.listController.updateStreamingReveal(messageID: messageID, reveal: state)
         }
-        revealCoordinator.onSettled = { [weak self] messageID in
-            guard let self else { return }
-            self.revealSettledByID[messageID] = true
-            if !self.suppressRevealFollowInset, messageID == self.input?.streamTailMessageID { self.refreshRevealFollowInset(state: nil) }
-            self.scheduleRebuild()
-        }
+        revealCoordinator.onSettled = { [weak self] _ in self?.scheduleRebuild() }
     }
 
     deinit {
@@ -199,7 +199,7 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
         runningTimer = nil
         resetHistoryLoad()
         cancelJumpPump(notifyBinding: false)
-        revealCoordinator.reset()
+        revealCoordinator.attachSession(nil)
         clearEmptyStateHosting()
         pendingHeaderRevealDistance = nil
         headerRevealScheduled = false
@@ -213,7 +213,9 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
     // MARK: 外部输入
 
     func applyInput(_ newInput: HMNativeTimelineHostInput) {
-        let sessionChanged = appliedSessionKey != nil && appliedSessionKey != newInput.sessionKey
+        let sessionChanged = input != nil && input?.revealScope != newInput.revealScope
+        let needsRows = sessionChanged || !hasAppliedFirstBundle || newInput.needsRowUpdate(from: input)
+        revealCoordinator.attachSession(newInput.revealScope)
         input = newInput
         localFlags = newInput.disclosureFlags
         localChoices = newInput.disclosureChoices
@@ -221,12 +223,12 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
             localActivitySteps.removeAll()
             imageCache.removeAll()
             inFlightImageIDs.removeAll()
-            revealSettledByID.removeAll()
+            currentModels.removeAll()
             rowCache.removeAll()
             detailRequestedKeys.removeAll()
+            detailCandidateIDs.removeAll()
             scrollDeferredRebuild = false
             resetHistoryLoad()
-            revealCoordinator.reset()
             clearEmptyStateHosting()
             cancelJumpPump(notifyBinding: false)
             lastObservedBindingJumpID = nil
@@ -266,8 +268,8 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
             lastObservedBindingJumpID = newInput.jumpRequestID
             if let target = newInput.jumpRequestID {
                 startJumpFlow(targetID: target, bindingDriven: true)
-            } else if activeJumpTarget != nil {
-                cancelJumpPump(notifyBinding: false)
+            } else if jumpIsBindingDriven {
+                cancelJumpPump(notifyBinding: true)
             }
         }
 
@@ -275,12 +277,14 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
             lastCommandSerial = request.serial
             handleExternalCommand(request.command)
         }
-        scheduleRebuild()
+        // 即使只是键盘/滚动/标题渐变，以上命令、inset、空态和授权闭包也已更新；无需再走全表 mapper。
+        if needsRows || !detailCandidateIDs.isEmpty { scheduleRebuild() }
     }
 
     private func handleExternalCommand(_ command: HMChatListCommand) {
         switch command {
         case .scrollToBottom(let animated):
+            if jumpOriginalTargetID != nil { cancelJumpPump(notifyBinding: true) }
             listController.executeExternalCommand(.scrollToBottom(animated: animated))
         case .revealInitialBottom:
             listController.executeExternalCommand(.revealInitialBottom)
@@ -342,7 +346,7 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
         // reanchor 到新全文，继续匀速打字，不 snap 全文也不卡在旧半截。会话切换/首帧不限流。
         let historyRowsArrived = input.oldestVisibleMessageID != lastBuiltOldestMessageID
         let historyLoadInFlight = historyLoadTask != nil
-        if hasAppliedFirstBundle, input.sessionKey == appliedSessionKey, appliedViewportWidth > 0.5,
+        if hasAppliedFirstBundle, input.revealScope == appliedScope, appliedViewportWidth > 0.5,
            !(historyRowsArrived && historyLoadInFlight) {
             if table.isDragging || table.isDecelerating {
                 scrollDeferredRebuild = true
@@ -357,106 +361,84 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
         let width = table.bounds.width
         let availableHeight = max(0, table.bounds.height - listController.appliedInsetTop - listController.appliedInsetBottom)
 
-        // 先同步已知 tracked 条目的落定态，减少首遍 makeBundle 的 settled 差异。
-        for id in revealCoordinator.trackedMessageIDs {
-            revealSettledByID[id] = revealCoordinator.isSettled(id)
-        }
+        // 只传有盒子的状态。普通历史行缺省为已落定，不把每次翻页的全部 UUID 累积到第二份字典。
+        let revealSettledByID = revealCoordinator.settledStates
         let forceReloadAll = width != appliedViewportWidth && appliedViewportWidth > 0.5
 
         var bundle = input.makeBundle(width, availableHeight,
                                       localFlags, localChoices, localActivitySteps,
                                       revealSettledByID, rowCache, forceReloadAll)
-        var models = bundle.models
-        var layouts = bundle.layouts
-        var changedIDs = bundle.changedRowIDs
-        var nextCache = bundle.cache
-
         // 快速自动补页沿用已显示的透明栏。保留旧 token，慢请求到时重建即可命中真实 loading。
         if historySpinnerDelay != nil, let previous = rowCache[.historyBar],
            case .historyBar(let oldBar)? = previous.model.sections.first?.payload,
-           oldBar.mode == .transparentPlaceholder, models.last?.id == .historyBar,
-           case .historyBar(let bar)? = models.last?.sections.first?.payload, bar.mode == .loading,
+           oldBar.mode == .transparentPlaceholder, bundle.models.last?.id == .historyBar,
+           case .historyBar(let bar)? = bundle.models.last?.sections.first?.payload, bar.mode == .loading,
            !forceReloadAll, previous.layout.fontScale == input.fontScale {
-            let index = models.count - 1
-            models[index] = previous.model
-            layouts[index] = previous.layout
-            nextCache[.historyBar] = previous
-            changedIDs.remove(.historyBar)
+            let index = bundle.models.count - 1
+            bundle.models[index] = previous.model
+            bundle.cache[.historyBar] = previous
+            if bundle.changedIndices.last == index { bundle.changedIndices.removeLast() }
         }
 
         // 同步流式揭示队列（只喂顶层正文 markdown）。若某条 settled 状态在本次 sync 后翻转，
         // 只对这几行调 makeSingleRow 原地补丁，保证提交的 footer.revealed 不滞后一拍，又不二次全量映射。
         let now = CACurrentMediaTime()
-        suppressRevealFollowInset = true
         revealCoordinator.setTailMessage(input.streamTailMessageID, now: now)
-        var settledDeltaIDs: [UUID] = []
-        for row in models {
+        var changedLayouts: [HMNativeRowID: HMNativeRowLayout] = [:]
+        changedLayouts.reserveCapacity(bundle.changedIndices.count)
+        for index in bundle.changedIndices {
+            let row = bundle.models[index]
+            guard let entry = bundle.cache[row.id] else { continue }
+            changedLayouts[row.id] = entry.layout
             guard let messageID = row.messageUUID else { continue }
+            // 最终落盘可能以纯工具/空文替换流式残文，没有 markdown 可通知协调器排水。
+            // 只清确实已落盘且无正文的行；临时折叠不能丢掉仍在生成的游标。
+            if !entry.token.revealSettled, entry.token.message?.sourceSeq != nil,
+               entry.token.message?.text.isEmpty == true, !listController.rowHasMarkdownSection(row) {
+                revealCoordinator.removeMessage(messageID)
+                listController.clearCachedReveal(messageID: messageID)
+                scheduleRebuild() // 下一拍按历史默认落定态恢复可能保留的用量页脚。
+                continue
+            }
             for section in row.sections {
-                if case .markdown(let doc, let isStreaming) = section.payload {
-                    let isTail = input.streamTailMessageID == nil || input.streamTailMessageID == messageID
-                    let beforeSettled = revealSettledByID[messageID]
-                    revealCoordinator.updateMessage(messageID: messageID, document: doc,
-                                                    isStreaming: isStreaming, isTail: isTail, now: now)
-                    let afterSettled = revealCoordinator.isSettled(messageID)
-                    revealSettledByID[messageID] = afterSettled
-                    if revealCoordinator.revealState(for: messageID) == nil {
-                        // 已落定/未跟踪：清掉控制器里可能残留的部分揭示快照，避免旧消息被永久遮住。
-                        listController.clearCachedReveal(messageID: messageID)
-                    }
-                    // 首次出现的历史消息已按非流式默认落定，只补丁已有状态发生翻转的行。
-                    if beforeSettled != nil && beforeSettled != afterSettled { settledDeltaIDs.append(messageID) }
-                    break
+                guard case .markdown(let doc, let isStreaming) = section.payload else { continue }
+                let isTail = input.streamTailMessageID == messageID
+                let state = revealCoordinator.updateMessage(messageID: messageID, document: doc,
+                                                            isStreaming: isStreaming, isTail: isTail,
+                                                            turn: entry.token.message?.turn, now: now)
+                if state == nil { listController.clearCachedReveal(messageID: messageID) }
+                else if listController.revealByMessage[messageID] == nil {
+                    // 折叠后重新挂载，游标未变化时协调器不会重发事件；首个布局也必须拿到当前快照。
+                    listController.updateStreamingReveal(messageID: messageID, reveal: state)
                 }
-            }
-        }
-        suppressRevealFollowInset = false
-
-        if !settledDeltaIDs.isEmpty {
-            var patchedByID: [HMNativeRowID: (HMNativeRowModel, HMNativeRowLayout)] = [:]
-            for id in settledDeltaIDs {
-                let frozenTopGap = rowCache[.message(id)]?.model.topGap
-                if let pair = input.makeSingleRow(id, revealSettledByID[id], width, frozenTopGap) {
-                    patchedByID[HMNativeRowID.message(id)] = (pair.model, pair.layout)
-                }
-            }
-            if !patchedByID.isEmpty {
-                for index in models.indices {
-                    let rid = models[index].id
-                    if let pair = patchedByID[rid] {
-                        models[index] = pair.0
-                        layouts[index] = pair.1
-                        if let entry = nextCache[rid] {
-                            nextCache[rid] = HMNativeCachedRow(token: entry.token, model: pair.0, layout: pair.1)
-                        }
-                        changedIDs.insert(rid)
+                let afterSettled = revealCoordinator.isSettled(messageID)
+                var token = entry.token
+                if token.revealSettled != afterSettled {
+                    let frozenTopGap = rowCache[.message(messageID)]?.model.topGap
+                    if let pair = input.makeSingleRow(messageID, afterSettled, width, frozenTopGap, localActivitySteps) {
+                        token.revealSettled = afterSettled
+                        bundle.models[index] = pair.model
+                        bundle.cache[row.id] = HMNativeCachedRow(token: token, model: pair.model, layout: pair.layout)
+                        changedLayouts[row.id] = pair.layout
                     }
                 }
+                break
             }
         }
-
-        bundle = HMNativeTimelineBundleData(
-            models: models, layouts: layouts, changedRowIDs: changedIDs, cache: nextCache)
         currentModels = bundle.models
         rowCache = bundle.cache
+        let changedIDs = Set(changedLayouts.keys)
 
-        var changedLayouts: [HMNativeRowID: HMNativeRowLayout] = [:]
-        changedLayouts.reserveCapacity(bundle.changedRowIDs.count)
-        for layout in bundle.layouts where bundle.changedRowIDs.contains(layout.model.id) {
-            changedLayouts[layout.model.id] = layout
-        }
-
-        let sessionChanged = appliedSessionKey != nil && appliedSessionKey != input.sessionKey
+        let sessionChanged = appliedScope != nil && appliedScope != input.revealScope
         let firstBuild = !hasAppliedFirstBundle
         let scaleChanged = (abs(appliedFontScale - input.fontScale) > 0.001 || forceReloadAll) && !firstBuild
-        let previousIDs = listController.rows.map { $0.id }
-        let newIDs = bundle.models.map { $0.id }
-        let visibleMessageIDs = Set(bundle.models.compactMap { $0.messageUUID != nil ? $0.id : nil })
-        let oldestMessageID = bundle.models.last(where: { $0.messageUUID != nil })?.id
-        lastBuiltMessageIDs = visibleMessageIDs
-        lastBuiltOldestMessageID = oldestMessageID
+        let structureChanged = !bundle.models.elementsEqual(listController.geometry.items, by: { $0.id == $1 })
+        if structureChanged || firstBuild || sessionChanged || listController.pendingStructural != nil {
+            lastBuiltMessageIDs = Set(bundle.models.lazy.compactMap { $0.messageUUID != nil ? $0.id : nil })
+            lastBuiltOldestMessageID = bundle.models.last(where: { $0.messageUUID != nil })?.id
+        }
 
-        appliedSessionKey = input.sessionKey
+        appliedScope = input.revealScope
         appliedFontScale = input.fontScale
         appliedViewportWidth = width
         hasAppliedFirstBundle = true
@@ -464,29 +446,28 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
         if sessionChanged || firstBuild {
             listController.applyRows(bundle.models,
                                      reason: sessionChanged ? .sessionSwitch : .initial,
-                                     following: true, precomputedLayouts: changedLayouts)
+                                     following: true, precomputedLayouts: changedLayouts,
+                                     initialReveals: revealCoordinator.activeStates)
         } else if scaleChanged {
             listController.applyRows(bundle.models, reason: .reloadAll,
                                      following: listController.following ? true : nil,
                                      precomputedLayouts: changedLayouts)
-        } else if newIDs != previousIDs || listController.pendingStructural != nil {
+        } else if structureChanged || listController.pendingStructural != nil {
             // 目标被折叠后，即使 ID 恢复到已提交列表，也要覆盖尚未提交的旧结构。
             let reason: HMNativeRowsUpdateReason = historyRowsArrived && historyLoadInFlight ? .historyAppend : .replace
             listController.applyRows(bundle.models, reason: reason, following: nil,
                                      precomputedLayouts: changedLayouts, refreshRowIDs: changedIDs)
         } else if !changedIDs.isEmpty {
-            let changedRows = bundle.models.filter { changedIDs.contains($0.id) }
+            let changedRows = bundle.changedIndices.map { bundle.models[$0] }
             listController.updateRows(changedRows, precomputedLayouts: changedLayouts,
                                       changedRowIDs: changedIDs)
         }
-        refreshRevealFollowInset(state: input.streamTailMessageID.flatMap { revealCoordinator.revealState(for: $0) })
-
         if let pending = pendingHistoryOutcome, pending.targetOldest == nil,
            let target = currentHistoryTarget(oldestBefore: pending.oldestBefore, messageIDsBefore: pending.messageIDsBefore) {
             pendingHistoryOutcome?.targetOldest = target
             beginHistoryCommitWait()
         } else if let pending = pendingHistoryOutcome, let target = pending.targetOldest,
-                  !visibleMessageIDs.contains(target),
+                  !lastBuiltMessageIDs.contains(target),
                   !listController.rows.contains(where: { $0.id == target }) {
             // 目标行在提交前被折叠/删除：同页其它新增历史行可能仍在，先改等新的最旧可见新增行；
             // 确认没有可等待的新增行后才收口，避免提前释放加载锁重新积压下一页。
@@ -499,26 +480,23 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
             }
         }
 
-        runAutoDetailLoads(models: bundle.models, rowCache: bundle.cache)
+        runAutoDetailLoads(changedIDs: changedIDs)
         updateRunningTimerState()
     }
 
-    private func refreshRevealFollowInset(state: [String: Int]?) {
-        var inset: CGFloat = 0
-        for section in input?.streamTailMessageID.flatMap({ id in currentModels.first(where: { $0.messageUUID == id }) })?.sections ?? [] {
-            if case .markdown(let doc, _) = section.payload, let state { inset = max(0, doc.size.height - doc.revealedPrefixHeight(for: state)); break }
-        }
-        listController.setRevealFollowInset(inset)
-    }
-
     /// P1-B：对 expanded && needsDetailLoad 自动去重上行加载（无需 cell 参与，绝不每 tick 重发）。
-    private func runAutoDetailLoads(models: [HMNativeRowModel], rowCache: [HMNativeRowID: HMNativeCachedRow]) {
+    private func runAutoDetailLoads(changedIDs: Set<HMNativeRowID>) {
         guard let input else { return }
         var needed = Set<String>()
-        for row in models {
+        // 未变化且上次没有待拉详情的历史行无需再展开所有 member。保留上次候选以重试、去重和清理已删除行。
+        let candidates = detailCandidateIDs.union(changedIDs)
+        detailCandidateIDs.removeAll(keepingCapacity: true)
+        for rowID in candidates {
+            guard let row = rowCache[rowID]?.model else { continue }
             for section in row.sections {
                 if case .flowItem(.group(let group)) = section.payload {
                     for member in group.members where member.expanded && member.needsDetailLoad {
+                        detailCandidateIDs.insert(rowID)
                         let key = detailKey(stepID: member.id, turn: member.turn)
                         needed.insert(key)
                         if !detailRequestedKeys.contains(key) {
@@ -530,6 +508,7 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
                 }
                 if case .activityGroup(let group) = section.payload, group.isExpanded {
                     for step in group.steps where step.expanded && step.needsDetailLoad {
+                        detailCandidateIDs.insert(rowID)
                         let key = detailKey(stepID: step.id, turn: nil)
                         needed.insert(key)
                         if !detailRequestedKeys.contains(key) {
@@ -619,15 +598,19 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
 
     private func startJumpFlow(targetID: UUID, bindingDriven: Bool) {
         cancelJumpPump(notifyBinding: false)
-        jumpRunSerial &+= 1
         let runID = jumpRunSerial
-        activeJumpTarget = targetID
+        jumpIsBindingDriven = bindingDriven
         jumpOriginalTargetID = targetID
-        input?.onJumpBegan()
 
         jumpPumpTask = Task { @MainActor [weak self] in
-            guard let self, let startInput = self.input else { return }
+            guard let self, let startInput = self.input, self.jumpRunSerial == runID else { return }
             let sessionAtStart = startInput.sessionKey
+            guard self.isJumpValid(targetID: targetID, sessionAtStart: sessionAtStart,
+                                   runID: runID, bindingDriven: bindingDriven) else {
+                self.cancelJumpPump(notifyBinding: true)
+                return
+            }
+            startInput.onJumpBegan() // 离开 SwiftUI update 栈，且已核对代次、绑定和手势。
 
             var pages = 0
             var noProgressStreak = 0
@@ -689,7 +672,8 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
 
             // 阶段 2：解析 user 锚点并等待 SwiftUI plan → 原生行提交。
             let anchor = startInput.jumpResolveAnchor(targetID) ?? targetID
-            var visibleInTable = self.listController.rows.contains { $0.id == HMNativeRowID.message(anchor) }
+            let rowID = HMNativeRowID.message(anchor)
+            var visibleInTable = self.listController.geometry.index(of: rowID) != nil
             for _ in 0..<60 where !visibleInTable {
                 if !self.isJumpValid(targetID: targetID, sessionAtStart: sessionAtStart,
                                      runID: runID, bindingDriven: bindingDriven) {
@@ -697,7 +681,7 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
                     return
                 }
                 do { try await Task.sleep(for: .milliseconds(40)) } catch { return }
-                visibleInTable = self.listController.rows.contains { $0.id == HMNativeRowID.message(anchor) }
+                visibleInTable = self.listController.geometry.index(of: rowID) != nil
             }
 
             guard self.isJumpValid(targetID: targetID, sessionAtStart: sessionAtStart,
@@ -713,8 +697,8 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
             }
 
             // 交给 controller 一次性跳到 topContentInset + 10（完成回调 didCompleteJump 清 binding / 恢复状态）。
+            self.submittedJumpAnchor = anchor
             self.listController.executeExternalCommand(.jumpToMessage(anchor))
-            self.activeJumpTarget = nil
             self.jumpPumpTask = nil
         }
     }
@@ -723,7 +707,8 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
     private func isJumpValid(targetID: UUID, sessionAtStart: String, runID: Int,
                              bindingDriven: Bool) -> Bool {
         guard let input = self.input, !Task.isCancelled, self.jumpRunSerial == runID,
-              input.sessionKey == sessionAtStart, self.activeJumpTarget == targetID else { return false }
+              !listController.tableView.isDragging, input.sessionKey == sessionAtStart,
+              jumpOriginalTargetID == targetID else { return false }
         if bindingDriven { return input.isJumpBindingActive(targetID) }
         return true
     }
@@ -732,13 +717,17 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
         jumpRunSerial &+= 1
         jumpPumpTask?.cancel()
         jumpPumpTask = nil
-        let oldTarget = activeJumpTarget
-        let oldOriginal = jumpOriginalTargetID
-        activeJumpTarget = nil
+        if submittedJumpAnchor != nil { listController.invalidateHostJump() }
+        submittedJumpAnchor = nil
+        jumpIsBindingDriven = false
+        let oldTarget = jumpOriginalTargetID
         jumpOriginalTargetID = nil
-        if let clearID = oldOriginal ?? oldTarget {
-            if notifyBinding { input?.clearJumpRequest(clearID) }
-            if notifyBinding, let oldTarget { input?.onJumpAborted(oldTarget) }
+        guard notifyBinding, let oldTarget else { return }
+        let generation = jumpRunSerial
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.jumpRunSerial == generation else { return }
+            self.input?.clearJumpRequest(oldTarget)
+            self.input?.onJumpAborted(oldTarget)
         }
     }
 
@@ -749,14 +738,10 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
         guard jumpRunSerial == runID else { return }
         let sessionChanged = input?.sessionKey != appliedSessionKey
         jumpPumpTask = nil
-        activeJumpTarget = nil
-        let original = jumpOriginalTargetID
+        jumpIsBindingDriven = false
         jumpOriginalTargetID = nil
         input?.onJumpAborted(targetID)
-        if clearBinding && !sessionChanged {
-            input?.clearJumpRequest(original ?? targetID)
-            if original != nil { input?.clearJumpRequest(targetID) }
-        }
+        if clearBinding && !sessionChanged { input?.clearJumpRequest(targetID) }
         if let showError, !sessionChanged, viewIfLoaded?.window != nil {
             let alert = UIAlertController(title: "无法跳转", message: showError, preferredStyle: .alert)
             alert.addAction(UIAlertAction(title: "好", style: .default))
@@ -798,11 +783,7 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
 
     private func runHistoryLoad(manual: Bool) {
         guard let input, !historyRequestBlocked, !input.isOlderHistoryStoreBusy(), !input.jumpIsLoadingOlder(), input.jumpHasMoreHistory() else { return }
-        if !manual {
-            guard input.canLoadOlderHistory, input.hasMoreHistory else { return }
-        } else {
-            guard input.hasMoreHistory else { return }
-        }
+        guard input.hasMoreHistory, manual || input.canLoadOlderHistory else { return }
         listController.cancelPrefetchPump()
         let sessionAtStart = input.sessionKey
         let oldestBefore = lastBuiltOldestMessageID
@@ -819,8 +800,9 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
         }
         historyLoadTask = Task { @MainActor [weak self] in
             guard !Task.isCancelled else { return }
-            let loaded = await input.loadOlderPageAsync(manual)
-            let busyAtReturn = input.isOlderHistoryStoreBusy()
+            let receipt = HistoryLoadContext.Receipt()
+            let progressed = await HistoryLoadContext.$receipt.withValue(receipt) { await input.loadOlderPageAsync(manual) }
+            let busyAtReturn = input.isOlderHistoryStoreBusy() || receipt.deferred
             guard let self, !Task.isCancelled, self.historyLoadSerial == serial else { return }
             self.historySpinnerDelay?.cancel()
             self.historySpinnerDelay = nil
@@ -830,7 +812,7 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
             }
             let target = self.currentHistoryTarget(oldestBefore: oldestBefore, messageIDsBefore: messageIDsBefore)
             self.pendingHistoryOutcome = PendingHistoryOutcome(
-                serial: serial, sessionKey: sessionAtStart, loaded: loaded, deferredByStoreBusy: busyAtReturn,
+                serial: serial, sessionKey: sessionAtStart, progressed: progressed, deferredByStoreBusy: busyAtReturn,
                 oldestBefore: oldestBefore, messageIDsBefore: messageIDsBefore, targetOldest: target)
             if target != nil {
                 self.beginHistoryCommitWait()
@@ -874,14 +856,14 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
         let hasMore = input.jumpHasMoreHistory()
         let reason = input.jumpErrorReason() ?? ""
         // 请求前/中途 store 变忙或被 refresh/取消取代：不是真空页，不记空页退避/暂停；稍后按可用性重试。
-        if !addedRows, !pending.loaded, reason.isEmpty,
-           pending.deferredByStoreBusy || input.isOlderHistoryStoreBusy() {
+        guard let progress = HistoryLoadContext.policyProgress(progressed: pending.progressed, addedRows: addedRows,
+            deferred: pending.deferredByStoreBusy || input.isOlderHistoryStoreBusy()) else {
             listController.cancelPrefetchPump()
             listController.schedulePrefetchPumpIfNeeded(after: 0.25)
             return
         }
-        // 远程游标前进但整页无可见项时 loaded 也可能为 false。按空页退避并限次重试。
-        listController.reportHistoryLoadOutcome(addedRows: addedRows && pending.loaded,
+        // 策略的旧参数名 addedRows 仅用于空页记账；游标推进也扣一次正常预算，不制造可见锚点。
+        listController.reportHistoryLoadOutcome(addedRows: progress,
                                                 hasError: !reason.isEmpty, hasMore: hasMore)
     }
 
@@ -987,15 +969,13 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
         return hosting
     }
 
-    // MARK: 共享 1s 时钟（运行状态文案 + 可见 retry 倒计时）
+    // MARK: 共享 1s 时钟（仅驱动运行状态文案；retry 倒计时不由此时钟刷新）
 
     private func updateRunningTimerState() {
-        let needsClock = currentModels.contains { row in
-            row.sections.contains { section in
-                if case .runningStatus(let model) = section.payload { return model.active }
-                return false
-            }
-        }
+        let needsClock = rowCache[.runningStatus]?.model.sections.contains { section in
+            if case .runningStatus(let model) = section.payload { return model.active }
+            return false
+        } ?? false
         if needsClock && runningTimer == nil {
             // block + weak self：target/selector 版会让 RunLoop → Timer → self 形成强引用环，tearDown 前不会 deinit。
             let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
@@ -1008,14 +988,12 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
             timer.invalidate()
             runningTimer = nil
         }
-        runningTimerFired()
     }
 
     @objc private func runningTimerFired() {
         let now = Date()
         for case let cell as HMNativeRowCell in listController.tableView.visibleCells {
-            guard let rowID = cell.representedRowID,
-                  let row = currentModels.first(where: { $0.id == rowID }) else { continue }
+            guard cell.representedRowID == .runningStatus, let row = rowCache[.runningStatus]?.model else { continue }
             for section in row.sections {
                 if case .runningStatus(let model) = section.payload {
                     let text = OfficialTurnDisplay.runningIndicator(startedAt: model.startedAt, now: now)
@@ -1047,14 +1025,22 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
         finishHistoryLoadOutcome(addedRows: true)
     }
 
+    func didBeginUserDrag() {
+        if jumpOriginalTargetID != nil { cancelJumpPump(notifyBinding: true) }
+    }
+    func didAbortJump(id: UUID) {
+        if submittedJumpAnchor == id { cancelJumpPump(notifyBinding: true) }
+    }
     func didCompleteJump(id: UUID, atBottom: Bool) {
-        jumpPumpTask?.cancel()
-        jumpPumpTask = nil
-        activeJumpTarget = nil
-        let original = jumpOriginalTargetID
+        guard submittedJumpAnchor == id, let original = jumpOriginalTargetID else { return }
+        if jumpIsBindingDriven, input?.isJumpBindingActive(original) != true {
+            cancelJumpPump(notifyBinding: true)
+            return
+        }
+        submittedJumpAnchor = nil
+        jumpIsBindingDriven = false
         jumpOriginalTargetID = nil
-        if let original { input?.clearJumpRequest(original) }
-        input?.onJumpCompleted(id, atBottom)
+        input?.onJumpCompleted(original, atBottom)
         if UIAccessibility.isVoiceOverRunning,
            let cell = listController.tableView.visibleCells.first(where: {
                ($0 as? HMNativeRowCell)?.representedRowID == HMNativeRowID.message(id)
@@ -1071,7 +1057,8 @@ final class HMNativeTimelineHostViewController: UIViewController, HMNativeTimeli
         input?.onPullArmedChange(armed)
     }
     func requestLoadForJump(id: UUID) {
-        if activeJumpTarget != id { startJumpFlow(targetID: id, bindingDriven: input?.isJumpBindingActive(id) ?? false) }
+        // 已交接的锚点若在 flush 前折叠，保留原始目标，等控制器超时/恢复，不另起同锚点的泵。
+        if submittedJumpAnchor != id { startJumpFlow(targetID: id, bindingDriven: input?.isJumpBindingActive(id) ?? false) }
     }
 
     // MARK: 行内动作分发

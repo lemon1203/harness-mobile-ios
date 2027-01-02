@@ -15,10 +15,17 @@ final class HMNativeMarkdownDocumentCache: @unchecked Sendable {
     }
 
     private let cache = NSCache<NSString, Box>()
+    private final class ToolCard {
+        let block: HMNativeTextLineBlock
+        init(_ block: HMNativeTextLineBlock) { self.block = block }
+    }
+    private let toolCards = NSCache<NSString, ToolCard>()
 
     init(countLimit: Int = 600, totalCostLimit: Int = 24 * 1024 * 1024) {
         cache.countLimit = countLimit
         cache.totalCostLimit = totalCostLimit
+        toolCards.countLimit = 96
+        toolCards.totalCostLimit = 2 * 1024 * 1024
     }
 
     /// 解析 blocks：全文缓存 → 增量缓存 → 同步全量解析（绝不出 3 行骨架占位高度）。
@@ -44,7 +51,25 @@ final class HMNativeMarkdownDocumentCache: @unchecked Sendable {
         return document
     }
 
-    func removeAll() { cache.removeAllObjects() }
+    /// 流式更新其它成员时复用不变的输入/输出卡。只缓存行内可见文本，不持有完整长输出或 step。
+    fileprivate func toolCard(text: String, outputPrefixTruncated: Bool?, width: CGFloat,
+                              scale: CGFloat, startY: CGFloat,
+                              make: () -> HMNativeTextLineBlock) -> HMNativeTextLineBlock {
+        let bytes = text.utf8.count
+        guard bytes <= 64 * 1024 else { return make() }
+        let kind = outputPrefixTruncated.map { $0 ? "short" : "full" } ?? "args"
+        let key = "\(kind)|\(Double(width).bitPattern)|\(Double(scale).bitPattern)|\(Double(startY).bitPattern)|\(text)" as NSString
+        if let hit = toolCards.object(forKey: key) { return hit.block }
+        let block = make()
+        let cost = bytes * 2 + block.attributed.length * 2 + 512
+        if cost <= 256 * 1024 { toolCards.setObject(ToolCard(block), forKey: key, cost: cost) }
+        return block
+    }
+
+    func removeAll() {
+        cache.removeAllObjects()
+        toolCards.removeAllObjects()
+    }
 }
 
 enum HMNativeOfficialFlowMapper {
@@ -147,16 +172,24 @@ enum HMNativeOfficialFlowMapper {
             ? (summary.counts.first?.category ?? .thinking)
             : (summary.running ?? .thinking)
 
+        // Host 会遍历 members 自动请求详情。折叠仅保留组头；成员展开标记仍由 disclosure 持有。
+        guard bodyIsFlat || expanded else {
+            return HMNativeProcessGroupModel(
+                id: group.id, iconAsset: headerCategory.iconAsset, headerTitle: headerTitle,
+                running: running, showsHeader: showsHeader, bodyIsFlat: bodyIsFlat,
+                expanded: expanded, members: [])
+        }
         var members: [HMNativeProcessMemberModel] = []
+        members.reserveCapacity(group.members.count)
         for entry in group.members {
             switch entry {
             case .reasoning(let step):
-                members.append(reasoningMember(step: step, turnOpen: timelineIsOpen, policy: policy,
+                members.append(reasoningMember(step: step, policy: policy,
                                                disclosureScope: disclosureScope, disclosure: disclosure,
                                                contentWidth: contentWidth, scale: scale,
                                                documentCache: documentCache))
             case .tool(let record):
-                members.append(toolMember(record: record, policy: policy,
+                members.append(toolMember(record: record, documentCache: documentCache,
                                           disclosureScope: disclosureScope, disclosure: disclosure,
                                           contentWidth: contentWidth, scale: scale))
             case .context(let context):
@@ -178,25 +211,28 @@ enum HMNativeOfficialFlowMapper {
     }
 
     private static func reasoningMember(step: ConversationActivityStep,
-                                        turnOpen: Bool,
                                         policy: OfficialPresentationPolicy,
                                         disclosureScope: String,
                                         disclosure: HMNativeExpansionSnapshot,
                                         contentWidth: CGFloat,
                                         scale: CGFloat,
                                         documentCache: HMNativeMarkdownDocumentCache) -> HMNativeProcessMemberModel {
-        _ = turnOpen
         let key = HMChatRowDisclosureKey.reasoningExpanded(scope: disclosureScope, stepID: step.id)
         let expanded = disclosure.flags[key] ?? false
-        let running = step.live || OfficialToolPresentation.phase(step.state) == .running
+        let phase = OfficialToolPresentation.phase(step.state)
+        let running = step.live || phase == .running
+        let wantsPreview = !expanded && (running || policy.settledReasoningPreview)
         let bodyText: String? = {
-            if let text = step.reasoningText,
-               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return text }
-            return nil
+            guard expanded || wantsPreview, let text = step.reasoningText else { return nil }
+            let whitespace = CharacterSet.whitespacesAndNewlines
+            return text.unicodeScalars.contains(where: { !whitespace.contains($0) }) ? text : nil
         }()
-        let summaryText = OfficialReasoningPreview.summary(text: bodyText ?? "", running: running)
-        let preview = OfficialReasoningPreview.preview(
-            summary: summaryText, expanded: expanded, running: running, policy: policy)
+        let preview: String? = {
+            guard wantsPreview, let bodyText else { return nil }
+            return OfficialReasoningPreview.preview(
+                summary: OfficialReasoningPreview.summary(text: bodyText, running: running),
+                expanded: expanded, running: running, policy: policy)
+        }()
         let title = preview.map { OfficialCopy.think + " · " + $0 } ?? OfficialCopy.think
 
         var body = HMNativeStepBodyLayout.none
@@ -235,13 +271,13 @@ enum HMNativeOfficialFlowMapper {
             && !step.detailLoading && (step.detailError?.isEmpty ?? true)
         return HMNativeProcessMemberModel(
             id: step.id, kind: .reasoning, iconAsset: "OfficialIcon-think-outline",
-            title: title, turn: step.turn, phase: mapPhase(OfficialToolPresentation.phase(step.state)),
+            title: title, turn: step.turn, phase: mapPhase(phase),
             isRunning: running, canExpand: true, expanded: expanded,
             accessibilityLabel: title, body: body, needsDetailLoad: needsDetailLoad)
     }
 
     private static func toolMember(record: OfficialToolRecord,
-                                   policy: OfficialPresentationPolicy,
+                                   documentCache: HMNativeMarkdownDocumentCache,
                                    disclosureScope: String,
                                    disclosure: HMNativeExpansionSnapshot,
                                    contentWidth: CGFloat,
@@ -267,7 +303,7 @@ enum HMNativeOfficialFlowMapper {
                     kind: .loading, markdown: nil, textBlocks: [],
                     size: CGSize(width: bodyW, height: HMNativeRowHeightCalculator.spinnerHeight + 8))
             } else {
-                body = toolDetailBody(step, bodyWidth: bodyW, scale: scale)
+                body = toolDetailBody(step, bodyWidth: bodyW, scale: scale, documentCache: documentCache)
             }
         }
 
@@ -325,10 +361,8 @@ enum HMNativeOfficialFlowMapper {
                                         body: NSAttributedString,
                                         maxLines: Int,
                                         bodyW: CGFloat,
-                                        scale: CGFloat,
                                         outputPrefixTruncated: Bool? = nil,
                                         startY: CGFloat) -> HMNativeTextLineBlock {
-        _ = scale
         let innerW = max(1, bodyW - 20)
         let titleAttr = NSAttributedString(string: title, attributes: [
             .font: UIFont.systemFont(ofSize: 12, weight: .medium),
@@ -360,7 +394,8 @@ enum HMNativeOfficialFlowMapper {
 
     private static func toolDetailBody(_ step: ConversationActivityStep,
                                       bodyWidth bodyW: CGFloat,
-                                      scale: CGFloat) -> HMNativeStepBodyLayout {
+                                      scale: CGFloat,
+                                      documentCache: HMNativeMarkdownDocumentCache) -> HMNativeStepBodyLayout {
         // OfficialToolRowView.detailBody：VStack(spacing: 12 = HMChatMetrics.standard)，leading 24 已在 bodyW 扣除。
         let codeSize = 12.5 * scale
         var blocks: [HMNativeTextLineBlock] = []
@@ -386,27 +421,35 @@ enum HMNativeOfficialFlowMapper {
                 isDetailErrorRetry: true))
         }
 
+        func appendCard(_ text: String, outputPrefixTruncated: Bool?) {
+            let startY = y
+            let block = documentCache.toolCard(text: text, outputPrefixTruncated: outputPrefixTruncated,
+                                               width: bodyW, scale: scale, startY: startY) {
+                let input = outputPrefixTruncated == nil
+                let body = monospacedBody(input ? prettyArgs(text) : text, fontSize: codeSize,
+                                           color: HMNativePalette.textPrimary)
+                return detailCardBlock(title: input ? "输入" : "输出", body: body, maxLines: 24,
+                                       bodyW: bodyW, outputPrefixTruncated: outputPrefixTruncated, startY: startY)
+            }
+            appendBlock(block)
+        }
+
         if let args = step.argsRaw, !args.isEmpty {
-            let pretty = prettyArgs(args)
-            appendBlock(detailCardBlock(
-                title: "输入", body: monospacedBody(pretty, fontSize: codeSize, color: HMNativePalette.textPrimary),
-                maxLines: 24, bodyW: bodyW, scale: scale, startY: y))
+            appendCard(args, outputPrefixTruncated: nil)
         }
 
         if let rawOutput = step.output, !rawOutput.isEmpty {
             let prefix = rawOutput.prefix(1800)
             let shortened = prefix.endIndex != rawOutput.endIndex
-            let inline = shortened ? String(prefix) + "\n…" : rawOutput
-            appendBlock(detailCardBlock(
-                title: "输出", body: monospacedBody(inline, fontSize: codeSize, color: HMNativePalette.textPrimary),
-                maxLines: 24, bodyW: bodyW, scale: scale, outputPrefixTruncated: shortened, startY: y))
+            let inline = shortened ? "\(prefix)\n…" : rawOutput
+            appendCard(inline, outputPrefixTruncated: shortened)
         }
 
         if let errorText = step.errorText, !errorText.isEmpty,
            step.output == nil || step.output != errorText {
             appendBlock(detailCardBlock(
                 title: "失败原因", body: monospacedBody(errorText, fontSize: codeSize, color: HMNativePalette.danger),
-                maxLines: 0, bodyW: bodyW, scale: scale, startY: y))
+                maxLines: 0, bodyW: bodyW, startY: y))
         }
 
         for diff in step.diffs {
@@ -559,9 +602,10 @@ enum HMNativeOfficialFlowMapper {
         let isExpanded = canExpandGroup && hasExpandableContent ? (choice ?? defaultExpanded) : false
         let isInteractive = canExpandGroup && hasExpandableContent
         let isAutoLiveLimited = policyBackendExpansion == .auto && activity.stayOpen && choice == nil && steps.count > 6
-        let visible = isAutoLiveLimited ? Array(steps.suffix(6)) : steps
+        let visible = isExpanded ? steps.suffix(isAutoLiveLimited ? 6 : steps.count) : steps.suffix(0)
 
         var rows: [HMNativeActivityStepRowModel] = []
+        rows.reserveCapacity(visible.count)
         for step in visible {
             let interactive = step.detailAvailable || step.canLoadDetail || step.detailLoading || step.detailError != nil
             let stepExpanded = disclosure.activityStepExpanded["\(messageKey)#\(step.id)"] ?? false

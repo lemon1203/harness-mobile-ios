@@ -3,8 +3,7 @@ import UIKit
 
 // HMNativeRevealCoordinator.swift — 原生时间线流式揭示协调器（纯 UIKit/Foundation；无 SwiftUI、无 Store/ChatView/ChatMessage 依赖）
 //
-// 用户已拍板（Telegram 原生路线）：流式打字机按「已收到全文预留块高、揭示只显形」实现——
-// 行高由 `HMNativeMarkdownDocumentLayout` 的全文布局一次算死；本协调器只把现有纯状态机
+// 全文 TextKit 布局固定，表控制器按已揭示行底投影正文占高。本协调器只把现有纯状态机
 // `HMStreamRevealBox`（内部 `HMStreamRevealQueue` + `HMStreamRevealPolicy`）驱动的全局揭示游标，
 // 映射成 `HMNativeMarkdownContainerView.applyReveal(_:)` / `HMNativeRowCell.applyReveal` 消费的
 // `[String: Int]?` 揭示快照：
@@ -30,8 +29,7 @@ import UIKit
 //    间隔 > resumeGap 时），之后每帧最多揭示 1 字（maxCharsPerFrame = 1）且 carry 累积——默认 18cps 约
 //    2 帧 1 字、30cps 也因浮点 carry 常需 2 帧，测试请循环 tick 足够帧数，不要假设固定 1 字/帧。
 //    `updateMessage(..., now:)` 的 now 仅记录到条目用于诊断/LRU 语境，不参与游标推进。
-// 4) 行高不变：tick 只读 `box.revealed` + units 计算字典（O(units)），不触发任何 layout/TextKit 重排，
-//    不引用 UIKit 视图；回调只做「状态变化通知」，由桥接决定 `controller.applyReveal` / footer 刷新。
+// 4) tick 只读 `box.revealed` + units 计算字典（O(units)），不触发 TextKit 重排；由控制器在换行时合并高度事务。
 // 5) nil 语义收紧：nil 只在「已落定」时发出。流式追平（revealed == totalChars 但 isStreaming）时仍发
 //    「已到达 unit 的完整字典」（所有 unit 已到达，值均完整），而不是 nil——因为
 //    `HMNativeMarkdownContainerView.applyReveal(nil)` 会重置 `appearedAtomicIDs`，若追平期间发 nil，
@@ -47,7 +45,7 @@ import UIKit
 //   coordinator.rate = typewriterRate                 // 慢 12 / 标准 18 / 快 26（HMStreamRevealPolicy 默认 18）
 //   coordinator.reduceMotion = reduceMotion || typewriterSpeed.isInstant
 //   coordinator.onRevealUpdate = { [weak controller] id, state in
-//       controller?.applyReveal(messageID: id, reveal: state)   // sectionID 默认 nil：缓存 + 可见 cell 即时应用
+//       controller?.updateStreamingReveal(messageID: id, reveal: state)   // 缓存 + 可见 cell 即时应用 + 跨行投影
 //   }
 //   coordinator.onSettled = { [weak self] id in /* 刷新该行 footer（revealSettledByID）/ reconfigure 行模型 */ }
 //   // 每次行模型重建后（可对所有行循环；历史行被 O(1) 短路）：
@@ -56,7 +54,7 @@ import UIKit
 //   coordinator.setTailMessage(lastMessageID, now: now)   // 新消息到达 → 旧尾条对齐；无消息(nil) → 静默清理
 //   // 行模型构建：revealSettledByID = coordinator.settledStates（未跟踪消息缺省 = true）
 //   // 配置/重配 cell：container.applyReveal(coordinator.revealState(for: id))；顶层 `.markdown` 唯一。
-//   // 会话切换/清表：coordinator.reset()。
+//   // 会话切换/离开：coordinator.attachSession(scope / nil)；显式清表用 reset()，不保留游标。
 //
 // 多 markdown section 说明：当前 mapper 每个 message row 顶层 `.markdown` section 唯一（id "markdown"；
 // 过程步骤 markdown 嵌在 `.flowItem` 的 member.body.markdown 内，是静态文档）。因此按 messageID 输出聚合
@@ -123,11 +121,55 @@ final class HMNativeRevealCoordinator {
 
     // MARK: 内部状态
 
+    struct SessionScope: Hashable {
+        let backend: String
+        let sessionKey: String
+    }
+
+    /// 只转移仍在生成的尾条队列，绝不共享活动盒。原生路径从不用 box.prefix，不缓存正文、文档、视图或时钟。
+    /// 主线程串行取走后由新 Entry 独占；新 Entry 的首次 evaluate 必须重新发快照给新表。
+    private struct ParkedTail {
+        let scope: SessionScope
+        let messageID: UUID
+        let turn: Int?
+        let box: HMStreamRevealBox
+    }
+    private static var parkedTails: [ParkedTail] = []
+    private static let parkedLimit = 8
+    private var sessionScope: SessionScope?
+
+    func attachSession(_ scope: SessionScope?) {
+        guard sessionScope != scope else { return }
+        parkStreamingTail()
+        clearEntries()
+        sessionScope = scope
+    }
+
+    private func parkStreamingTail() {
+        if let previous = sessionScope, !previous.sessionKey.isEmpty,
+           let tail = entries.values.first(where: { $0.isTail && $0.isStreaming }) {
+            Self.parkedTails.removeAll { $0.scope == previous }
+            Self.parkedTails.append(ParkedTail(scope: previous, messageID: tail.messageID,
+                                               turn: tail.turn, box: tail.box))
+            if Self.parkedTails.count > Self.parkedLimit { Self.parkedTails.removeFirst() }
+        }
+    }
+
+    private func takeParkedTail(messageID: UUID, turn: Int?) -> ParkedTail? {
+        guard let scope = sessionScope, !scope.sessionKey.isEmpty,
+              let index = Self.parkedTails.firstIndex(where: { $0.scope == scope }) else { return nil }
+        let parked = Self.parkedTails.remove(at: index)
+        guard parked.messageID == messageID else { return nil }
+        if let turn, let oldTurn = parked.turn, oldTurn != turn { return nil }
+        return parked
+    }
+
     /// 单条消息的揭示盒与已同步的单元映射。`units` 必须与传给 `box.sync` 的数组逐项一致
     /// （字典映射按文档传入顺序累加可揭示 charCount 求 startOffset，与 `HMStreamRevealQueue.rebuildOffsets` 同源）。
     private final class Entry {
         let messageID: UUID
         let box: HMStreamRevealBox
+        var turn: Int?
         var units: [HMStreamRevealUnit]
         var isStreaming: Bool
         var isTail: Bool
@@ -141,9 +183,11 @@ final class HMNativeRevealCoordinator {
         /// 本轮是否已派发 settled；流式/未追平会重新武装。
         var settledNotified = false
 
-        init(messageID: UUID, units: [HMStreamRevealUnit], isStreaming: Bool, isTail: Bool) {
+        init(messageID: UUID, units: [HMStreamRevealUnit], isStreaming: Bool, isTail: Bool,
+             turn: Int?, box: HMStreamRevealBox) {
             self.messageID = messageID
-            self.box = HMStreamRevealBox()
+            self.box = box
+            self.turn = turn
             self.units = units
             self.isStreaming = isStreaming
             self.isTail = isTail
@@ -198,9 +242,12 @@ final class HMNativeRevealCoordinator {
 
     /// 某消息当前揭示快照：nil = 全部显示（未跟踪 / 已落定）；字典按冻结语义（缺 key=隐藏）。
     func revealState(for messageID: UUID) -> [String: Int]? {
-        guard let entry = entries[messageID] else { return nil }
-        return computeState(for: entry)
+        // evaluate 在同步回调之前已写入快照，复用其 COW 存储，避免同一帧再遍历整份 units。
+        entries[messageID]?.lastEmittedState
     }
+
+    /// 只用于首次装表/切会话。包含空字典（隐藏全部），不包含 nil（已落定）。
+    var activeStates: [UUID: [String: Int]] { entries.compactMapValues { $0.lastEmittedState } }
 
     /// 是否已落定（footer 可显形）：未跟踪消息视为 true（历史 / 尚未建立揭示态）。
     func isSettled(_ messageID: UUID) -> Bool {
@@ -267,12 +314,18 @@ final class HMNativeRevealCoordinator {
                        totalCharacters: Int? = nil,
                        isStreaming: Bool,
                        isTail: Bool,
+                       turn: Int? = nil,
                        now: TimeInterval) -> [String: Int]? {
         // 未跟踪且非流式 = 纯历史行 / 首见即完成：无需揭示状态。
         // 桥接（ChatView+NativeTimeline）每次重建都会对全部行模型的顶层 `.markdown` 调用 updateMessage；
         // 这里 O(1) 短路避免历史行建盒、反复触发 onSettled / scheduleRebuild，或挤占 LRU。
         // 曾在流式阶段建盒的消息（含排水中的「刚完成」消息）不受影响，继续走下方同步 / 落定逻辑。
+        if let turn, let oldTurn = entries[messageID]?.turn, oldTurn != turn { removeMessage(messageID) }
         if !isStreaming, entries[messageID] == nil {
+            // 离开期间已结束的回复按历史语义全显，不延续打字机排水。
+            if isTail, let scope = sessionScope {
+                Self.parkedTails.removeAll { $0.scope == scope && $0.messageID == messageID }
+            }
             return nil
         }
         let converted = units.map {
@@ -285,19 +338,21 @@ final class HMNativeRevealCoordinator {
         let entry: Entry
         if let existing = entries[messageID] {
             entry = existing
+            if let turn { entry.turn = turn }
             entry.units = converted
             entry.isStreaming = isStreaming
             entry.isTail = isTail
         } else {
-            let created = Entry(messageID: messageID, units: converted,
-                                isStreaming: isStreaming, isTail: isTail)
+            let restored = isTail && isStreaming ? takeParkedTail(messageID: messageID, turn: turn) : nil
+            let created = Entry(messageID: messageID, units: converted, isStreaming: isStreaming,
+                                isTail: isTail, turn: turn ?? restored?.turn, box: restored?.box ?? HMStreamRevealBox())
             entries[messageID] = created
             entry = created
         }
         touch(entry, now: now)
         evictIfNeeded(protecting: messageID)
         syncEntry(entry)
-        let result = computeState(for: entry)
+        let result = entry.lastEmittedState
         updateClock()
         flushEvents()
         return result
@@ -309,12 +364,14 @@ final class HMNativeRevealCoordinator {
                        document: HMNativeMarkdownDocumentLayout,
                        isStreaming: Bool,
                        isTail: Bool,
+                       turn: Int? = nil,
                        now: TimeInterval) -> [String: Int]? {
         updateMessage(messageID: messageID,
                       units: document.revealUnits,
                       totalCharacters: nil,
                       isStreaming: isStreaming,
                       isTail: isTail,
+                      turn: turn,
                       now: now)
     }
 
@@ -340,6 +397,8 @@ final class HMNativeRevealCoordinator {
     /// 若单条尾条消息被移出时间线而时间线仍有其它消息，也可用 `removeMessage(_:)` 丢弃其盒（不发全显）。
     func setTailMessage(_ tailMessageID: UUID?, now: TimeInterval) {
         guard let tailMessageID else {
+            // 导航时可能先收到一次空快照，再收到新 scope / tearDown；仍只留游标，不保留活动盒或时钟。
+            parkStreamingTail()
             entries.removeAll()
             pendingEvents.removeAll()
             stopClock()
@@ -396,6 +455,11 @@ final class HMNativeRevealCoordinator {
     /// 切会话 / 时间线 reset：清空全部 box、停止共享时钟、丢弃待派发事件与诊断计数。
     /// **不**触发任何 `onRevealUpdate` / `onSettled`（不要在会话切换时把未揭示全文当「全显」推给可见行）。
     func reset() {
+        if let scope = sessionScope { Self.parkedTails.removeAll { $0.scope == scope } }
+        clearEntries()
+    }
+
+    private func clearEntries() {
         entries.removeAll()
         pendingEvents.removeAll()
         totalCharactersMismatchCount = 0
@@ -414,6 +478,7 @@ final class HMNativeRevealCoordinator {
         guard now.isFinite, now > 0 else { return }
         for entry in Array(entries.values) where entry.box.isRevealing {
             guard let activeUnitID = entry.box.activeUnitID else { continue }
+            let previous = entry.box.revealed
             _ = entry.box.frame(unitID: activeUnitID,
                                 now: now,
                                 isStreaming: entry.isStreaming,
@@ -421,7 +486,7 @@ final class HMNativeRevealCoordinator {
                                 onBoundary: {},
                                 onFinished: {})
             entry.lastEventNow = now
-            evaluate(entry)
+            if entry.box.revealed != previous { evaluate(entry) }
         }
         updateClock()
         flushEvents()
@@ -490,15 +555,14 @@ final class HMNativeRevealCoordinator {
         if entry.isSettled { return nil }
         let revealed = entry.box.revealed
         var state: [String: Int] = [:]
-        state.reserveCapacity(entry.units.count)
+        state.reserveCapacity(min(entry.units.count, (entry.lastEmittedState?.count ?? 0) + 1))
         var offset = 0
         for unit in entry.units {
+            guard revealed >= offset else { break }
             if unit.isRevealable {
-                if revealed >= offset {
-                    state[unit.id] = min(unit.charCount, revealed - offset)
-                }
+                state[unit.id] = min(unit.charCount, revealed - offset)
                 offset += unit.charCount
-            } else if revealed >= offset {
+            } else {
                 state[unit.id] = 0
             }
         }

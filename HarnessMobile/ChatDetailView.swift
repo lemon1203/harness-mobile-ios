@@ -2,8 +2,37 @@ import SwiftUI
 import UIKit
 import Combine
 
+/// ConversationStore 由根页稳定持有。正文和输入栏仍读完整 store，导航只订阅标题、交互和会话身份。
+@MainActor
+private final class HMLocalChatShell: ObservableObject {
+    private struct Navigation: Equatable {
+        let id: String?
+        let generation: Int
+    }
+
+    let store: ConversationStore
+    let objectWillChange: AnyPublisher<Void, Never>
+
+    init(store: ConversationStore) {
+        self.store = store
+        // 这两个字段本身不是 @Published；每次 detach 之后都会同步发布发送/审批状态。
+        let navigation = store.objectWillChange
+            .map { Navigation(id: store.currentSessionID, generation: store.localNavigationGeneration) }
+            .prepend(Navigation(id: store.currentSessionID, generation: store.localNavigationGeneration))
+        objectWillChange = Publishers.MergeMany([
+            navigation.shellChanges(),
+            store.$currentTitle.shellChanges(),
+            store.$isReady.shellChanges(),
+            store.$isSending.shellChanges(),
+            store.$pendingApproval.map { $0 != nil }.shellChanges(),
+            store.$workspaces.shellChanges()
+        ]).eraseToAnyPublisher()
+    }
+}
+
 struct ChatDetailView: View {
-    @ObservedObject var chat: ConversationStore
+    @StateObject private var shell: HMLocalChatShell
+    private var chat: ConversationStore { shell.store }
     var onOpenDrawer: (() -> Void)? = nil
     var onSelectSession: ((String) -> Void)? = nil
     @EnvironmentObject private var settings: AppSettings
@@ -11,14 +40,18 @@ struct ChatDetailView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var activeSheet: ChatDetailSheet?
     @State private var showModelSheet = false
-    @State private var pendingInfoFollowUp: LocalSessionInfoFollowUp?
-    @State private var infoFollowUpToken = 0
     @StateObject private var notice = HMChatNoticeController()
     @State private var pendingJumpMessageID: UUID?
-    @State private var localTurnJumpTask: Task<Void, Never>?
+    @State private var turnJump = HMTurnJumpCoordinator()
     @State private var turnJumpError: String?
     /// 顶部渐进模糊滚动揭示单源：同时传给 ChatView 内的滚动桥与顶部背板（只有背板订阅）。
     @State private var headerReveal = HMChatHeaderReveal()
+
+    init(chat: ConversationStore, onOpenDrawer: (() -> Void)? = nil, onSelectSession: ((String) -> Void)? = nil) {
+        _shell = StateObject(wrappedValue: HMLocalChatShell(store: chat))
+        self.onOpenDrawer = onOpenDrawer
+        self.onSelectSession = onSelectSession
+    }
 
     private enum ChatDetailSheet: Identifiable, Equatable {
         case workbench
@@ -36,10 +69,6 @@ struct ChatDetailView: View {
         }
     }
 
-    private enum LocalSessionInfoFollowUp: Equatable {
-        case model
-    }
-
     var body: some View {
         let _ = taskNotificationPreferences.masterEnabled
         ZStack(alignment: .top) {
@@ -51,7 +80,10 @@ struct ChatDetailView: View {
                 onShowNotice: { notice.show($0, tone: $1) },
                 topContentInset: 56,
                 jumpMessageID: $pendingJumpMessageID,
+                turnJump: turnJump,
+                emptyHistoryStatus: { localEmptyHistoryStatus },
                 externalPanelPresented: showModelSheet,
+                headerSheetPresented: activeSheet != nil || turnJumpError != nil,
                 headerReveal: headerReveal
             )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -61,18 +93,10 @@ struct ChatDetailView: View {
         }
         .navigationBarBackButtonHidden(true)
         .toolbar(.hidden, for: .navigationBar)
-        .onDisappear {
-            showModelSheet = false
-            pendingInfoFollowUp = nil
-            infoFollowUpToken &+= 1
-            activeSheet = nil
-            notice.clear()
-            localTurnJumpTask?.cancel()
-            localTurnJumpTask = nil
-            pendingJumpMessageID = nil
-            turnJumpError = nil
-        }
-        .sheet(item: $activeSheet, onDismiss: { handleSheetDismiss() }) { sheet in
+        .onDisappear { resetSessionPresentation() }
+        .onChange(of: chat.localNavigationGeneration) { _, _ in resetSessionPresentation() }
+        .onChange(of: chat.currentSessionID) { _, _ in resetSessionPresentation() }
+        .sheet(item: $activeSheet, onDismiss: { turnJump.sheetDidDismiss() }) { sheet in
             chatDetailSheetContent(sheet)
                 // 交互下滑判定关闭后 activeSheet 先变 nil：信息页据此冻结 detent 回写/暂停运行中环。
                 .environment(\.hmSheetDismissing, activeSheet == nil)
@@ -88,6 +112,16 @@ struct ChatDetailView: View {
         } message: {
             Text(turnJumpError ?? "")
         }
+    }
+
+    private var localEmptyHistoryStatus: HMEmptyHistoryStatus {
+        guard let id = chat.currentSessionID, chat.lastSnapshotAppliedSessionID != id else { return .ready }
+        // 关掉错误横幅不等于又开始读历史。导航切换的空隙也不要展示上一会话的欢迎选项。
+        guard chat.errorText?.isEmpty != false else { return .placeholder }
+        if let opening = chat.openingFollow, opening.subscription.sessionID == id, !opening.task.isCancelled {
+            return .loading
+        }
+        return chat.activeFollowSessionID == id && chat.followTask?.isCancelled == false ? .loading : .placeholder
     }
 
     /// 统一三列 header（规范 3.1 / 3.1.1 / 3.1.3），右上为系统原生 Menu，不另画卡片。
@@ -140,37 +174,39 @@ struct ChatDetailView: View {
         case .workbench:
             WorkbenchView(store: chat)
         case .turnNavigation:
-            TurnNavigationSheet(source: .local(chat.turnOutline)) { entry, _ in
-                beginLocalTurnJump(entry)
+            let sessionID = chat.currentSessionID
+            let generation = chat.localNavigationGeneration
+            HMChatSheetReader(store: chat) {
+                TurnNavigationSheet(source: .local(chat.turnOutline)) { entry, _ in
+                    guard chat.currentSessionID == sessionID, chat.localNavigationGeneration == generation else { return }
+                    beginLocalTurnJump(entry)
+                }
             }
         case .sessionInfo:
-            HMSessionInfoSheet(model: localSessionInfoModel,
-                               actions: localSessionInfoActions,
-                               modelPanel: AnyView(ModelPanelView(store: chat) { }))
+            HMChatSheetReader(store: chat) {
+                HMSessionInfoSheet(model: localSessionInfoModel,
+                                   actions: localSessionInfoActions,
+                                   modelPanel: { AnyView(ModelPanelView(store: chat) { }) })
+            }
         case .mode:
             HMPresetPicker(store: chat)
         }
     }
 
     private func presentSheet(_ sheet: ChatDetailSheet) {
-        infoFollowUpToken &+= 1
-        pendingInfoFollowUp = nil
+        guard activeSheet == nil, !showModelSheet else { return }
+        turnJump.cancel()
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
         activeSheet = sheet
     }
 
-    private func handleSheetDismiss() {
-        guard let followUp = pendingInfoFollowUp else { return }
-        pendingInfoFollowUp = nil
-        infoFollowUpToken &+= 1
-        let token = infoFollowUpToken
-        switch followUp {
-        case .model:
-            // 等会话信息 Sheet 完全收起后再打开模型 sheet，避免 presenting-while-dismissing。
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                guard token == infoFollowUpToken else { return }
-                showModelSheet = true
-            }
-        }
+    private func resetSessionPresentation() {
+        turnJump.cancel()
+        pendingJumpMessageID = nil
+        turnJumpError = nil
+        showModelSheet = false
+        activeSheet = nil
+        notice.clear()
     }
 
     private var currentLocalSessionRow: SessionRow? {
@@ -261,7 +297,7 @@ struct ChatDetailView: View {
             notificationMasterEnabled: taskNotificationPreferences.masterEnabled,
             canTrash: canTrash,
             trashBlockedReason: canTrash ? trashBlockedReason : nil,
-            media: SessionMediaSnapshot(messages: chat.messages, isRemote: false),
+            mediaRevision: HMSessionMediaRevision(sessionID: sessionID, content: chat.messagesRevision),
             permissionValue: chat.currentPermission,
             permissionName: chat.currentPermissionDisplayName,
             permissionOptions: chat.permissionOptions
@@ -270,9 +306,10 @@ struct ChatDetailView: View {
 
     private var localSessionInfoActions: HMSessionInfoActions {
         let sessionID = chat.currentSessionID
+        let navigation = chat.localNavigationGeneration
         let scope = SessionLocalScope.local
         var actions = HMSessionInfoActions()
-        actions.openModel = { pendingInfoFollowUp = .model }
+        actions.mediaSource = { .local(chat.messages) }
         if let sessionID {
             actions.togglePin = {
                 let target = !chat.pinnedSessionIDs.contains(sessionID)
@@ -285,6 +322,9 @@ struct ChatDetailView: View {
                 return .failure(message.isEmpty ? "置顶操作失败" : message)
             }
             actions.fork = {
+                guard chat.currentSessionID == sessionID, chat.localNavigationGeneration == navigation else {
+                    return .success(notice: nil, dismiss: false)
+                }
                 let row = chat.sessions.first(where: { $0.id == sessionID })
                 if chat.isSending || row?.running == true {
                     return .failure("正在生成，请先停止后再分叉。")
@@ -293,6 +333,8 @@ struct ChatDetailView: View {
                     let message = chat.errorText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                     return .failure(message.isEmpty ? "分叉失败" : message)
                 }
+                guard !Task.isCancelled, chat.currentSessionID == sessionID,
+                      chat.localNavigationGeneration == navigation else { return .success(notice: nil, dismiss: false) }
                 await chat.switchSession(child)
                 guard chat.currentSessionID == child else {
                     let message = chat.errorText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -325,8 +367,14 @@ struct ChatDetailView: View {
             }
         }
         actions.setPermission = { value in
+            guard chat.currentSessionID == sessionID, chat.localNavigationGeneration == navigation else {
+                return .success(notice: nil, dismiss: false)
+            }
             guard chat.isReady else { return .failure("本机引擎尚未就绪，暂时无法切换权限。") }
             await chat.setPermission(value)
+            guard !Task.isCancelled, chat.currentSessionID == sessionID, chat.localNavigationGeneration == navigation else {
+                return .success(notice: nil, dismiss: false)
+            }
             if chat.currentPermission == value {
                 let name = chat.permissionOptions.first(where: { $0.value == value })?.name ?? value
                 return .success(notice: "已切换到「\(name)」", dismiss: false)
@@ -338,23 +386,17 @@ struct ChatDetailView: View {
     }
 
     private func beginLocalTurnJump(_ entry: TurnOutlineEntry) {
-        localTurnJumpTask?.cancel()
+        // 先撤销上一轮交给时间线的目标，利用 sheet 关闭阶段让旧泵停下，再解析新轮次。
         pendingJumpMessageID = nil
+        let sessionID = chat.currentSessionID
+        let navigation = chat.localNavigationGeneration
+        let history = chat.historyGeneration
         turnJumpError = nil
-        localTurnJumpTask = Task { @MainActor in
-            do {
-                let id = try await chat.jumpToTurn(entry)
-                guard !Task.isCancelled else { return }
-                pendingJumpMessageID = id
-            } catch is CancellationError {
-                return
-            } catch let jumpError {
-                guard !Task.isCancelled else { return }
-                // 行点击先收起 sheet；等 dismiss 动画退出后再弹系统 alert，避免“presenting while dismissing”。
-                do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
-                guard !Task.isCancelled else { return }
-                turnJumpError = jumpError.localizedDescription
-            }
-        }
+        turnJump.stage(isCurrent: {
+            chat.currentSessionID == sessionID && chat.localNavigationGeneration == navigation
+                && chat.historyGeneration == history && activeSheet == nil && !showModelSheet
+        }, resolve: { try await chat.jumpToTurn(entry) },
+           onTarget: { pendingJumpMessageID = $0 },
+           onError: { turnJumpError = $0 })
     }
 }

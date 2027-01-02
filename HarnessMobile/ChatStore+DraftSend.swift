@@ -12,28 +12,36 @@ extension ConversationStore {
 
     func draftText(for key: String) -> String { drafts[key]?.text ?? "" }
 
+    func draftInputGeneration(for key: String) -> UInt64 { draftInputGenerations[key] ?? 0 }
+
     func draftImages(for key: String) -> [PendingImageAttachment] { drafts[key]?.images ?? [] }
 
     func draftFiles(for key: String) -> [PendingFileAttachment] { drafts[key]?.files ?? [] }
 
     func setDraftText(_ text: String, for key: String? = nil) {
-        let target = key ?? currentDraftKey
+        writeDraftText(text, for: key ?? currentDraftKey, userEdit: false)
+    }
+
+    func editDraftText(_ text: String, for key: String) {
+        writeDraftText(text, for: key, userEdit: true)
+    }
+
+    private func writeDraftText(_ text: String, for target: String, userEdit: Bool) {
         var draft = drafts[target] ?? ChatDraft()
-        if draft.text != text {
-            recordDraftTextChange(for: target, from: draft.text, to: text)
-        }
+        if !userEdit, text.isEmpty { HMComposerImports.shared.cancel(for: target) }
+        recordDraftTextChange(for: target, to: text, userEdit: userEdit)
         draft.text = text
         if draft.isEmpty { drafts.removeValue(forKey: target) } else { drafts[target] = draft }
     }
 
-    private func recordDraftTextChange(for key: String, from old: String, to new: String, tailAppend: Bool? = nil) {
+    private func recordDraftTextChange(for key: String, to new: String, userEdit: Bool = false) {
         draftTextRevisions[key, default: 0] &+= 1
-        let revision = draftTextRevisions[key, default: 0]
-        let isAppend = tailAppend ?? (new.count > old.count && new.hasPrefix(old))
-        var steps = draftTextSteps[key] ?? []
-        steps.append(DraftTextStep(revision: revision, previous: old, next: new, isTailAppend: isAppend))
-        if steps.count > 128 { steps.removeFirst(steps.count - 128) }
-        draftTextSteps[key] = steps
+        if !userEdit { draftInputGenerations[key, default: 0] &+= 1 }
+        // 与远程 BusyClaim 一致：U 可在任意位置编辑，不依赖有限长度的逐键历史。
+        if let claim = busyDraftClaim, claim.sessionID == key {
+            guard userEdit, let base = promptLedger[claim.requestID]?.draft.text,
+                  new.hasPrefix(base) else { busyDraftClaim = nil; return }
+        }
     }
 
     func appendDraftImages(_ images: [PendingImageAttachment], for key: String? = nil) {
@@ -68,8 +76,8 @@ extension ConversationStore {
 
     func clearDraft(for key: String? = nil) {
         let target = key ?? currentDraftKey
-        let old = drafts[target]?.text ?? ""
-        recordDraftTextChange(for: target, from: old, to: "", tailAppend: false)
+        HMComposerImports.shared.cancel(for: target)
+        recordDraftTextChange(for: target, to: "")
         drafts.removeValue(forKey: target)
         if draftFocusKey == target { draftFocusKey = nil }
     }
@@ -96,11 +104,10 @@ extension ConversationStore {
         let snapshot = entry.draft
         var draft = drafts[draftID] ?? ChatDraft()
         if !snapshot.text.isEmpty {
-            let oldText = draft.text
             let separator = draft.text.isEmpty || snapshot.text.hasSuffix("\n") ? "" : "\n"
             entry.textBeforeRollback = draft.text
             draft.text = snapshot.text + separator + draft.text
-            recordDraftTextChange(for: draftID, from: oldText, to: draft.text, tailAppend: false)
+            recordDraftTextChange(for: draftID, to: draft.text)
             entry.draftTextRevision = draftTextRevisions[draftID, default: 0]
         }
         for image in snapshot.images where !draft.images.contains(where: { $0.id == image.id }) {
@@ -112,22 +119,9 @@ extension ConversationStore {
         if !draft.isEmpty { drafts[draftID] = draft }
     }
 
-    /// 从 entry 记录 revision 起每一步都是尾部追加（非清空重打/整段替换/回滚写入）且首尾精确衔接。
-    private func hasPureAppendChain(for key: String, from start: Int, to end: Int, base: String, finalText: String) -> Bool {
-        guard end > start else { return false }
-        let steps = (draftTextSteps[key] ?? []).filter { $0.revision > start && $0.revision <= end }
-        guard steps.count == end - start, steps.map(\.revision) == Array((start + 1)...end) else { return false }
-        var expected = base
-        for step in steps {
-            guard step.isTailAppend, step.previous == expected,
-                  step.next.count > step.previous.count, step.next.hasPrefix(step.previous) else { return false }
-            expected = step.next
-        }
-        return expected == finalText
-    }
-
     private func consumeAcceptedDraft(_ entry: inout LocalPrompt) {
         defer {
+            if busyDraftClaim == entry.scope { busyDraftClaim = nil }
             entry.draft = ChatDraft()
             entry.textBeforeRollback = nil
         }
@@ -135,28 +129,25 @@ extension ConversationStore {
         guard !entry.draft.isEmpty, var current = drafts[draftID],
               entry.busyMode != nil || entry.receipt == .failed else { return }
         let oldText = current.text
-        let currentRevision = draftTextRevisions[draftID, default: 0]
-        if currentRevision == entry.draftTextRevision {
-            if let previous = entry.textBeforeRollback {
-                current.text = previous
-            } else if entry.busyMode != nil, current.text == entry.draft.text {
-                current.text = ""
-            }
-        } else if entry.busyMode != nil, entry.textBeforeRollback == nil,
-                  hasPureAppendChain(for: draftID, from: entry.draftTextRevision, to: currentRevision,
-                                     base: entry.draft.text, finalText: current.text),
-                  current.text.hasPrefix(entry.draft.text) {
-            // 已证实为连续尾部追加：只剥离已发送前缀 T，完整保留追加的 U。
+        if entry.busyMode != nil, busyDraftClaim == entry.scope, current.text.hasPrefix(entry.draft.text) {
             current.text = String(current.text.dropFirst(entry.draft.text.count))
-        }
-        if current.text != oldText {
-            recordDraftTextChange(for: draftID, from: oldText, to: current.text, tailAppend: false)
+        } else if let previous = entry.textBeforeRollback,
+                  draftTextRevisions[draftID, default: 0] == entry.draftTextRevision {
+            current.text = previous
         }
         let imageIDs = Set(entry.draft.images.map(\.id))
         let fileIDs = Set(entry.draft.files.map(\.id))
         current.images.removeAll { imageIDs.contains($0.id) }
         current.files.removeAll { fileIDs.contains($0.id) }
-        if current.isEmpty { drafts.removeValue(forKey: draftID) } else { drafts[draftID] = current }
+        if current.isEmpty || current.text != oldText {
+            recordDraftTextChange(for: draftID, to: current.text)
+        }
+        if current.isEmpty {
+            HMComposerImports.shared.cancel(for: draftID)
+            drafts.removeValue(forKey: draftID)
+        } else {
+            drafts[draftID] = current
+        }
     }
 
     func cancelCurrentTurn() {
@@ -250,6 +241,7 @@ extension ConversationStore {
         }
         if mode != nil {
             busyRequest = scope
+            busyDraftClaim = !snapshot.text.isEmpty && drafts[sid]?.text == snapshot.text ? scope : nil
             busySendInFlight = true
         } else {
             idleStateSamples = 0

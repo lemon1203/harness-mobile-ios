@@ -401,6 +401,7 @@ extension RemoteConnectionState {
         do {
             _ = try await client.archiveSession(sessionId: sessionID, stopActivity: stopActivity)
             guard sessionGeneration == generation, !Task.isCancelled else { return false }
+            HMComposerImports.shared.cancel(for: RemoteChatDraftStore.key(profileID: profile.id, sessionID: sessionID))
             applyLocalArchivedRemoval(sessionID: sessionID)
             await finishSuccessfulWrite(profile: profile,
                                         generation: generation,

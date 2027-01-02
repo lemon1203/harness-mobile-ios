@@ -3,10 +3,35 @@ import Foundation
 import SwiftUI
 import UIKit
 
+/// 保持 StateObject 的惰性与会话身份，只把导航壳确实使用的变化转发给它。
+/// 正文、过程、草稿和统计仍由 ChatView 自身观察；信息页打开后另由局部 reader 获取完整数据。
+@MainActor
+private final class HMRemoteChatShell: ObservableObject {
+    let store: RemoteConversationStore
+    let turnLoader: RemoteTurnOutlineLoader
+    let objectWillChange: AnyPublisher<Void, Never>
+
+    init(store: RemoteConversationStore) {
+        self.store = store
+        turnLoader = RemoteTurnOutlineLoader(profile: store.profile, sessionID: store.sessionID)
+        objectWillChange = Publishers.MergeMany([
+            store.history.$title.shellChanges(),
+            store.history.$isLoading.shellChanges(),
+            store.history.$isRefreshing.shellChanges(),
+            store.$isReady.shellChanges(),
+            store.$isSending.shellChanges(),
+            store.$capabilities.map(\.canSend).shellChanges(),
+            store.$pendingApproval.map { $0 != nil }.shellChanges(),
+            store.$pendingQuestion.map { $0 != nil }.shellChanges(),
+            store.$remotePermissionOptions.map(\.isEmpty).shellChanges()
+        ]).eraseToAnyPublisher()
+    }
+}
+
 /// 远程会话统一聊天页包装：复用同一个泛型 `ChatView`，仅负责导航壳与首屏 load + SSE 生命周期。
 struct RemoteChatView: View {
-    @StateObject private var store: RemoteConversationStore
-    @StateObject private var turnLoader: RemoteTurnOutlineLoader
+    @StateObject private var shell: HMRemoteChatShell
+    private var store: RemoteConversationStore { shell.store }
     internal let session: RemoteSessionRow
     internal let profile: ConnectionProfile
     internal let profileID: UUID
@@ -26,11 +51,10 @@ struct RemoteChatView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var activeSheet: RemoteChatSheet?
     @State private var infoSheetFocus: HMSessionInfoFocus? = nil
-    @State private var pendingInfoFollowUp: RemoteInfoFollowUp?
-    @State private var infoFollowUpToken = 0
     @State private var pendingJumpMessageID: UUID?
-    @State private var turnJumpTask: Task<Void, Never>?
+    @State private var turnJump = HMTurnJumpCoordinator()
     @State private var turnJumpError: String?
+    @State private var manualRefresh: Task<Void, Never>?
     @State private var showModelPanel = false
     @StateObject private var notice = HMChatNoticeController()
     @State private var remoteStateRevision = ""
@@ -60,10 +84,6 @@ struct RemoteChatView: View {
         }
     }
 
-    private enum RemoteInfoFollowUp: Equatable {
-        case model
-    }
-
     init(profile: ConnectionProfile,
          session: RemoteSessionRow,
          drafts: RemoteChatDraftStore,
@@ -76,7 +96,7 @@ struct RemoteChatView: View {
          onFirstContentReady: (() -> Void)? = nil,
          onRunningChange: ((Bool) -> Void)? = nil) {
         // @StateObject 惰性创建；与 store 共享 input/在线/归档门控，避免 setPermission 协议入口绕过 RemoteChatView 动作检查。
-        _store = StateObject(wrappedValue: {
+        _shell = StateObject(wrappedValue: {
             let createdStore = RemoteConversationStore(profile: profile, session: session, drafts: drafts)
             createdStore.remotePermissionGate = {
                 if let state = remoteStateProvider?(),
@@ -94,9 +114,8 @@ struct RemoteChatView: View {
                 }
                 return nil
             }
-            return createdStore
+            return HMRemoteChatShell(store: createdStore)
         }())
-        _turnLoader = StateObject(wrappedValue: RemoteTurnOutlineLoader(profile: profile, sessionID: session.id))
         self.session = session
         self.profile = profile
         self.profileID = profile.id
@@ -125,7 +144,14 @@ struct RemoteChatView: View {
                      onShowNotice: { notice.show($0, tone: $1) },
                      topContentInset: 56,
                      jumpMessageID: $pendingJumpMessageID,
+                     turnJump: turnJump,
+                     emptyHistoryStatus: {
+                         if store.history.isLoading { return .loading }
+                         if store.isReady, store.history.errorMessage != nil { return .placeholder }
+                         return .ready
+                     },
                      externalPanelPresented: showModelPanel,
+                     headerSheetPresented: activeSheet != nil || turnJumpError != nil,
                      headerReveal: headerReveal,
                      onPermissionPanelOpened: { self.handleRemotePermissionPanelOpened() })
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -137,7 +163,7 @@ struct RemoteChatView: View {
         .navigationBarTitleDisplayMode(.inline)
         .navigationBarBackButtonHidden(true)
         .toolbar(.hidden, for: .navigationBar)
-        .sheet(item: $activeSheet, onDismiss: { handleRemoteSheetDismiss() }) { sheet in
+        .sheet(item: $activeSheet, onDismiss: { turnJump.sheetDidDismiss() }) { sheet in
             remoteSheetContent(sheet)
                 // 交互下滑判定关闭后 activeSheet 先变 nil：信息页据此冻结 detent 回写/暂停运行中环。
                 .environment(\.hmSheetDismissing, activeSheet == nil)
@@ -222,16 +248,14 @@ struct RemoteChatView: View {
         }
         .onDisappear {
             showModelPanel = false
-            pendingInfoFollowUp = nil
-            infoFollowUpToken &+= 1
+            manualRefresh?.cancel()
+            manualRefresh = nil
             notice.clear()
             infoSheetFocus = nil
             activeSheet = nil
-            turnJumpTask?.cancel()
-            turnJumpTask = nil
+            turnJump.cancel()
             pendingJumpMessageID = nil
             turnJumpError = nil
-            turnLoader.cancel()
             cancelRemotePermissionRecovery()
             // 离开时以 store.isSending 最新值同步：仍在生成则保留 running（远程还在跑），已结束则清掉。
             onRunningChange?(store.isSending)
@@ -258,14 +282,24 @@ struct RemoteChatView: View {
             }
             Section {
                 Button("刷新到最新", systemImage: "arrow.clockwise") {
-                    Task { await store.refreshRemote() }
+                    guard canRefreshRemote else { return }
+                    manualRefresh = Task { @MainActor in
+                        guard !Task.isCancelled else { return }
+                        await store.refreshRemote()
+                        if !Task.isCancelled { manualRefresh = nil }
+                    }
                 }
+                .disabled(!canRefreshRemote)
                 Button("复制远程诊断", systemImage: "terminal") {
                     UIPasteboard.general.string = store.diagnosticLogText
                     notice.show("已复制远程诊断日志", tone: .success)
                 }
             }
         }
+    }
+
+    private var canRefreshRemote: Bool {
+        store.isReady && manualRefresh == nil && !store.history.isLoading && !store.history.isRefreshing
     }
 
     /// 连接/权限受限真实状态（规范 3.1.1 第三优先级）。
@@ -331,38 +365,31 @@ struct RemoteChatView: View {
     private func remoteSheetContent(_ sheet: RemoteChatSheet) -> some View {
         switch sheet {
         case .sessionInfo:
-            HMSessionInfoSheet(model: remoteSessionInfoModel,
-                               actions: remoteSessionInfoActions,
-                               focus: infoSheetFocus,
-                               modelPanel: AnyView(ModelPanelView(store: store) { }))
+            HMChatSheetReader(store: store) {
+                HMSessionInfoSheet(model: remoteSessionInfoModel,
+                                   actions: remoteSessionInfoActions,
+                                   focus: infoSheetFocus,
+                                   modelPanel: { AnyView(ModelPanelView(store: store) { }) })
+            }
         case .turnNavigation:
-            TurnNavigationSheet(source: .remote(turnLoader)) { entry, nextSeq in
+            TurnNavigationSheet(source: .remote(shell.turnLoader)) { entry, nextSeq in
                 beginRemoteTurnJump(entry, nextSeq: nextSeq)
             }
         }
     }
 
     private func presentRemoteSheet(_ sheet: RemoteChatSheet, focus: HMSessionInfoFocus? = nil) {
-        infoFollowUpToken &+= 1
-        pendingInfoFollowUp = nil
+        guard activeSheet == nil, !showModelPanel else { return }
+        turnJump.cancel()
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        if case .turnNavigation = sheet {
+            let canReuse = store.isReady && !store.isSending && !store.isOlderHistoryStoreBusy
+            shell.turnLoader.prepareForPresentation(revision: canReuse ? store.history.itemsVersion : nil)
+        }
         infoSheetFocus = focus
         activeSheet = sheet
         // 用户打开会话信息卡时按需重试一次（options 已加载则不再发命令）；门控/在途同样记录原因。
         if case .sessionInfo = sheet { requestRemotePermissionLoad(trigger: "info-sheet", force: true) }
-    }
-
-    private func handleRemoteSheetDismiss() {
-        guard let followUp = pendingInfoFollowUp else { return }
-        pendingInfoFollowUp = nil
-        infoFollowUpToken &+= 1
-        let token = infoFollowUpToken
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-            guard token == infoFollowUpToken else { return }
-            switch followUp {
-            case .model:
-                showModelPanel = true
-            }
-        }
     }
 
     private func openRemoteModelPanelFromComposer() {
@@ -400,7 +427,7 @@ struct RemoteChatView: View {
 
     private var remoteSessionInfoActions: HMSessionInfoActions {
         var actions = HMSessionInfoActions()
-        actions.openModel = { pendingInfoFollowUp = .model }
+        actions.mediaSource = { .remote(store.history.items, store.remoteAttachmentCache) }
         actions.setPermission = { value in
             if let reason = remotePermissionBlockedReason() {
                 return .failure(reason)
@@ -607,7 +634,7 @@ struct RemoteChatView: View {
         let live = liveRemoteRow
         let state = liveRemoteState
         let status: HMSessionInfoStatus
-        if let pending = live.pendingInteraction, !pending.isEmpty {
+        if store.pendingApproval != nil || store.pendingQuestion != nil || live.pendingInteraction?.isEmpty == false {
             status = .attention
         } else if store.isSending || live.running {
             status = .running
@@ -696,7 +723,8 @@ struct RemoteChatView: View {
             notificationMasterEnabled: taskNotificationPreferences.masterEnabled,
             canTrash: false,
             trashBlockedReason: nil,
-            media: store.remoteMediaSnapshot,
+            mediaRevision: HMSessionMediaRevision(sessionID: sid, content: store.history.itemsVersion,
+                                                  attachments: store.attachmentRevision),
             permissionValue: store.remotePermissionValue,
             permissionName: store.remotePermissionName,
             permissionOptions: store.remotePermissionOptions,
@@ -779,22 +807,14 @@ struct RemoteChatView: View {
     }
 
     private func beginRemoteTurnJump(_ entry: TurnOutlineEntry, nextSeq: Int?) {
-        turnJumpTask?.cancel()
         pendingJumpMessageID = nil
+        let history = store.history.authoritativeGeneration
         turnJumpError = nil
-        turnJumpTask = Task { @MainActor in
-            do {
-                let id = try await store.jumpToTurn(entry, nextSeq: nextSeq)
-                guard !Task.isCancelled else { return }
-                pendingJumpMessageID = id
-            } catch is CancellationError {
-                return
-            } catch let jumpError {
-                guard !Task.isCancelled else { return }
-                do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
-                guard !Task.isCancelled else { return }
-                turnJumpError = jumpError.localizedDescription
-            }
-        }
+        turnJump.stage(isCurrent: {
+            store.sessionID == session.id && store.history.authoritativeGeneration == history
+                && activeSheet == nil && !showModelPanel
+        }, resolve: { try await store.jumpToTurn(entry, nextSeq: nextSeq) },
+           onTarget: { pendingJumpMessageID = $0 },
+           onError: { turnJumpError = $0 })
     }
 }

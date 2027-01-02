@@ -26,12 +26,17 @@ extension RemoteConversationStore {
     }
 
     func draftText(for key: String) -> String { draftStore.text(for: key) }
+    func draftInputGeneration(for key: String) -> UInt64 { draftStore.inputGeneration(for: key) }
     func draftImages(for key: String) -> [PendingImageAttachment] { draftStore.images(for: key) }
     func draftFiles(for key: String) -> [PendingFileAttachment] { draftStore.files(for: key) }
 
     func setDraftText(_ text: String, for key: String?) {
-        objectWillChange.send()
         draftStore.setText(text, for: key ?? currentDraftKey)
+    }
+
+    func editDraftText(_ text: String, for key: String) {
+        objectWillChange.send()
+        draftStore.setText(text, for: key, userEdit: true)
     }
 
     func appendDraftImages(_ images: [PendingImageAttachment], for key: String?) {
@@ -61,7 +66,6 @@ extension RemoteConversationStore {
 
     func clearDraft(for key: String?) {
         let resolvedKey = key ?? currentDraftKey
-        objectWillChange.send()
         let files = draftStore.files(for: resolvedKey)
         draftStore.clear(for: resolvedKey)
         cleanupStagedFiles(files)

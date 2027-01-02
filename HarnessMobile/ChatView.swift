@@ -38,8 +38,13 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
     var topContentInset: CGFloat = 0
     /// 轮次导航等外部跳转请求：目标消息稳定 UUID；本地窗口/滚动完成后清回 nil。
     var jumpMessageID: Binding<UUID?>? = nil
+    /// 保留宿主传入的导航协调器；聚合滚动态包含程序动画，不能据此取消 UUID 交接前的解析。
+    var turnJump: HMTurnJumpCoordinator? = nil
+    var emptyHistoryStatus: (() -> HMEmptyHistoryStatus)? = nil
     /// 父视图弹出的模型面板打开期间保持 composer 展开，避免背后折叠。
     var externalPanelPresented: Bool = false
+    /// 顶栏面板仅阻挡聚焦和呈现，不改变输入栏折叠状态。
+    var headerSheetPresented: Bool = false
     /// 顶部渐进模糊的滚动揭示单源（宿主创建并同时传给顶部背板）；nil 时不驱动揭示（独立使用 ChatView 的回退）。
     var headerReveal: HMChatHeaderReveal? = nil
     /// 打开权限选择面板前回调（远程注入按需重试加载；默认 nil 兼容本机/草稿调用）。
@@ -67,6 +72,25 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
     @State private var showPhotoPicker = false
     @State private var showCameraPicker = false
     @State internal var showAttachmentMenu = false
+    private struct PresentationScope: Equatable {
+        let key: String
+        let navigation: Int?
+    }
+    private var presentationScope: PresentationScope {
+        PresentationScope(key: draftKey, navigation: (store as? ConversationStore)?.localNavigationGeneration)
+    }
+    private struct AttachmentRequest {
+        enum Destination { case photos, camera, command, file, screenshot }
+        enum Phase { case dismissingMenu, ready, presented }
+        let id: UUID
+        let scope: PresentationScope
+        let destination: Destination
+        let ticket: HMComposerImports.Ticket?
+        var phase: Phase
+    }
+    @State private var attachmentRequest: AttachmentRequest?
+    @State private var documentPickerFailed = false
+    @State private var interactionPresented = false
     @State internal var imageError: String?
     @State internal var pendingPermission: PermissionOption?
     /// 本次繁忙发送的临时模式覆盖（默认跟随设置里的 busyEnter；点模式胶囊可切换为相反模式）。
@@ -132,6 +156,7 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
     @State private var statsDetailSection: StatsDetailSection = .session
     @State internal var showPermissionPicker = false
     @State internal var pendingPermissionChoice: PermissionOption?
+    @State private var permissionScope: PresentationScope?
     /// 软键盘可见期间统计条从底部 VStack 移除，不随键盘顶起；输入栏仍由系统键盘安全区正常上推。
     @State internal var isKeyboardVisible = false
     /// 最近一次键盘显隐切换的时刻：统计条随键盘出现/移除造成的列高变化交给现有键盘跟随，列高补滚不重复介入。
@@ -150,13 +175,6 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
     internal var draft: String { store.draftText(for: draftKey) }
     internal var pendingImages: [PendingImageAttachment] { store.draftImages(for: draftKey) }
     internal var pendingFiles: [PendingFileAttachment] { store.draftFiles(for: draftKey) }
-    internal var draftBinding: Binding<String> {
-        Binding(
-            get: { store.draftText(for: draftKey) },
-            set: { store.setDraftText($0, for: draftKey) }
-        )
-    }
-
     private var hasDraftContent: Bool {
         !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingImages.isEmpty || !pendingFiles.isEmpty
     }
@@ -221,7 +239,7 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
             || showAttachmentMenu || showModelPanel || externalPanelPresented
     }
 
-    var body: some View {
+    private var timelineWithSheets: some View {
         ZStack(alignment: .bottom) {
             HMBackdrop()
 
@@ -253,14 +271,15 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
             }
             .environment(\.hmSheetDismissing, !showModelPanel)
         }
-        .sheet(item: approvalBinding) { approval in
+        .sheet(item: approvalBinding, onDismiss: { interactionPresented = false }) { approval in
             ApprovalSheet(approval: approval, isBusy: store.isRespondingApproval, errorText: store.approvalErrorText) { allow in
                 store.respondApproval(allow: allow)
             }
             .id(approval.requestId)
+            .onAppear { interactionPresented = true }
             .interactiveDismissDisabled(true)
         }
-        .sheet(item: questionSheetBinding) { request in
+        .sheet(item: questionSheetBinding, onDismiss: { interactionPresented = false }) { request in
             QuestionSheet(
                 request: request,
                 isBusy: store.isRespondingQuestion,
@@ -269,6 +288,7 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
                 store.respondQuestion(answers)
             }
             .id(request.rpcId)
+            .onAppear { interactionPresented = true }
             .interactiveDismissDisabled(true)
         }
         .sheet(isPresented: $showGoalSheet) {
@@ -279,65 +299,42 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
             StatsDetailSheet(store: store, initialSection: statsDetailSection)
                 .environmentObject(settings)
         }
-        .sheet(isPresented: $showPermissionPicker, onDismiss: { handlePendingPermissionChoice() }) {
+        .sheet(isPresented: $showPermissionPicker, onDismiss: { finishPermissionPicker() }) {
             permissionPickerSheet
             .environmentObject(settings)
             .environment(\.hmSheetDismissing, !showPermissionPicker)
         }
-        .sheet(isPresented: $showAttachmentMenu) {
-            ComposerAttachmentSheet(
-                store: store,
-                onPickPhoto: {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { showPhotoPicker = true }
-                },
-                onTakePhoto: {
-                    guard UIImagePickerController.isSourceTypeAvailable(.camera) else {
-                        imageError = "此设备没有可用相机，无法拍照"
-                        return
-                    }
-                    imageError = nil
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { showCameraPicker = true }
-                },
-                onPickFile: {
-                    imageError = nil
-                    // 由 UIKit 从当前最顶层呈现 UIDocumentPickerViewController，
-                    // 附件 sheet 由选择器关闭后统一收起，避免 SwiftUI sheet 呈现竞态。
-                    HMDocumentPickerLauncher.present(
-                        onPick: { urls in importFiles(from: urls) },
-                        onCancel: { /* 用户取消不报错 */ },
-                        onFinish: { showAttachmentMenu = false }
-                    )
-                },
-                onInsertCommand: { command in
-                    insertSlashCommand(command)
-                }
-            )
-            .environmentObject(settings)
+        .sheet(isPresented: $showAttachmentMenu, onDismiss: { finishAttachmentMenu() }) {
+            attachmentMenu
         }
         .sheet(isPresented: $showModeSheet) {
             HMPresetPicker(store: store)
         }
         .sheet(isPresented: $showAddWorkspace) { AddWorkspaceView(chat: store) }
-        .photosPicker(isPresented: $showPhotoPicker,
-                      selection: Binding(get: { photoItems }, set: { items in
-                          photoItems = items
-                          Task { await loadPhotos(items) }
-                      }),
-                      maxSelectionCount: maxDraftImages, matching: .images)
-        .fullScreenCover(isPresented: $showCameraPicker) {
+        .background { photoPickerPresenter }
+        .fullScreenCover(isPresented: $showCameraPicker, onDismiss: { [request = attachmentRequest] in
+            if let request, request.destination == .camera { finishAttachment(request) }
+        }) { [request = attachmentRequest] in
             HMCameraPicker { data in
-                handleCameraImage(data)
+                guard let request, request.destination == .camera, ownsAttachment(request),
+                      let lease = request.ticket?.lease else { return }
+                handleCameraImage(data, lease: lease)
+                finishAttachment(request)
             }
             .ignoresSafeArea()
             .preferredColorScheme(.dark)
             .background(Color.black.ignoresSafeArea())
+            .onDisappear {
+                if let request, request.destination == .camera { finishAttachment(request) }
+            }
         }
         .confirmationDialog("切换权限模式？", isPresented: Binding(get: { pendingPermission != nil }, set: { if !$0 { pendingPermission = nil } }), titleVisibility: .visible) {
             if let option = pendingPermission {
                 Button("确认切换到「\(option.name)」") {
+                    guard let scope = permissionScope, scope == presentationScope else { return }
                     let value = option.value
                     pendingPermission = nil
-                    Task { await applyPermissionChange(value) }
+                    Task { if scope == presentationScope { await applyPermissionChange(value) } }
                 }
                 Button("取消", role: .cancel) { pendingPermission = nil }
             }
@@ -350,8 +347,36 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
         .fullScreenCover(item: $imagePreview.galleryRequest) { request in
             ChatImageGalleryView(store: store, initialIndex: request.initialIndex)
         }
+    }
+
+    var body: some View {
+        timelineWithSheets
         .onChange(of: store.pendingBusySends.count) { _, _ in
             busyModeOverride = nil
+        }
+        .onChange(of: presentationScope) { _, _ in resetSessionPanels() }
+        .onChange(of: showAttachmentMenu) { _, visible in
+            documentPickerFailed = false
+            if visible || attachmentRequest?.destination == .file { cancelAttachmentRequest() }
+        }
+        .onDisappear {
+            // 全屏相机（以及紧凑高度下的系统相册）本身也可能遮住父视图。保留到自身 dismissal；
+            // 真正拆页而系统没有交付 dismissal 时由 Ticket 的生存期兜底。
+            let waitingForInteraction = attachmentRequest?.phase != .presented &&
+                (interactionPresented || store.pendingApproval != nil || store.pendingQuestion != nil)
+            if !showCameraPicker && !showPhotoPicker && !waitingForInteraction { cancelAttachmentRequest() }
+        }
+        .onChange(of: invalidAttachmentID) { _, id in
+            if let id, attachmentRequest?.id == id { cancelAttachmentRequest() }
+        }
+        .onChange(of: readyAttachmentID) { _, id in
+            if let id { presentAttachment(id) }
+        }
+        .task(id: focusableDraft) { [scope = focusableDraft] in
+            guard let scope else { return }
+            do { try await Task.sleep(for: .milliseconds(320)) } catch { return }
+            guard !Task.isCancelled, focusableDraft == scope, store.consumeDraftFocus(for: scope.key) else { return }
+            if !draft.isEmpty || !pendingImages.isEmpty || !pendingFiles.isEmpty { composerFocused = true }
         }
         .onAppear { mirrorUnifiedSendingBehaviorIfNeeded() }
         .onChange(of: scenePhase) { _, phase in
@@ -391,8 +416,8 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
             if let commandNotice {
                 commandNoticeCard(commandNotice)
             }
-            if showsSlashPanel {
-                SlashCommandPanel(commands: filteredSlashCommands, query: slashQuery ?? "") { command in
+            if let query = visibleSlashQuery {
+                SlashCommandPanel(commands: filteredSlashCommands(for: query), query: query) { command in
                     selectSlashCommand(command)
                 }
                 .padding(.horizontal, 12)
@@ -424,9 +449,232 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
         }
     }
 
+    /// 三种时间线共用。面板出现时取消等待，不消费焦点；真正关闭后由 task(id:) 恢复一次。
+    private var presentationBlocked: Bool {
+        externalPanelPresented || headerSheetPresented || showAttachmentMenu || showModelPanel || showModeSheet || showAddWorkspace
+            || showPermissionPicker || pendingPermissionChoice != nil || pendingPermission != nil
+            || showGoalSheet || showStatsDetail || showCameraPicker || showPhotoPicker
+            || imagePreview.item != nil || imagePreview.galleryRequest != nil
+            || interactionPresented || store.pendingApproval != nil || store.pendingQuestion != nil
+    }
+
+    private var focusableDraft: PresentationScope? {
+        guard store.isReady, !presentationBlocked,
+              attachmentRequest == nil || attachmentRequest?.phase == .presented else { return nil }
+        return presentationScope
+    }
+
+    internal var retainComposerFocus: Bool { composerFocused && focusableDraft != nil }
+
+    /// 选择器本身按请求隔离，旧系统代理不能在重开时拿到新选择的 Binding。
+    @ViewBuilder
+    private var photoPickerPresenter: some View {
+        if let request = attachmentRequest, request.destination == .photos {
+            Color.clear
+                .allowsHitTesting(false)
+                .photosPicker(isPresented: photoPresentation(for: request), selection: photoSelection(for: request),
+                              maxSelectionCount: maxDraftImages, matching: .images)
+                .id(request.id)
+        }
+    }
+
+    private func photoPresentation(for request: AttachmentRequest) -> Binding<Bool> {
+        Binding(get: { attachmentRequest?.id == request.id && showPhotoPicker }, set: { visible in
+            guard attachmentRequest?.id == request.id, attachmentRequest?.phase == .presented else { return }
+            showPhotoPicker = visible
+            guard !visible else { return }
+            // 系统可能在同一轮先关闭、再写选择。优先交付有内容的选择；取消不一定写空数组。
+            Task { @MainActor in
+                guard !showPhotoPicker, photoItems.isEmpty, attachmentRequest?.id == request.id else { return }
+                finishAttachment(request)
+            }
+        })
+    }
+
+    private func photoSelection(for request: AttachmentRequest) -> Binding<[PhotosPickerItem]> {
+        Binding(get: { attachmentRequest?.id == request.id ? photoItems : [] }, set: { items in
+            guard !items.isEmpty, ownsAttachment(request), attachmentRequest?.phase == .presented,
+                  let lease = request.ticket?.lease else { return }
+            photoItems = items
+            Task { @MainActor in
+                guard ownsAttachment(request), photoItems == items else { return }
+                loadPhotos(items, lease: lease)
+                finishAttachment(request)
+            }
+        })
+    }
+
+    @discardableResult
+    private func startAttachment(_ destination: AttachmentRequest.Destination, scope: PresentationScope,
+                                 phase: AttachmentRequest.Phase = .dismissingMenu) -> AttachmentRequest? {
+        guard presentationScope == scope, attachmentRequest == nil else { return nil }
+        let id = UUID()
+        let ticket: HMComposerImports.Ticket?
+        if destination == .command {
+            ticket = nil
+        } else {
+            guard store.composerCanAddAttachments,
+                  let reserved = HMComposerImports.shared.reserve(for: scope.key, requestID: id) else { return nil }
+            ticket = reserved
+            imageError = nil
+        }
+        let request = AttachmentRequest(id: id, scope: scope, destination: destination, ticket: ticket, phase: phase)
+        attachmentRequest = request
+        return request
+    }
+
+    private func ownsAttachment(_ request: AttachmentRequest) -> Bool {
+        guard request.scope == presentationScope, attachmentRequest?.id == request.id else { return false }
+        guard let lease = request.ticket?.lease else { return request.destination == .command }
+        return lease.key == draftKey && lease.requestID == request.id && HMComposerImports.shared.isPending(lease)
+    }
+
+    private var invalidAttachmentID: UUID? {
+        guard let request = attachmentRequest, !ownsAttachment(request) else { return nil }
+        return request.id
+    }
+
+    /// 已交接给 worker 的租约由 run 负责收尾。旧 picker 的 dismissal 不能解锁新请求。
+    private func finishAttachment(_ request: AttachmentRequest) {
+        if let lease = request.ticket?.lease { HMComposerImports.shared.releasePending(lease) }
+        guard attachmentRequest?.id == request.id else { return }
+        attachmentRequest = nil
+        if request.destination == .photos {
+            showPhotoPicker = false
+            photoItems = []
+        }
+    }
+
+    private func cancelAttachmentRequest() {
+        guard let request = attachmentRequest else { return }
+        finishAttachment(request)
+        if request.destination == .file { HMDocumentPickerLauncher.cancelActive(requestID: request.id) }
+        if request.destination == .camera { showCameraPicker = false }
+    }
+
+    internal func addRecentScreenshot() {
+        guard let request = startAttachment(.screenshot, scope: presentationScope, phase: .presented),
+              let lease = request.ticket?.lease else { return }
+        let quality = settings.imageSendQuality
+        let coordinator = screenshotCoordinator
+        coordinator.importCandidate { data in
+            withExtendedLifetime(coordinator) {
+                guard ownsAttachment(request) else { return }
+                handleScreenshotImage(data, quality: quality, lease: lease)
+                finishAttachment(request)
+            }
+        }
+    }
+
+    private var attachmentMenu: some View {
+        let scope = presentationScope
+        return ComposerAttachmentSheet(
+            store: store,
+            onPickPhoto: { startAttachment(.photos, scope: scope) },
+            onTakePhoto: { startAttachment(.camera, scope: scope) },
+            onPickFile: {
+                guard showAttachmentMenu, let request = startAttachment(.file, scope: scope, phase: .presented),
+                      let lease = request.ticket?.lease else { return }
+                // 文件选择器仍从附件 sheet 之上呈现，由其完成回调统一关闭。
+                HMDocumentPickerLauncher.present(
+                    requestID: request.id,
+                    onPick: { urls in
+                        guard ownsAttachment(request), showAttachmentMenu else { return }
+                        importFiles(from: urls, lease: lease)
+                    },
+                    onFinish: {
+                        // onPick 可能已经消费票据，关闭面板只校验原呈现身份。
+                        guard request.scope == presentationScope, attachmentRequest?.id == request.id else { return }
+                        finishAttachment(request)
+                        showAttachmentMenu = false
+                    },
+                    onPresentationFailed: {
+                        guard ownsAttachment(request) else { return }
+                        finishAttachment(request)
+                        if showAttachmentMenu { documentPickerFailed = true }
+                    }
+                )
+            },
+            onInsertCommand: { command in
+                guard presentationScope == scope, attachmentRequest == nil else { return }
+                insertSlashCommand(command)
+                startAttachment(.command, scope: scope)
+            }
+        )
+        .environmentObject(settings)
+        .alert("无法打开文件选择器", isPresented: $documentPickerFailed) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text("请稍后重新选择文件。")
+        }
+    }
+
+    private func finishAttachmentMenu() {
+        guard !showAttachmentMenu, let request = attachmentRequest, ownsAttachment(request),
+              request.phase == .dismissingMenu else { return }
+        attachmentRequest?.phase = .ready
+    }
+
+    private var readyAttachmentID: UUID? {
+        guard let request = attachmentRequest, request.phase == .ready,
+              ownsAttachment(request), !presentationBlocked else { return nil }
+        return request.id
+    }
+
+    private func presentAttachment(_ id: UUID) {
+        guard let request = attachmentRequest, readyAttachmentID == id else { return }
+        attachmentRequest?.phase = .presented
+        switch request.destination {
+        case .photos:
+            showPhotoPicker = true
+        case .camera:
+            guard UIImagePickerController.isSourceTypeAvailable(.camera) else {
+                finishAttachment(request)
+                imageError = "此设备没有可用相机，无法拍照"
+                return
+            }
+            imageError = nil
+            showCameraPicker = true
+        case .command:
+            finishAttachment(request)
+            composerFocused = true
+        case .file, .screenshot:
+            break // 直接呈现或交给 Photos，不经过二次呈现。
+        }
+    }
+
+    private func resetSessionPanels() {
+        bottomColumnRescrollToken &+= 1
+        cancelAttachmentRequest()
+        documentPickerFailed = false
+        photoItems = []
+        permissionScope = nil
+        pendingPermissionChoice = nil
+        pendingPermission = nil
+        showAttachmentMenu = false
+        showPhotoPicker = false
+        showCameraPicker = false
+        showPermissionPicker = false
+        showGoalSheet = false
+        showStatsDetail = false
+        showModelPanel = false
+        showModeSheet = false
+        showAddWorkspace = false
+        busyModeOverride = nil
+        commandNoticeToken &+= 1
+        commandNotice = nil
+        imageError = nil
+    }
+
+    private func finishPermissionPicker() {
+        guard permissionScope == presentationScope else { pendingPermissionChoice = nil; return }
+        handlePendingPermissionChoice()
+    }
+
     /// 权限选择 sheet（图 4，本机/远程共用的唯一 composer 入口）：远程注入真实档位名/选中值，
     /// 本机走 store 默认；危险档位仍由 `pendingPermissionChoice → confirmationDialog` 二次确认。
     private var permissionPickerSheet: some View {
+        let scope = presentationScope
         let info = permissionInfoProvider?()
         let providerLoaded = info?.loaded == true
         let effectiveSelected = providerLoaded ? (info?.value ?? "") : store.currentPermission
@@ -452,7 +700,8 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
                     onShowNotice?("远程权限档位尚未加载，请稍后再试", .warning)
                     return
                 }
-                guard option.value != effectiveSelected else { return }
+                guard scope == presentationScope, option.value != effectiveSelected else { return }
+                permissionScope = scope
                 pendingPermissionChoice = option
             },
             isLoading: info?.isLoading ?? false,
@@ -466,8 +715,10 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
     }
 
     private var hasAvailableSessionStats: Bool {
-        store.sessionStats.hasVisibleStats
-            && !SessionStatsBar.groups(for: store.sessionStats, detail: effectiveUsageDetail).isEmpty
+        // 与 SessionStatsBar.groups 的可见条件一致；这里只判断是否占位，不构造图标/格式化文案。
+        let stats = store.sessionStats
+        if effectiveUsageDetail == .detailed { return stats.hasVisibleStats }
+        return stats.tokensPerSecond != nil || stats.cacheHitPercent != nil || stats.contextPercent != nil
     }
 
     /// 统一作用域：本机 DSH 引擎的 `busyEnterMode` 是唯一真源，变化时镜像到远程默认。
@@ -482,7 +733,7 @@ struct ChatView<Store: ConversationStoreProtocol>: View {
 
     /// 实际显示统计条：键盘可见时按无统计条处理，composer 用最小底部间距、模型浮层用无统计条基准。
     internal var showsSessionStatsBar: Bool {
-        hasAvailableSessionStats && !isKeyboardVisible
+        !isKeyboardVisible && hasAvailableSessionStats
     }
 
 }

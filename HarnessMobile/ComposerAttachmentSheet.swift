@@ -12,13 +12,16 @@ struct ComposerAttachmentSheet<Store: ConversationStoreProtocol>: View {
     let onPickFile: () -> Void
     let onInsertCommand: (SlashCommandOption) -> Void
     @Environment(\.dismiss) private var dismiss
+    @State private var isDismissing = false
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: HMSheetMetrics.sectionSpacing) {
                     mediaSection
-                    qualitySection
+                    if store.capabilities.supportsComposerAttachments {
+                        qualitySection
+                    }
                     if !store.slashCommands.isEmpty, !store.isSending {
                         commandsSection
                     }
@@ -66,37 +69,53 @@ struct ComposerAttachmentSheet<Store: ConversationStoreProtocol>: View {
 
     /// 媒体/附件入口：拍照 → 从相册选择图片 → 添加文件（附件），三行同样式灰色胶囊。
     private var mediaSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let key = store.currentDraftKey
+        return VStack(alignment: .leading, spacing: 8) {
             sectionHeader("添加附件")
             VStack(spacing: 10) {
-                actionRow(icon: "camera", title: "拍照", subtitle: "按当前图片质量处理后加入草稿", action: onTakePhoto)
-                actionRow(icon: "photo.on.rectangle", title: "从相册选择图片", subtitle: "最多 20 张，按所选图片质量处理", action: onPickPhoto)
+                if store.capabilities.supportsComposerAttachments {
+                    actionRow(icon: "camera", title: "拍照", subtitle: "按当前图片质量处理后加入草稿", key: key, action: onTakePhoto)
+                    actionRow(icon: "photo.on.rectangle", title: "从相册选择图片", subtitle: "最多 20 张，按所选图片质量处理", key: key, action: onPickPhoto)
+                }
                 if store.capabilities.supportsFileAttachments {
                     // 文件选择器由 UIKit 从附件 sheet 之上呈现，关闭后统一收起本 sheet，避免同链 dismiss 竞态。
-                    actionRow(icon: "paperclip", title: "添加文件（附件）", subtitle: fileRowSubtitle, dismissBeforeAction: false, action: onPickFile)
+                    actionRow(icon: "paperclip", title: "添加文件（附件）", subtitle: fileRowSubtitle, key: key, file: true, action: onPickFile)
                 }
             }
         }
     }
 
     private var footerNote: String {
-        let busySuffix: String
-        if store.capabilities.supportsBusySend {
-            busySuffix = "生成中也可添加，随下一条插话/排队消息一起发送。"
-        } else {
-            busySuffix = store.capabilities.supportsFileAttachments ? "生成中暂不可添加附件。" : "生成中暂不可添加图片。"
+        let capabilities = store.capabilities
+        var notes: [String] = []
+        if capabilities.supportsComposerAttachments {
+            notes.append(capabilities.supportsLocalFileUpload
+                         ? "拍照/相册图片按所选质量压缩后加入草稿"
+                         : "拍照/相册图片按所选质量压缩后加入草稿，发送到当前远程电脑端会话")
         }
-        if store.capabilities.supportsFileAttachments {
-            if !store.capabilities.supportsLocalFileUpload {
-                return "拍照/相册图片按所选质量压缩后加入草稿，发送到当前远程电脑端会话；文件会先上传到电脑端本会话收件箱，再以 @路径 随消息发送；\(busySuffix)"
-            }
-            return "拍照/相册图片按所选质量压缩后加入草稿；文件会复制到当前工作区 uploads/ 并在发送时附带相对路径；\(busySuffix)"
+        if capabilities.supportsFileAttachments {
+            notes.append(capabilities.supportsLocalFileUpload
+                         ? "文件会复制到当前工作区 uploads/ 并在发送时附带相对路径"
+                         : "文件会先上传到电脑端本会话收件箱，再以 @路径 随消息发送")
         }
-        return "拍照/相册图片按所选质量压缩后加入草稿，发送到当前远程电脑端会话；\(busySuffix)"
+        guard !notes.isEmpty else { return "" }
+        notes.append(capabilities.supportsBusySend
+                     ? "生成中也可添加，随下一条插话/排队消息一起发送。"
+                     : (capabilities.supportsFileAttachments ? "生成中暂不可添加附件。" : "生成中暂不可添加图片。"))
+        return notes.joined(separator: "；")
+    }
+
+    /// 文档选择器会先生成系统副本；若连一个最小文件都放不下，不应再打开它。
+    private var fileCapacityIssue: String? {
+        let files = store.draftFiles(for: store.currentDraftKey)
+        let minimum: Int64 = store.capabilities.supportsLocalFileUpload ? 0 : 1
+        return HMComposerFileLimits.violation(files.map(\.byteCount) + [minimum])
     }
 
     private var fileRowSubtitle: String {
-        store.capabilities.supportsLocalFileUpload ? "复制到工作区 uploads/，可多选" : "上传到电脑端会话收件箱，可多选"
+        if let fileCapacityIssue { return fileCapacityIssue }
+        let destination = store.capabilities.supportsLocalFileUpload ? "复制到工作区 uploads/" : "上传到电脑端会话收件箱"
+        return "\(destination)，每条消息最多 \(HMComposerFileLimits.maxCount) 个文件、共 \(HMComposerFileLimits.maxMiB) MiB"
     }
 
     /// 图片质量：与其它行相同灰色胶囊；灰底上分段选中项用提亮填充，避免视觉上变成黑色凹块。
@@ -118,12 +137,19 @@ struct ComposerAttachmentSheet<Store: ConversationStoreProtocol>: View {
         }
     }
 
+    private var canInsertCommand: Bool {
+        !isDismissing && store.capabilities.canSend && store.isReady && !store.isSending && !store.busySendInFlight
+    }
+
     private var commandsSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let key = store.currentDraftKey
+        return VStack(alignment: .leading, spacing: 8) {
             sectionHeader("斜杠命令")
             VStack(spacing: 10) {
                 ForEach(Array(store.slashCommands.prefix(8))) { command in
                     Button {
+                        guard key == store.currentDraftKey, canInsertCommand else { return }
+                        isDismissing = true
                         HMHaptics.select()
                         dismiss()
                         onInsertCommand(command)
@@ -159,6 +185,7 @@ struct ComposerAttachmentSheet<Store: ConversationStoreProtocol>: View {
                         .contentShape(capsuleShape())
                     }
                     .buttonStyle(HMScaleButtonStyle(pressedScale: 0.99))
+                    .disabled(!canInsertCommand)
                     .accessibilityLabel("填入命令 /\(command.name)：\(command.description)")
                 }
             }
@@ -171,13 +198,23 @@ struct ComposerAttachmentSheet<Store: ConversationStoreProtocol>: View {
         }
     }
 
-    private func actionRow(icon: String, title: String, subtitle: String,
-                           dismissBeforeAction: Bool = true,
+    private func canPick(file: Bool) -> Bool {
+        guard !isDismissing, store.composerCanAddAttachments else { return false }
+        if file { return store.capabilities.supportsFileAttachments && fileCapacityIssue == nil }
+        return store.capabilities.supportsComposerAttachments && store.draftImages(for: store.currentDraftKey).count < 20
+    }
+
+    private func actionRow(icon: String, title: String, subtitle: String, key: String,
+                           file: Bool = false,
                            action: @escaping () -> Void) -> some View {
-        let enabled = store.isReady && (!store.isSending || store.capabilities.supportsBusySend) && !store.busySendInFlight
+        let enabled = canPick(file: file)
         return Button {
+            guard key == store.currentDraftKey, canPick(file: file) else { return }
             HMHaptics.tap()
-            if dismissBeforeAction { dismiss() }
+            if !file {
+                isDismissing = true
+                dismiss()
+            }
             action()
         } label: {
             HStack(alignment: .center, spacing: HMSettingsTokens.glyphSpacing) {

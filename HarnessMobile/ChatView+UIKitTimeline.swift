@@ -531,13 +531,6 @@ extension ChatView {
         base
             .onAppear {
                 screenshotCoordinator.refresh()
-                let key = draftKey
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.32) {
-                    guard store.consumeDraftFocus(for: key) else { return }
-                    if !store.draftText(for: key).isEmpty || !store.draftImages(for: key).isEmpty {
-                        composerFocused = true
-                    }
-                }
                 Task {
                     await store.refreshAgentPresets()
                     await store.refreshSlashCommands()

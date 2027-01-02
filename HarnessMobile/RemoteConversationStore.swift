@@ -314,7 +314,8 @@ final class RemoteConversationStore: ObservableObject, ConversationStoreProtocol
     internal var historyTerminalTurns: Set<Int> = []
     internal var terminalTurnKinds: [Int: String] = [:]
     internal var terminalTurnEndedAt: [Int: Date] = [:]
-    internal var pendingAuthoritativeRefreshAfterOlderLoad = false
+    /// 翻页或增量刷新期间可能连续收到多个收尾事件；只补一次最新水位，不并发取消原请求。
+    internal var pendingHistoryRefresh = false
     internal var stepDetailCache: [String: ActivityStepDetailOverlay] = [:]
     internal var stepDetailLoadingKeys: Set<String> = []
     internal var stepDetailErrors: [String: String] = [:]

@@ -71,6 +71,12 @@ final class HMNativeActionControl: UIControl {
     @objc private func handleTap() {
         onAction?()
     }
+
+    override func accessibilityActivate() -> Bool {
+        guard isEnabled, isUserInteractionEnabled, !isHidden, let onAction else { return false }
+        onAction()
+        return true
+    }
 }
 
 // MARK: - 运行 shimmer 文本（复刻 OfficialShimmerText：底字不动，15° 斜向高光 1.5s 扫过）
@@ -80,6 +86,7 @@ final class HMNativeShimmerView: UIView {
     private let sweepLabel = UILabel()
     private let maskGradient = CAGradientLayer()
     private var isRunning = false
+    private var sweepSize: CGSize = .zero
     private static let sweepAnimationKey = "hm-shimmer-sweep"
 
     override init(frame: CGRect) {
@@ -117,20 +124,16 @@ final class HMNativeShimmerView: UIView {
         baseLabel.attributedText = NSAttributedString(string: text, attributes: [
             .font: effectiveFont, .foregroundColor: color
         ])
-        sweepLabel.attributedText = NSAttributedString(string: text, attributes: [
+        sweepLabel.attributedText = running ? NSAttributedString(string: text, attributes: [
             .font: effectiveFont,
             .foregroundColor: UIColor { traits in
                 traits.userInterfaceStyle == .dark
                     ? UIColor(white: 1, alpha: 0.45)
                     : UIColor(white: 0, alpha: 0.30)
             }
-        ])
+        ]) : nil
         isRunning = running
-        if running && !HMNativeProcessVisual.isReduceMotion {
-            startSweep()
-        } else {
-            stopSweep()
-        }
+        updateSweep()
     }
 
     func prepareForReuse() {
@@ -144,23 +147,32 @@ final class HMNativeShimmerView: UIView {
         super.layoutSubviews()
         baseLabel.frame = bounds
         sweepLabel.frame = bounds
-        if isRunning && !HMNativeProcessVisual.isReduceMotion {
-            startSweep() // 尺寸变化后按新宽度重建扫光轨道
-        }
+        updateSweep()
     }
 
-    private func startSweep() {
-        let width = max(bounds.width, 1)
-        let height = max(bounds.height, 1)
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        updateSweep()
+    }
+
+    private func updateSweep() {
+        guard isRunning, window != nil, !bounds.isEmpty, !HMNativeProcessVisual.isReduceMotion else {
+            stopSweep()
+            return
+        }
+        guard sweepSize != bounds.size || maskGradient.animation(forKey: Self.sweepAnimationKey) == nil else { return }
+        sweepSize = bounds.size
+        let width = bounds.width
+        let height = bounds.height
         let bandHeight = height * 1.6
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         maskGradient.opacity = 1
+        maskGradient.transform = CATransform3DIdentity
         maskGradient.frame = CGRect(x: 0, y: -(bandHeight - height) / 2, width: width, height: bandHeight)
         maskGradient.transform = CATransform3DMakeRotation(.pi * 15.0 / 180.0, 0, 0, 1)
         CATransaction.commit()
         sweepLabel.isHidden = false
-        guard maskGradient.animation(forKey: Self.sweepAnimationKey) == nil else { return }
         let sweep = CAKeyframeAnimation(keyPath: "transform.translation.x")
         sweep.duration = 1.5
         sweep.repeatCount = .infinity
@@ -178,6 +190,8 @@ final class HMNativeShimmerView: UIView {
     }
 
     private func stopSweep() {
+        guard sweepSize != .zero else { return }
+        sweepSize = .zero
         maskGradient.removeAnimation(forKey: Self.sweepAnimationKey)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -254,6 +268,7 @@ final class HMNativeTurnHeaderView: UIView {
     override init(frame: CGRect) {
         super.init(frame: frame)
         titleLabel.numberOfLines = 1
+        titleLabel.isAccessibilityElement = false
         addSubview(titleLabel)
         addSubview(chevron)
         addSubview(tapControl)
@@ -321,9 +336,7 @@ final class HMNativeTurnHeaderView: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
         let height = HMNativeProcessVisual.turnHeaderHeight
-        let titleAttributes = titleLabel.attributedText?.attributes(at: 0, effectiveRange: nil) ?? [:]
-        let titleWidth = ceil((titleLabel.attributedText?.string as NSString? ?? "")
-            .size(withAttributes: titleAttributes).width)
+        let titleWidth = ceil(titleLabel.attributedText?.size().width ?? 0)
         let chevronSide = 12 * fontScale
         titleLabel.frame = CGRect(x: 0, y: 0, width: max(1, titleWidth), height: height)
         if model?.canCollapse == true {
@@ -351,8 +364,6 @@ final class HMNativeOlderStepsView: UIView {
     private let buttonControl = HMNativeActionControl()
     private let spinner = UIActivityIndicatorView(style: .medium)
     private let buttonLabel = UILabel()
-    private var errorCachedHeight: CGFloat = -1
-    private var errorCacheWidth: CGFloat = -1
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -418,7 +429,6 @@ final class HMNativeOlderStepsView: UIView {
                 .font: UIFont.systemFont(ofSize: 13 * fontScale, weight: .medium),
                 .foregroundColor: HMNativePalette.textSecondary
             ])
-        if bounds.width > 1 { refreshErrorHeightCache(width: bounds.width) }
         setNeedsLayout()
     }
 
@@ -428,34 +438,20 @@ final class HMNativeOlderStepsView: UIView {
         action?(.loadOlderSteps(messageID: rowMessageID))
     }
 
-    /// P2 审计：错误文本 TextKit 测量只在宽度变化时执行一次并缓存。
-    private func refreshErrorHeightCache(width: CGFloat) {
-        guard let attributed = errorLabel.attributedText, attributed.length > 0 else {
-            errorCachedHeight = 0
-            errorCacheWidth = width
-            return
-        }
-        guard errorCacheWidth != width || errorCachedHeight < 0 else { return }
-        errorCacheWidth = width
-        errorCachedHeight = HMNativeTextMeasurer.measure(attributed: attributed,
-                                                         width: max(1, width), lineSpacing: 0).height
-    }
-
     override func layoutSubviews() {
         super.layoutSubviews()
         let width = bounds.width
+        let buttonHeight = HMNativeProcessVisual.olderButtonHeight
         var y: CGFloat = 0
         if errorLabel.attributedText?.length ?? 0 > 0 {
-            // 与 height calculator olderSteps 分支同公式（error 12.5 danger，全宽测量）。
-            refreshErrorHeightCache(width: width)
-            errorLabel.frame = CGRect(x: 0, y: 0, width: width, height: max(0, errorCachedHeight))
-            y = max(0, errorCachedHeight)
+            // olderSteps 已测过整段错误正文：反扣按钮和间距，同宽换错误也不会命中陈旧缓存。
+            y = max(0, bounds.height - (buttonControl.isHidden ? 0 : buttonHeight + 4))
+            errorLabel.frame = CGRect(x: 0, y: 0, width: width, height: y)
         } else {
             errorLabel.frame = .zero
         }
         guard buttonControl.isHidden == false else { return }
         if y > 0 { y += 4 }
-        let buttonHeight = HMNativeProcessVisual.olderButtonHeight
         buttonControl.frame = CGRect(x: 0, y: y, width: width, height: buttonHeight)
         let spinnerSide: CGFloat = 20
         var textX: CGFloat = 0
@@ -470,26 +466,11 @@ final class HMNativeOlderStepsView: UIView {
 // MARK: - 3) 流项统一分发（cell 对 .flowItem payload 创建；子视图在 HMNativeProcessMemberViews.swift）
 
 final class HMNativeFlowItemView: UIView {
-    var fontScale: CGFloat = 1 {
-        didSet {
-            guard oldValue != fontScale else { return }
-            groupView.fontScale = fontScale
-            retryView.fontScale = fontScale
-            noticeView.fontScale = fontScale
-        }
-    }
-
-    private var currentPayload: HMNativeFlowItemModel?
-    private lazy var groupView = HMNativeProcessGroupView(frame: .zero)
-    private lazy var retryView = HMNativeRetryRowView(frame: .zero)
-    private lazy var noticeView = HMNativeNoticeRowView(frame: .zero)
+    var fontScale: CGFloat = 1
+    private var activeView: UIView?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        for child in [groupView, retryView, noticeView] {
-            child.isHidden = true
-            addSubview(child)
-        }
     }
 
     required init?(coder: NSCoder) {
@@ -497,46 +478,40 @@ final class HMNativeFlowItemView: UIView {
     }
 
     func configure(_ model: HMNativeFlowItemModel, rowMessageID: UUID?, action: @escaping (HMNativeRowAction) -> Void) {
-        currentPayload = model
-        groupView.isHidden = true
-        retryView.isHidden = true
-        noticeView.isHidden = true
         switch model {
         case .group(let group):
-            groupView.isHidden = false
+            let groupView = child(HMNativeProcessGroupView(frame: bounds))
+            groupView.fontScale = fontScale
             groupView.configure(group, rowMessageID: rowMessageID, action: action)
         case .retry(let retry):
-            retryView.isHidden = false
+            let retryView = child(HMNativeRetryRowView(frame: bounds))
+            retryView.fontScale = fontScale
             retryView.configure(retry, action: action)
         case .notice(let notice):
-            noticeView.isHidden = false
+            let noticeView = child(HMNativeNoticeRowView(frame: bounds))
+            noticeView.fontScale = fontScale
             noticeView.configure(notice)
         }
         setNeedsLayout()
     }
 
-    /// controller 共享 timer 对重试行倒计时的直达更新；返回是否命中重试行。
-    @discardableResult
-    func updateRetryLiveText(title: String, suffix: String?) -> Bool {
-        guard case .retry = currentPayload else { return false }
-        retryView.updateLiveText(title: title, suffix: suffix)
-        return true
+    /// 同一 section 只持有当前分支，不为每个通知创建滚动组、重试 spinner 和扫光视图。
+    private func child<T: UIView>(_ make: @autoclosure () -> T) -> T {
+        if let existing = activeView as? T { return existing }
+        prepareForReuse()
+        let child = make()
+        activeView = child
+        addSubview(child)
+        return child
     }
 
     func prepareForReuse() {
-        currentPayload = nil
-        groupView.prepareForReuse()
-        retryView.prepareForReuse()
-        noticeView.prepareForReuse()
-        groupView.isHidden = true
-        retryView.isHidden = true
-        noticeView.isHidden = true
+        activeView?.removeFromSuperview()
+        activeView = nil
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        for child in [groupView, retryView, noticeView] where child.isHidden == false {
-            child.frame = bounds
-        }
+        activeView?.frame = bounds
     }
 }
